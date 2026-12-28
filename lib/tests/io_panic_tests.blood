@@ -1,0 +1,28 @@
+/// Translated from tests/io_panic.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 16 tests: 1 translated, 15 dropped. Tokio's tests check that a panic names the place of the caller. A trap here names
+/// the function whose rule was broken.
+///
+/// Dropped:
+/// - read_buf_initialize_unfilled_to_panic_caller, read_buf_advance_panic_caller, read_buf_set_filled_panic_caller,
+///   read_buf_put_slice_panic_caller: `ReadBuf` is what a reader trait fills. A block appends to `std.bytes.Bytes`,
+///   which grows, so none of these mistakes can be made.
+/// - unsplit_panic_caller: it joins two halves that do not belong together. A stream has no halves here: tasks borrow it.
+/// - simplex_zero_capacity_panic_caller, new_unsplit_zero_capacity_panic_caller: there is one kind of pipe, with two
+///   ways, and one function that makes it. duplex_zero_capacity_panic_caller covers it.
+/// - async_fd_register_panic_caller, async_fd_register_with_interest_panic_caller, async_fd_new_panic_caller,
+///   async_fd_with_interest_panic_caller, async_fd_try_new_panic_caller, async_fd_try_with_interest_panic_caller: they
+///   watch a descriptor in a runtime without io. There are not several runtimes and no builder that leaves out io.
+/// - buf_reader_with_capacity_panic_caller, buf_stream_with_capacity_panic_caller: a buffered reader needs a reader
+///   trait, and a trait method cannot name the services a stream needs.
+namespace myaku_tokio_tests
+
+test "io_panic: duplex_zero_capacity_panic_caller" {
+    provide { std.sys.Host, std.os.Libc, std.test.TrapChild } {
+        std.r#test.expect_trap_msg("assertion_failed in myaku:myaku.io.pipe") {
+            let (a, b) = myaku.io.pipe(0)
+            a.close()
+            b.close()
+        }
+    }
+}

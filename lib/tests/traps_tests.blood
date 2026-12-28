@@ -1,0 +1,116 @@
+/// What traps, and what the trap says. These tests live here and not beside the modules because the
+/// helper that catches a trap starts a child process, and only this package may call C.
+namespace myaku_tokio_tests
+
+test "select: unhandled traps and names the arm" {
+    provide { std.sys.Host, std.os.Libc, std.test.TrapChild } {
+        std.r#test.expect_trap_msg("index 1 out of bounds") {
+            let sel = myaku.Select.new()
+            let _ = sel.signal()
+            let b = sel.signal()
+            sel.unhandled(b)
+            sel.close()
+        }
+    }
+}
+
+// sync_semaphore.rs: merge_unrelated_permits
+test "semaphore: merging permits of two semaphores traps" {
+    provide { std.sys.Host, std.os.Libc, std.test.TrapChild } {
+        std.r#test.expect_trap_msg("assertion_failed in myaku:myaku.Permit.merge") {
+            let one = myaku.Semaphore.new(1)
+            let two = myaku.Semaphore.new(1)
+            if (one.try_acquire(1) catch { myaku.Closed { .. } => .None }) is .Some(p) {
+                if (two.try_acquire(1) catch { myaku.Closed { .. } => .None }) is .Some(q) { p.merge(move q) }
+                p.release()
+            }
+            two.release()
+            one.release()
+        }
+    }
+}
+
+test "io: a pipe without room traps" {
+    provide { std.sys.Host, std.os.Libc, std.test.TrapChild } {
+        std.r#test.expect_trap_msg("assertion_failed in myaku:myaku.io.pipe") {
+            let (a, b) = myaku.io.pipe(0)
+            a.close()
+            b.close()
+        }
+    }
+}
+
+// A ticket belongs to one lock.
+test "lock: a ticket used with another lock traps" {
+    provide { std.sys.Host, std.os.Libc, std.test.TrapChild } {
+        std.r#test.expect_trap_msg("assertion_failed in myaku:myaku.lock_check") {
+            let one = myaku.Lock.new<u64>(1)
+            let two = myaku.Lock.new<u64>(1)
+            if one.try_acquire() is .Some(h) {
+                two.get(h) { mut v => { v += 1 } }
+                one.unlock(move h)
+            }
+            two.release()
+            one.release()
+        }
+    }
+}
+
+test "lock: unlocking another lock traps" {
+    provide { std.sys.Host, std.os.Libc, std.test.TrapChild } {
+        std.r#test.expect_trap_msg("assertion_failed in myaku:myaku.lock_check") {
+            let one = myaku.RwLock.new<u64>(1)
+            let two = myaku.RwLock.new<u64>(1)
+            if one.try_acquire_read() is .Some(h) { two.unlock_read(move h) }
+            two.release()
+            one.release()
+        }
+    }
+}
+
+test "counter: subtracting more than the count traps" {
+    provide { std.sys.Host, std.os.Libc, std.test.TrapChild } {
+        std.r#test.expect_trap_msg("assertion_failed in myaku:myaku.Counter.sub") {
+            let c = myaku.Counter.new()
+            c.add(1)
+            c.sub(2)
+            c.release()
+        }
+    }
+}
+
+test "testkit: advance traps while the clock runs" {
+    provide { std.sys.Host, std.os.Libc, std.test.TrapChild, std.tasks.PoolTasks } {
+        std.r#test.expect_trap_msg("the_clock_is_not_paused") { myaku.testkit.advance(std.time.millis(1)) }
+    }
+}
+
+// On threads the pause itself is let through, and the first scope after it traps.
+test "testkit: a scope of threads under a paused clock traps" {
+    provide { std.sys.Host, std.os.Libc, std.test.TrapChild, std.tasks.PoolTasks } {
+        let cheap = myaku.testkit.test_mode()
+        if cheap { return }
+        std.r#test.expect_trap_msg("test_mode_refuses_other_threads") { traps_paused_scope() }
+    }
+}
+priv fn traps_paused_scope() needs { std.tasks.Tasks } {
+    myaku.testkit.paused() {
+        scope {
+            let t = fork { () }
+            t.join_ok()
+        }
+    }
+}
+
+test "testkit: paused inside a scope that has forked traps" {
+    provide { std.sys.Host, std.os.Libc, std.test.TrapChild, std.tasks.PoolTasks } {
+        std.r#test.expect_trap_msg("test_mode_") { traps_late_pause() }
+    }
+}
+priv fn traps_late_pause() needs { std.tasks.Tasks } {
+    scope {
+        let t = fork { std.tasks.fiber_yield() }
+        traps_paused_scope()
+        t.join_ok()
+    }
+}

@@ -441,8 +441,18 @@ pub fn opt_non_empty(s: str) -> Option<str> { if s == "" { Option<str>.None } el
 
 /// A gap's own reason, when the refusing stage named one in `rule` (partial.blood does for
 /// ownership): the sentence names the local it is about, so the message is not a mute
-/// `unsupported ownership`. "" for every gap that carries no reason.
+/// `unsupported ownership`. "" for every gap that carries no reason. A budget gap names the limit
+/// it met and, when the stage named one, the type.
 pub fn unsupported_detail(gap: blood.Unsupported, pres: Option<blood.Presentation>) -> str {
+    // A type too deep to ask about its borrows is refused as a region gap with the same reason word.
+    if gap.feature is blood.Feature.Budget || gap.feature is blood.Feature.Region {
+        let Option.Some(limit) = blood.budget_rule_limit(gap.rule) else { return "" }
+        let type_name = ""
+        if blood.budget_rule_slot(gap.rule) is Option.Some(slot) && pres is Option.Some(p) && slot.to_u64() < p.slots.len() {
+            type_name = p.slots[slot.to_u64()].clone()
+        }
+        return blood.budget_limit_text(limit, type_name)
+    }
     if !(gap.feature is blood.Feature.Ownership) { return "" }
     let bir = blood.bir_own_rule_text(gap.rule)
     if bir != "" { return bir }

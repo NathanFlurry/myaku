@@ -1,0 +1,220 @@
+/// Translated from tests/sync_semaphore_owned.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 13 tests: 11 translated, 2 dropped. An owned permit in the source keeps its semaphore alive by itself.
+/// Every permit here does, so what these tests add to sync_semaphore_tests.blood is that the handle a
+/// permit was taken with is given up before the permit is. The helpers they share are in that file.
+///
+/// Dropped:
+/// - acquire_many_owned_exceeds_maxpermits, acquire_many_owned_top_bit_exceeds_maxpermits: no `u64` is
+///   above the limit, and the source builds them for 32-bit targets only.
+namespace myaku_tokio_tests
+
+/// `sem.clone().try_acquire_many_owned(n).unwrap()`: the handle ends here, the permit goes on.
+priv fn semaphore_owned_take(s: myaku.Semaphore, n: u64) -> myaku.Permit {
+    let own = s.share()
+    let p = sync_semaphore_take(own, n)
+    own.release()
+    p
+}
+/// Waits for `n` permits with a handle of its own, gives the handle up, then the permits. How many it held.
+priv fn semaphore_owned_visit(s: myaku.Semaphore, n: u64) -> u64 needs { std.sys.Poll } {
+    let own = s.share()
+    let p = sync_semaphore_acquire(own, n)
+    own.release()
+    let held = p.count()
+    p.release()
+    held
+}
+/// `receiver.await.unwrap()`.
+priv fn semaphore_owned_first(q: std.sync.Channel<u64>) -> u64 { q.with_receiver { rx => rx.recv() ?? 0 } }
+
+// sync_semaphore_owned.rs: try_acquire
+test "sync_semaphore_owned: try_acquire" {
+    let s = myaku.Semaphore.new(1)
+    let p1 = semaphore_owned_take(s, 1)
+    assert sync_semaphore_refuses(s, 1)
+    p1.release()
+    let p3 = sync_semaphore_take(s, 1)
+    // The last handle goes first.
+    s.release()
+    assert p3.count() == 1
+    p3.release()
+}
+
+// sync_semaphore_owned.rs: try_acquire_many
+test "sync_semaphore_owned: try_acquire_many" {
+    let s = myaku.Semaphore.new(42)
+    let p1 = semaphore_owned_take(s, 42)
+    assert sync_semaphore_refuses(s, 1)
+    p1.release()
+    let p3 = semaphore_owned_take(s, 32)
+    let p4 = semaphore_owned_take(s, 10)
+    assert sync_semaphore_refuses(s, 1)
+    p3.release()
+    p4.release()
+    s.release()
+}
+
+// sync_semaphore_owned.rs: acquire
+test "sync_semaphore_owned: acquire" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let s = myaku.Semaphore.new(1)
+        let p1 = semaphore_owned_take(s, 1)
+        scope {
+            let j = fork { semaphore_owned_visit(s, 1) }
+            p1.release()
+            assert j.join_ok() == 1
+        }
+        s.release()
+    }
+}
+
+// sync_semaphore_owned.rs: acquire_many. A oneshot is a queue with one slot.
+test "sync_semaphore_owned: acquire_many" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let s = myaku.Semaphore.new(42)
+        let permit32 = semaphore_owned_take(s, 32)
+        let has_ten = std.sync.Channel.new<u64>(1)
+        scope {
+            let j = fork {
+                let permit10 = sync_semaphore_acquire(s, 10)
+                let told = has_ten.try_send(permit10.count()) is .Ok(_)
+                // Only what `permit32` gives back can serve this one.
+                let held = semaphore_owned_visit(s, 32)
+                permit10.release()
+                told && held == 32
+            }
+            assert semaphore_owned_first(has_ten) == 10
+            permit32.release()
+            assert j.join_ok()
+        }
+        std.sync.Channel.release(move has_ten)
+        s.release()
+    }
+}
+
+// sync_semaphore_owned.rs: add_permits
+test "sync_semaphore_owned: add_permits" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let s = myaku.Semaphore.new(0)
+        scope {
+            let j = fork { semaphore_owned_visit(s, 1) }
+            s.add(1)
+            assert j.join_ok() == 1
+        }
+        s.release()
+    }
+}
+
+// sync_semaphore_owned.rs: forget
+test "sync_semaphore_owned: forget" {
+    let s = myaku.Semaphore.new(1)
+    let p = semaphore_owned_take(s, 1)
+    assert s.available() == 0
+    p.forget()
+    assert s.available() == 0
+    assert sync_semaphore_refuses(s, 1)
+    s.release()
+}
+
+// sync_semaphore_owned.rs: merge. The two permits come from two handles of one semaphore.
+test "sync_semaphore_owned: merge" {
+    let s = myaku.Semaphore.new(3)
+    let p1 = semaphore_owned_take(s, 1)
+    assert s.available() == 2
+    let p2 = semaphore_owned_take(s, 2)
+    assert s.available() == 0
+    p1.merge(move p2)
+    assert s.available() == 0
+    p1.release()
+    assert s.available() == 3
+    s.release()
+}
+
+// sync_semaphore_owned.rs: merge_unrelated_permits
+test "sync_semaphore_owned: merge_unrelated_permits" {
+    provide { std.sys.Host, std.os.Libc, std.test.TrapChild } {
+        std.r#test.expect_trap_msg("assertion_failed in myaku:myaku.Permit.merge") {
+            let one = myaku.Semaphore.new(3)
+            let two = myaku.Semaphore.new(3)
+            let p1 = semaphore_owned_take(one, 1)
+            let p2 = semaphore_owned_take(two, 1)
+            one.release()
+            two.release()
+            p1.merge(move p2)
+            p1.release()
+        }
+    }
+}
+
+// sync_semaphore_owned.rs: split
+test "sync_semaphore_owned: split" {
+    let s = myaku.Semaphore.new(5)
+    let p1 = semaphore_owned_take(s, 3)
+    assert s.available() == 2
+    assert p1.count() == 3
+    let p2 = sync_semaphore_split(mut p1, 1)
+    assert s.available() == 2
+    assert p1.count() == 2
+    assert p2.count() == 1
+    let p3 = sync_semaphore_split(mut p1, 0)
+    assert p3.count() == 0
+    p1.release()
+    assert s.available() == 4
+    let p4 = sync_semaphore_split(mut p2, 1)
+    assert p2.count() == 0
+    assert p4.count() == 1
+    let refused = match p2.split(1) { .Some(p) => { p.release(); false }, .None => true }
+    assert refused
+    p2.release()
+    assert s.available() == 4
+    p3.release()
+    assert s.available() == 4
+    p4.release()
+    assert s.available() == 5
+    s.release()
+}
+
+// sync_semaphore_owned.rs: stress_test
+test "sync_semaphore_owned: stress_test" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let s = myaku.Semaphore.new(5)
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<u64, std.tasks.NoError>>()
+            for _ in 0..1000 {
+                let t = fork { semaphore_owned_visit(s, 1) }
+                tasks.push_linear(move t)
+            }
+            for t in move tasks { assert t.join_ok() == 1 }
+        }
+        // Exactly 5 permits are free now.
+        let p1 = semaphore_owned_take(s, 1)
+        let p2 = semaphore_owned_take(s, 1)
+        let p3 = semaphore_owned_take(s, 1)
+        let p4 = semaphore_owned_take(s, 1)
+        let p5 = semaphore_owned_take(s, 1)
+        assert sync_semaphore_refuses(s, 1)
+        s.release()
+        p1.release()
+        p2.release()
+        p3.release()
+        p4.release()
+        p5.release()
+    }
+}
+
+// sync_semaphore_owned.rs: merge_many_permits_owned. More permits than 32 bits can count.
+test "sync_semaphore_owned: merge_many_permits_owned" {
+    let s = myaku.Semaphore.new(6_000_000_000)
+    let a = semaphore_owned_take(s, 3_000_000_000)
+    let b = semaphore_owned_take(s, 3_000_000_000)
+    assert a.count() == 3_000_000_000
+    assert b.count() == 3_000_000_000
+    assert s.available() == 0
+    a.merge(move b)
+    assert a.count() == 6_000_000_000
+    assert s.available() == 0
+    a.release()
+    assert s.available() == 6_000_000_000
+    s.release()
+}

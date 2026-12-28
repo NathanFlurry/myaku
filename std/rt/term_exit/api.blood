@@ -14,9 +14,9 @@ priv fn te_release(st: u64, s: u64) needs { TermExitSigSys } {
     if s == 0u64 { return }
     if te_ld_u32(st, TE_OFF_CRASH_CLAIMED, std.sync.Ordering.SeqCst) != 0u32 { return }
     let out_fd: i32 = te_get_fd(s, TE_CL_OUT_ENC)
-    if out_fd >= 0i32 { let _ = TermExitSigSys.close(out_fd) }
+    if out_fd >= 0i32 { fiber_fd_forget(out_fd); let _ = TermExitSigSys.close(out_fd) } // fork:fiber
     let tty_fd: i32 = te_get_fd(s, TE_CL_TTY_ENC)
-    if tty_fd >= 0i32 { let _ = TermExitSigSys.close(tty_fd) }
+    if tty_fd >= 0i32 { fiber_fd_forget(tty_fd); let _ = TermExitSigSys.close(tty_fd) } // fork:fiber
     te_free(rt_load_u64(s, TE_CL_BYTES_PTR))
     te_free(rt_load_u64(s, TE_CL_ON_BYTES))
     te_free(rt_load_u64(s, TE_CL_PAL_BYTES))

@@ -1,0 +1,18 @@
+/// Translated from tests/signal_usr1.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 1 test: 1 translated, 0 dropped. The head of `signal_helpers_tests.blood` says what stands for Tokio's calls and why each
+/// body runs in a child process.
+namespace myaku_tokio_tests
+
+test "signal_usr1: signal_usr1" {
+    provide { std.sys.Host, std.os.Libc, std.test.TrapChild, std.tasks.PoolTasks } {
+        std.r#test.expect_clean() {
+            scope {
+                let w = signal_open(.Usr1)
+                signal_send(.Usr1)
+                assert signal_next(w) is .Some(std.sys.Signal.Usr1)
+                signal_close(move w)
+            }
+        }
+    }
+}

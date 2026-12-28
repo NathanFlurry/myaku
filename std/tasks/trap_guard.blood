@@ -1,0 +1,176 @@
+/// What is left to do when a trap ends a member of a [[TaskSet]] opened with `isolate`, and not the process.
+///
+/// No `defer` runs after a trap. A library whose task holds something that others wait for, such as a lock of its own or
+/// a permit, registers a guard while it holds it: a plain function and a word, which run if the task traps.
+///
+/// ```blood
+/// std.tasks.with_trap_guard(ledger_give_up, row) {
+///     ledger_write(row)?
+/// }?
+/// ```
+///
+/// What is held is often a value and not a number. [[trap_guard_of]] keeps the value itself, and hands it to the function.
+namespace std.tasks
+
+/// A registered guard, `0` where no trap can be contained. On the heap, for the frames of a task that trapped are gone
+/// when its guards run.
+///
+/// Belongs to the task that made it, and so is not `Portable`.
+pub linear struct TrapGuard { priv node: u64, priv _pin: std.Pinned }
+
+@repr(C)
+priv struct GuardNode {
+    /// The next older guard of the task, and the next newer one. First, as the constants below say.
+    older: u64
+    newer: u64
+    word: u64
+    run: fn(u64) -> ()
+}
+priv const GUARD_OLDER: u64 = 0u64
+priv const GUARD_NEWER: u64 = 8u64
+
+/// Runs `run(word)` if the calling task traps before the guard is given up with [[TrapGuard.release]], and never
+/// otherwise. Does nothing outside a member of an isolated set, where a trap ends the process.
+///
+/// The guards of a task run once each, the newest first, on the task itself, once the tasks it had forked are joined and
+/// before anyone hears that it ended. No cancel reaches them, so one that waits must not wait for long. A guard that traps
+/// is ended by that, and the next one runs. What `run` does with `word` is up to it: often an address or a key, which must
+/// be of something that the trap does not take away. The frames of the task are gone.
+pub fn trap_guard(run: fn(u64) -> (), word: u64) -> TrapGuard {
+    if catch_depth() == 0u64 { return TrapGuard { node: 0u64, _pin: std.Pinned {} } }
+    let node = std.rt.cell_alloc_aligned(std.mem.size_of<GuardNode>(), 16u64)
+    set_has_memory(node != 0u64)
+    let older = std.rt.fiber_guards()
+    std.rt.cell_store_at<GuardNode>(node, GuardNode { older, newer: 0u64, word, run })
+    if older != 0u64 { guard_set(older + GUARD_NEWER, node) }
+    std.rt.fiber_guards_set(node)
+    TrapGuard { node, _pin: std.Pinned {} }
+}
+
+/// Gives the guard up: a later trap does not run it. Guards may be given up in any order.
+pub fn TrapGuard.release(move g: TrapGuard) {
+    let TrapGuard { node, _pin: _ } = g
+    if node != 0u64 { guard_unlink(node); std.rt.cell_free_aligned(node, 16u64) }
+}
+
+/// Runs `f` under a [[trap_guard]] and answers what it did.
+pub fn with_trap_guard<R>(run: fn(u64) -> (), word: u64, f: || -> R from { f } fails E) -> R fails E {
+    let g = trap_guard(run, word)
+    defer TrapGuard.release(move g)
+    f()?
+}
+
+/// A [[trap_guard]] that has a value in its keeping. [[TrapHold.release]] gives it back.
+///
+/// Belongs to the task that made it, and so is not `Portable`.
+pub linear struct TrapHold<T> {
+    priv guard: TrapGuard
+    /// The value, where no trap can be contained and `guard` is none.
+    priv here: Option<T>
+    /// Its [[HoldCell]] elsewhere, on the heap for the reason a guard is.
+    priv at: u64
+}
+
+priv struct HoldCell<T> { value: T, run: fn(move T) -> () }
+
+/// Keeps `value` until [[TrapHold.release]], and runs `run(value)` if the calling task traps before that. All that is said at
+/// [[trap_guard]] holds here too. For a value that others wait for and only its holder can give back: no `defer` runs after
+/// a trap, and the frame the value was in is gone.
+///
+/// ```blood
+/// let kept = std.tasks.trap_guard_of<Seat>(Seat.release, move seat)
+/// defer Seat.release(kept.release())
+/// serve_guest()
+/// ```
+///
+/// Rejected: a [[trap_guard]] on the value's address. Code outside std has no address to give, and one in the task's own
+/// frame is no good after the trap.
+pub fn trap_guard_of<T: ?Discard + std.Portable>(run: fn(move T) -> (), move value: T) -> TrapHold<T> {
+    if catch_depth() == 0u64 { return TrapHold { guard: TrapGuard { node: 0u64, _pin: std.Pinned {} }, here: .Some(value), at: 0u64 } }
+    let at = std.rt.cell_alloc_aligned(hold_size_of<HoldCell<T>>(), hold_align<T>())
+    set_has_memory(at != 0u64)
+    std.rt.cell_store_at<HoldCell<T>>(at, HoldCell { value, run })
+    TrapHold { guard: trap_guard(hold_run<T>, at), here: .None, at }
+}
+
+/// Gives the guard up, so a later trap does not run it, and the value back.
+pub fn TrapHold.release<T: ?Discard + std.Portable>(move h: TrapHold<T>) -> T {
+    let TrapHold { guard, here, at } = h
+    guard.release()
+    match move here { .Some(value) => value, .None => hold_take<T>(at).value }
+}
+
+/// What the guard of a [[TrapHold]] runs.
+priv fn hold_run<T: ?Discard + std.Portable>(at: u64) {
+    let HoldCell { value, run } = hold_take<T>(at)
+    run(move value)
+}
+
+/// Moves the cell at `at` out and frees its place.
+priv fn hold_take<T: ?Discard + std.Portable>(at: u64) -> HoldCell<T> {
+    let cell = std.rt.cell_load_at<HoldCell<T>>(at)
+    std.rt.cell_free_aligned(at, hold_align<T>())
+    cell
+}
+
+priv fn hold_size_of<T: ?Discard>() -> u64 = @intrinsic("size_of");
+priv fn hold_align_of<T: ?Discard>() -> u64 = @intrinsic("align_of");
+priv fn hold_align<T: ?Discard>() -> u64 { std.num.max<u64>(16u64, hold_align_of<HoldCell<T>>()) }
+
+/// Whether a trap in a member of an isolated set ends that member in this program. If not, `isolate` changes nothing and
+/// a trap ends the process: the stock compiler has no place where a trap could stop.
+pub fn isolates() -> bool { std.rt.trap_catch_works() }
+
+/// How many traps were contained so far, and what they cost for good.
+@derive(std.Eq, std.Show, Copy)
+pub struct TrapCounts {
+    /// Tasks that ended as [[TaskEnd.Trapped]]. A process that has never used cheap tasks counts none.
+    pub tasks: u64
+    /// Stacks of cheap tasks that no other task will get. A trap leaves one, and so does a stack that has had as many
+    /// tasks as an id can count.
+    pub stacks: u64
+}
+
+/// The counts of this process. Each stack takes room for one task out of what the kernel allows, and the memory the task
+/// had touched, so a service may drain and start again after a number of them.
+pub fn trap_counts() -> TrapCounts {
+    let (tasks, stacks) = std.rt.fiber_trap_counts()
+    TrapCounts { tasks, stacks }
+}
+
+/// Runs `f` so that a trap in it comes back as its code, `0` for none, and the caller's task ends for good soon after:
+/// its stack goes to no other task.
+priv fn trap_contain(f: || -> () from {}) -> u64 {
+    let before = std.rt.fiber_guards()
+    let trap = std.rt.trap_catch_block(f)
+    if trap != 0u64 {
+        std.rt.fiber_trapped()
+        guards_run(before)
+    }
+    trap
+}
+
+/// Runs the guards that are newer than `before`. A thread that helps the pool may run a job on top of another's.
+priv fn guards_run(before: u64) {
+    loop {
+        // Asked for anew each time: a guard may wait, and the task then be on another thread.
+        let node = std.rt.fiber_guards()
+        if node == before || node == 0u64 { break }
+        // Off the list first, so that a guard that traps does not run again. And before the load, which leaves zeros.
+        guard_unlink(node)
+        let GuardNode { word, run, older: _, newer: _ } = std.rt.cell_load_at<GuardNode>(node)
+        std.rt.cell_free_aligned(node, 16u64)
+        let _ = std.rt.trap_catch_block(|| -> () { shielded(|| -> () { run(word) }) })
+    }
+}
+
+/// Takes `node` off the calling task's list.
+priv fn guard_unlink(node: u64) {
+    let older = guard_get(node + GUARD_OLDER)
+    let newer = guard_get(node + GUARD_NEWER)
+    if older != 0u64 { guard_set(older + GUARD_NEWER, newer) }
+    if newer != 0u64 { guard_set(newer + GUARD_OLDER, older) } else { std.rt.fiber_guards_set(older) }
+}
+
+priv fn guard_get(at: u64) -> u64 { std.rt.atomic_load_at<u64>(at, std.sync.Ordering.Relaxed) }
+priv fn guard_set(at: u64, value: u64) { std.rt.atomic_store_at<u64>(at, value, std.sync.Ordering.Relaxed) }

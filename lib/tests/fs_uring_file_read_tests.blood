@@ -1,0 +1,318 @@
+/// Translated from tests/fs_uring_file_read.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 22 tests: 19 translated, 3 dropped. `seek` and then a read is `read_at`. The head of `fs_helpers_tests.blood` says what
+/// stands for Tokio's calls.
+///
+/// Dropped:
+/// - test_file_read_multi_runtime: the test script runs every file with several scheduler counts.
+/// - test_file_read_from_std: there is one type for an open file, nothing to convert.
+/// - test_file_read_4gib_buf_size: checks that the length of one ring request does not overflow at 4 GiB. A read here
+///   asks for what fits the room it has, never for more than the kernel moves at once.
+namespace myaku_tokio_tests
+
+/// The rest of the file from `at` on, and where it stands is left alone.
+priv fn files_from(fd: std.os.Fd, at: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+    let all = std.bytes.Bytes.new()
+    while std.sys.Fs.read_at(fd, at + all.len(), 65_536, mut all)? > 0 {}
+    all
+}
+
+/// Writes a file of 1,024 bytes that no other task writes, and reads it back.
+priv fn files_write_and_read(path: str, seed: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data: Vec<u8> = []
+    for j in 0u64..1024 { data.push(((seed + j) % 256).to_u8()) }
+    files_put(path, data)?
+    files_read_all(path, 65_536)?.view_of() == data.view_of()
+}
+
+test "fs_uring_file_read: test_file_read" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = files_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("f")?
+        scope {
+            files_put(path, "hello io-uring")?
+            let fd = std.sys.Fs.open(path, .Read)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let buf = std.bytes.Bytes.new()
+            assert std.sys.Fs.read_some_max(fd, mut buf, 14)? == 14
+            assert buf.to_str()? == "hello io-uring"
+        }
+    }
+}
+
+test "fs_uring_file_read: test_file_read_exact" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = files_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("f")?
+        scope {
+            files_put(path, "exact read test data")?
+            let fd = std.sys.Fs.open(path, .Read)?
+            defer std.sys.Fs.close_quiet(move fd)
+            assert files_exact(fd, 20)?.to_str()? == "exact read test data"
+        }
+    }
+}
+
+test "fs_uring_file_read: test_file_read_to_end" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = files_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("f")?
+        scope {
+            for n in [0u64, 100, 100_000] {
+                let data = files_pattern(n)
+                files_put(path, data)?
+                assert files_read_all(path, 65_536)?.view_of() == data.view_of()
+            }
+        }
+    }
+}
+
+test "fs_uring_file_read: test_file_read_to_string" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = files_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("f")?
+        scope {
+            let text = "hello, io-uring world! \u{1F980}"
+            files_put(path, text)?
+            assert files_read_all(path, 65_536)?.to_str()? == text
+            assert std.sys.Fs.read_text(path)? == text
+        }
+    }
+}
+
+test "fs_uring_file_read: test_file_read_empty" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = files_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("f")?
+        scope {
+            files_put(path, "")?
+            let fd = std.sys.Fs.open(path, .Read)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let buf = std.bytes.Bytes.new()
+            assert std.sys.Fs.read_some_max(fd, mut buf, 100)? == 0
+        }
+    }
+}
+
+test "fs_uring_file_read: test_file_read_large" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = files_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("f")?
+        scope {
+            let data = files_pattern(3_000_000)
+            files_put(path, data)?
+            assert files_read_all(path, 65_536)?.view_of() == data.view_of()
+        }
+    }
+}
+
+test "fs_uring_file_read: test_file_read_custom_buf_size" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = files_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("f")?
+        scope {
+            let data = files_pattern(1000)
+            files_put(path, data)?
+            assert files_read_all(path, 64)?.view_of() == data.view_of()
+        }
+    }
+}
+
+test "fs_uring_file_read: test_file_read_partial_buf" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = files_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("f")?
+        scope {
+            let data = files_pattern(100)
+            files_put(path, data)?
+            let fd = std.sys.Fs.open(path, .Read)?
+            defer std.sys.Fs.close_quiet(move fd)
+            assert files_exact(fd, 5)?.view_of() == data[0..5]
+            assert files_rest(fd, 65_536)?.view_of() == data[5..]
+        }
+    }
+}
+
+test "fs_uring_file_read: test_file_read_seek" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = files_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("f")?
+        scope {
+            files_put(path, "hello world")?
+            let fd = std.sys.Fs.open(path, .Read)?
+            defer std.sys.Fs.close_quiet(move fd)
+            assert files_from(fd, 6)?.to_str()? == "world"
+        }
+    }
+}
+
+test "fs_uring_file_read: test_file_read_seek_back" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = files_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("f")?
+        scope {
+            files_put(path, "hello world")?
+            let fd = std.sys.Fs.open(path, .Read)?
+            defer std.sys.Fs.close_quiet(move fd)
+            assert files_exact(fd, 5)?.to_str()? == "hello"
+            assert files_from(fd, 0)?.to_str()? == "hello world"
+        }
+    }
+}
+
+test "fs_uring_file_read: test_file_read_after_write" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = files_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("f")?
+        scope {
+            files_put(path, "")?
+            let fd = std.sys.Fs.open(path, .ReadWrite)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, "hello uring")?
+            assert files_from(fd, 0)?.to_str()? == "hello uring"
+        }
+    }
+}
+
+test "fs_uring_file_read: test_file_read_cancel" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = files_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("f")?
+        scope {
+            let data = files_pattern(10_000)
+            files_put(path, data)?
+            scope {
+                let reader = fork { (try files_read_all(path, 64)) is .Ok(_) }
+                std.tasks.scope_token().cancel()
+                // Read to the end or cut, both are fine.
+                let _ = reader.join_ok()
+            }
+            assert files_read_all(path, 65_536)?.view_of() == data.view_of()
+        }
+    }
+}
+
+test "fs_uring_file_read: test_file_read_concurrent" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = files_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let folder = dir.path().clone()
+        scope {
+            let tasks: Vec<std.tasks.Task<bool, std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<bool, std.tasks.NoError>>()
+            for i in 0u64..100 { tasks.push_linear(fork { (try files_write_and_read("$folder/$i", i)) is .Ok(true) }) }
+            let well: u64 = 0
+            for t in move tasks { if t.join_ok() { well += 1 } }
+            assert well == 100
+        }
+    }
+}
+
+test "fs_uring_file_read: shutdown_runtime_with_pending_reads" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = files_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("f")?
+        scope {
+            files_put(path, Vec.filled<u8>(1023, 20u8))?
+            let t0 = std.sys.Clock.now()
+            assert files_cut(.Read, path, 50) >= 50
+            assert std.sys.Clock.now() - t0 < 5_000_000_000
+        }
+    }
+}
+
+test "fs_uring_file_read: test_file_read_with_smaller_buf" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = files_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("f")?
+        scope {
+            let data = files_pattern(1024)
+            files_put(path, data)?
+            let fd = std.sys.Fs.open(path, .Read)?
+            defer std.sys.Fs.close_quiet(move fd)
+            assert files_exact(fd, 4)?.view_of() == data[0..4]
+            let some = std.bytes.Bytes.new()
+            let n = std.sys.Fs.read_some_max(fd, mut some, 32)?
+            assert n > 0 && n <= 32
+            assert some.view_of() == data[4..4 + n]
+            assert files_rest(fd, 65_536)?.view_of() == data[4 + n..]
+        }
+    }
+}
+
+test "fs_uring_file_read: test_file_read_with_bigger_buf" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = files_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("f")?
+        scope {
+            files_put(path, "hello io-uring")?
+            let fd = std.sys.Fs.open(path, .Read)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let buf = std.bytes.Bytes.new()
+            assert std.sys.Fs.read_some_max(fd, mut buf, 1024)? == 14
+            assert buf.to_str()? == "hello io-uring"
+            assert std.sys.Fs.read_some_max(fd, mut buf, 1024)? == 0
+        }
+    }
+}
+
+test "fs_uring_file_read: test_file_read_buffer_larger_than_max" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = files_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("f")?
+        scope {
+            let data = files_pattern(4_195_304)
+            files_put(path, data)?
+            assert files_read_all(path, 8_388_608)?.view_of() == data.view_of()
+        }
+    }
+}
+
+test "fs_uring_file_read: test_file_read_then_write" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = files_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("f")?
+        scope {
+            files_put(path, "hello world, io-uring!")?
+            let fd = std.sys.Fs.open(path, .ReadWrite)?
+            defer std.sys.Fs.close_quiet(move fd)
+            assert files_exact(fd, 5)?.to_str()? == "hello"
+            // The write goes on where the read stopped.
+            std.sys.Fs.write_all(fd, " REPLACED")?
+            assert files_from(fd, 0)?.to_str()? == "hello REPLACEDo-uring!"
+        }
+    }
+}
+
+test "fs_uring_file_read: test_file_partial_read_then_write" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = files_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("f")?
+        scope {
+            files_put(path, "abcdefghijklmnopqrstuvwxyz")?
+            let fd = std.sys.Fs.open(path, .ReadWrite)?
+            defer std.sys.Fs.close_quiet(move fd)
+            assert files_exact(fd, 10)?.to_str()? == "abcdefghij"
+            assert files_exact(fd, 3)?.to_str()? == "klm"
+            std.sys.Fs.write_all(fd, "NOP")?
+            assert files_from(fd, 0)?.to_str()? == "abcdefghijklmNOPqrstuvwxyz"
+        }
+    }
+}

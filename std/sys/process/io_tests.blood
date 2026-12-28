@@ -539,6 +539,7 @@ test "IoChild respects cancelled task scope promptly and abort_if_cancelled reap
                 .Ok { value: child } => {
                     let pid: i32 = child.pid().to_i32()
                     std.tasks.scope_token().cancel()
+                    let unmarked: bool = !std.tasks.scope_token().noticed() // fork:fiber
                     let t0: u64 = std.rt.monotonic_ns()
                     let buf: std.bytes.Bytes = std.bytes.Bytes.new()
                     let read_eintr: bool = try {
@@ -547,6 +548,7 @@ test "IoChild respects cancelled task scope promptly and abort_if_cancelled reap
                     } catch {
                         std.sys.IoError { kind, .. } => kind == std.sys.IoKind.Other { code: std.os.EINTR },
                     }
+                    let marked: bool = unmarked && std.tasks.scope_token().noticed() // fork:fiber
                     let wait_none: bool = try {
                         (child.wait_within(10_000_000_000u64)?) is .None
                     } catch {
@@ -561,7 +563,7 @@ test "IoChild respects cancelled task scope promptly and abort_if_cancelled reap
                             false
                         },
                     }
-                    read_eintr && wait_none && elapsed < 1_000_000_000u64 && was_aborted && io_test_gone(pid)
+                    marked && read_eintr && wait_none && elapsed < 1_000_000_000u64 && was_aborted && io_test_gone(pid) // fork:fiber
                 },
             }
         }

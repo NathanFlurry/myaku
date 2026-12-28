@@ -151,7 +151,7 @@ test "cc restricts -mtls-dialect=gnu2 to Clang 19+ x86_64 Linux CDylib and compi
 }
 
 priv fn tls_cone_probe_ir(triple: str) -> str {
-    "source_filename = \"tls-probe\"\ntarget triple = \"$triple\"\ndeclare ptr @llvm.threadlocal.address.p0(ptr) nounwind readnone\n@tls_probe = thread_local(initialexec) global ptr null, align 8\ndefine ptr @tls_probe_read() {\nentry:\n  %p = call ptr @llvm.threadlocal.address.p0(ptr @tls_probe)\n  %v = load ptr, ptr %p, align 8\n  ret ptr %v\n}\n"
+    "source_filename = \"tls-probe\"\ntarget triple = \"$triple\"\ndeclare ptr @llvm.threadlocal.address.p0(ptr) nounwind\n@tls_probe = thread_local(initialexec) global ptr null, align 8\ndefine ptr @tls_probe_read() {\nentry:\n  %p = call ptr @llvm.threadlocal.address.p0(ptr @tls_probe)\n  %v = load ptr, ptr %p, align 8\n  ret ptr %v\n}\n"
 }
 
 priv fn tls_cone_compile_flags(cc: str, what: str, flags: Vec<str>, ir: str) needs { std.os.Libc } fails { std.os.Errno, std.sys.IoError, std.sys.Nonzero } {
@@ -638,4 +638,34 @@ test "direct bucket emission keeps the lean export wrapper without unused TLS fr
     let reference = blood.emit.emit_direct_run_bucket(ctx, job)?
     assert reference.ir.contains("@cone_cache_export")
     assert !reference.ir.contains("%xframe") && !reference.ir.contains("call void @__blood_export_enter(")
+}
+
+/// The text of a whole unit of `mode` whose function calls another and then takes the arena's mark.
+priv fn tls_reload_fn_unit(mode: RtMode) -> str fails { Malformed, BodyGap } {
+    let w = three_fn_wire(1, false)
+    let no_rc = RcFlags { borrowed: false, needs_zero: false }
+    let no_io = InstOwnership { dead_uses: [], single_use_dead: [], unused_def: Option<u32>.None, changes: [] }
+    let f = w.module.functions[1].function.clone()
+    f.reg_types = [1, 2]
+    f.blocks[0].insts = [quiet_inst(BirOp.Call { dst: 0, callee: 2, args: [] }), quiet_inst(BirOp.ArenaSave { dst: 1 })]
+    f.counted = Option<FnOwnership>.Some(FnOwnership { regs: [no_rc, no_rc], slots: [], blocks: [BlockOwnership { dead_on_entry: [], entry: [], insts: [no_io.clone(), no_io.clone()] }] })
+    f.uses_arena = true
+    w.module.functions[1].function = f
+    let u = fixture_unit_input(w, 1, StepCount.Off, false)?
+    u.rt_mode = mode
+    u.rt_decls = runtime_decls_for_target(mode, LlvmTarget.X86_64Linux)
+    emit_fn_unit(u)?
+}
+
+test "tls reload: a unit reads in the form of its own mode, so a shared library never gets the static-block read" {
+    for mode in [RtMode.Library, RtMode.Shared, RtMode.Resident] {
+        let ir = tls_reload_fn_unit(mode)?
+        assert ir.contains(" = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_wm)\n")
+        assert !ir.contains("@GOTTPOFF")
+    }
+    for mode in [RtMode.Program, RtMode.HostExport] {
+        let ir = tls_reload_fn_unit(mode)?
+        assert ir.contains(" = ${tls_addr_call(mode, LlvmTarget.X86_64Linux, "@__blood_arena_wm")}\n")
+        assert !ir.contains("call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_wm)")
+    }
 }

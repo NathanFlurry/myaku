@@ -1,0 +1,53 @@
+/// `std.sys.Net.peer_addr`: who is at the other end of a socket.
+namespace std.sys
+
+/// Accepts one connection on `addr` and says whether each end names the other and the listener names nobody.
+priv fn net_peer_both_ends(addr: std.sys.SocketAddr) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let l = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move l)
+    let there = addr.with_port(std.sys.Net.local_port(l)?)
+    let a = std.sys.Net.connect(there, .None)?
+    defer std.sys.Net.close_quiet(move a)
+    let b = std.sys.Net.accept(l)?
+    defer std.sys.Net.close_quiet(move b)
+    let far = std.sys.Net.peer_addr(a)?
+    let near = std.sys.Net.peer_addr(b)?
+    let from = addr.with_port(std.sys.Net.local_port(a)?)
+    far == there && near == from && net_peer_code(l) == std.os.ENOTCONN
+}
+
+priv fn net_peer_code(fd: std.os.Fd) -> i32 needs { std.sys.Net } {
+    try {
+        let _ = std.sys.Net.peer_addr(fd)?
+        0
+    } catch {
+        std.sys.IoError { kind: .Other { code }, .. } => code,
+        _ => -1,
+    }
+}
+
+test "Net.peer_addr names the other end of an IPv4 and an IPv6 connection" {
+    provide { std.sys.Host } {
+        assert net_peer_both_ends(std.sys.SocketAddr.localhost(0))?
+        assert net_peer_both_ends(std.sys.SocketAddr.localhost_v6(0))?
+    }
+}
+
+test "Net.peer_addr fails on a socket with no other end and on a Unix socket" {
+    provide { std.sys.Host } {
+        let alone = std.sys.Net.socket(.V4, .Stream)?
+        defer std.sys.Net.close_quiet(move alone)
+        assert net_peer_code(alone) == std.os.ENOTCONN
+        let (x, y) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move x)
+        defer std.sys.Net.close_quiet(move y)
+        assert net_peer_code(x) == std.os.EAFNOSUPPORT
+    }
+}
+
+test "Net.peer_addr answers the same on the simulated network" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimNet } {
+        assert net_peer_both_ends(std.sys.SocketAddr.localhost(0))?
+        assert net_peer_both_ends(std.sys.SocketAddr.localhost_v6(0))?
+    }
+}

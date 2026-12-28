@@ -1,0 +1,132 @@
+/// A [[std.sys.Poller]] opened on a cheap task, while it watches at most one descriptor. (fork:fiber)
+///
+/// It has no kernel queue: a wait parks the task on its scheduler's own readiness queue, as a read of
+/// that descriptor does. The usual shape, a task that waits on its connection and a timer, then costs
+/// no descriptor and no change to a kernel queue. With a kernel queue of its own the scheduler
+/// would watch that queue, and the task would have to ask it again which descriptor was ready.
+///
+/// [[task_queue_promote]] swaps in a kernel queue when something needs one: a second descriptor, an
+/// edge-triggered interest, a [[std.sys.Waker]], or a wait from a thread that runs no cheap tasks.
+/// Rejected: several descriptors on one parked task. A task is linked in the wait table once.
+///
+/// One difference from a kernel queue: a descriptor closed while registered, whose number is then given
+/// to another file, is watched as that file. Deregister before closing.
+namespace std.sys;
+
+/// `Poller.fd` of a queue that has no kernel queue yet.
+priv const TASK_QUEUE: i32 = -3;
+
+priv const TASK_POLL_NVAL: i16 = 0x20i16;
+
+/// Whether the caller is a cheap task, so a queue opened here can start without a kernel queue.
+@inline
+priv fn task_queue_here() -> bool { std.os.linux() && std.rt.fiber_sched_here() != 0u64 }
+
+/// Gives `p` a kernel queue and moves its registration there.
+priv fn task_queue_promote(mut p: std.sys.Poller) fails { std.sys.IoError } {
+    let ep: i32 = poll_open_raw()?;
+    let code: i32 = if p.regs.len() == 0u64 { 0i32 } else {
+        let r = p.regs[0u64];
+        provide { std.os.EpollSys } { linux_ctl(ep, p.shape, std.os.EPOLL_CTL_ADD, r.fd, r.token, r.interest) }
+    };
+    // A descriptor closed since it was registered would have left a kernel queue by itself.
+    if code != 0i32 && code != std.os.EBADF {
+        system_close(ep)?;
+        fail std.sys.io_of(code, "")
+    };
+    let cell: u64 = p.wake_cell;
+    p.wake_cell = 0u64;
+    wake_close_and_release(cell);
+    p.regs.clear();
+    p.fd = ep;
+}
+
+/// `register` for a queue without a kernel queue. `false`: `p` has one now, register there.
+priv fn task_queue_register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) -> bool fails { std.sys.IoError } {
+    validate_poll_reg(fd, token, interest)?;
+    let same: bool = p.regs.len() != 0u64 && p.regs[0u64].fd == fd;
+    if !task_queue_here() || interest.contains(.Edge) || (p.regs.len() != 0u64 && !same) {
+        task_queue_promote(mut p)?;
+        return false
+    };
+    // The scheduler's queue refuses what a queue of `p`'s own would: a closed descriptor, a plain file.
+    // One it already holds was waited on by some task, or is still registered here.
+    let r: u64 = std.rt.det_sched_dispatch(std.rt.FIBER_OP_POLL_FD, std.rt.det_sched_slot(), fd.to_u64(), 0u64, 0u64);
+    let code: i32 = (r & 0xFFFF_FFFFu64).to_i32();
+    if code != 0i32 && (code != std.os.EEXIST || same) { fail std.sys.io_of(code, "") };
+    p.regs.clear();
+    p.regs.push(std.sys.PollReg { fd, token, interest, ready: std.sys.ReadySet.empty() });
+    true
+}
+
+/// `modify` for a queue without a kernel queue. `false`: `p` has one now, modify there.
+priv fn task_queue_modify(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) -> bool fails { std.sys.IoError } {
+    validate_poll_reg(fd, token, interest)?;
+    if p.regs.len() == 0u64 || p.regs[0u64].fd != fd { fail std.sys.io_of(std.os.ENOENT, "") };
+    if interest.contains(.Edge) {
+        task_queue_promote(mut p)?;
+        return false
+    };
+    p.regs[0u64] = std.sys.PollReg { fd, token, interest, ready: std.sys.ReadySet.empty() };
+    true
+}
+
+/// `deregister` for a queue without a kernel queue. No system call: the scheduler's queue keeps the
+/// descriptor until it is closed, and an event no task waits for costs a count.
+priv fn task_queue_deregister(mut p: std.sys.Poller, fd: i32) fails { std.sys.IoError } {
+    if fd < 0i32 { fail std.sys.io_of(std.os.EBADF, "") };
+    if p.regs.len() != 0u64 && p.regs[0u64].fd == fd { p.regs.clear() };
+}
+
+/// `wait` for a queue without a kernel queue. May end early with nothing, as a signal ends a kernel wait. Fails
+/// when the kernel refuses to watch the descriptor.
+priv fn task_queue_wait(mut p: std.sys.Poller, mut out: std.Vec<std.sys.PollEvent>, timeout_ns: std.Option<u64>) -> u64 fails { std.sys.IoError } {
+    out.truncate(0);
+    let watched: bool = p.regs.len() != 0u64;
+    let fd: i32 = if watched { p.regs[0u64].fd } else { -1i32 };
+    let want: u32 = if watched { std.sys.epoll_flags(p.regs[0u64].interest) } else { 0u32 };
+    let got: u64 = if timeout_ns is .Some(0u64) {
+        if watched { task_queue_peek(fd, want) } else { 0u64 }
+    } else {
+        // `0xFFFF_FFFF` is no descriptor: the task then waits for the time or a cancel only.
+        let at: u64 = if watched { fd.to_u64() } else { 0xFFFF_FFFFu64 };
+        std.rt.det_sched_dispatch(std.rt.FIBER_OP_POLL_FD, std.rt.det_sched_slot(), at, want.to_u64(), timeout_ns ?? std.u64.MAX)
+    };
+    if p.wake_cell != 0u64 { let _ = wake_consume(p.wake_cell) };
+    if got == std.u64.MAX {
+        // Closed while registered: a kernel queue forgets such a descriptor.
+        p.regs.clear();
+        return 0u64
+    };
+    if (got & std.rt.FIBER_FD_ERRNO) != 0u64 { fail std.sys.io_of((got & 0xFFFF_FFFFu64).to_i32(), "") };
+    if got != 0u64 { out.push(std.sys.epoll_event_of(p.regs[0u64].token.raw, got.to_u32())) };
+    out.len()
+}
+
+/// What `fd` is ready for now, of `want` and the two failures; `u64.MAX` when it is not open.
+priv fn task_queue_peek(fd: i32, want: u32) -> u64 {
+    let pfd: std.os.PollBatch = std.os.poll_batch(fd, want.to_i16());
+    let rc: i32 = provide { std.os.Libc } {
+        try { std.os.Libc.poll(mut pfd, std.ffi.CNfds.from_u64(1), 0i32)? } catch { std.os.Errno { .. } => 0i32 }
+    };
+    if rc <= 0i32 { return 0u64 };
+    let got: i16 = pfd.items[0].revents;
+    if (got & TASK_POLL_NVAL) != 0i16 { std.u64.MAX } else { got.to_u64() }
+}
+
+/// Points `p`'s cancellation at the running task, before the wait arms it.
+priv fn task_queue_aim(p: std.sys.Poller, cell: u64) {
+    if p.fd != TASK_QUEUE { return }
+    // The cell may outlive the task.
+    std.rt.fiber_stack_pin()
+    std.rt.atomic_store_at<u64>(cell + WAKE_OFF_TASK, std.rt.fiber_sched_task(), std.sync.Ordering.Release)
+}
+
+/// The one descriptor whose readiness makes `p` report something, for a cheap task that links a claim
+/// to it ([[std.rt.fiber_fd_link]]) in place of a [[std.sys.Poll.wait]]; `-1` when `p` has none.
+pub fn poll_link_fd(p: std.sys.Poller) -> i32 {
+    if std.rt.fiber_sched_here() == 0u64 || !p.is_system() { -1i32 }
+    else if p.fd != TASK_QUEUE { p.fd }
+    else if p.regs.len() == 1u64 { p.regs[0u64].fd }
+    else { -1i32 }
+}

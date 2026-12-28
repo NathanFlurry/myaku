@@ -1191,9 +1191,9 @@ test "emit_direct_leaf_item_digest folds the refs digest so a leaf-private nomin
     let base = efc_sample_table(blood.drive_core.host_target_triple(), false)?
     let no_lbl: Map<blood.link.UnitId, str> = Map.new()
     let no_dig: Map<blood.link.UnitId, blood.Hash> = Map.new()
-    let nc1 = NomDigestCache { base: std.hash.Blake3.derive_key("b2.shard.unit-refs.v2") }
-    let nc2 = NomDigestCache { base: std.hash.Blake3.derive_key("b2.shard.unit-refs.v2") }
-    let nc3 = NomDigestCache { base: std.hash.Blake3.derive_key("b2.shard.unit-refs.v2") }
+    let nc1 = NomDigestCache { base: std.hash.Blake3.derive_key("b2.shard.unit-refs.v3") }
+    let nc2 = NomDigestCache { base: std.hash.Blake3.derive_key("b2.shard.unit-refs.v3") }
+    let nc3 = NomDigestCache { base: std.hash.Blake3.derive_key("b2.shard.unit-refs.v3") }
     let d1 = emit_direct_leaf_item_digest_with(lfu.clone(), no_lbl.clone(), no_dig.clone(), no_dig.clone(), emit_shard_dep_index(base.clone()), mut nc1)
     let d1b = emit_direct_leaf_item_digest_with(lfu.clone(), no_lbl.clone(), no_dig.clone(), no_dig.clone(), emit_shard_dep_index(base.clone()), mut nc2)
     assert d1.eq(d1b)
@@ -1530,25 +1530,24 @@ priv fn ed_own_unit(move f: compiler.BirFunction) -> compiler.UnitInput fails { 
 
 /// Reference naive nominal-closure digest matching the pre-bitset `emit_unit_refs_digest_with` formula.
 priv fn ed_ref_unit_refs_digest(refs: Vec<Option<blood.link.DefRef>>, dep: ShardDepIndex) -> blood.Hash {
-    let seen_c = Set.new<blood.link.UnitId>(); let seen_k = Set.new<blood.link.UnitId>()
+    let c_slots: Vec<u64> = []; let k_slots: Vec<u64> = []; let l_slots: Vec<u64> = []; let l_ids: Vec<blood.link.LayoutId> = []
     let c_hashes: Vec<blood.Hash> = []; let k_hashes: Vec<blood.Hash> = []; let q_words: Vec<u64> = []; let todo: Vec<blood.link.LayoutId> = []
     for i in 0..refs.len() {
         match refs[i] {
             Option.Some(blood.link.DefRef.Unit { id: rid }) => if !dep.rt_callee_ids.contains(rid) {
-                if dep.callee_dig.lookup(rid) is Option.Some(h) && seen_c.insert(rid) {
-                    c_hashes.push(h)
+                if dep.callee_dig.lookup(rid) is Option.Some(h) {
+                    c_slots.push(i); c_hashes.push(h)
                     if dep.callee_noms.lookup(rid) is Option.Some(ns) { for n in ns { todo.push(n) } }
-                } else if dep.const_dig.lookup(rid) is Option.Some(h) && seen_k.insert(rid) {
-                    k_hashes.push(h)
+                } else if dep.const_dig.lookup(rid) is Option.Some(h) {
+                    k_slots.push(i); k_hashes.push(h)
                     if dep.const_noms.lookup(rid) is Option.Some(ns) { for n in ns { todo.push(n) } }
                 }
             }
-            Option.Some(blood.link.DefRef.Layout { id: lh }) => todo.push(lh)
+            Option.Some(blood.link.DefRef.Layout { id: lh }) => { l_slots.push(i); l_ids.push(lh); todo.push(lh) }
             Option.Some(blood.link.DefRef.Quote { lin }) => { q_words.push(i); q_words.push(lin.hi); q_words.push(lin.lo) }
             Option.None => ()
         }
     }
-    emit_sort_hashes(mut c_hashes); emit_sort_hashes(mut k_hashes)
     let seen_n = Set.new<blood.link.LayoutId>(); let n_hashes: Vec<blood.Hash> = []
     loop {
         let cur = todo.pop() ?? break
@@ -1558,8 +1557,9 @@ priv fn ed_ref_unit_refs_digest(refs: Vec<Option<blood.link.DefRef>>, dep: Shard
     }
     emit_sort_hashes(mut n_hashes)
     let buf: Vec<u8> = []
-    bind.Pack.pack(c_hashes, mut buf.items); bind.Pack.pack(k_hashes, mut buf.items); bind.Pack.pack(q_words, mut buf.items); bind.Pack.pack(n_hashes, mut buf.items)
-    blood.digest("b2.shard.unit-refs.v2", buf.view_of())
+    bind.Pack.pack(c_slots, mut buf.items); bind.Pack.pack(c_hashes, mut buf.items); bind.Pack.pack(k_slots, mut buf.items); bind.Pack.pack(k_hashes, mut buf.items)
+    bind.Pack.pack(l_slots, mut buf.items); bind.Pack.pack(l_ids, mut buf.items); bind.Pack.pack(q_words, mut buf.items); bind.Pack.pack(n_hashes, mut buf.items)
+    blood.digest("b2.shard.unit-refs.v3", buf.view_of())
 }
 
 test "emit_unit_refs_digest_with bitset closure matches naive BFS bit-for-bit across cycles, diamonds, and empty refs" {
@@ -1585,7 +1585,7 @@ test "emit_unit_refs_digest_with bitset closure matches naive BFS bit-for-bit ac
     ]
     let tbl = EmitFrozenTable { nominals: noms, callees, ..base }
     let dep = emit_shard_dep_index(tbl.clone())
-    let nc = NomDigestCache { base: std.hash.Blake3.derive_key("b2.shard.unit-refs.v2") }
+    let nc = NomDigestCache { base: std.hash.Blake3.derive_key("b2.shard.unit-refs.v3") }
     let dangling = blood.link.layout_id_content(ed_hash(999999u64))
     let samples: Vec<Vec<Option<blood.link.DefRef>>> = [
         [],
@@ -5095,7 +5095,34 @@ priv fn ed_unit_input_ok(input: compiler.UnitInput) -> bool {
     try { compiler.verify_unit_input(input)?; true } catch { compiler.BodyGap => false }
 }
 
-test "emit_unit_refs_digest_with folds DefRef.Quote slot and lineage without empty_ck aliasing" {
+priv fn ed_unit_ref(id: blood.link.UnitId) -> Option<blood.link.DefRef> { Option.Some(blood.link.DefRef.Unit { id }) }
+priv fn ed_layout_ref(n: u64) -> Option<blood.link.DefRef> { Option.Some(blood.link.DefRef.Layout { id: blood.link.layout_id_content(ed_hash(n)) }) }
+
+test "emit_unit_refs_digest_with binds each callee, const and nominal to its slot" {
+    let base = efc_sample_table(blood.drive_core.host_target_triple(), false)?
+    let id_a = blood.link.unit_id_name(compiler.public_symbol("blood.drive.p_a"))
+    let id_b = blood.link.unit_id_name(compiler.public_symbol("blood.drive.p_b"))
+    let k_a = blood.link.unit_id_name(compiler.public_symbol("blood.drive.k_a"))
+    let k_b = blood.link.unit_id_name(compiler.public_symbol("blood.drive.k_b"))
+    let abi0 = base.callees[0].abi.clone()
+    let callees: Vec<FrozenCalleeEntry> = [
+        FrozenCalleeEntry { id: id_a, abi: blood.link.CalleeAbi { id: id_a, ..abi0.clone() }, failure: Option.None },
+        FrozenCalleeEntry { id: id_b, abi: blood.link.CalleeAbi { id: id_b, ..abi0 }, failure: Option.None },
+    ]
+    let dep = emit_shard_dep_index(EmitFrozenTable { callees, ..base })
+    dep.const_dig.insert(k_a, ed_hash(9101u64)); dep.const_dig.insert(k_b, ed_hash(9102u64))
+    let pairs: Vec<(Option<blood.link.DefRef>, Option<blood.link.DefRef>)> = [(ed_unit_ref(id_a), ed_unit_ref(id_b)), (ed_unit_ref(k_a), ed_unit_ref(k_b)), (ed_layout_ref(9201u64), ed_layout_ref(9202u64)), (ed_unit_ref(id_a), ed_unit_ref(k_a))]
+    let nc = emit_refs_cache()
+    for (x, y) in pairs {
+        let xy = emit_unit_refs_digest_with([x.clone(), y.clone()], dep, mut nc)
+        assert xy.eq(emit_unit_refs_digest_with([x.clone(), y.clone()], dep, mut nc))
+        assert !xy.eq(emit_unit_refs_digest_with([y.clone(), x.clone()], dep, mut nc))
+        let xyx = emit_unit_refs_digest_with([x.clone(), y.clone(), x.clone()], dep, mut nc)
+        assert !xyx.eq(xy) && !xyx.eq(emit_unit_refs_digest_with([x, y.clone(), y], dep, mut nc))
+    }
+}
+
+test "emit_unit_refs_digest_with folds DefRef.Quote slot and lineage beside a nominal" {
     let lh = efc_test_layout(4)
     let base = efc_sample_table(blood.drive_core.host_target_triple(), false)?
     let dep = emit_shard_dep_index(base)
@@ -5197,15 +5224,15 @@ test "direct emission preserves host QuoteDef lineages across slots and validate
     assert !(try { let _ = compiler.prepare_unit_shard_batch(compiler.UnitInput { quotes: [compiler.UnitQuote { def: 1u32, lin: lin_a }, compiler.UnitQuote { def: 1u32, lin: lin_b }], ..base_in.clone() }, [self_c.clone()])?; true } catch { compiler.BodyGap => false })
     assert !(try { let _ = compiler.prepare_unit_shard_batch(compiler.UnitInput { quotes: [compiler.UnitQuote { def: 0u32, lin: lin_b }, compiler.UnitQuote { def: 1u32, lin: lin_a }], ..base_in.clone() }, [self_c.clone()])?; true } catch { compiler.BodyGap => false })
     assert !(try { let _ = compiler.prepare_unit_shard_batch(compiler.UnitInput { quotes: [compiler.UnitQuote { def: 1u32, lin: lin_a }, compiler.UnitQuote { def: std.u32.MAX, lin: lin_b }], ..base_in.clone() }, [self_c])?; true } catch { compiler.BodyGap => false })
-    // plan-stamps cache version/domain bumped alongside b2.shard.unit-refs.v2; stale v1 row keys miss.
-    assert EMIT_PLAN_STAMPS_DOMAIN == "k2.emit.plan-stamps.v4" && EMIT_PLAN_STAMPS_MAGIC[3] == 0x34u8 && EMIT_PLAN_REFS_KEY_DOMAIN == "k2.emit.plan-refs-key.v2"
+    // plan-stamps cache version/domain bumped alongside b2.shard.unit-refs.v3; stale row keys miss.
+    assert EMIT_PLAN_STAMPS_DOMAIN == "k2.emit.plan-stamps.v4" && EMIT_PLAN_STAMPS_MAGIC[3] == 0x34u8 && EMIT_PLAN_REFS_KEY_DOMAIN == "k2.emit.plan-refs-key.v3"
     let stale_tbl = efc_sample_table(blood.drive_core.host_target_triple(), false)?
     let stale_dep = emit_shard_dep_index(stale_tbl.clone())
     let qf_id = blood.link.unit_id_name(compiler.public_symbol("blood.demo.q_plain"))
     let qf_refs: Vec<Option<blood.link.DefRef>> = [Option.Some(blood.link.DefRef.Unit { id: qf_id })]
     let qf_u = ed_u64_fn_unit("blood.demo.q_plain", 77721u64, ed_u64_const_fn(7u64, false), [blood.UnitRef.Here], [Option.Some(ed_hash(77721u64))], qf_refs.clone())?
     let rbytes: Vec<u8> = []; bind.Pack.pack(qf_refs.clone(), mut rbytes.items)
-    let v1_rh = blood.digest("k2.emit.plan-refs-key.v1", rbytes.view_of())
+    let v1_rh = blood.digest("k2.emit.plan-refs-key.v2", rbytes.view_of())
     let bogus_rd = ed_hash(999991u64)
     let stale_cs = CachedPlanStamps { nom_key: emit_dep_nom_key(stale_dep), callees: [], consts: [], rows: [(qf_u.id, v1_rh, bogus_rd)] }
     let (got_stamps, _) = emit_plan_stamps_resolve(stale_dep, stale_tbl, [qf_u.clone()], 1u64, Option.Some(stale_cs))

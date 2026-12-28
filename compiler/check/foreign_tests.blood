@@ -2828,7 +2828,7 @@ test "extern service callbacks accept named fns and closure literals and reject 
     let w = cs_world("app", base, CS_APP)?
     cs_assert_status(cs_status(w, "namespace app; fn ok_named() -> i32 needs { C } { C.one(f1) }", CS_APP, "app.ok_named"), "ok")
     cs_assert_status(cs_status(w, "namespace app; fn ok_lit() -> i32 needs { C } { C.one(|x: i32| -> i32 { x + 1i32 }) }", CS_APP, "app.ok_lit"), "ok")
-    cs_assert_status(cs_status(w, "namespace app; fn ok_two(k: i32) -> i32 needs { C } { C.two(f1, |x: i32| -> i32 { x + k }) }", CS_APP, "app.ok_two"), "ok")
+    cs_assert_status(cs_status(w, "namespace app; fn ok_two() -> i32 needs { C } { C.two(f1, |x: i32| -> i32 { x + 2i32 }) }", CS_APP, "app.ok_two"), "ok")
     cs_assert_status(cs_status(w, "namespace app; fn ok_raw(fp: CbPtr) -> i32 needs { C } { C.raw(fp) }", CS_APP, "app.ok_raw"), "ok")
     cs_assert_prefix(cs_status(w, "namespace app; fn bad_param(cb: fn(i32) -> i32) -> i32 needs { C } { C.one(cb) }", CS_APP, "app.bad_param"), "rej:extern_signature:one parameter 1:")
     cs_assert_prefix(cs_status(w, "namespace app; fn bad_cb_param(cb: |i32| -> i32) -> i32 needs { C } { C.two(f1, cb) }", CS_APP, "app.bad_cb_param"), "rej:extern_signature:two parameter 2:")
@@ -3381,4 +3381,80 @@ test "foreign_ty_eq compares Mut, Buf, Simd, Closure and Variant, and bounds rec
     assert !foreign_ty_eq(env, 0, types, fo_ty(0), fo_ty(0), FOREIGN_DEPTH)
     assert foreign_ty_eq(env, 0, types, fo_ty(shallow_a), fo_ty(shallow_b), 0u32)
     assert !foreign_ty_eq(env, 0, types, fo_ty(deep_a), fo_ty(deep_b), 0u32)
+}
+
+/// `got`, cut to the length of `want`, so that a failed assert shows what was said instead.
+priv fn cs_cut(got: str, want: str) -> str { if got.len() > want.len() + 60 { got[0..want.len()].clone() } else if got.starts_with(want) { want.clone() } else { got.clone() } }
+
+/// The presentation slot of the capture a refusal names, which the printer spells.
+priv fn cs_captured(w: CsWorld, src: str, home: str) -> Option<u64> {
+    try { let _ = cs_probe(w, src, CS_APP, home)?; Option<u64>.None } catch {
+        blood.Rejected { diags } => if diags.len() == 0 { Option<u64>.None } else { blood.drive_core.decode_access_cause(diags[0]).lender }
+        blood.Unsupported { .. } => Option<u64>.None
+    }
+}
+
+/// Three ways to hand C a closure that reads the calling frame: a value, a callback forwarded
+/// from outside (a home-made `spawn`), and a local the closure changes. C may keep each one.
+test "a closure handed to C may not capture, and the refusal names the capture; std.Unsafe vouches for a synchronous C function" {
+    let w = cs_world("std", "namespace std;\nservice Unsafe {}\n", "std/cc_unsafe.blood")?
+    cs_world_add(mut w, "app", "namespace app;\nextern service C {\n    fn keep(cb: |i32| -> i32) -> i32 = \"c_keep\";\n}\n", CS_APP)?
+    assert cs_cut(cs_status(w, "namespace app; fn value(limit: i32) -> i32 needs { C } { C.keep(|x: i32| -> i32 { if x > limit { limit } else { x } }) }", CS_APP, "app.value"), "rej:view_escapes:this closure captures a value of the calling frame, and the C function `keep` may keep the closure") == "rej:view_escapes:this closure captures a value of the calling frame, and the C function `keep` may keep the closure"
+    assert cs_cut(cs_status(w, "namespace app; fn spawn(job: |i32| -> i32) -> i32 needs { C } { C.keep(|x: i32| -> i32 { job(x) }) }", CS_APP, "app.spawn"), "rej:view_escapes:this closure captures a value ") == "rej:view_escapes:this closure captures a value "
+    assert cs_cut(cs_status(w, "namespace app; fn count() -> i32 needs { C } { let seen: i32 = 0; let r = C.keep(|x: i32| -> i32 { seen = seen + x; seen }); r + seen }", CS_APP, "app.count"), "rej:view_escapes:this closure captures a value ") == "rej:view_escapes:this closure captures a value "
+    assert cs_captured(w, "namespace app; fn value(_a: i32, limit: i32) -> i32 needs { C } { C.keep(|x: i32| -> i32 { if x > limit { limit } else { x } }) }", "app.value") is Option.Some(1)
+    assert cs_captured(w, "namespace app; fn spawn(job: |i32| -> i32) -> i32 needs { C } { C.keep(|x: i32| -> i32 { job(x) }) }", "app.spawn") is Option.Some(0)
+    assert cs_captured(w, "namespace app; fn count(_a: i32, _b: i32) -> i32 needs { C } { let seen: i32 = 0; let r = C.keep(|x: i32| -> i32 { seen = seen + x; seen }); r + seen }", "app.count") is Option.Some(2)
+    assert cs_status(w, "namespace app; fn none() -> i32 needs { C } { C.keep(|x: i32| -> i32 { let y = x + 1i32; y * y }) }", CS_APP, "app.none") == "ok"
+    assert cs_status(w, "namespace app; fn vouched(k: i32) -> i32 needs { C, std.Unsafe } { C.keep(|x: i32| -> i32 { x + k }) }", CS_APP, "app.vouched") == "ok"
+}
+
+/// `needs { std.Unsafe }` is one way to vouch, a `provide` of it around the call the other. Only a
+/// trusted home may write that `provide` on its own.
+test "a provide of std.Unsafe around the call vouches for a capturing closure, and one beside it does not" {
+    let w = cs_world("std", "namespace std;\nservice Unsafe {}\n", "std/cc_unsafe.blood")?
+    cs_world_add(mut w, "std.cc", "namespace std.cc;\nextern service C {\n    fn keep(cb: |i32| -> i32) -> i32 = \"c_keep\";\n}\n", "std/cc_box.blood")?
+    assert cs_status(w, "namespace std.cc; fn inside(k: i32) -> i32 needs { C } { provide { std.Unsafe } { C.keep(|x: i32| -> i32 { x + k }) } }", "std/cc_box.blood", "std.cc.inside") == "ok"
+    assert cs_cut(cs_status(w, "namespace std.cc; fn beside(k: i32) -> i32 needs { C } { provide { std.Unsafe } { let _ = k }; C.keep(|x: i32| -> i32 { x + k }) }", "std/cc_box.blood", "std.cc.beside"), "rej:view_escapes:this closure captures a value ") == "rej:view_escapes:this closure captures a value "
+}
+
+test "every callback of one C call is held to the capture rule, wherever it stands" {
+    let w = cs_world("app", "namespace app;\nextern service C {\n    fn two(a: |i32| -> i32, b: |i32| -> i32) -> i32 = \"c_two\";\n    fn late(n: i32, a: |i32| -> i32, b: |i32| -> i32) -> i32 = \"c_late\";\n}\nfn plus(x: i32) -> i32 { x + 1i32 }\n", CS_APP)?
+    let no = "rej:view_escapes:this closure captures a value "
+    assert cs_cut(cs_status(w, "namespace app; fn first(k: i32) -> i32 needs { C } { C.two(|x: i32| -> i32 { x + k }, |x: i32| -> i32 { x }) }", CS_APP, "app.first"), no) == no
+    assert cs_cut(cs_status(w, "namespace app; fn second(k: i32) -> i32 needs { C } { C.two(|x: i32| -> i32 { x }, |x: i32| -> i32 { x + k }) }", CS_APP, "app.second"), no) == no
+    assert cs_cut(cs_status(w, "namespace app; fn named(k: i32) -> i32 needs { C } { C.two(plus, |x: i32| -> i32 { x + k }) }", CS_APP, "app.named"), no) == no
+    assert cs_cut(cs_status(w, "namespace app; fn last(k: i32) -> i32 needs { C } { C.late(1i32, plus, |x: i32| -> i32 { x + k }) }", CS_APP, "app.last"), no) == no
+    assert cs_status(w, "namespace app; fn free() -> i32 needs { C } { C.two(|x: i32| -> i32 { x }, |x: i32| -> i32 { x + 1i32 }) }", CS_APP, "app.free") == "ok"
+}
+
+/// The layer behind a service of the calling function may hold its state in a caller's frame, so
+/// using the service is a capture too, though the closure lists none.
+test "a closure handed to C may not use a service of the function around it, directly, through a call, a layer or a nested closure" {
+    let w = cs_world("std", "namespace std;\nservice Unsafe {}\n", "std/cc_unsafe.blood")?
+    cs_world_add(mut w, "app", "namespace app;\nextern service C {\n    fn keep(cb: |i32| -> i32) -> i32 = \"c_keep\";\n    fn other() -> i32 = \"c_other\";\n}\nservice Num { fn get() -> i32; }\nservice Up { fn up() -> i32; }\nlayer Zero: Num { fn get() -> i32 { 0i32 } }\nlayer Held(k: i32): Num { fn get() -> i32 { k } }\nlayer Over: Up needs { Num } { fn up() -> i32 { Num.get() } }\nfn ask() -> i32 needs { Num } { Num.get() }\nfn run(f: || -> i32) -> i32 { f() }\n", CS_APP)?
+    let no = "rej:view_escapes:this closure uses the service `app.Num` of the function around it"
+    assert cs_cut(cs_status(w, "namespace app; fn direct() -> i32 needs { C, Num } { C.keep(|_x: i32| -> i32 { Num.get() }) }", CS_APP, "app.direct"), no) == no
+    assert cs_cut(cs_status(w, "namespace app; fn second() -> i32 needs { Up, Num, C } { let _ = Up.up(); C.keep(|_x: i32| -> i32 { Num.get() }) }", CS_APP, "app.second"), no) == no
+    assert cs_cut(cs_status(w, "namespace app; fn called() -> i32 needs { C, Num } { C.keep(|_x: i32| -> i32 { ask() }) }", CS_APP, "app.called"), no) == no
+    assert cs_cut(cs_status(w, "namespace app; fn layered() -> i32 needs { C, Num } { provide { Over } { C.keep(|_x: i32| -> i32 { Up.up() }) } }", CS_APP, "app.layered"), no) == no
+    assert cs_cut(cs_status(w, "namespace app; fn nested() -> i32 needs { C, Num } { C.keep(|_x: i32| -> i32 { run(|| -> i32 { Num.get() }) }) }", CS_APP, "app.nested"), no) == no
+    assert cs_cut(cs_status(w, "namespace app; fn generic<T>(_t: T) -> i32 needs { C, Num } { C.keep(|_x: i32| -> i32 { Num.get() }) }", CS_APP, "app.generic"), no) == no
+    // State provided in this very function is a captured local.
+    let state = "rej:view_escapes:this closure captures the state of a layer of the calling frame"
+    assert cs_cut(cs_status(w, "namespace app; fn held() -> i32 needs { C } { provide { Held(7i32) } { C.keep(|_x: i32| -> i32 { Num.get() }) } }", CS_APP, "app.held"), state) == state
+    // Nothing of a frame is read here: a layer without state, a use outside the closure, and C itself.
+    assert cs_status(w, "namespace app; fn zero() -> i32 needs { C } { provide { Zero } { C.keep(|_x: i32| -> i32 { Num.get() }) } }", CS_APP, "app.zero") == "ok"
+    assert cs_status(w, "namespace app; fn within() -> i32 needs { C } { C.keep(|_x: i32| -> i32 { provide { Held(7i32) } { Num.get() } }) }", CS_APP, "app.within") == "ok"
+    assert cs_status(w, "namespace app; fn outside() -> i32 needs { C, Num } { Num.get() + C.keep(|x: i32| -> i32 { x }) }", CS_APP, "app.outside") == "ok"
+    assert cs_status(w, "namespace app; fn again() -> i32 needs { C } { C.keep(|_x: i32| -> i32 { C.other() }) }", CS_APP, "app.again") == "ok"
+    assert cs_status(w, "namespace app; fn vouched() -> i32 needs { C, Num, std.Unsafe } { C.keep(|_x: i32| -> i32 { Num.get() }) }", CS_APP, "app.vouched") == "ok"
+}
+
+test "to_owned copies text that is owned already, as it copies a view of text, and no other owned value" {
+    let w = cs_world("app", "namespace app;\nstruct Row { n: u64 }\n", CS_APP)?
+    assert cs_status(w, "namespace app; fn owned(s: str) -> str { s.to_owned() }", CS_APP, "app.owned") == "ok"
+    assert cs_status(w, "namespace app; fn made(a: str) -> str { let s = a.to_owned(); let t = s.to_owned(); t }", CS_APP, "app.made") == "ok"
+    assert cs_status(w, "namespace app; fn viewed(s: view str) -> str { s.to_owned() }", CS_APP, "app.viewed") == "ok"
+    assert cs_cut(cs_status(w, "namespace app; fn row(r: Row) -> Row { r.to_owned() }", CS_APP, "app.row"), "rej:dot_call:") == "rej:dot_call:"
 }

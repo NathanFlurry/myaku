@@ -1,0 +1,113 @@
+/// Translated from tests/macros_test.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 9 tests: 6 translated, 3 dropped. The file checks what `#[tokio::test]` and `#[tokio::main]` expand
+/// to. Here a test is a `test` block that provides its task layer, so there is nothing to expand. The
+/// tests that also run something are kept.
+///
+/// Dropped:
+/// - unused_braces_test: a lint of the macro's output, on a body that starts nothing.
+/// - issue_5243::foo: a test made by another macro. The language has no macros.
+/// - test_macro_should_handle_the_name_if_provided: a runtime has no name here.
+namespace myaku_tokio_tests
+
+// macros_test.rs: test_macro_can_be_used_via_use
+test "macros_test: test_macro_can_be_used_via_use" {
+    provide { std.tasks.PoolTasks } {
+        let ended = scope {
+            let t = fork { true }
+            t.join_ok()
+        }
+        assert ended
+    }
+}
+
+// macros_test.rs: test_macro_is_resilient_to_shadowing. Locals with the names of what a task needs do not
+// get in the way of it.
+test "macros_test: test_macro_is_resilient_to_shadowing" {
+    provide { std.tasks.PoolTasks } {
+        let tasks: u64 = 1
+        let task: u64 = 2
+        let sleep: u64 = 3
+        let sum = scope {
+            let t = fork { tasks + task + sleep }
+            t.join_ok()
+        }
+        assert sum == 6
+    }
+}
+
+priv trait MacrosTestRuns { fn runs(v: Self) -> u64; fn inner(v: Self) -> u64 }
+@derive(Copy) priv struct MacrosTestUnit { n: u64 }
+impl MacrosTestRuns for MacrosTestUnit {
+    fn runs(v: Self) -> u64 { v.inner() + 1 }
+    fn inner(v: Self) -> u64 { v.n }
+}
+
+// macros_test.rs: trait_method. There a method starts a runtime and calls another method of the same value
+// inside it. A method cannot pick a task layer here, so the test does, and a task calls the method.
+test "macros_test: trait_method" {
+    provide { std.tasks.PoolTasks } {
+        let unit = MacrosTestUnit { n: 1 }
+        let got = scope {
+            let t = fork { unit.runs() }
+            t.join_ok()
+        }
+        assert got == 2
+    }
+}
+
+priv fn macros_test_early(stop: bool) -> u64 needs { std.tasks.Tasks } fails { TryJoinBad } {
+    if stop { return try_join_ok(1)? }
+    scope {
+        let t = fork { try_join_err(9)? }
+        t.join()?
+    }
+}
+
+// macros_test.rs: issue_4175_test. A body that can fail returns before code that would end it.
+test "macros_test: issue_4175_test" {
+    provide { std.tasks.PoolTasks } {
+        assert macros_test_early(true)? == 1
+        assert (try macros_test_early(false)) == .Err(TryJoinBad { code: 9 })
+    }
+}
+
+/// A task that reads past the end of a list, joined by its parent.
+priv fn macros_test_trap_in_task() needs { std.tasks.Tasks } {
+    let empty: Vec<u64> = []
+    scope {
+        let t = fork { empty[7] }
+        let _ = t.join_ok()
+    }
+}
+
+// macros_test.rs: macro_rt_arg_unhandled_panic::unhandled_panic_shutdown_runtime
+test "macros_test: unhandled_panic_shutdown_runtime" {
+    provide { std.sys.Host, std.os.Libc, std.test.TrapChild, std.tasks.PoolTasks } {
+        std.r#test.expect_trap_msg("index 7 out of bounds") { macros_test_trap_in_task() }
+    }
+}
+
+/// How the one task of a set ends that reads past the end of a list. `None` if its end never came.
+priv fn macros_test_trap_in_set() -> Option<std.tasks.TaskEnd<u64>> needs { std.tasks.Tasks, std.sys.Poll } {
+    std.tasks.TaskSet.run<u64, u64, Option<std.tasks.TaskEnd<u64>>>(.{ isolate: true, keep_results: true }, { move i => { let empty: Vec<u64> = []; empty[i] } }) { set =>
+        let p = set.spawner()
+        let ends = set.done()
+        let end: Option<std.tasks.TaskEnd<u64>> = .None
+        if p.start(7) is .Ok(_) { end = match (try ends.recv()) { .Ok(d) => .Some(d.end), .Err(_) => .None } }
+        std.sync.Receiver.release(move ends)
+        p.release()
+        end
+    }
+}
+
+// macros_test.rs: macro_rt_arg_unhandled_panic::unhandled_panic_ignore. What a runtime is told there, a set is told
+// here: a trap of one of its tasks is the end of that task alone, and whoever takes the ends sees it.
+test "macros_test: unhandled_panic_ignore" {
+    // Only some compilers can contain a trap. In a program of any other one it ends the program.
+    if !std.tasks.isolates() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let end = macros_test_trap_in_set()
+        assert end is .Some(.Trapped { code }) && code == std.r#test.TrapKind.BoundsCheck.code().to_u64()
+    }
+}

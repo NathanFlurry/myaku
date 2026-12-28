@@ -85,6 +85,13 @@ pub fn empty_sig(params: u32) -> blood.FactsSig {
     s
 }
 
-priv fn sg_gap(n: u32, feature: blood.Feature) -> blood.Unsupported { blood.Unsupported { feature, site: blood.Site.Expr { id: n } } }
+priv fn sg_gap(n: u32, feature: blood.Feature) -> blood.Unsupported {
+    let rule = if feature is blood.Feature.Budget { blood.budget_limit_code(blood.BudgetLimit.ValueSteps) } else { 0u32 }
+    blood.Unsupported { feature, site: blood.Site.Expr { id: n }, rule }
+}
+/// More borrowed views in one signature than `MAX_VIEW_PATHS`.
+priv fn sg_view_gap() -> blood.Unsupported {
+    blood.Unsupported { feature: blood.Feature.Budget, site: blood.Site.Expr { id: 0 }, rule: blood.budget_limit_code(blood.BudgetLimit.ViewPaths) }
+}
 priv fn sg_malformed(n: u32) -> blood.Unsupported { sg_gap(n, blood.Feature.Construct { what: blood.Construct.Malformed }) }
 priv fn sg_whole(i: u64) -> blood.ParamPath { blood.ParamPath { input: i.to_u32(), steps: [] } }

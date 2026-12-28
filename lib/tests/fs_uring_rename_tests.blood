@@ -1,0 +1,160 @@
+/// Translated from tests/fs_uring_rename.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 8 tests: 8 translated, 0 dropped. A runtime that is shut down
+/// is a scope that is cancelled while its tasks call; it has to end soon. The head of `fs_helpers_tests.blood` says what
+/// stands for Tokio's calls.
+namespace myaku_tokio_tests
+
+/// Starts `tasks` tasks that rename one file there and back over and over, and cancels them once as many renames did
+/// well. A rename fails when another task has just moved the file.
+priv fn files_cut_renames(src: str, dst: str, tasks: u64) needs { std.tasks.Tasks, std.sys.Fs } {
+    let calls = Atomic.new<u64>(0)
+    let stop = Atomic.new<bool>(false)
+    scope {
+        let all: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0u64..tasks {
+            all.push_linear(fork {
+                while !stop.load(.SeqCst) {
+                    if (try std.sys.Fs.rename(src, dst)) is .Ok(_) { let _ = calls.fetch_add(1, .SeqCst) }
+                    let _ = try std.sys.Fs.rename(dst, src)
+                    // `rename` gives no other task a turn, so the loop has to.
+                    std.tasks.fiber_yield()
+                }
+            })
+        }
+        for _ in 0u64..2_000 {
+            if calls.load(.SeqCst) >= tasks { break }
+            let _ = try std.tasks.sleep(std.time.millis(1))
+        }
+        std.tasks.scope_token().cancel()
+        stop.store(true, .SeqCst)
+        for t in move all { t.join_ok() }
+    }
+    assert calls.load(.SeqCst) >= tasks
+}
+/// Moves one file of its own.
+priv fn files_move_one(folder: str, i: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    files_put("$folder/src-$i", "x")?
+    std.sys.Fs.rename("$folder/src-$i", "$folder/dst-$i")?
+    !(std.sys.Fs.exists("$folder/src-$i")?) && std.sys.Fs.exists("$folder/dst-$i")?
+}
+
+test "fs_uring_rename: shutdown_runtime_while_performing_io_uring_ops" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = files_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        scope {
+            let src = dir.join("src")?
+            let dst = dir.join("dst")?
+            files_put(src, "x")?
+            let t0 = std.sys.Clock.now()
+            files_cut_renames(src, dst, 100)
+            assert std.sys.Clock.now() - t0 < 5_000_000_000
+            // The file is in one of the two places, whole.
+            assert files_hold(src, "x") != files_hold(dst, "x")
+        }
+    }
+}
+
+test "fs_uring_rename: rename_many_files" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = files_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let folder = dir.path().clone()
+        scope {
+            let tasks: Vec<std.tasks.Task<bool, std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<bool, std.tasks.NoError>>()
+            for i in 0u64..512 { tasks.push_linear(fork { (try files_move_one(folder, i)) is .Ok(true) }) }
+            let well: u64 = 0
+            for t in move tasks { if t.join_ok() { well += 1 } }
+            assert well == 512
+        }
+    }
+}
+
+test "fs_uring_rename: rename_file" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = files_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        scope {
+            let src = dir.join("src")?
+            let dst = dir.join("dst")?
+            files_put(src, "Hello File!")?
+            std.sys.Fs.rename(src, dst)?
+            assert !(std.sys.Fs.exists(src)?)
+            assert files_hold(dst, "Hello File!")
+        }
+    }
+}
+
+test "fs_uring_rename: rename_replaces_destination" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = files_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        scope {
+            let src = dir.join("src")?
+            let dst = dir.join("dst")?
+            files_put(src, "source")?
+            files_put(dst, "destination")?
+            std.sys.Fs.rename(src, dst)?
+            assert !(std.sys.Fs.exists(src)?)
+            assert files_hold(dst, "source")
+        }
+    }
+}
+
+test "fs_uring_rename: rename_directory" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = files_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        scope {
+            let src = dir.join("src")?
+            let dst = dir.join("dst")?
+            std.sys.Fs.create_dir_mode(src, 0o777)?
+            files_put(dir.join("src/file.txt")?, "contents")?
+            std.sys.Fs.rename(src, dst)?
+            assert !(std.sys.Fs.exists(src)?)
+            assert files_hold(dir.join("dst/file.txt")?, "contents")
+        }
+    }
+}
+
+test "fs_uring_rename: rename_nonexistent_source" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = files_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        scope {
+            let src = dir.join("src")?
+            let dst = dir.join("dst")?
+            assert (try std.sys.Fs.rename(src, dst)) is .Err(e) && e.kind is .NotFound
+        }
+    }
+}
+
+test "fs_uring_rename: rename_path_name_too_long" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = files_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        scope {
+            let src = dir.join("src")?
+            let dst = dir.join("dst")?
+            files_put(src, "x")?
+            let long = dir.join("a".repeat(4097))?
+            assert (try std.sys.Fs.rename(src, long)) is .Err(e) && files_errno(e) == std.os.ENAMETOOLONG
+            assert files_hold(src, "x")
+        }
+    }
+}
+
+test "fs_uring_rename: cancel_op_future" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = files_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        scope {
+            let src = dir.join("src")?
+            let dst = dir.join("dst")?
+            files_put(src, "x")?
+            files_cut_renames(src, dst, 1)
+            assert files_hold(src, "x") != files_hold(dst, "x")
+        }
+    }
+}

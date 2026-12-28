@@ -1,0 +1,130 @@
+/// `blood test` end to end through the compiler under test (`test_compiler_path`): the stores it
+/// refuses, and what it prints for a test that raises an error of the package itself.
+namespace blood.drive;
+
+/// The compiler under test and an environment without a store of its own; None for a compiler that
+/// is not built from this tree, which this file does not judge.
+priv fn tre_compiler(dir: str) -> Option<(str, Vec<str>)> needs { std.os.Libc } fails { std.sys.IoError } {
+    let found: Option<str> = try test_compiler_path()
+    let bin = found ?? return .None
+    let inherited = provide { std.sys.ProcSys } { std.sys.inherited_env() }
+    let base = [e.clone() for e in inherited if !e.starts_with("BLOOD_DB=") && !e.starts_with("BLOOD_STD_STORE=") && !e.starts_with("BLOOD_TEST_")]
+    let (_, version) = sse_run(bin, dir, base, ["--version"])?
+    if version.contains("store vintage") { .Some((bin, base)) } else { .None }
+}
+
+priv fn tre_app(dir: str, name: str, src: str) -> str needs { std.os.Libc } fails { std.os.Errno, std.sys.IoError } {
+    let app = "$dir/$name"
+    std.os.mkdir_all(app)?
+    provide { std.sys.SystemFs } {
+        std.sys.Fs.write("$app/package.blood", std.bytes.of_str("Package { name: \"$name\", version: \"0.1.0\" }\n"))?
+        std.sys.Fs.write("$app/a_tests.blood", std.bytes.of_str("namespace $name;\n$src"))?
+    }
+    app
+}
+
+test "blood test --require-run refuses a run whose tests are all skipped, and --failed with nothing to run" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let raw = std.os.temp_dir(sse_tmp(), "test-require-run")?
+        defer { std.os.remove_all(raw) ?? () }
+        let dir = std.sys.Fs.resolve(raw)?
+        let .Some((bin, base)) = tre_compiler(dir)? else { return }
+        let app = tre_app(dir, "app", "test \"now\" { assert true }\n@skip(\"not built\") test \"later\" { assert false }\n")?
+
+        // A run with a test in it is a success with the flag too.
+        let (ran, ran_text) = sse_run(bin, app, base, ["test", ".", "-k", "now", "--require-run"])?
+        assert ran == 0 && ran_text.contains("passed=1")
+
+        // That run left no failed test, so `--failed` has nothing to run.
+        let (none, none_text) = sse_run(bin, app, base, ["test", "--failed"])?
+        assert none == 0 && none_text.contains("no failed tests in the last saved run")
+        let (none_required, none_required_text) = sse_run(bin, app, base, ["test", "--failed", "--require-run"])?
+        assert none_required == 2 && none_required_text.contains("--require-run: no failed test to run")
+
+        let (skipped, skipped_text) = sse_run(bin, app, base, ["test", ".", "-k", "later"])?
+        assert skipped == 0 && skipped_text.contains("skipped=1")
+        let (skipped_required, skipped_required_text) = sse_run(bin, app, base, ["test", ".", "-k", "later", "--require-run"])?
+        assert skipped_required == 2 && skipped_required_text.contains("refused selection: --require-run: no test ran (skipped=1)")
+    }
+}
+
+test "blood test says why code is refused once and before its next check, together and one by one" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let raw = std.os.temp_dir(sse_tmp(), "test-cause-first")?
+        defer { std.os.remove_all(raw) ?? () }
+        let dir = std.sys.Fs.resolve(raw)?
+        let .Some((bin, base)) = tre_compiler(dir)? else { return }
+        let src = "fn sound() -> u64 { 1u64 }\nfn broken() -> u64 { false }\n"
+        src.push("test \"a\" { assert sound() == 1u64 }\ntest \"b\" { assert broken() == 1u64 }\ntest \"c\" { assert broken() == 1u64 }\n")
+        let app = tre_app(dir, "app", src)?
+        // Two places say the cause, each on its own path: "" checks all tests together, "0" does not.
+        for cohort in ["", "0"] {
+            let env = base.clone()
+            env.push("BLOOD_TEST_COHORT=$cohort")
+            env.push("BLOOD_NO_VERDICT_CACHE=1")
+            // Every check writes one line `query files=` to stderr when it ends.
+            env.push("BLOOD_QUERY_PROFILE=1")
+            let (code, text) = sse_run(bin, app, env, ["test", "."])?
+            assert code == 2 && text.contains("passed=1") && text.contains("refused=2")
+            // `sse_run` puts stdout before stderr, so parts[1] is what stderr got between the end of
+            // the first check and the end of the second.
+            let parts = text.split("query files=")
+            assert parts.len() >= 3
+            assert parts[1u64].contains("broken")
+            assert parts[1u64].contains("refused code: looking for the tests that do not reach it")
+            assert text.split("refused code: looking for the tests").len() == 2
+        }
+    }
+}
+
+test "blood test says why it refuses the std-store of another compiler" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let raw = std.os.temp_dir(sse_tmp(), "test-foreign-std")?
+        defer { std.os.remove_all(raw) ?? () }
+        let dir = std.sys.Fs.resolve(raw)?
+        let .Some((bin, base)) = tre_compiler(dir)? else { return }
+        let disk = blood.drive_core.system_disk()
+        std.os.mkdir_all("$dir/work")?
+        assert qv2_std_seed("$dir/work", "x + 1")? == 0u8
+        qv2_std_seal(mut disk, "$dir/work", blood.Hash { a: 0xbb4f00c0, b: 1, c: 2, d: 3 })?
+        let app = tre_app(dir, "app", "test \"one\" { assert true }\n")?
+        let env = base.clone()
+        env.push("BLOOD_STD_STORE=$dir/work/sysroot")
+        let (code, text) = sse_run(bin, app, env, ["test", "."])?
+        assert code == 2 && text.contains("$dir/work/sysroot cannot be read by this compiler (the K2 sysroot manifest does not match this compiler")
+        assert !text.contains("ok ")
+    }
+}
+
+test "blood test refuses the store of another workspace instead of testing that one's code" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let raw = std.os.temp_dir(sse_tmp(), "test-foreign-db")?
+        defer { std.os.remove_all(raw) ?? () }
+        let dir = std.sys.Fs.resolve(raw)?
+        let .Some((bin, base)) = tre_compiler(dir)? else { return }
+        let good = tre_app(dir, "good", "test \"one\" { assert true }\n")?
+        let bad = tre_app(dir, "bad", "test \"one\" { assert false }\n")?
+        let db = "$good/.blood/store-main"
+        let (code, text) = sse_run(bin, good, base, ["--db", db.clone(), "test", "."])?
+        assert code == 0 && text.contains("passed=1")
+        let (code_bad, text_bad) = sse_run(bin, bad, base, ["--db", db.clone(), "test", "."])?
+        assert code_bad == 2 && text_bad.contains("store '$db' belongs to workspace '$good', not to '$bad'")
+    }
+}
+
+test "a failed test names the error of its own package that it raised" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let raw = std.os.temp_dir(sse_tmp(), "test-error-name")?
+        defer { std.os.remove_all(raw) ?? () }
+        let dir = std.sys.Fs.resolve(raw)?
+        let .Some((bin, base)) = tre_compiler(dir)? else { return }
+        let src = "enum Broken { Closed, Reset { code: u64 } }\nstruct Plain { code: u64 }\n"
+        src.push("fn boom(x: u64) -> u64 fails { Broken } { if x > 0u64 { fail Broken.Reset { code: x } } else { x } }\n")
+        src.push("fn thud(x: u64) -> u64 fails { Plain, Broken } { if x > 0u64 { fail Plain { code: x } } else { boom(x)? } }\n")
+        src.push("test \"enum\" { let _ = boom(7u64)? }\ntest \"struct\" { let _ = thud(7u64)? }\n")
+        let app = tre_app(dir, "app", src)?
+        let (code, text) = sse_run(bin, app, base, ["test", "."])?
+        assert code == 1 && text.contains("returned error app.Broken") && text.contains("returned error app.Plain")
+        assert !text.contains("returned error unknown")
+    }
+}

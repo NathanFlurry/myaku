@@ -673,8 +673,28 @@ priv fn flow_cached_suffix_crosses(g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDom
 /// Follows the loans `bits` holds at `level` for a write of `steps` (`flow_note_write`): each
 /// pending place is where the write lands one hop back toward the parameter it reaches.
 priv fn flow_note_level(g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, loans: LoanTable, site: u32, bits: Vec<u64>, level: OwnPathId, steps: Vec<blood.PathStep>, target: WriteTarget, trunc: WriteTrunc, seen: Vec<(OwnPathId, Vec<blood.PathStep>)>, mut pending: Vec<(OwnPathId, Vec<blood.PathStep>, bool)>) fails { blood.Unsupported } {
-    let from = d.tree.paths[blood.Ordinal.index(level)].steps.len()
+    // The slot may be a collapsed one, shorter than the part of `steps` that names it.
+    let from = flow_slot_depth(d.tree.paths[blood.Ordinal.index(level)].steps, steps)
     flow_note_level_from(g, env, d, loans, site, bits, level, steps, from, target, trunc, seen, mut pending)?
+}
+/// How many of a write's `steps` name the slot at `slot`. A collapsed slot keeps one `Element` a
+/// path (`y[].xs` stands for `y[][].xs` of `[[Held; 1]; 1]`), so its own length is too short
+/// there: the rest of the write would start at `xs`, not behind it, and a write through a copy of
+/// a `mut` parameter's slice would be dropped. `Element`s the slot folded at its own end stay in
+/// the rest of the write, as `flow_read_collapsed_slot` leaves them: the depth padding counts them.
+priv fn flow_slot_depth(slot: Vec<blood.PathStep>, steps: Vec<blood.PathStep>) -> u64 {
+    let at: u64 = 0
+    let seen_elem = false
+    for i in 0..steps.len() {
+        if at == slot.len() { return i }
+        if slot[at].eq(steps[i]) {
+            if steps[i] is blood.PathStep.Element { seen_elem = true }
+            at += 1
+        } else if !(seen_elem && steps[i] is blood.PathStep.Element) {
+            return slot.len()
+        }
+    }
+    slot.len()
 }
 /// `flow_note_level` with the prefix of `steps` that names `level` given explicitly: a
 /// collapsed slot read via `flow_read_collapsed_slot` matches up to its own uncollapsed depth.

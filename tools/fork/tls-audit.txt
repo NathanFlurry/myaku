@@ -1,0 +1,148 @@
+# Every template of the compiler and every function of std that reads the address of a thread-local variable, and why
+# none of them uses it on another thread. A task of FiberTasks may go on on another thread after a call that waits.
+# tls-audit.sh holds this list against the source, and gives its last-but-one column to tls-reload-check.sh as the
+# allow list.
+#
+# file	function or constant	verdict	kept in the emitted text	reason        (tabs between)
+#   fresh   every use comes before the next call that can wait, or behind another read
+#   held    kept across a call that can wait, by a task that stays on its thread there
+#   leaf    kept across calls that cannot wait
+#   never   not on x86-64 Linux, or not in a program: tasks do not change threads there
+#   open    kept across a call that can wait and not settled: allows nothing, and the check fails while there is one
+#   text    no code: a declaration, a pattern, or the form itself
+# The fourth column names what the check finds: `emitted function without its hash:thread-local`, or `-`.
+compiler/llvm/body/fn_emit.blood	tls_local	fresh	-	every caller gets a new read; the emitted-text check follows what it does with it
+compiler/llvm/calls/captures.blood	emit_stack_cap_budget_gate	fresh	-	two loads straight behind the reads
+compiler/llvm/calls/captures.blood	emit_stack_cap_unwind_link	fresh	-	loads and stores of one node, no call between; the list head goes with the thread, and a drain or a trap never moves
+compiler/llvm/calls/captures.blood	emit_stack_cap_budget_charge	fresh	-	read, add, store
+compiler/llvm/ffi/cargs.blood	c_capture	fresh	-	read again behind the C call, to put the slot back; what goes back is right because a task with a C frame below it stays on its thread
+compiler/llvm/ffi/ccall.blood	c_string_stage	fresh	-	the watermark is loaded before the allocator is called
+compiler/llvm/ffi/ccall.blood	c_free_strings	fresh	-	read again behind the C call
+compiler/llvm/ffi/cdylib_embed.blood	write_trap_guard_reset	never	-	a library that is loaded into another process: tasks do not change threads there
+compiler/llvm/ffi/cdylib_embed.blood	write_embed_api	never	-	a library that is loaded into another process: tasks do not change threads there
+compiler/llvm/ffi/cdylib_embed.blood	write_cdylib_run_job	never	-	a library that is loaded into another process: tasks do not change threads there
+compiler/llvm/ffi/cdylib_embed.blood	unwind_ext512_branch	fresh	-	each use of the template reads for itself, with no call before its last store
+compiler/llvm/ffi/cdylib_embed.blood	export_mask_node_push_ir	fresh	-	links a node without a call; export_framed_wrapper reads the head again behind the body, and a callback has a C frame below it
+compiler/llvm/ffi/cdylib_embed.blood	export_cont_node_push_ir	fresh	-	links a node without a call
+compiler/llvm/ffi/trampoline.blood	CB_JMP_SAVE_INSTS	never	-	only behind the firewall of a loaded library
+compiler/llvm/ffi/trampoline.blood	cb_jmp_restore_insts	never	-	only behind the firewall of a loaded library
+compiler/llvm/ffi/trampoline.blood	export_eh_mark_push_ir	never	-	Objective-C exceptions: macOS
+compiler/llvm/ffi/trampoline.blood	push_cb_eh_enter	never	-	Objective-C exceptions: macOS
+compiler/llvm/ffi/trampoline_emit.blood	trampoline_for	held	-	C called the trampoline, so the task has a C frame below it and stays on its thread
+compiler/llvm/llvm_body.blood	push_control_op	fresh	-	the number goes to the program: std is checked by tls-src-check.sh, a thread id by tls-scan
+compiler/llvm/llvm_body.blood	push_unwind_begin	fresh	-	loads and stores one word, no call between
+compiler/llvm/llvm_body.blood	push_unwind_end	fresh	-	loads and stores one word, no call between
+compiler/llvm/llvm_body.blood	push_interrupt_take	fresh	-	loads and stores one word, no call between
+compiler/llvm/llvm_body.blood	push_interrupt_set	fresh	-	loads and stores one word, no call between
+compiler/llvm/llvm_crash_unwind.blood	push_crash_altstack_dtor	fresh	-	runs as the thread ends, on its own stack
+compiler/llvm/llvm_crash_unwind.blood	push_crash_thread_init	leaf	__blood_rt_thread_init:__blood_altstack_ready	sets up the signal stack: calls malloc, sigaltstack and pthread_setspecific, none of which switches tasks
+compiler/llvm/llvm_deadlines.blood	bump_deadline	fresh	-	read, compare and store; the only call is a trap that does not return
+compiler/llvm/llvm_deadlines.blood	deadline_restore	fresh	-	read, compare and store; the only call is a trap that does not return
+compiler/llvm/llvm_deadlines.blood	step_entry	fresh	-	read, compare and store; the only call is a trap that does not return
+compiler/llvm/llvm_deadlines.blood	step_charge_n	fresh	-	read, compare and store; the only call is a trap that does not return
+compiler/llvm/llvm_deadlines.blood	step_inst	fresh	-	read, compare and store; the only call is a trap that does not return
+compiler/llvm/llvm_deadlines.blood	step_restore	fresh	-	read, compare and store; the only call is a trap that does not return
+compiler/llvm/llvm_entry.blood	push_recursive_printers	leaf	-	the depth of a printed error value, kept while its fields are printed: printing calls printf and itself, never std
+compiler/llvm/llvm_rt_glue.blood	state_cell_addr	fresh	-	one load or store straight behind the read
+compiler/llvm/llvm_rt_glue.blood	push_runtime_op	fresh	-	a thread id: tls-scan follows it
+compiler/llvm/llvm_rt_prelude.blood	push_state_cell	fresh	-	one load or store straight behind the read
+compiler/llvm/llvm_rt_prelude.blood	IN_TRAP_ENTRY_IR	fresh	-	written with the intrinsic; tls_text_fresh gives the finished text the fresh form; one load
+compiler/llvm/llvm_rt_prelude.blood	push_trap_catch_ir	held	__blood_trap_overflow_among:__blood_export_err	a trap on its way out: it jumps or ends the process, and does not switch tasks
+compiler/llvm/llvm_rt_views.blood	push_region_op	fresh	-	reads the watermark again behind the allocation of the drop node
+compiler/llvm/llvm_type_glue/enums_closures_runtime.blood	dead_schedule_fast_ir	fresh	-	written with the intrinsic; tls_text_fresh gives the finished text the fresh form; no call before the last store
+compiler/llvm/llvm_type_glue/enums_closures_runtime.blood	cell_alloc_ok_insts	fresh	-	written with the intrinsic; tls_text_fresh gives the finished text the fresh form; no call
+compiler/llvm/llvm_type_glue/enums_closures_runtime.blood	write_cell_runtime	held	__blood_dead_drain:__blood_draining __blood_dead_drain:__blood_dead_len __blood_dead_drain:__blood_dead_head __blood_dead_drain:__blood_dead_inline __blood_dead_push_slow:__blood_dead_len __blood_clone_drain:__blood_cloning __blood_clone_drain:__blood_clone_len __blood_clone_drain:__blood_clone_head __blood_clone_drain:__blood_clone_inline __blood_clone_push_slow:__blood_clone_len	the drain loop runs disposers: a task whose thread has __blood_draining set is not moved, as its dead cells stay with the thread. The clone loop runs clone glue, which copies and allocates and cannot wait. Growing either list calls malloc and free
+compiler/llvm/llvm_type_glue/enums_closures_runtime.blood	write_arena_drop_runtime	fresh	-	the loop reads the list head in every round and the watermark behind the last drop
+compiler/llvm/llvm_unit.blood	write_arena_scratch_reset	fresh	-	the watermark is read behind the release
+compiler/llvm/llvm_unit.blood	write_arena_foreign_exit	fresh	-	read behind the reset
+compiler/llvm/llvm_unit/decls.blood	base_unit_c_decls_for	text	-	the declaration
+compiler/llvm/llvm_unit_entry.blood	push_entry_arena_reset	held	-	main, which runs on the root task: it stays on the first thread
+compiler/llvm/llvm_unit_entry.blood	push_entry_arena_setup	held	-	main, which runs on the root task: it stays on the first thread
+compiler/llvm/llvm_unit_entry.blood	push_entry_arena_lazy	held	-	main, which runs on the root task: it stays on the first thread
+compiler/llvm/llvm_unit_entry.blood	push_entry_prop_loop	held	-	main, which runs on the root task: it stays on the first thread
+compiler/llvm/llvm_unit_entry.blood	entry_emit_main	held	-	main, which runs on the root task: it stays on the first thread
+compiler/llvm/llvm_unit_entry.blood	push_entry_main_tail	held	main:__blood_arena_base	main, which runs on the root task: it stays on the first thread
+compiler/llvm/llvm_unit_rt.blood	write_unit_runtime	fresh	-	the job wrapper reads the watermark again behind the job
+compiler/llvm/objc/block.blood	emit_objc_block_invoke	never	-	macOS
+compiler/llvm/objc/try.blood	objc_try_thunk	never	-	macOS
+compiler/llvm/objc/try.blood	objc_try_swallow	never	-	macOS
+compiler/llvm/objc/try.blood	objc_try_helpers_for	never	-	macOS
+compiler/llvm/objc/try.blood	push_objc_try_thunk	never	-	macOS
+compiler/llvm/runtime/export_frame.blood	write_export_frames	fresh	-	written with the intrinsic; tls_text_fresh gives the finished text the fresh form; the check of a runtime text finds no use behind a call
+compiler/llvm/runtime/export_frame.blood	export_frame_pop_ir	fresh	-	written with the intrinsic; tls_text_fresh gives the finished text the fresh form; the check of a host's runtime text finds no use behind a call
+compiler/llvm/runtime/export_frame.blood	write_ctx_restore_unwind	fresh	-	written with the intrinsic; tls_text_fresh gives the finished text the fresh form; the check of a host's runtime text finds no use behind a call
+compiler/llvm/runtime/export_frame.blood	write_hot_unwind	fresh	-	written with the intrinsic; tls_text_fresh gives the finished text the fresh form; the check of a host's runtime text finds no use behind a call
+compiler/llvm/runtime/export_frame.blood	write_export_unwind_marked	fresh	-	the address is taken again behind each call that can wait, since a catch point of a task may stand on a stack without a C frame
+compiler/llvm/runtime/export_frame.blood	write_stack_cap_unwind_fn	fresh	-	the address is taken again behind each call that can wait, since a catch point of a task may stand on a stack without a C frame
+compiler/llvm/runtime/export_frame.blood	write_scope_unwind	fresh	-	the address is taken again behind each call that can wait, since a catch point of a task may stand on a stack without a C frame
+compiler/llvm/runtime/export_frame.blood	write_task_catch	fresh	-	every address is taken again behind the job, which may end under another thread
+compiler/llvm/runtime/export_frame.blood	write_mutex_unwind	leaf	__blood_mutex_unwind:__blood_rt_tls	kept across futex wakes, which do not switch tasks
+compiler/llvm/runtime/sigs.blood	DECL_TLS_ADDR	text	-	the declaration
+compiler/llvm/runtime/sigs.blood	FAIL_TRACE_GEPS	leaf	__blood_fail_report:__blood_fail	the report of a failed main, kept while it prints: printf only, then the process ends
+compiler/llvm/runtime/task_words.blood	push_task_words	fresh	-	each address is used at once; the function never waits, and the switch calls it on the thread the task leaves or enters
+compiler/llvm/runtime/tls_addr.blood	TLS_ADDR_FRESH_X64	text	-	the form itself
+compiler/llvm/runtime/tls_addr.blood	tls_addr_call	text	-	the form itself
+compiler/llvm/runtime/tls_addr.blood	TLS_ADDR_READ	text	-	the form itself
+compiler/llvm/runtime/tls_addr.blood	tls_text_fresh	text	-	the form itself
+compiler/llvm/runtime/trap_sites.blood	FAIL_QUIET_ZERO_IR	fresh	-	written with the intrinsic; tls_text_fresh gives the finished text the fresh form; one store
+compiler/llvm/runtime/wasm.blood	push_wasm_libc_stubs	never	-	WebAssembly
+compiler/llvm/runtime/wasm.blood	push_wasm_reset_clone_stack	never	-	WebAssembly
+compiler/llvm/runtime/wasm.blood	push_wasm_cell_and_arena	never	-	WebAssembly
+compiler/llvm/runtime/wasm.blood	push_wasm_unwind_and_jobs	never	-	WebAssembly
+compiler/llvm/unit/export.blood	export_framed_wrapper	fresh	-	the arena and the node list are read again behind the body, which for a runtime hook is a whole scheduler
+compiler/llvm/unit/export.blood	export_guarded_leaf	never	-	only behind the firewall of a loaded library
+compiler/check/conc.blood	c_tls_in_export	fresh	-	one load
+compiler/check/conc/unwind.blood	c_restore_pending_box	fresh	-	loads and stores without a call
+compiler/check/conc/unwind.blood	c_cleanup_pop	fresh	-	loads and stores without a call
+std/hot/rt.blood	hot_slot_claim_and_link	fresh	-	atomics, loads and stores only
+std/hot/rt.blood	hot_slot_unclaim_and_unlink	fresh	-	loads and stores only
+std/rt/arena.blood	arena_slow	fresh	-	one load straight behind the read
+std/rt/arena.blood	slab_alloc_segment	fresh	-	one load straight behind the read
+std/rt/arena.blood	slab_scrub_latched	fresh	-	one load straight behind the read
+std/rt/buf.blood	pool_env_run_linux	leaf	std.rt.pool_env_run_linux:__blood_rt_tls	reads it again behind each job it runs; then it closes a file
+std/rt/buf.blood	pool_env_run_darwin	never	-	macOS; reads it again behind each job it runs all the same
+std/rt/det/runtime.blood	det_locked_run	fresh	-	reads it again behind each job it runs
+std/rt/det/runtime.blood	det_worker_run	fresh	-	reads it again behind each job it runs
+std/rt/det/runtime.blood	det_hook_run	fresh	-	reads it again behind each job it runs
+std/rt/lockdep/hooks.blood	lockdep_dispatch_run	leaf	std.rt.lockdep_dispatch_run:__blood_rt_tls	reads it again behind each job it runs; before and behind it asks for the pthread
+std/rt/mem.blood	rt_once_commit_u32	leaf	std.rt.rt_once_commit_u32:__blood_rt_tls	reads it again behind each job it runs; then it unmaps the page of a lost race
+std/rt/sync.blood	rt_try_run_masked	fresh	-	reads it again behind each job it runs
+std/rt/sync.blood	pool_rescue_start_commit	fresh	-	reads it again behind each job it runs
+std/rt/sync.blood	pool_start_commit_with	fresh	-	reads it again behind each job it runs
+std/rt/fiber.blood	fiber_tls_swap	leaf	std.rt.fiber_tls_swap:__blood_rt_tls	moves the words of a task before the switch: loads, stores and state cells
+std/rt/fiber_det.blood	fiber_clock	leaf	std.rt.fiber_clock:__blood_rt_tls	one flag test between read and use
+std/rt/fiber_stack.blood	fiber_fault_entry	fresh	-	one load, in a signal handler
+std/rt/mem.blood	rt_tls_addr	text	-	the declaration of the intrinsic
+std/rt/mem.blood	rt_tls_has_ext512	fresh	-	no call between read and use
+std/rt/mem.blood	rt_tls_len	fresh	-	no call between read and use
+std/rt/mem.blood	tls_get	fresh	-	no call between read and use
+std/rt/mem.blood	tls_set_buf_ext	fresh	-	no call between read and use
+std/rt/mem.blood	task_tls_read	fresh	-	no call between read and use
+std/rt/mem.blood	current_job_id	fresh	-	no call between read and use
+std/rt/mem.blood	job_forked_inline	fresh	-	no call between read and use
+std/rt/mem.blood	tls_set_flags_attach	fresh	-	no call between read and use
+std/rt/mem.blood	tls_set_buf_head_attach	fresh	-	no call between read and use
+std/rt/mem.blood	interrupt_mask_enter	fresh	-	no call between read and use
+std/rt/mem.blood	interrupt_mask_leave	fresh	-	no call between read and use
+std/rt/mem.blood	interrupt_state_get	fresh	-	no call between read and use
+std/rt/mem.blood	interrupt_state_set	fresh	-	no call between read and use
+std/rt/mem.blood	tls_set	leaf	std.rt.tls_set:__blood_rt_tls	between read and use only flag tests and merges of numbers (rt_tls_has_ext512_at, tls_flags_merge)
+std/rt/mem.blood	task_tls_write	leaf	std.rt.task_tls_write:__blood_rt_tls	between read and use only flag tests and merges of numbers (rt_tls_has_ext512_at, tls_flags_merge)
+std/rt/mem.blood	interrupt_masked	leaf	std.rt.interrupt_masked:__blood_rt_tls	between read and use only flag tests and merges of numbers (rt_tls_has_ext512_at, tls_flags_merge)
+std/rt/mem.blood	interrupt_save_clear	leaf	std.rt.interrupt_save_clear:__blood_rt_tls	between read and use only flag tests and merges of numbers (rt_tls_has_ext512_at, tls_flags_merge)
+std/rt/mem.blood	interrupt_restore	leaf	std.rt.interrupt_restore:__blood_rt_tls	between read and use only flag tests and merges of numbers (rt_tls_has_ext512_at, tls_flags_merge)
+std/rt/mem.blood	interrupt_clear	leaf	std.rt.interrupt_clear:__blood_rt_tls	between read and use only flag tests and merges of numbers (rt_tls_has_ext512_at, tls_flags_merge)
+std/rt/mem.blood	job_id_enter	leaf	std.rt.job_id_enter:__blood_rt_tls	between read and use only flag tests and merges of numbers (rt_tls_has_ext512_at, tls_flags_merge)
+std/rt/mem.blood	job_id_restore	leaf	std.rt.job_id_restore:__blood_rt_tls	between read and use only flag tests and merges of numbers (rt_tls_has_ext512_at, tls_flags_merge)
+std/rt/mem.blood	job_id_clear	leaf	std.rt.job_id_clear:__blood_rt_tls	between read and use only flag tests and merges of numbers (rt_tls_has_ext512_at, tls_flags_merge)
+std/rt/mem.blood	det_sched_slot	leaf	std.rt.det_sched_slot:__blood_rt_tls	between read and use only flag tests and merges of numbers (rt_tls_has_ext512_at, tls_flags_merge)
+std/rt/sync.blood	scope_unwind	fresh	-	one load straight behind the read
+std/rt/sync.blood	pool_thread_tid	leaf	std.rt.current_root_tag:__blood_tls_tid std.rt.pool_slot_on:__blood_tls_tid std.rt.pool_slot_peek:__blood_tls_tid std.rt.unwind_own_slot:__blood_tls_tid	the thread that owns a pool slot, asked for where it is compared; between that and the last compare only words of the page are read
+std/rt/sync.blood	pool_thread_tid	held	std.rt.pool_worker_init_step:__blood_tls_tid std.rt.blocking_worker_init_step:__blood_tls_tid	the first steps of a pool thread or a thread for blocking calls, on its own stack and never on a task
+std/rt/mem.blood	lock_os_tid	fresh	-	goes straight into fiber_self_id, which answers the number of the task; the thread id is the answer on a plain thread alone
+std/sync/mutex.blood	mutex_thread_tid	fresh	-	a cheap task owns a lock under its own number (fiber_self_id); the thread id is used on a plain thread alone
+std/tasks.blood	task_os_tid	fresh	-	goes straight into fiber_self_id, which answers the number of the task
+std/perf.blood	thread_id	fresh	-	answers it to the caller, for whom it is true until the next wait
+std/hot/rt.blood	hot_thread_tid	fresh	-	the thread's id, compared or turned into the task's own id, no call between
+std/rt/fiber.blood	fiber_os_tid	fresh	-	the thread that opened the scope, stored to be compared with later
+std/sys/signals.blood	sig_raw_tid	never	-	for hosts other than Linux: there a number of its own names the thread

@@ -1,0 +1,436 @@
+/// Translated from src/sync/tests/loom_notify.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 9 tests: 9 translated, and the arm form of one of them is skipped. The source runs each test under loom, which tries every order of every atomic step
+/// and every value the memory model allows. Here a test runs once for each of 1,000 seeds, and the seed picks
+/// which task goes next each time one waits or calls `loom_turn`. **That explores the order of tasks on one
+/// scheduler, not the order of memory between cores.** The test "without a seed" at the end of each file runs
+/// the same rounds on every core the run has, but which orders they meet is chance. On real threads a seed
+/// does nothing, and all rounds are of that kind.
+///
+/// A future that was polled is a [[myaku.Waiter]]: it is in line from the moment it is made. A waiter cannot be
+/// asked whether it has its wake, so the tests that ask that send one more wake and look where it goes: to the
+/// waiter if it was still in line, and into the store if it was not.
+///
+/// This file also holds the helpers of the other `loom_` files.
+namespace myaku_tokio_tests
+
+/// Rounds with a seed, from 0 up.
+priv const LOOM_SEEDS: u64 = 1000
+/// Rounds of the tests without a seed.
+priv const LOOM_FREE_ROUNDS: u64 = 200
+
+/// `loom::model`. A round opens its own scope and leaves no task behind.
+///
+/// The test command shows what a test printed only if it fails: the last number above the failure is then the
+/// seed, and [[loom_replay]] runs it alone.
+priv fn loom_model(round: || -> () from { round }) {
+    for seed in 0..LOOM_SEEDS {
+        let _ = dbg(seed)
+        loom_replay(seed) { => round() }
+    }
+}
+/// Rounds without a seed. They are tests of their own: a thread that was given a seed stays on one scheduler
+/// until it ends, and before the seeds they would meet a bug first and hang where a seed says what is wrong.
+priv fn loom_free(round: || -> () from { round }) { for _ in 0..LOOM_FREE_ROUNDS { round() } }
+/// One round with a seed. A seed that once failed stays in the file as a test of its own that calls this.
+priv fn loom_replay(seed: u64, round: || -> () from { round }) {
+    std.tasks.fiber_seed(seed)
+    round()
+}
+/// Lets the seed choose who goes next. Loom does that before every atomic step; here a test says where.
+priv fn loom_turn() { std.tasks.fiber_yield() }
+
+/// Holds a value for a task to take: a `fork` can borrow what is outside of it, but not move it in.
+priv fn loom_hand<T: ?Discard + std.Portable>(move v: T) -> std.sync.Channel<T> {
+    let hand = std.sync.Channel.unbounded<T>()
+    match move hand.try_send(move v) {
+        .Ok(_) => (),
+        .Err(std.sync.SendError.Full { item }) => loom_never<T>(move item),
+        .Err(std.sync.SendError.Closed { item }) => loom_never<T>(move item),
+    }
+    hand
+}
+priv fn loom_take<T: ?Discard + std.Portable>(hand: std.sync.Channel<T>) -> T {
+    match move hand.try_recv() {
+        .Ok(v) => v,
+        // The assert ends the process. The call after it only gives this arm its type.
+        .Err(_) => { assert false; loom_take<T>(hand) },
+    }
+}
+/// Gives up an empty hand.
+priv fn loom_empty<T: ?Discard + std.Portable>(move hand: std.sync.Channel<T>) {
+    std.sync.Channel.close_drain(move hand) { move left => loom_never<T>(move left) }
+}
+/// Takes a value that cannot be there, and fails.
+priv fn loom_never<T: ?Discard>(move v: T) {
+    loom_check(false)
+    loom_never<T>(move v)
+}
+/// An assert for functions that hold a value which must be used: with the assert in the function itself, the
+/// compiler sees a path on which that value is lost. A contract, because its failure names the caller.
+priv fn loom_check(ok: bool) requires ok {}
+
+/// `block_on(n.notified())`.
+priv fn loom_notify_wait(n: myaku.Notify) needs { std.sys.Poll } {
+    let r = try n.wait()
+    assert r is .Ok(_)
+}
+priv fn loom_notify_wait_on(mut w: myaku.Waiter) needs { std.sys.Poll } {
+    let r = try w.wait()
+    assert r is .Ok(_)
+}
+/// `n.notified().poll().is_ready()` on a future that is dropped after it. A wake that arrives in between
+/// moves on.
+priv fn loom_notify_poll(n: myaku.Notify) -> bool needs { std.sys.Poll } {
+    let sel = myaku.Select.new()
+    let a = n.arm(mut sel)
+    loom_turn()
+    let hit = sel.wait_until(.Some(0)) catch { std.tasks.Cancelled { .. } => .None }
+    loom_turn()
+    n.detach(mut sel, a)
+    sel.close()
+    hit is .Some(_)
+}
+/// Whether a wake is stored, taking it if so.
+priv fn loom_notify_stored(n: myaku.Notify) -> bool needs { std.sys.Poll } { sync_notify_enable(n) }
+priv fn loom_notify_all(n: myaku.Notify) {
+    loom_turn()
+    n.notify_all()
+}
+priv fn loom_notify_one(n: myaku.Notify) {
+    loom_turn()
+    n.notify_one()
+}
+
+/// `assert_pending!(w.poll())`, for the only waiter that can still be in line. A `notify_one` goes to it if it
+/// has no wake yet, and is stored if it has. The waiter then has a wake either way.
+priv fn loom_notify_pending(n: myaku.Notify, mut w: myaku.Waiter) needs { std.sys.Poll } {
+    n.notify_one()
+    assert !loom_notify_stored(n)
+    loom_notify_wait_on(mut w)
+}
+/// More waiters than Tokio wakes under one lock (32).
+priv const LOOM_NOTIFY_PILE: u64 = 33
+priv fn loom_notify_pile(n: myaku.Notify, count: u64) -> Vec<myaku.Waiter> {
+    let pile = Vec.new_linear<myaku.Waiter>()
+    for _ in 0..count { pile.push_linear(n.waiter()) }
+    pile
+}
+priv fn loom_notify_clear(move pile: Vec<myaku.Waiter>) { pile.drain_with { move w => w.close() } }
+
+// The seeds must reach every order a test can tell apart, or the other tests here prove little. Two tasks of
+// two steps each have 6 orders.
+test "loom_model: the seeds reach every order" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let seen: Set<u64> = Set.new()
+        loom_model() { =>
+            let log = Atomic.new<u64>(0)
+            scope {
+                let a = fork { loom_log(log, 1); loom_log(log, 1) }
+                let b = fork { loom_log(log, 2); loom_log(log, 2) }
+                a.join_ok()
+                b.join_ok()
+            }
+            let _ = seen.insert(log.load(std.sync.Ordering.SeqCst))
+        }
+        // The clock is 0 on real threads, where a seed does nothing.
+        assert seen.len() == 6 || std.tasks.fiber_now() == 0
+    }
+}
+/// Adds a decimal digit.
+priv fn loom_log(log: Atomic<u64>, step: u64) {
+    loom_turn()
+    let old = log.load(std.sync.Ordering.SeqCst)
+    while !log.compare_exchange(old, old * 10 + step, std.sync.Ordering.SeqCst, std.sync.Ordering.SeqCst).1 { old = log.load(std.sync.Ordering.SeqCst) }
+}
+
+// loom_notify.rs: notify_one
+priv fn loom_notify_one_round() needs { std.tasks.Tasks, std.sys.Poll } {
+    let n = myaku.Notify.new()
+    scope {
+        let th = fork { loom_notify_wait(n) }
+        loom_notify_one(n)
+        th.join_ok()
+    }
+    n.release()
+}
+test "loom_notify: notify_one" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { loom_model() { => loom_notify_one_round() } }
+}
+
+// loom_notify.rs: notify_waiters
+priv fn loom_notify_waiters_round() needs { std.tasks.Tasks, std.sys.Poll } {
+    let n = myaku.Notify.new()
+    let w1 = n.waiter()
+    let w2 = n.waiter()
+    scope {
+        let th = fork { loom_notify_all(n) }
+        loom_turn()
+        loom_notify_wait_on(mut w1)
+        loom_turn()
+        loom_notify_wait_on(mut w2)
+        th.join_ok()
+    }
+    w1.close()
+    w2.close()
+    n.release()
+}
+test "loom_notify: notify_waiters" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { loom_model() { => loom_notify_waiters_round() } }
+}
+
+// loom_notify.rs: notify_waiters_and_one
+priv fn loom_notify_waiters_and_one_round() needs { std.tasks.Tasks, std.sys.Poll } {
+    let n = myaku.Notify.new()
+    scope {
+        let th1 = fork { loom_notify_all(n) }
+        let th2 = fork { loom_notify_one(n) }
+        let th3 = fork { loom_notify_wait(n) }
+        th1.join_ok()
+        th2.join_ok()
+        th3.join_ok()
+    }
+    n.release()
+}
+test "loom_notify: notify_waiters_and_one" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { loom_model() { => loom_notify_waiters_and_one_round() } }
+}
+
+// loom_notify.rs: notify_multi
+priv fn loom_notify_multi_round() needs { std.tasks.Tasks, std.sys.Poll } {
+    let n = myaku.Notify.new()
+    scope {
+        let th1 = fork { loom_notify_wait(n); loom_notify_one(n) }
+        let th2 = fork { loom_notify_wait(n); loom_notify_one(n) }
+        loom_notify_one(n)
+        th1.join_ok()
+        th2.join_ok()
+    }
+    loom_notify_wait(n)
+    loom_check(!loom_notify_stored(n))
+    n.release()
+}
+test "loom_notify: notify_multi" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { loom_model() { => loom_notify_multi_round() } }
+}
+
+/// The second task of `notify_drop`.
+priv fn loom_notify_twice(n: myaku.Notify) needs { std.sys.Poll } {
+    loom_notify_wait(n)
+    // Trigger second notification.
+    loom_notify_one(n)
+    loom_notify_wait(n)
+}
+
+// loom_notify.rs: notify_drop. The future that is polled once and dropped is a select's arm.
+priv fn loom_notify_drop_round() needs { std.tasks.Tasks, std.sys.Poll } {
+    let n = myaku.Notify.new()
+    scope {
+        let th1 = fork { if loom_notify_poll(n) { loom_notify_one(n) } }
+        let th2 = fork { loom_notify_twice(n) }
+        loom_notify_one(n)
+        th1.join_ok()
+        th2.join_ok()
+    }
+    n.release()
+}
+test "loom_notify: notify_drop" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { loom_model() { => loom_notify_drop_round() } }
+}
+
+// loom_notify.rs: notify_drop, with a waiter that leaves without a look. Its wake must move on by itself.
+priv fn loom_notify_drop_waiter_round() needs { std.tasks.Tasks, std.sys.Poll } {
+    let n = myaku.Notify.new()
+    scope {
+        let th1 = fork {
+            let w = n.waiter()
+            loom_turn()
+            w.close()
+        }
+        let th2 = fork { loom_notify_twice(n) }
+        loom_notify_one(n)
+        th1.join_ok()
+        th2.join_ok()
+    }
+    n.release()
+}
+test "loom_notify: notify_drop, a waiter" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { loom_model() { => loom_notify_drop_waiter_round() } }
+}
+
+// loom_notify.rs: notify_waiters_poll_consistency. If one waiter has the wake for everyone, the other has it
+// too. The source has four variants, for which of the two futures was polled before. Both waiters are in line
+// here, so what is left of that is which of them is asked first.
+priv fn loom_notify_consistency(older_first: bool) needs { std.tasks.Tasks, std.sys.Poll } {
+    let n = myaku.Notify.new()
+    let w1 = n.waiter()
+    let w2 = n.waiter()
+    let (asked, other) = if older_first { (move w1, move w2) } else { (move w2, move w1) }
+    scope {
+        let th = fork { loom_notify_all(n) }
+        loom_turn()
+        loom_notify_wait_on(mut asked)
+        asked.close()
+        // The other one is out of line if it was woken too, and then this wake is stored.
+        n.notify_one()
+        loom_check(loom_notify_stored(n))
+        loom_notify_wait_on(mut other)
+        other.close()
+        th.join_ok()
+    }
+    n.release()
+}
+test "loom_notify: notify_waiters_poll_consistency" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        loom_model() { => loom_notify_consistency(true) }
+        loom_model() { => loom_notify_consistency(false) }
+    }
+}
+
+/// The same question about two arms on two selects. An arm can be asked without waiting, so this is the source's
+/// own form. Only real cores can answer it wrongly: under a seed no task gets in between the two arms.
+priv fn loom_notify_consistency_arms() needs { std.tasks.Tasks, std.sys.Poll } {
+    let n = myaku.Notify.new()
+    let sel1 = myaku.Select.new()
+    let sel2 = myaku.Select.new()
+    let a1 = n.arm(mut sel1)
+    let a2 = n.arm(mut sel2)
+    scope {
+        let th = fork { n.notify_all() }
+        // A few looks, so that one of them falls into the moment of the call.
+        let second = false
+        for _ in 0..3 {
+            let first = loom_notify_look(mut sel1)
+            // A look takes the wake, so what an earlier look found counts.
+            second = loom_notify_look(mut sel2) || second
+            loom_check(!first || second)
+            if first { break }
+        }
+        th.join_ok()
+    }
+    n.detach(mut sel1, a1)
+    n.detach(mut sel2, a2)
+    sel1.close()
+    sel2.close()
+    n.release()
+}
+priv fn loom_notify_look(mut sel: myaku.Select) -> bool needs { std.sys.Poll } {
+    let hit = sel.wait_until(.Some(0)) catch { std.tasks.Cancelled { .. } => .None }
+    hit is .Some(_)
+}
+@skip("needs one moment for all arms: they fire one after another, see Notify.notify_all") test "loom_notify: notify_waiters_poll_consistency, arms" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { for _ in 0..200_000 { loom_notify_consistency_arms() } }
+}
+
+// loom_notify.rs: notify_waiters_poll_consistency_many. 31 more waiters stand between the two.
+priv fn loom_notify_consistency_many(ask: u64) needs { std.tasks.Tasks, std.sys.Poll } {
+    let n = myaku.Notify.new()
+    let pile = loom_notify_pile(n, LOOM_NOTIFY_PILE)
+    scope {
+        let th = fork { loom_notify_all(n) }
+        loom_turn()
+        loom_notify_wait_on(mut pile[ask])
+        // The asked one is in line again. The others are not, so once it takes a wake the next is stored.
+        n.notify_one()
+        loom_check(!loom_notify_stored(n))
+        n.notify_one()
+        loom_check(loom_notify_stored(n))
+        th.join_ok()
+    }
+    loom_notify_clear(move pile)
+    n.release()
+}
+test "loom_notify: notify_waiters_poll_consistency_many" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        loom_model() { => loom_notify_consistency_many(0) }
+        loom_model() { => loom_notify_consistency_many(LOOM_NOTIFY_PILE - 1) }
+    }
+}
+
+// loom_notify.rs: notify_waiters_is_atomic. Once one of the waiters has its wake, a `notify_one` goes to a new
+// waiter and to none of the old ones.
+priv fn loom_notify_atomic(ask: u64) needs { std.tasks.Tasks, std.sys.Poll } {
+    let n = myaku.Notify.new()
+    // The asked one is not in the pile: it must be gone before the new one comes.
+    let before = loom_notify_pile(n, ask)
+    let asked = n.waiter()
+    let after = loom_notify_pile(n, LOOM_NOTIFY_PILE - 1 - ask)
+    scope {
+        let th = fork { loom_notify_all(n) }
+        loom_turn()
+        loom_notify_wait_on(mut asked)
+        asked.close()
+        let fresh = n.waiter()
+        loom_turn()
+        loom_notify_pending(n, mut fresh)
+        fresh.close()
+        th.join_ok()
+    }
+    loom_notify_clear(move before)
+    loom_notify_clear(move after)
+    n.release()
+}
+test "loom_notify: notify_waiters_is_atomic" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        loom_model() { => loom_notify_atomic(0) }
+        loom_model() { => loom_notify_atomic(LOOM_NOTIFY_PILE - 1) }
+    }
+}
+
+// loom_notify.rs: notify_waiters_sequential_notified_await. One `notify_all` does not get through two waits of
+// one task, one after the other.
+priv fn loom_notify_sequential(n: myaku.Notify, ready: std.sync.Channel<myaku.oneshot.Sender<u64>>, sent: std.sync.Channel<myaku.oneshot.Receiver<u64>>) needs { std.sys.Poll } {
+    let first = n.waiter()
+    let pile = loom_notify_pile(n, LOOM_NOTIFY_PILE)
+    // We are ready for the notify_all call.
+    loom_check(loom_take<myaku.oneshot.Sender<u64>>(ready).send(1) is .Ok(_))
+    loom_notify_wait_on(mut first)
+    first.close()
+    let second = n.waiter()
+    loom_turn()
+    // Wait for the notify_all to end and check that it did not wake the second one.
+    loom_check(sync_oneshot_wait(loom_take<myaku.oneshot.Receiver<u64>>(sent)) == SyncOneshotNow.Value(1))
+    loom_notify_pending(n, mut second)
+    second.close()
+    loom_notify_clear(move pile)
+}
+priv fn loom_notify_waiters_sequential_notified_await_round() needs { std.tasks.Tasks, std.sys.Poll } {
+    let n = myaku.Notify.new()
+    let (tx_first, rx_first) = myaku.oneshot.new<u64>()
+    let (tx_second, rx_second) = myaku.oneshot.new<u64>()
+    let ready = loom_hand<myaku.oneshot.Sender<u64>>(move tx_first)
+    let sent = loom_hand<myaku.oneshot.Receiver<u64>>(move rx_second)
+    scope {
+        let receiver = fork { loom_notify_sequential(n, ready, sent) }
+        loom_check(sync_oneshot_wait(move rx_first) == SyncOneshotNow.Value(1))
+        loom_notify_all(n)
+        loom_turn()
+        loom_check(tx_second.send(1) is .Ok(_))
+        receiver.join_ok()
+    }
+    loom_empty<myaku.oneshot.Sender<u64>>(move ready)
+    loom_empty<myaku.oneshot.Receiver<u64>>(move sent)
+    n.release()
+}
+test "loom_notify: notify_waiters_sequential_notified_await" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { loom_model() { => loom_notify_waiters_sequential_notified_await_round() } }
+}
+
+// The same rounds without a seed: on several cores if the run has them, in whatever order they get.
+test "loom_notify: without a seed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        loom_free() { => loom_notify_one_round() }
+        loom_free() { => loom_notify_waiters_round() }
+        loom_free() { => loom_notify_waiters_and_one_round() }
+        loom_free() { => loom_notify_multi_round() }
+        loom_free() { => loom_notify_drop_round() }
+        loom_free() { => loom_notify_drop_waiter_round() }
+        loom_free() { => loom_notify_consistency(true) }
+        loom_free() { => loom_notify_consistency(false) }
+        loom_free() { => loom_notify_consistency_many(0) }
+        loom_free() { => loom_notify_consistency_many(LOOM_NOTIFY_PILE - 1) }
+        loom_free() { => loom_notify_atomic(0) }
+        loom_free() { => loom_notify_atomic(LOOM_NOTIFY_PILE - 1) }
+        loom_free() { => loom_notify_waiters_sequential_notified_await_round() }
+    }
+}

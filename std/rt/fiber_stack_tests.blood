@@ -1,0 +1,688 @@
+/// Stacks of cheap tasks: classes, what is given back and when. Most tests start tasks with the runtime's own
+/// call, as [[std.tasks.TaskSet]] does, so that no handle names their stacks.
+namespace std.tasks
+
+/// Runs `n` tasks of `job` on stacks of `kib` KiB, all at once, and waits until each has ended.
+priv fn stacks_run(kib: u64, n: u64, job: || -> ()) {
+    let live = Atomic.new(n)
+    let at = std.rt.atomic_addr<u64>(live)
+    for _ in 0..n { stacks_fork(kib, at, job) }
+    stacks_wait(live)
+}
+
+priv fn stacks_wait(live: Atomic<u64>) {
+    loop {
+        let left = live.load(std.sync.Ordering.SeqCst)
+        if left == 0 { break }
+        std.rt.park_u32(std.rt.atomic_addr<u64>(live), left.to_u32())
+    }
+}
+
+priv fn stacks_fork(kib: u64, live: u64, job: || -> ()) {
+    let (code, env, pay) = job_parts(job)
+    std.rt.fiber_stack_ask(kib, false)
+    let _ = std.rt.fiber_fork_on(0, live, code, env, pay)
+}
+
+/// Uses at least `depth` times 256 bytes of the stack.
+priv fn stacks_deep(depth: u64) -> u64 {
+    let xs: [u64; 32] = [depth; 32]
+    if depth == 0 { return xs[7] }
+    stacks_deep(depth - 1) + xs[(depth % 32)]
+}
+
+test "each class of stack holds what its size promises, and its tasks can be joined after a trim" {
+    if !std.rt.fiber_supported() { return }
+    provide { Tasks = FiberTasks } {
+        scope {
+            for class in 0..4u64 {
+                let kib: u64 = [64u64, 256, 1024, 8192][class]
+                let ran = Atomic.new(0u64)
+                // Three quarters of the stack at 300 bytes a call or more.
+                stacks_run(kib, 8, || -> () {
+                    let _ = stacks_deep(kib)
+                    let _ = ran.fetch_add(1, std.sync.Ordering.SeqCst)
+                    // All eight at once: a task that ended would lend its stack to one that starts later.
+                    while ran.load(std.sync.Ordering.SeqCst) < 8 { fiber_yield() }
+                })
+                assert ran.load(std.sync.Ordering.SeqCst) == 8
+            }
+            assert std.rt.fiber_count(std.rt.FS_STACKS) >= 32
+        }
+    }
+}
+
+test "a stack class is the smallest that holds what was asked for" {
+    if !std.rt.fiber_supported() { return }
+    provide { Tasks = FiberTasks } {
+        scope {
+            assert std.rt.fiber_stack_default() == 256
+            let mapped = std.rt.fiber_stacks_mapped()
+            // One after the other: a second task of a class runs on the stack of the first.
+            for kib in [1u64, 64, 65, 256, 257, 1024, 1025, 8192, 100_000] { stacks_run(kib, 1, || -> () {}) }
+            // Four, and the one of the task that looks after them.
+            if std.rt.fiber_workers() == 1 { assert std.rt.fiber_stacks_mapped() <= mapped + 5 }
+        }
+    }
+}
+
+priv fn stacks_nap(ms: i64) needs { Tasks } { let _ = try sleep(std.time.millis(ms)) }
+
+/// Waits until `go` is not 0.
+priv fn stacks_gate(go: Atomic<u32>) {
+    while go.load(std.sync.Ordering.SeqCst) == 0 { std.rt.park_u32(std.rt.atomic_addr<u32>(go), 0) }
+}
+
+priv fn stacks_open(go: Atomic<u32>) {
+    go.store(1, std.sync.Ordering.SeqCst)
+    std.rt.wake_all_u32(std.rt.atomic_addr<u32>(go))
+}
+
+/// Has `n` tasks on stacks of `kib` KiB end at the same time, waits until most of their stacks are trimmed and
+/// long due to be unmapped, and joins them.
+priv fn stacks_join_late(kib: u64, n: u64) -> u64 needs { Tasks } {
+    let go = Atomic.new(0u32)
+    scope {
+        let ts = Vec.new_linear<Task<u64, NoError>>()
+        for i in 0..n {
+            std.rt.fiber_stack_ask(kib, true)
+            ts.push_linear(fork {
+                stacks_gate(go)
+                stacks_deep(40) + i
+            })
+        }
+        stacks_open(go)
+        stacks_nap(60)
+        let sum = 0u64
+        ts.drain_with { move t => sum += t.join_ok() }
+        sum
+    }
+}
+
+test "tasks can be joined long after their stacks were trimmed, in every class" {
+    if !std.rt.fiber_supported() { return }
+    provide { Tasks = FiberTasks } {
+        std.rt.fiber_stack_times(5_000_000, 10_000_000)
+        defer std.rt.fiber_stack_times(0, 0)
+        let n = 400 * std.num.max<u64>(scope { std.rt.fiber_workers() }, 1)
+        for kib in [64u64, 256, 1024, 8192] {
+            let shared = std.rt.fiber_count(std.rt.FS_SHARED)
+            let each = stacks_deep(40)
+            assert stacks_join_late(kib, n) == n * each + n * (n - 1) / 2
+            assert std.rt.fiber_count(std.rt.FS_SHARED) - shared >= 100
+        }
+    }
+}
+
+test "stacks past the hot ones are unmapped once nobody has used them for a while" {
+    if !std.rt.fiber_supported() { return }
+    provide { Tasks = FiberTasks } {
+        std.rt.fiber_stack_times(5_000_000, 20_000_000)
+        defer std.rt.fiber_stack_times(0, 0)
+        scope {
+            for _ in 0..3 {
+                stacks_run(0, 5_000, || -> () { fiber_yield() })
+                // Forty steps of 128 and more, which takes a while on a busy machine.
+                for _ in 0..500 { if std.rt.fiber_stacks_mapped() > 260 * std.rt.fiber_workers() { stacks_nap(10) } }
+                let left = std.rt.fiber_stacks_mapped()
+                assert left <= 260 * std.rt.fiber_workers()
+            }
+            assert std.rt.fiber_count(std.rt.FS_STACKS) - std.rt.fiber_count(std.rt.FS_UNMAPS) == std.rt.fiber_stacks_mapped()
+        }
+    }
+}
+
+test "a task that went deep and then waits gives its pages back, and runs on as before" {
+    if !std.rt.fiber_supported() { return }
+    provide { std.sys.Host, Tasks = FiberTasks } {
+        std.rt.fiber_stack_times(10_000_000, 1_000_000_000)
+        defer std.rt.fiber_stack_times(0, 0)
+        scope {
+            let go = Atomic.new(0u32)
+            let deep = Atomic.new(0u64)
+            let good = Atomic.new(0u64)
+            let live = Atomic.new(1_000u64)
+            let want = stacks_deep(200)
+            let before = std.perf.rss_bytes() ?? 0
+            for _ in 0..1_000 {
+                stacks_fork(0, std.rt.atomic_addr<u64>(live), || -> () {
+                    let mine: [u64; 64] = [want; 64]
+                    let first = stacks_deep(200)
+                    let _ = deep.fetch_add(1, std.sync.Ordering.SeqCst)
+                    stacks_gate(go)
+                    if first == want && mine[63] == want && stacks_deep(200) == want { let _ = good.fetch_add(1, std.sync.Ordering.SeqCst) }
+                })
+            }
+            while deep.load(std.sync.Ordering.SeqCst) < 1_000 { stacks_nap(1) }
+            stacks_nap(200)
+            // 200 calls of 256 bytes and more touched over 50 KB a task. A page or two of it are still in use.
+            assert (std.perf.rss_bytes() ?? 0).saturating_sub(before) < 15_000_000
+            assert std.rt.fiber_count(std.rt.FS_TRIMS) >= 1_000
+            // Nobody is left to look at, so no scheduler wakes for that.
+            let sleeps = std.rt.fiber_count(std.rt.FS_SLEEPS)
+            stacks_nap(200)
+            assert std.rt.fiber_count(std.rt.FS_SLEEPS) - sleeps < 20 * std.rt.fiber_workers()
+            stacks_open(go)
+            stacks_wait(live)
+            assert good.load(std.sync.Ordering.SeqCst) == 1_000
+        }
+    }
+}
+
+/// Fills a kilobyte of the stack with `mark`, gives way, and looks whether it is still there.
+priv fn stacks_marked(mark: u64) -> bool {
+    let mine: [u64; 128] = [mark; 128]
+    fiber_yield()
+    let same = 0u64
+    for i in 0..128u64 { if mine[i] == mark { same += 1 } }
+    same == 128
+}
+
+test "no stack is handed out while a task still runs on it" {
+    if !std.rt.fiber_supported() { return }
+    provide { Tasks = FiberTasks } {
+        // Look, trim and unmap all the time.
+        std.rt.fiber_stack_times(100_000, 200_000)
+        defer std.rt.fiber_stack_times(0, 0)
+        scope {
+            let next = Atomic.new(0u64)
+            let torn = Atomic.new(0u64)
+            for round in 0..100u64 {
+                stacks_run(if round % 3 == 0 { 64 } else { 256 }, 2_000, || -> () {
+                    if !stacks_marked(next.fetch_add(1, std.sync.Ordering.SeqCst)) { let _ = torn.fetch_add(1, std.sync.Ordering.SeqCst) }
+                })
+            }
+            assert next.load(std.sync.Ordering.SeqCst) == 200_000
+            assert torn.load(std.sync.Ordering.SeqCst) == 0
+            assert std.rt.fiber_count(std.rt.FS_UNSHARED) > 100
+        }
+    }
+}
+
+@target(os: "linux", os: "macos")
+priv extern service StacksChildSys {
+    fn fork() -> i32 = "fork";
+    fn waitpid(pid: i32, status: u64, options: i32) -> i32 = "waitpid";
+    fn pipe(ends: u64) -> i32 = "pipe";
+    fn dup2(from: i32, to: i32) -> i32 = "dup2";
+    fn read(fd: i32, to: u64, bytes: u64) -> i64 = "read";
+    fn close(fd: i32) -> i32 = "close";
+    fn setrlimit(what: i32, limit: u64) -> i32 = "setrlimit";
+}
+
+/// Runs `body` in a child process: its wait status and what it wrote to stderr.
+priv fn stacks_child(body: || -> ()) -> (i32, str) {
+    let words = Atomic.new(0u64)
+    let at = std.rt.atomic_addr<u64>(words)
+    let said: std.bytes.Bytes = std.bytes.Bytes.new()
+    let status: i32 = -1
+    provide { StacksChildSys } {
+        assert StacksChildSys.pipe(at) == 0
+        let from = (words.load(std.sync.Ordering.SeqCst) & 0xFFFF_FFFF).to_i32()
+        let to = (words.load(std.sync.Ordering.SeqCst) >> 32).to_i32()
+        let pid = StacksChildSys.fork()
+        assert pid >= 0
+        if pid == 0 {
+            let _ = StacksChildSys.dup2(to, 2)
+            body()
+            provide { std.sys.ProcSys } { std.sys.ProcSys._exit(0) }
+        }
+        let _ = StacksChildSys.close(to)
+        loop {
+            words.store(0, std.sync.Ordering.SeqCst)
+            let n = StacksChildSys.read(from, at, 1)
+            if n <= 0 { break }
+            said.push_byte((words.load(std.sync.Ordering.SeqCst) & 0xFF).to_u8())
+        }
+        let _ = StacksChildSys.close(from)
+        words.store(0, std.sync.Ordering.SeqCst)
+        assert StacksChildSys.waitpid(pid, at, 0) == pid
+        status = (words.load(std.sync.Ordering.SeqCst) & 0xFFFF_FFFF).to_i32()
+    }
+    (status, said.to_str() catch { Malformed { .. } => "" })
+}
+
+test "a task that runs out of stack ends the process with its name and the size of its stack" {
+    if !std.rt.fiber_supported() { return }
+    for (kib, said) in [(64u64, "it has 64 KiB"), (1024, "it has 1024 KiB")] {
+        let (status, err) = stacks_child(|| -> () {
+            provide { Tasks = FiberTasks } { scope { stacks_run(kib, 1, || -> () { let _ = stacks_deep(100_000) }) } }
+        })
+        assert status & 127 == 11
+        assert err.contains("ran out of stack") && err.contains(said)
+    }
+}
+
+test "the stacks of tasks that were joined are unmapped" {
+    if !std.rt.fiber_supported() { return }
+    provide { Tasks = FiberTasks } {
+        std.rt.fiber_stack_times(5_000_000, 10_000_000)
+        defer std.rt.fiber_stack_times(0, 0)
+        scope {
+            let _ = stacks_join_late(256, 3_000)
+            stacks_nap(300)
+            assert std.rt.fiber_stacks_mapped() <= 260 * std.rt.fiber_workers()
+        }
+    }
+}
+
+test "a member of a set has the stack its set asks for" {
+    if !std.rt.fiber_supported() { return }
+    provide { std.sys.Host, Tasks = FiberTasks } {
+        let want = stacks_deep(6_000)
+        let right = TaskSet.run<u64, u64, u64>(SetOpts { stack_kib: 8192, keep_results: true }, { move depth => stacks_deep(depth) }) { set =>
+            let p = set.spawner()
+            for _ in 0..20u64 { let _ = p.start(6_000) }
+            p.release()
+            set.close()
+            let _ = try set.wait_idle()
+            let ended = set.done()
+            let right = 0u64
+            for _ in 0..20u64 {
+                let d = ended.recv() ?? break
+                if d.end is .Finished(got) { if got == want { right += 1 } }
+            }
+            std.sync.Receiver.release(move ended)
+            right
+        }
+        assert right == 20
+    }
+}
+
+/// 1.5 MB of stack at the least.
+priv const STACKS_DEEP: u64 = 6_000
+
+test "a call on a larger stack holds what overflows a usual one, on either layer" {
+    provide { Tasks = PoolTasks } {
+        scope {
+            let t = fork {
+                let deep = on_stack(8192) { stacks_deep(STACKS_DEEP) }
+                // From inside another one, and one that needs no more than there is.
+                let twice = on_stack(8192) { on_stack(1024) { stacks_deep(40) } + on_stack(0) { stacks_deep(40) } }
+                deep == stacks_deep_sum(STACKS_DEEP) && twice == 2 * stacks_deep(40)
+            }
+            assert t.join_ok()
+        }
+    }
+    if !std.rt.fiber_supported() { return }
+    let (status, err) = stacks_child(|| -> () {
+        provide { Tasks = FiberTasks } { scope {
+            let t = fork { std.u64.black_box(stacks_deep(STACKS_DEEP)) }
+            let _ = t.join_ok()
+        } }
+    })
+    assert status & 127 == 11
+    assert err.contains("ran out of stack") && err.contains("it has 256 KiB")
+}
+
+/// What [[stacks_deep]] answers, counted without the stack.
+priv fn stacks_deep_sum(depth: u64) -> u64 {
+    let sum = 0u64
+    for d in 0..=depth { sum += d }
+    sum
+}
+
+priv fn stacks_parse(depth: u64) -> u64 fails { NotFound } {
+    if depth > 7_000 { fail NotFound {} }
+    stacks_deep(depth)
+}
+
+test "a call on a larger stack hands a failure on, sees the caller's values and its cancel" {
+    provide { std.sys.Host, Tasks = PoolTasks } {
+        let bad = try { on_stack(8192) { try stacks_parse(8_000) }? } catch { NotFound { .. } => 1 }
+        assert bad == 1
+        let key = LocalKey.new()
+        scope {
+            local_set(key, 7)
+            let seen = on_stack(1024) { local_get(key) }
+            assert seen == 7
+            let t = fork { on_stack(1024) { (try sleep(std.time.seconds(60))) is .Err(_) } }
+            let _ = try sleep(std.time.millis(20))
+            Tasks.cancel(scope_token())
+            assert t.join_ok()
+        }
+    }
+}
+
+test "a block gives the forks of its own task larger stacks, and only those" {
+    provide { Tasks = PoolTasks } {
+        let right = with_fork_stack(8192) {
+            scope {
+                let a = fork { stacks_deep(STACKS_DEEP) }
+                let b = fork { stacks_deep(STACKS_DEEP) }
+                let both = a.join_ok() + b.join_ok()
+                both == 2 * stacks_deep_sum(STACKS_DEEP)
+            }
+        }
+        assert right
+    }
+    if !std.rt.fiber_supported() { return }
+    provide { Tasks = FiberTasks } {
+        scope {
+            let seen = with_fork_stack(1024) {
+                let own = std.rt.fiber_stack_default()
+                let inner = with_fork_stack(64) { std.rt.fiber_stack_default() }
+                let after = std.rt.fiber_stack_default()
+                let forked = scope {
+                    let t = fork { std.rt.fiber_stack_default() }
+                    t.join_ok()
+                }
+                [own, inner, after, forked]
+            }
+            assert seen == [1024, 64, 1024, 256]
+            assert std.rt.fiber_stack_default() == 256
+        }
+    }
+}
+
+priv fn stacks_want(mut wrong: Vec<str>, ok: bool, what: str) { if !ok { wrong.push(what.clone()) } }
+
+test "a set refuses a member when there is no stack for it, counts down to that, and takes more later" {
+    if !std.rt.fiber_supported() { return }
+    provide { std.sys.Host, Tasks = FiberTasks } {
+        std.rt.fiber_stack_times(5_000_000, 20_000_000)
+        std.rt.fiber_stacks_room_test(4_000)
+        defer { std.rt.fiber_stacks_room_test(0); std.rt.fiber_stack_times(0, 0) }
+        let go = Atomic.new(0u32)
+        let ran = Atomic.new(0u64)
+        let wrong = TaskSet.run<u64, (), Vec<str>>(SetOpts { keep_results: false }, { move _i => { stacks_gate(go); let _ = ran.fetch_add(1, std.sync.Ordering.SeqCst) } }) { set =>
+            let wrong: Vec<str> = []
+            let p = set.spawner()
+            let left = room()
+            stacks_want(mut wrong, left > 1_000 && left <= 1_875, "left > 1_000 && left <= 1_875")
+            let started = 0u64
+            let back = loop {
+                match p.start(started) { .Ok(_) => { started += 1 }, .Err(i) => { break i } }
+                // A scheduler that has its first timer starts a task for those.
+                let now = room()
+                stacks_want(mut wrong, now < left && now + 2 >= left - std.num.min<u64>(left, std.rt.fiber_workers()), "now < left && now + 2 >= left - std.num.min<u64>(left, std.rt.fiber_workers())")
+                left = now
+                stacks_want(mut wrong, started <= 1_875, "started <= 1_875")
+            }
+            stacks_want(mut wrong, back == started && left == 0 && room() == 0, "back == started && left == 0 && room() == 0")
+            stacks_want(mut wrong, started > 1_000 && set.len() == started, "started > 1_000 && set.len() == started")
+            // From a thread without tasks, and with a signal.
+            let refused = blocking() { p.start(5) is .Err(5) }
+            stacks_want(mut wrong, refused, "refused")
+            stacks_want(mut wrong, ran.load(std.sync.Ordering.SeqCst) == 0, "ran.load(std.sync.Ordering.SeqCst) == 0")
+            stacks_open(go)
+            let _ = try set.wait_idle()
+            stacks_want(mut wrong, ran.load(std.sync.Ordering.SeqCst) == started, "ran.load(std.sync.Ordering.SeqCst) == started")
+            // Another scheduler may be sorting what ended, a few at a time, and holds the rest meanwhile.
+            for _ in 0..2_000 { if room() < 1_000 { stacks_nap(1) } }
+            stacks_want(mut wrong, room() >= 1_000, "room again")
+            for i in 0..100u64 { stacks_want(mut wrong, p.start(i) is .Ok(_), "a start with room") }
+            let _ = try set.wait_idle()
+            stacks_want(mut wrong, ran.load(std.sync.Ordering.SeqCst) == started + 100, "ran.load(std.sync.Ordering.SeqCst) == started + 100")
+            p.release()
+            wrong
+        }
+        assert std.text.join(wrong, "; ") == ""
+    }
+}
+
+test "a member let in from a plain thread waits for a stack when there is none of its size" {
+    if !std.rt.fiber_supported() { return }
+    provide { std.sys.Host, Tasks = FiberTasks } {
+        std.rt.fiber_stack_times(5_000_000, 300_000_000)
+        std.rt.fiber_stacks_room_test(4_000)
+        defer { std.rt.fiber_stacks_room_test(0); std.rt.fiber_stack_times(0, 0) }
+        let go = Atomic.new(0u32)
+        let ran = Atomic.new(0u64)
+        scope {
+            // Every stack there may be, of the usual class. Ended, they lie in the pool until they are unmapped.
+            let live = Atomic.new(0u64)
+            while room() > 0 {
+                let _ = live.fetch_add(1, std.sync.Ordering.SeqCst)
+                stacks_fork(0, std.rt.atomic_addr<u64>(live), || -> () { stacks_gate(go) })
+            }
+            let wrong = TaskSet.run<u64, (), Vec<str>>(SetOpts { stack_kib: 8192, keep_results: false }, { move _i => { let _ = ran.fetch_add(1, std.sync.Ordering.SeqCst) } }) { set =>
+            let wrong: Vec<str> = []
+                let p = set.spawner()
+                stacks_want(mut wrong, p.start(1) is .Err(1), "p.start(1) is .Err(1)")
+                stacks_open(go)
+                stacks_wait(live)
+                loop {
+                    let refused = blocking() { p.start(2) is .Err(_) }
+                    if !refused { break }
+                    stacks_nap(1)
+                }
+                stacks_want(mut wrong, p.start(3) is .Err(3), "p.start(3) is .Err(3)")
+                stacks_want(mut wrong, set.len() == 1, "set.len() == 1")
+                let _ = try set.wait_idle()
+                stacks_want(mut wrong, ran.load(std.sync.Ordering.SeqCst) == 1, "ran.load(std.sync.Ordering.SeqCst) == 1")
+                p.release()
+                wrong
+            }
+            assert std.text.join(wrong, "; ") == ""
+        }
+    }
+}
+
+test "a plain fork without a stack ends the process and says why, and a low limit is told at start" {
+    if !std.rt.fiber_supported() { return }
+    let (status, err) = stacks_child(|| -> () {
+        std.rt.fiber_stacks_room_test(400)
+        provide { Tasks = FiberTasks } { scope {
+            let go = Atomic.new(0u32)
+            let live = Atomic.new(300u64)
+            for _ in 0..300 { stacks_fork(0, std.rt.atomic_addr<u64>(live), || -> () { stacks_gate(go) }) }
+        } }
+    })
+    assert status != 0
+    assert err.contains("blood: vm.max_map_count is 400, which leaves room for about 187 tasks at once")
+    assert err.contains("no stack for another task: 200 are mapped")
+    let (fine, quiet) = stacks_child(|| -> () {
+        std.rt.fiber_stacks_room_test(300_000)
+        provide { Tasks = FiberTasks } { scope { stacks_run(0, 1, || -> () {}) } }
+    })
+    assert fine == 0 && quiet == ""
+}
+
+test "a frame that skips 32 KiB past the end of a stack ends the process in the guard" {
+    if !std.rt.fiber_supported() { return }
+    let (status, err) = stacks_child(|| -> () {
+        provide { Tasks = FiberTasks } { scope {
+            // One: when two fault at once, the second ends the process with a status in place of the signal.
+            stacks_run(64, 1, || -> () {
+                fiber_yield()
+                // The task's block is the top 1,024 bytes of its stack.
+                let low = std.rt.fiber_sched_task() + 1_024 - 65_536
+                std.rt.atomic_store_at<u64>(low - 32_768, 1, std.sync.Ordering.SeqCst)
+            })
+        } }
+    })
+    assert status & 127 == 11
+    assert err.contains("ran out of stack") && err.contains("it has 64 KiB")
+}
+
+/// Forks and joins `n` tasks that count themselves in `ran`, each after `go`.
+priv fn stacks_round(n: u64, ran: Atomic<u64>, go: Atomic<u32>) needs { Tasks } {
+    scope {
+        let ts = Vec.new_linear<Task<(), NoError>>()
+        for _ in 0..n {
+            ts.push_linear(fork {
+                stacks_gate(go)
+                let _ = ran.fetch_add(1, std.sync.Ordering.Relaxed)
+            })
+        }
+        stacks_open(go)
+        ts.drain_with { move t => t.join_ok() }
+    }
+}
+
+test "a million forks and joins leave as many stacks mapped as the first ten thousand" {
+    if !std.rt.fiber_supported() { return }
+    provide { Tasks = FiberTasks } {
+        scope {
+            let ran = Atomic.new(0u64)
+            let go = Atomic.new(0u32)
+            // All at once, and then as they come. One stack lost in 1,000 forks would add a tenth.
+            stacks_round(10_000, ran, go)
+            let first = std.rt.fiber_stacks_mapped()
+            for _ in 0..990u64 { stacks_round(1_000, ran, go) }
+            assert ran.load(std.sync.Ordering.SeqCst) == 1_000_000
+            assert std.rt.fiber_stacks_mapped() * 100 <= first * 105
+        }
+    }
+}
+
+test "small rounds of forks map no more stacks than a round and what each scheduler keeps" {
+    if !std.rt.fiber_supported() { return }
+    provide { Tasks = FiberTasks } {
+        scope {
+            let ran = Atomic.new(0u64)
+            let go = Atomic.new(0u32)
+            for _ in 0..2_000u64 { stacks_round(100, ran, go) }
+            assert ran.load(std.sync.Ordering.SeqCst) == 200_000
+            assert std.rt.fiber_stacks_mapped() <= 200 + 260 * std.rt.fiber_workers()
+        }
+    }
+}
+
+/// Runs `f` as if `vm.max_map_count` were `maps`, with unused stacks unmapped soon.
+priv fn stacks_limited(maps: u64, f: || -> u64) -> u64 needs { Tasks } {
+    std.rt.fiber_stack_times(5_000_000, 20_000_000)
+    std.rt.fiber_stacks_room_test(maps)
+    defer { std.rt.fiber_stacks_room_test(0); std.rt.fiber_stack_times(0, 0) }
+    f()
+}
+
+/// Waits up to `ms` until there is room for `want` tasks, and answers how much there is.
+priv fn stacks_room_wait(want: u64, ms: u64) -> u64 needs { Tasks } {
+    for _ in 0..ms { if room() >= want { break }; stacks_nap(1) }
+    room()
+}
+
+test "the stacks that schedulers keep for themselves leave most of a low limit to every other" {
+    if !std.rt.fiber_supported() { return }
+    provide { std.sys.Host, Tasks = FiberTasks } {
+        let low = stacks_limited(1_000) {
+            let ran = Atomic.new(0u64)
+            let low = TaskSet.run<u64, (), u64>(SetOpts { keep_results: false, spread: true }, { move i => { if i % 2 == 0 { stacks_nap(1) }; let _ = ran.fetch_add(1, std.sync.Ordering.SeqCst) } }) { set =>
+                let p = set.spawner()
+                let low = 1_000u64
+                for _ in 0..10 {
+                    // Far more than the 468 stacks there may be. All schedulers end members, and so keep stacks.
+                    for i in 0..3_000u64 { if p.start(i) is .Err(_) && i % 16 == 0 { stacks_nap(1) } }
+                    let _ = try set.wait_idle()
+                    low = std.num.min<u64>(low, stacks_room_wait(320, 2_000))
+                }
+                p.release()
+                low
+            }
+            low
+        }
+        assert low >= 320
+    }
+}
+
+test "members let in from a plain thread all run at a low limit, whichever scheduler keeps the stacks" {
+    if !std.rt.fiber_supported() { return }
+    provide { std.sys.Host, Tasks = FiberTasks } {
+        let left = stacks_limited(1_000) {
+            let go = Atomic.new(0u32)
+            let ran = Atomic.new(0u64)
+            let left = TaskSet.run<u64, (), u64>(SetOpts { keep_results: false, spread: true }, { move _i => { stacks_gate(go); let _ = ran.fetch_add(1, std.sync.Ordering.SeqCst) } }) { set =>
+                let p = set.spawner()
+                let let_in = blocking() {
+                    let k = 0u64
+                    for i in 0..100_000u64 { if p.start(i) is .Ok(_) { k += 1 } }
+                    k
+                }
+                stacks_open(go)
+                for _ in 0..1_000 { if ran.load(std.sync.Ordering.SeqCst) < let_in { stacks_nap(10) } }
+                let left = let_in - ran.load(std.sync.Ordering.SeqCst)
+                // Without a limit there is a stack for each that is left, and the test ends.
+                std.rt.fiber_stacks_room_test(0)
+                let _ = try set.wait_idle()
+                p.release()
+                left
+            }
+            left
+        }
+        assert left == 0
+    }
+}
+
+test "a thread that has left its scope keeps few stacks from the others" {
+    if !std.rt.fiber_supported() { return }
+    provide { std.sys.Host, Tasks = FiberTasks } {
+        let left = stacks_limited(1_000) {
+            scope {
+                blocking() {
+                    provide { Tasks = FiberTasks } {
+                        scope {
+                            let ran = Atomic.new(0u64)
+                            let go = Atomic.new(0u32)
+                            for _ in 0..20u64 { stacks_round(300, ran, go) }
+                        }
+                    }
+                }
+                stacks_room_wait(320, 2_000)
+            }
+        }
+        assert left >= 320
+    }
+}
+
+test "stacks that no scheduler has sorted yet go to a start that finds no other" {
+    if !std.rt.fiber_supported() { return }
+    provide { std.sys.Host, Tasks = FiberTasks } {
+        // No look comes during the test, so nothing is sorted by the way.
+        std.rt.fiber_stack_times(60_000_000_000, 60_000_000_000)
+        std.rt.fiber_stacks_room_test(1_000)
+        defer { std.rt.fiber_stacks_room_test(0); std.rt.fiber_stack_times(0, 0) }
+        let started = scope {
+            if std.rt.fiber_workers() < 2 { 300u64 } else {
+                blocking() {
+                    provide { Tasks = FiberTasks } {
+                        scope {
+                            let go = Atomic.new(0u32)
+                            let live = Atomic.new(400u64)
+                            for _ in 0..400 { stacks_fork(0, std.rt.atomic_addr<u64>(live), || -> () { stacks_gate(go) }) }
+                            stacks_open(go)
+                            // Without a wait, so that they end on other schedulers and their stacks come back here. A
+                            // forced move can bring one to this scheduler, and that one ends only after a yield.
+                            let since = std.rt.monotonic_ns()
+                            while live.load(std.sync.Ordering.SeqCst) != 0 { if std.rt.monotonic_ns() - since > 1_000_000_000 { fiber_yield() } }
+                            // Looks through what came back for a size that is not there. The thread then leaves with it.
+                            stacks_run(64, 1, || -> () {})
+                        }
+                    }
+                }
+                let go = Atomic.new(0u32)
+                TaskSet.run<u64, (), u64>(SetOpts { keep_results: false }, { move _i => { stacks_gate(go) } }) { set =>
+                    let p = set.spawner()
+                    let n = 0u64
+                    for i in 0..300u64 { if p.start(i) is .Ok(_) { n += 1 } }
+                    stacks_open(go)
+                    let _ = try set.wait_idle()
+                    p.release()
+                    n
+                }
+            }
+        }
+        assert started == 300
+    }
+}
+
+test "starts on a closed set leave no stack behind" {
+    if !std.rt.fiber_supported() { return }
+    provide { std.sys.Host, Tasks = FiberTasks } {
+        let (before, after, refused) = TaskSet.run<u64, (), (u64, u64, u64)>(SetOpts { keep_results: false }, { move _i => () }) { set =>
+            let p = set.spawner()
+            let _ = p.start(0)
+            let _ = try set.wait_idle()
+            set.close()
+            let before = std.rt.fiber_stacks_mapped()
+            let refused = 0u64
+            for i in 0..1_000u64 { if p.start(i) is .Err(_) { refused += 1 } }
+            p.release()
+            (before, std.rt.fiber_stacks_mapped(), refused)
+        }
+        assert refused == 1_000
+        // A scheduler that starts its first timer meanwhile maps one for that.
+        assert after <= before + std.rt.fiber_workers()
+    }
+}

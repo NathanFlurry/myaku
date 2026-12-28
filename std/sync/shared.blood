@@ -148,6 +148,31 @@ pub fn Shared.with<T: ?Discard + std.Portable + std.Shareable, R: ?Discard>(s: S
     }
 }
 
+// fork:fiber
+/// The payload as a field: under the BIR VM a view reads a struct's field in place, not a bare `T`.
+/// Not `Copy`, unlike [[SharedWrap]]: a field of a `Copy` struct is read as a copy and cannot be lent on.
+priv linear struct SharedLent<T> { inner: T }
+priv fn shared_lent_at<T: ?Discard>(s: Shared<T>, addr: u64) -> view SharedLent<T> from { s } {
+    let _ = s;
+    shared_lent_at_raw<T>(addr)
+}
+priv fn shared_lent_at_raw<T: ?Discard>(addr: u64) -> view SharedLent<T> = @intrinsic("cell_load_at");
+priv fn shared_lent_inner<T: ?Discard>(w: SharedLent<T>) -> view T from { w } { w.inner }
+
+/// Lends `T` in place, never copied, for as long as this handle `s` is borrowed. Unlike [[Shared.with]] it
+/// takes no block, so what the caller does with the value may fail or wait, and several tasks may
+/// read at once. The handle cannot be released or moved while the view is in use, so the value stays.
+/// For an [[Atomic]] pass the view to a function that takes one: the compiler refuses `s.view().load(..)`.
+pub fn Shared.view<T: ?Discard + std.Portable + std.Shareable>(s: Shared<T>) -> view T from { s } {
+    let addr = s.ptr + std.rt.shared_off_for(shared_align_of<T>());
+    if shared_vm_steps() > 0u64 {
+        shared_lent_inner<T>(shared_lent_at<T>(s, addr))
+    } else {
+        let items: [T] = shared_borrow_slice<T>(s, addr);
+        items[0]
+    }
+}
+
 pub fn Shared.try_unwrap<T: ?Discard + std.Portable + std.Shareable>(move s: Shared<T>) -> Result<T, Shared<T>> {
     let ptr = shared_unwrap_ptr<T>(move s);
     if !shared_try_claim(ptr) { return Result<T, Shared<T>>.Err(Shared<T> { ptr }) }
@@ -224,6 +249,8 @@ pub fn Shared.with_mutex<T: ?Discard + std.Portable, R: ?Discard>(s: view Shared
     let (sa, oa, va, ia) = mutex_addrs_id<T>(v.inner);
     mutex_lock_impl(sa, oa, ia, true);
     defer mutex_unlock_impl(sa, oa, ia);
+    std.rt.fiber_lock_held(1u64); // fork:fiber
+    defer std.rt.fiber_lock_held(std.u64.MAX); // fork:fiber
     let node = mutex_unwind_blank();
     let depth = mutex_unwind_depth();
     let tok = if depth != 0u64 { mutex_unwind_link_slot(mutex_unwind_node_addr(node), sa, oa, depth) } else { MUTEX_UNWIND_SKIP };
@@ -247,6 +274,8 @@ pub fn Shared.try_with_mutex<T: ?Discard + std.Portable, R: ?Discard>(s: view Sh
         return Option<R>.None
     }
     defer mutex_unlock_impl(sa, oa, ia);
+    std.rt.fiber_lock_held(1u64); // fork:fiber
+    defer std.rt.fiber_lock_held(std.u64.MAX); // fork:fiber
     let node = mutex_unwind_blank();
     let depth = mutex_unwind_depth();
     let tok = if depth != 0u64 { mutex_unwind_link_slot(mutex_unwind_node_addr(node), sa, oa, depth) } else { MUTEX_UNWIND_SKIP };

@@ -1,14 +1,15 @@
 namespace blood;
 /// Parse a block or a control operand (if/match/loop/recur/continue/break/assert).
 /// Structural tests check scoped lets, branch/arm ids, loop state and break values.
-pub fn parse_control(mut c: ParseCursor, mut tree: Surface) -> SurfaceExprId fails { Rejected } {
+/// `constructors` is false in the head of a `match`, `if`, `while` or `for`: only `try` reads it.
+pub fn parse_control(mut c: ParseCursor, mut tree: Surface, constructors: bool = true) -> SurfaceExprId fails { Rejected } {
     let sk = peek_kind(c); let slo = peek_lo(c)
     if at_punct(c, Punct.LBrace) { parse_braces(mut c,mut tree)? } else {
         skip_token(mut c);
         let k: SurfaceExprKind = match sk {
             Tok.Keyword { k: Keyword.If } => return parse_if_chain(mut c, mut tree, slo)?,
             Tok.Keyword { k: Keyword.Match } => parse_match_kind(mut c,mut tree)?,
-            Tok.ExprHead { k: ExprHead.Try } => parse_try_kind(mut c,mut tree)?,
+            Tok.ExprHead { k: ExprHead.Try } => parse_try_kind(mut c,mut tree,constructors)?,
             Tok.Keyword { k: Keyword.For } => parse_for_kind(mut c,mut tree)?,
             Tok.Keyword { k: Keyword.Loop } => parse_loop_kind(mut c,mut tree)?,
             Tok.Keyword { k: Keyword.While } => parse_while_kind(mut c, mut tree)?,
@@ -93,12 +94,54 @@ priv fn parse_match_kind(mut c: ParseCursor, mut tree: Surface) -> SurfaceExprKi
     }
 }
 
-priv fn parse_try_kind(mut c: ParseCursor, mut tree: Surface) -> SurfaceExprKind fails { Rejected } {
+/// Whether, in a head, the first brace after a `try` operand is the operand's own: only when
+/// another brace opens after it, for the arms or the body (`match try retry() { work() } { .Ok(v) => .. }`).
+/// A lone brace is the arms or the body. A head with two braces is read as it was before `try` could
+/// stand in a head, so the second one may open the next line and the operand may go on there; a
+/// block statement on the line after a lone brace therefore needs a `;` before it.
+priv fn try_operand_owns_brace(mut c: ParseCursor) -> bool {
+    loop (i: u64 = c.pos, depth: u64 = 0, ifs: u64 = 0, closed: bool = false) {
+        if i >= c.tokens.len() { break false }
+        let kind = c.tokens[i].kind
+        if depth == 0 && closed && kind is Tok.Punct { p: Punct.LBrace } { break true }
+        if depth == 0 && i > c.pos && c.tokens[i].newline && !try_line_owes_operand(c.tokens[i - 1].kind) && !expr_continues_newline_at(mut c, i) { break false }
+        match kind {
+            Tok.End => break false
+            Tok.Keyword { k: Keyword.If } if depth == 0 => continue(i + 1, depth, ifs + 1, closed)
+            // An `else` of an `if` inside the operand goes on; any other one follows the body.
+            Tok.Keyword { k: Keyword.Else } if depth == 0 => {
+                if ifs == 0 { break false }
+                continue(i + 1, depth, ifs - 1, closed)
+            }
+            Tok.Punct { p: Punct.Semi } if depth == 0 => break false
+            // A comma right after a brace ends the whole expression. Any other one stands between
+            // type arguments or closure parameters of the operand.
+            Tok.Punct { p: Punct.Comma } if depth == 0 && i > c.pos && c.tokens[i - 1].kind is Tok.Punct { p: Punct.RBrace } => break false
+            Tok.Punct { p: Punct.LParen | Punct.LBracket | Punct.LBrace } => continue(i + 1, depth + 1, ifs, closed)
+            Tok.Punct { p: Punct.RParen | Punct.RBracket | Punct.RBrace } => {
+                if depth == 0 { break false }
+                continue(i + 1, depth - 1, ifs, closed || (depth == 1 && kind is Tok.Punct { p: Punct.RBrace }))
+            }
+            _ => continue(i + 1, depth, ifs, closed)
+        }
+    }
+}
+
+/// Whether a line that ends in `prev` leaves an operand or a name to the next line.
+priv fn try_line_owes_operand(prev: Tok) -> bool {
+    prev is Tok.Punct { p: Punct.Dot | Punct.Coalesce } || prev is Tok.Context { k: ContextWord.As | ContextWord.Is }
+        || pratt_infix(prev) is Option.Some || pratt_prefix(prev) is Option.Some
+}
+
+/// `try f(x)` or `try { .. } catch { .. }`. In a head (`constructors` false) a lone brace after the
+/// operand opens the arms or the body, never a closure or a struct literal of the operand.
+priv fn parse_try_kind(mut c: ParseCursor, mut tree: Surface, constructors: bool) -> SurfaceExprKind fails { Rejected } {
     if !at_punct(c, Punct.LBrace) {
         if c.depth >= MAX_PARSE_DEPTH { fail parse_gap(peek_lo(c), "expression nesting exceeds maximum parser depth") }
         c.depth = c.depth + 1
         defer { c.depth = c.depth - 1 }
-        let operand = expr_operators(mut c, mut tree, true)?
+        let owns_brace = constructors || try_operand_owns_brace(mut c)
+        let operand = expr_operators(mut c, mut tree, owns_brace)?
         if tree.exprs[operand.index()].kind is SurfaceExprKind.Let {
             fail parse_gap_span(tree.exprs[operand.index()].span, Code.Syntax, "the operand of `try` is a call or a `{ ... }` block — write `try { ... }` to catch failures inside an expression")
         }

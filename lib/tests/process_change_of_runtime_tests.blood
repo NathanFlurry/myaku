@@ -1,0 +1,20 @@
+/// Translated from tests/process_change_of_runtime.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 2 tests: 1 translated, 1 dropped. Two runtimes are two scopes here: the task that starts the child ends with the
+/// first, the wait is in the second. The head of `process_helpers_tests.blood` says what stands for Tokio's calls.
+///
+/// Dropped:
+/// - process_spawned_outside_runtime: a child can be started where no scope is open, so there is nothing to panic about.
+namespace myaku_tokio_tests
+
+test "process_change_of_runtime: process_spawned_and_wait_in_different_runtime" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let started = scope {
+            let t = fork { try std.sys.spawn_io(proc_cmd("true", []), proc_streams(true, false, false)) }
+            t.join_ok()
+        }
+        let .Ok(child) = started else { assert false; return }
+        let ended = scope { try child.wait() }
+        assert ended is .Ok(e) && e == std.sys.Exit.Code { code: 0 }
+    }
+}

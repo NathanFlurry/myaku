@@ -43,7 +43,8 @@ priv fn cell_swap(c: ScopeCell, val: u64, order: std.sync.Ordering) -> u64 = @in
 priv fn cell_or(c: ScopeCell, val: u64, order: std.sync.Ordering) -> u64 = @intrinsic("atomic_fetch_or");
 priv fn cell_cas(c: ScopeCell, expect: u64, want: u64, ok: std.sync.Ordering, fail_order: std.sync.Ordering) -> (u64, bool) = @intrinsic("atomic_compare_exchange");
 /// This thread's id (the VM: the running fiber's), unique while it runs.
-priv fn task_tid() -> u64 = @intrinsic("current_tid");
+priv fn task_os_tid() -> u64 = @intrinsic("current_tid"); // fork:fiber
+@inline priv fn task_tid() -> u64 { std.rt.fiber_self_id(task_os_tid()) }
 
 /// The running job's process-unique, stable, non-zero execution id, distinct across concurrent, helped, and
 /// inline-fallback jobs on the same OS thread (and across cooperative VM fibers). Lazily minted
@@ -94,6 +95,8 @@ priv struct CancelWaitCore {
     firing: ScopeCell32,
     unwind_prev: ScopeCell,
     unwind_depth: ScopeCell,
+    task: ScopeCell, // fork:fiber the stackful task that waits, `0` for a thread, or the scope a cancel carries on to ([[cancel_carry]])
+    list: ScopeCell, // fork:fiber the list it is on ([[CancelLists]]), `0` for the hub's own `waiters`
     futex_u32_addr: u64,
     wake_cell: u64,
     _pin: std.Pinned,
@@ -123,6 +126,7 @@ priv struct CancelHub {
     /// Separate head for cooperative continuation waiters so they never mix with stack-intrusive
     /// `CancelWaitCore` nodes on `waiters` or require pointer tagging.
     coop_waiters: ScopeCell,
+    lists: CancelLists, // fork:fiber the waiters that are stackful tasks
     recovery: ScopeNode,
     saved_cell: ScopeCell,
     saved_hub: ScopeCell,
@@ -180,6 +184,8 @@ priv struct CancelWaitNodeAddrs {
     firing_a: u64,
     unwind_prev_a: u64,
     unwind_depth_a: u64,
+    task_a: u64, // fork:fiber
+    list_a: u64, // fork:fiber
     futex_u32_addr: u64,
     wake_cell: u64,
 }
@@ -192,6 +198,8 @@ priv fn cancel_wait_core_addrs_of(c: CancelWaitCore) -> CancelWaitNodeAddrs {
         firing_a: cell32_addr(c.firing),
         unwind_prev_a: cell_addr(c.unwind_prev),
         unwind_depth_a: cell_addr(c.unwind_depth),
+        task_a: cell_addr(c.task), // fork:fiber
+        list_a: cell_addr(c.list), // fork:fiber
         futex_u32_addr: c.futex_u32_addr,
         wake_cell: c.wake_cell,
     }
@@ -216,6 +224,7 @@ priv fn cancel_hub_new(parent_hub_addr: u64) -> CancelHub {
         children: ScopeCell { cell: 0u64 },
         waiters: ScopeCell { cell: 0u64 },
         coop_waiters: ScopeCell { cell: 0u64 },
+        lists: CancelLists {}, // fork:fiber
         recovery: ScopeNode { prev: ScopeCell { cell: SCOPE_UNLINKED }, cancel_at: 0, live_at: 0 },
         saved_cell: ScopeCell { cell: 0 },
         saved_hub: ScopeCell { cell: 0 },
@@ -252,6 +261,8 @@ pub struct ScopeFrame {
     /// The fiber (thread natively) that entered the scope: the one fiber that may wait for a slot
     /// ([[det_take_slot]]) and the one that exits it, so no fork is ever waiting while the scope exits.
     priv owner: u64
+    /// Under how many catch points its task opened the scope ([[catch_depth]]). // fork:fiber
+    priv caught: u64
     /// The scope's node on its thread's open-scope list ([[std.rt.pool_scope_link]]), linked at its
     /// first tracked (`TLS_EXPORT_DEPTH != 0`) pool fork: `SCOPE_UNLINKED` until then.
     priv node: ScopeNode
@@ -383,6 +394,11 @@ pub fn Task.id<T: ?Discard, E>(t: Task<T, E>) -> u64 { t.inner.task_id & std.rt.
 /// `true` when handled natively.
 @inline
 priv fn try_native_join(task_id: u64, cell_addr: u64) -> bool {
+    if (task_id & std.rt.TASK_ID_SCHED_MASK) == std.rt.TASK_ID_SCHED_FIBER { // fork:fiber
+        // `0`: no fiber scope is open on this thread, so the task is another thread's.
+        task_box_check(std.rt.det_sched_dispatch(std.rt.FIBER_OP_JOIN, std.rt.det_sched_slot(), task_id & std.rt.TASK_ID_ADDR_MASK, 0u64, 0u64) != 0u64)
+        return true
+    }
     if (task_id & std.rt.TASK_ID_SCHED_MASK) != 0u64 && !std.rt.fibers_active() {
         std.rt.task_tls_write(std.rt.TLS_NATIVE_JOIN_CELL, cell_addr)
         std.rt.task_tls_write(std.rt.TLS_NATIVE_JOIN_LIVE, task_id)
@@ -495,6 +511,95 @@ pub fn scope_token() -> CancelToken needs { Tasks } { task_box_check(false); mak
 /// A cancel cell's value once its scope is cancelled or has exited. Before that it holds the
 /// parent's cancel address, which is a cell address or 0 and never 1.
 priv const SCOPE_CANCELLED: u64 = 1u64
+// fork:fiber
+/// A cancelled scope's cell once code under it was told of the cancel ([[CancelToken.noticed]]). No cell
+/// has this address.
+priv const SCOPE_NOTICED: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+/// Set in a cell once code under its scope was told of a cancel. While the scope is not cancelled itself the rest of the
+/// word is still the address of the cell around it, so the cancel was of a scope further out. Each scope on the way has a
+/// mark of its own, and that tells two tasks under one cancelled scope apart ([[scope_cut]]). Rejected: a mark for each
+/// task, which would miss a wait of a child. The bit is one that no address has. A low bit will not do: in the VM a cell's
+/// address is a running number.
+priv const SCOPE_TOLD: u64 = 0x4000_0000_0000_0000u64
+/// The cell of a scope that was told of a cancel further out and then cancelled itself, of which nobody was told yet.
+priv const SCOPE_TOLD_CANCELLED: u64 = 0xFFFF_FFFF_FFFF_FFFEu64
+@inline
+priv fn scope_word_cancelled(w: u64) -> bool { w == SCOPE_CANCELLED || w >= SCOPE_TOLD_CANCELLED }
+/// The cell around the one that holds `w`, for a scope that is not cancelled itself.
+@inline
+priv fn scope_word_up(w: u64) -> u64 { w & (SCOPE_TOLD ^ 0xFFFF_FFFF_FFFF_FFFFu64) }
+/// Cancels the scope whose cell is at `ca`. A second cancel keeps the mark of the first.
+priv fn scope_word_cancel(ca: u64) {
+    loop {
+        let cur = std.rt.atomic_load_at<u64>(ca, std.sync.Ordering.SeqCst)
+        if scope_word_cancelled(cur) { break }
+        let next = if (cur & SCOPE_TOLD) != 0u64 { SCOPE_TOLD_CANCELLED } else { SCOPE_CANCELLED }
+        let (_, won) = std.rt.atomic_cas_at<u64>(ca, cur, next, std.sync.Ordering.SeqCst, std.sync.Ordering.Acquire)
+        if won { break }
+    }
+}
+/// The cell of the nearest cancelled scope from `start` outwards and what it holds, `(0, 0)` if none is.
+priv fn scope_word_nearest(start: u64) -> (u64, u64) {
+    loop (addr: u64 = start, depth: u64 = 0u64) {
+        if addr == 0u64 || depth >= SCOPE_MAX_DEPTH { break (0u64, 0u64) }
+        let up = std.rt.atomic_load_at<u64>(addr, std.sync.Ordering.Acquire)
+        if scope_word_cancelled(up) { break (addr, up) }
+        continue(scope_word_up(up), depth + 1u64)
+    }
+}
+/// Every wait calls this before it reports a cancel to its caller, so [[CancelToken.noticed]] and [[scope_cut]]
+/// can answer. Does nothing unless the calling task's scope or one around it is cancelled. Marks that scope, and
+/// every scope between it and the caller.
+pub fn std.rt.cancel_notice() {
+    let start = cancel_token_cell(std.rt.exchange_scope(.None))
+    let (at, _) = scope_word_nearest(start)
+    if at == 0u64 { return }
+    loop (addr: u64 = start, depth: u64 = 0u64) {
+        if addr == 0u64 || depth >= SCOPE_MAX_DEPTH { break }
+        let up = scope_word_tell(addr)
+        if up == 0u64 { break }
+        continue(up, depth + 1u64)
+    }
+}
+/// Marks the scope whose cell is at `addr` as told, and answers the cell of the scope around it, `0` if this one
+/// is cancelled itself. A cancel may come in between: it takes the cell's word, not the answer.
+priv fn scope_word_tell(addr: u64) -> u64 {
+    loop (up: u64 = 0u64) {
+        let cur = std.rt.atomic_load_at<u64>(addr, std.sync.Ordering.Acquire)
+        let own = scope_word_cancelled(cur)
+        let next = if own { SCOPE_NOTICED } else { cur | SCOPE_TOLD }
+        let around = if own { up } else { scope_word_up(cur) }
+        if next == cur { break around }
+        let (_, won) = std.rt.atomic_cas_at<u64>(addr, cur, next, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+        if won { break around }
+        continue(around)
+    }
+}
+/// Whether the cancel of `tok`'s scope (or of the nearest cancelled one around it) reached code running
+/// under it: a wait ended because of it, or [[scope_cancelled]] answered `true`. `false` while nothing is
+/// cancelled, and for a block that ran to its end without looking.
+///
+/// It tells a block a deadline cut short from one that was only slow. Ask in the scope the token came
+/// from, after the block and before that scope ends. [[CancelToken.is_cancelled]] leaves no mark, so the
+/// owner may ask it freely. A join, a mutex and a plain semaphore acquire do not end on a cancel, so they
+/// leave none either.
+///
+/// Below a cancelled scope every task gets the same answer. [[scope_cut]] tells them apart.
+pub fn CancelToken.noticed(tok: CancelToken) -> bool {
+    let (_, w) = scope_word_nearest(cancel_token_cell(tok))
+    w == SCOPE_NOTICED
+}
+/// Whether a cancel, of the scope the caller runs in or of any around it, reached code of this scope: a wait in
+/// it or in a scope or task inside it ended because of the cancel, or [[scope_cancelled]] answered `true` there.
+/// `false` when only another task under the cancelled scope was told.
+///
+/// Ask it at the end of the work, to tell a value that counts from one of a task that was cut short. A member of
+/// a [[TaskSet]] has a scope of its own. A plain `fork` runs in the scope that forked it and shares the answer with its
+/// siblings, so give it a scope: `fork { scope { work(); scope_cut() } }`.
+pub fn scope_cut() -> bool { scope_cell_cut(cancel_token_cell(std.rt.exchange_scope(.None))) }
+priv fn scope_cell_cut(addr: u64) -> bool {
+    addr != 0u64 && (std.rt.atomic_load_at<u64>(addr, std.sync.Ordering.Acquire) & SCOPE_TOLD) != 0u64
+}
 /// The deepest scope chain a cancel check walks: a longer one is a corrupt frame, read as cancelled.
 priv const SCOPE_MAX_DEPTH: u64 = 4096u64
 @overflow(wrap)
@@ -513,11 +618,27 @@ priv fn det_scope_enter(parent: CancelToken, max_concurrency: std.Option<u64>, s
         parent_cancel_addr: parent_cancel, max_concurrency,
         cancel_cell: ScopeCell { cell: parent_cancel },
         task_seq: ScopeCell { cell: 0u64 }, rng_cell: ScopeCell { cell: seed }, live: ScopeCell { cell: 0u64 }, owner: task_tid(),
+        caught: catch_depth(), // fork:fiber
         node: ScopeNode { prev: ScopeCell { cell: SCOPE_UNLINKED }, cancel_at: 0u64, live_at: 0u64 },
         hub: CancelHubSlot { inner: cancel_hub_new(parent_hub) },
         _pin: std.Pinned {},
     }
 }
+
+/// How many catch points ([[std.rt.trap_catch]]) the calling task is below. // fork:fiber
+@inline
+priv fn catch_depth() -> u64 { std.rt.task_tls_read(std.sync.TLS_EXPORT_DEPTH) >> 32u64 }
+
+/// Refuses a fork by a guarded job into a scope that it did not open itself. If the job trapped, that scope would go
+/// on, and with it the task, whose job lies in the frames that the trap drops. The unwind could not help: it knows scopes
+/// and not tasks, so it would have to cancel the whole scope with the tasks started outside the job. So the fork is
+/// refused at once and always, not only once a job traps. // fork:fiber
+@inline
+priv fn fork_scope_check(frame: ScopeFrame) {
+    let now = catch_depth()
+    a_guarded_job_forks_only_into_a_scope_it_opened(now == 0u64 || now == frame.caught)
+}
+priv fn a_guarded_job_forks_only_into_a_scope_it_opened(ok: bool) requires ok {} // fork:fiber
 
 priv const HUB_UNINIT: u32 = 0u32
 priv const HUB_PREPARED: u32 = 1u32
@@ -637,6 +758,16 @@ priv fn cancel_hub_unlock_ancestors(start_hub_a: u64, tid: u64) {
 /// rolled back by [[cancel_hub_rollback_half_link]].
 priv fn cancel_hub_ensure_linked(hub_a: u64) {
     if hub_a == 0u64 { return }
+    // fork:fiber the hub around the first one is nearly always linked, and a frame of [[cancel_hub_link_up]] for it is what
+    // made a waiting task touch the second page of its stack.
+    let st0 = std.rt.atomic_load_at<u32>(cancel_hub_addrs(hub_a).linked_a, std.sync.Ordering.Acquire)
+    if st0 == HUB_LINKED || st0 == HUB_UNINIT { return }
+    cancel_hub_link_up(hub_a)
+}
+
+/// The part of [[cancel_hub_ensure_linked]] that links. Apart for the size of its frame.
+@inline(never) // fork:fiber
+priv fn cancel_hub_link_up(hub_a: u64) {
     let ha = cancel_hub_addrs(hub_a)
     let st0 = std.rt.atomic_load_at<u32>(ha.linked_a, std.sync.Ordering.Acquire)
     if st0 == HUB_LINKED || st0 == HUB_UNINIT { return }
@@ -739,7 +870,7 @@ priv fn cancel_hub_detach_tree(hub_a: u64, recovering_tid: u64, acc: u64, keep_p
     if !inherited { std.rt.mutex_lock_no_hint_at(ha.lock_a, ha.owner_a) }
     defer std.rt.mutex_unlock_at(ha.lock_a, ha.owner_a)
     if inherited { cancel_hub_rollback_half_link(ha) }
-    std.rt.atomic_store_at<u32>(ha.fired_a, 1u32, std.sync.Ordering.Release)
+    std.rt.atomic_store_at<u32>(ha.fired_a, 1u32, std.sync.Ordering.SeqCst) // fork:fiber before the lists below are read
     let head = std.rt.atomic_load_at<u64>(ha.waiters_a, std.sync.Ordering.Relaxed)
     std.rt.atomic_store_at<u64>(ha.waiters_a, 0u64, std.sync.Ordering.Relaxed)
     // Atomically detach the separate cooperative continuation waiter head; nothing links here yet,
@@ -766,12 +897,36 @@ priv fn cancel_hub_detach_tree(hub_a: u64, recovering_tid: u64, acc: u64, keep_p
         std.rt.atomic_store_at<u64>(wn.linked_hub_a, hub_a | CANCEL_WAIT_DETACHED_BIT, std.sync.Ordering.Release)
         continue(next, kept, cur)
     }
+    let chain = cancel_lists_detach(hub_a, chain) // fork:fiber
     loop (cur_c: u64 = std.rt.atomic_load_at<u64>(ha.children_a, std.sync.Ordering.Acquire), out: u64 = chain) {
         if cur_c == 0u64 { break out }
         let next_c = std.rt.atomic_load_at<u64>(cancel_hub_addrs(cur_c).sibling_next_a, std.sync.Ordering.Acquire)
         continue(next_c, cancel_hub_detach_tree(cur_c, recovering_tid, out, keep_poll))
     }
 }
+
+// fork:fiber
+/// Wakes the waiter of a futex node whose word a fire has just changed: that task alone when it is a stackful
+/// one, else every waiter on the word, since a thread cannot be named to the kernel. Many tasks may wait on one
+/// word, such as the receivers of a channel, and waking them all made each cancel cost as much as there are.
+/// The others need no wake: nothing they wait for has happened, and one about to park sees the changed word.
+/// So a word whose waiters are woken one at a time may not have such a node, unless a cancelled waiter passes on
+/// a wake it was given.
+@inline
+priv fn cancel_wait_wake(wn: CancelWaitNodeAddrs) {
+    let task = std.rt.atomic_load_at<u64>(wn.task_a, std.sync.Ordering.Relaxed)
+    if (task & CANCEL_KEY_IS_HUB) != 0u64 { cancel_carry(task); return }
+    if task == 0u64 { std.rt.wake_all_u32(wn.futex_u32_addr) } else { std.rt.fiber_wake_task(task, wn.futex_u32_addr) }
+}
+
+// fork:fiber
+/// The node was no waiter: it hands the cancel on to the scope whose cancel key is `key`, such as the block of a
+/// [[with_cancel]]. No hub lock is held here, and the node's `firing` keeps that scope from ending meanwhile.
+///
+/// By the deterministic cancel on every layer, as [[CancelSource.cancel]] does, so that no system call comes into the
+/// calls below a deterministic one.
+@cold
+priv fn cancel_carry(key: u64) { det_cancel(make_cancel_token(key, 0u64)) }
 
 /// Wakes each futex waiter of a [[cancel_hub_detach_tree]] chain with every hub lock released.
 /// Each node's `next` and wake word are read before its `firing` pin drops, and that `0` store is
@@ -785,7 +940,7 @@ priv fn cancel_wait_wake_futex_chain(head: u64) {
         let next = std.rt.atomic_load_at<u64>(wn.next_a, std.sync.Ordering.Relaxed)
         if wn.futex_u32_addr != 0u64 {
             let _ = std.rt.atomic_fetch_add_at<u32>(wn.futex_u32_addr, 1u32, std.sync.Ordering.SeqCst)
-            std.rt.wake_all_u32(wn.futex_u32_addr)
+            cancel_wait_wake(wn) // fork:fiber
         }
         std.rt.atomic_store_at<u32>(wn.firing_a, 0u32, std.sync.Ordering.Release)
         continue(next)
@@ -801,7 +956,7 @@ priv fn cancel_wait_wake_native_chain(head: u64) {
         let next = std.rt.atomic_load_at<u64>(wn.next_a, std.sync.Ordering.Relaxed)
         if wn.futex_u32_addr != 0u64 {
             let _ = std.rt.atomic_fetch_add_at<u32>(wn.futex_u32_addr, 1u32, std.sync.Ordering.SeqCst)
-            std.rt.wake_all_u32(wn.futex_u32_addr)
+            cancel_wait_wake(wn) // fork:fiber
         }
         if wn.wake_cell != 0u64 { std.rt.poll_cancel_wake(wn.wake_cell) }
         std.rt.atomic_store_at<u32>(wn.firing_a, 0u32, std.sync.Ordering.Release)
@@ -828,7 +983,7 @@ priv fn det_cancel_hub_fire_at(hub_a: u64) {
         let next = std.rt.atomic_load_at<u64>(wn.next_a, std.sync.Ordering.Relaxed)
         if wn.futex_u32_addr != 0u64 {
             let _ = std.rt.atomic_fetch_add_at<u32>(wn.futex_u32_addr, 1u32, std.sync.Ordering.SeqCst)
-            std.rt.wake_all_u32(wn.futex_u32_addr)
+            cancel_wait_wake(wn) // fork:fiber
         }
         if wn.wake_cell != 0u64 {
             std.rt.task_tls_write(std.rt.TLS_POLL_CANCEL_WAKE, wn.wake_cell)
@@ -867,7 +1022,7 @@ pub fn std.rt.recover_cancel_hub(addr: u64) {
 
 /// hand: re-borrow until atomic reads project through a view.
 fn std.rt.recover_hub_slot(hs: CancelHubSlot) {
-    let tid = task_tid()
+    let tid = std.rt.lock_owner_id() // fork:fiber
     // [[std.rt.scope_unwind]] already drains `TLS_CANCEL_WAIT` before calling here; drain any
     // [[CANCEL_UNWIND_LOCKING_BIT]] node first anyway so a direct [[std.rt.recover_cancel_hub]]
     // caller (or an outer-depth locking node) never releases an ancestor lock held mid-splice.
@@ -963,6 +1118,8 @@ priv fn cancel_wait_node_make(futex_u32_addr: u64, wake_cell: u64) -> CancelWait
             firing: ScopeCell32 { cell: 0u32 },
             unwind_prev: ScopeCell { cell: 0u64 },
             unwind_depth: ScopeCell { cell: 0u64 },
+            task: ScopeCell { cell: 0u64 }, // fork:fiber
+            list: ScopeCell { cell: 0u64 }, // fork:fiber
             futex_u32_addr,
             wake_cell,
             _pin: std.Pinned {},
@@ -1017,7 +1174,20 @@ priv fn cancel_wait_link(tok: CancelToken, node: CancelWaitNode) -> u8 {
     cell_store(node.inner.next, 0u64, std.sync.Ordering.Relaxed)
     cell_store(node.inner.prev, 0u64, std.sync.Ordering.Relaxed)
     cell32_store(node.inner.firing, 0u32, std.sync.Ordering.Relaxed)
+    let task = std.rt.fiber_sched_task() // fork:fiber
+    if (cell_load(node.inner.task, std.sync.Ordering.Relaxed) & CANCEL_KEY_IS_HUB) == 0u64 { cell_store(node.inner.task, task, std.sync.Ordering.Relaxed) } // fork:fiber
+    let list_a = if task == 0u64 { 0u64 } else { cancel_list_here(hub_a) } // fork:fiber
+    cell_store(node.inner.list, list_a, std.sync.Ordering.Relaxed) // fork:fiber
     cell_store(node.inner.linked_hub, hub_a, std.sync.Ordering.Release)
+    if list_a != 0u64 { // fork:fiber
+        if std.rt.task_tls_read(std.sync.TLS_EXPORT_DEPTH) == 0u64 { return cancel_list_link(tok, node_a, hub_a, list_a) }
+        // Below a catch point a trap must find the node, and a hub it was linking. Nothing traps while it holds a list's lock.
+        cancel_hub_ensure_linked_guarded(hub_a)
+        let chained = cancel_wait_unwind_push(node, node_a, false)
+        let linked = cancel_list_link(tok, node_a, hub_a, list_a)
+        if chained && linked == CANCEL_LINK_CANCELLED { cancel_wait_unwind_pop(node, node_a) }
+        return linked
+    }
     let tracked = cancel_wait_unwind_push(node, node_a, true)
     cancel_hub_ensure_linked(hub_a)
     let ha = cancel_hub_addrs(hub_a)
@@ -1059,10 +1229,13 @@ pub fn std.rt.cancel_wait_unregister(node: CancelWaitNode) {
 /// and release even when the node is not on the list). Precomputes neighbour addresses, writes
 /// `next.prev` before `prev.next` / `ha.waiters`, and clears `prev` before `next` so a trap at any
 /// step is safe to replay idempotently.
-priv fn cancel_wait_unlink_locked(ha: CancelHubAddrs, wn: CancelWaitNodeAddrs, node_a: u64) {
+priv fn cancel_wait_unlink_locked(ha: CancelHubAddrs, wn: CancelWaitNodeAddrs, node_a: u64) { cancel_wait_unlink_from(ha.waiters_a, wn, node_a) } // fork:fiber
+
+/// [[cancel_wait_unlink_locked]] for the list whose head is the word at `head_a`, under that list's lock. (fork:fiber)
+priv fn cancel_wait_unlink_from(head_a: u64, wn: CancelWaitNodeAddrs, node_a: u64) { // fork:fiber
     let prev = std.rt.atomic_load_at<u64>(wn.prev_a, std.sync.Ordering.Relaxed)
     let next = std.rt.atomic_load_at<u64>(wn.next_a, std.sync.Ordering.Relaxed)
-    let head = std.rt.atomic_load_at<u64>(ha.waiters_a, std.sync.Ordering.Relaxed)
+    let head = std.rt.atomic_load_at<u64>(head_a, std.sync.Ordering.Relaxed) // fork:fiber
     if prev != 0u64 {
         let prev_next_a = cancel_wait_node_addrs(prev).next_a
         let next_prev_a = if next != 0u64 { cancel_wait_node_addrs(next).prev_a } else { 0u64 }
@@ -1071,7 +1244,7 @@ priv fn cancel_wait_unlink_locked(ha: CancelHubAddrs, wn: CancelWaitNodeAddrs, n
     } else if head == node_a {
         let next_prev_a = if next != 0u64 { cancel_wait_node_addrs(next).prev_a } else { 0u64 }
         if next_prev_a != 0u64 { std.rt.atomic_store_at<u64>(next_prev_a, 0u64, std.sync.Ordering.Relaxed) }
-        std.rt.atomic_store_at<u64>(ha.waiters_a, next, std.sync.Ordering.Release)
+        std.rt.atomic_store_at<u64>(head_a, next, std.sync.Ordering.Release) // fork:fiber
     }
     std.rt.atomic_store_at<u64>(wn.prev_a, 0u64, std.sync.Ordering.Relaxed)
     std.rt.atomic_store_at<u64>(wn.next_a, 0u64, std.sync.Ordering.Relaxed)
@@ -1086,7 +1259,9 @@ priv fn cancel_wait_unlink_locked(ha: CancelHubAddrs, wn: CancelWaitNodeAddrs, n
 priv fn cancel_wait_detach(node_a: u64, recovering_tid: u64) {
     let wn = cancel_wait_node_addrs(node_a)
     let raw = std.rt.atomic_load_at<u64>(wn.linked_hub_a, std.sync.Ordering.Acquire)
-    if raw != 0u64 {
+    let list_a = std.rt.atomic_load_at<u64>(wn.list_a, std.sync.Ordering.Relaxed) // fork:fiber
+    if raw != 0u64 && list_a != 0u64 { cancel_list_unlink(wn, node_a, list_a) } // fork:fiber
+    else if raw != 0u64 { // fork:fiber
         let hub_a = raw & CANCEL_WAIT_HUB_MASK
         let detached = (raw & CANCEL_WAIT_DETACHED_BIT) != 0u64
         if recovering_tid != 0u64 { cancel_hub_unlock_ancestors(hub_a, recovering_tid) }
@@ -1228,7 +1403,7 @@ priv fn cancel_wait_unwind_locking(keep_depth: u64, tid: u64) {
 /// double-unlocks.
 pub fn std.rt.cancel_wait_unwind() {
     let depth = std.rt.task_tls_read(std.sync.TLS_EXPORT_DEPTH)
-    let tid = task_tid()
+    let tid = std.rt.lock_owner_id() // fork:fiber
     cancel_wait_unwind_locking(depth, tid)
     loop (steps: u64 = 0u64) {
         let node_a = std.rt.task_tls_read(std.rt.TLS_CANCEL_WAIT)
@@ -1266,9 +1441,12 @@ pub fn std.rt.cancel_scope_state() -> u8 {
 
 /// Whether the calling thread runs inside a cancelled native task scope (or has a cancelled
 /// ancestor scope), matching [[std.rt.cancel_scope_state]], [[std.sync.wait_any]], and
-/// [[std.sys.Poll.Live]]. Always `false` outside a scope and under the BIR VM.
+/// [[std.sys.Poll.Live]]. Always `false` outside a scope and under the BIR VM. Answering `true` counts
+/// as telling the caller of the cancel ([[CancelToken.noticed]]). (fork:fiber)
 pub fn scope_cancelled() -> bool {
-    std.rt.cancel_scope_state() == std.rt.CANCEL_SCOPE_CANCELLED
+    let hit = std.rt.cancel_scope_state() == std.rt.CANCEL_SCOPE_CANCELLED
+    if hit { std.rt.cancel_notice() } // fork:fiber
+    hit
 }
 
 /// True when `tok` belongs to the calling thread's active native scope or an ancestor scope
@@ -1284,15 +1462,17 @@ pub fn scope_watches(tok: CancelToken) -> bool {
     if target == 0u64 || target == SCOPE_CANCELLED { return false }
     let cur = std.rt.exchange_scope(.None)
     loop (addr: u64 = cancel_token_cell(cur), depth: u64 = 0u64) {
-        if addr == 0u64 || addr == SCOPE_CANCELLED || depth >= SCOPE_MAX_DEPTH { break false }
+        if addr == 0u64 || scope_word_cancelled(addr) || depth >= SCOPE_MAX_DEPTH { break false } // fork:fiber
         if addr == target { break true }
-        continue(std.rt.atomic_load_at<u64>(addr, std.sync.Ordering.Acquire), depth + 1u64)
+        let up = std.rt.atomic_load_at<u64>(addr, std.sync.Ordering.Acquire)
+        continue(if scope_word_cancelled(up) { up } else { scope_word_up(up) }, depth + 1u64) // fork:fiber
     }
 }
 
 /// Whether a [[std.sys.Poll.Live]] wait may arm a wait node: not inside an `@export` frame, whose
 /// trap unwind would have to unlink it, so such a wait re-checks its scope in short slices instead.
-pub fn std.rt.cancel_poll_trackable() -> bool { std.rt.task_tls_read(std.sync.TLS_EXPORT_DEPTH) == 0u64 }
+/// The high half of the word counts catch points ([[std.rt.trap_catch]]), under which a node is allowed. // fork:fiber
+pub fn std.rt.cancel_poll_trackable() -> bool { std.rt.task_tls_read(std.sync.TLS_EXPORT_DEPTH) & 0xFFFF_FFFFu64 == 0u64 }
 
 /// A wait node a native fire answers by signalling the [[std.sys.Poll.Live]] wake cell at `wake_cell`.
 pub fn std.rt.cancel_poll_node(wake_cell: u64) -> CancelWaitNode { cancel_wait_node_make(0u64, wake_cell) }
@@ -1304,6 +1484,8 @@ pub fn std.rt.cancel_poll_arm(node: CancelWaitNode) -> bool {
 }
 
 /// Parks without spinning until `tok` (or an enclosing parent scope) is cancelled. Zero heap allocation.
+/// Returns too once the calling task's own scope is cancelled, so that an arm of a `race` may wait for a token
+/// from elsewhere; [[scope_cancelled]] tells the two apart. (fork:fiber)
 pub fn CancelToken.wait(tok: CancelToken) needs { Tasks } {
     if Tasks.is_cancelled(tok) { return }
     let wake_word = ScopeCell32 { cell: 0u32 }
@@ -1311,9 +1493,13 @@ pub fn CancelToken.wait(tok: CancelToken) needs { Tasks } {
     let node = cancel_wait_node_make(wake_a, 0u64)
     if !std.rt.cancel_wait_register(tok, node) { return }
     defer std.rt.cancel_wait_unregister(node)
+    let own = cancel_wait_node_make(wake_a, 0u64) // fork:fiber
+    if std.rt.cancel_scope_state() != std.rt.CANCEL_SCOPE_NONE && !std.rt.cancel_poll_arm(own) { std.rt.cancel_notice(); return } // fork:fiber
+    defer std.rt.cancel_wait_unregister(own) // fork:fiber
     loop {
         let seq = cell32_load(wake_word, std.sync.Ordering.Acquire)
         if Tasks.is_cancelled(tok) { break }
+        if scope_cancelled() { break } // fork:fiber
         std.rt.park_point(wake_a, seq, .None)
     }
 }
@@ -1322,6 +1508,8 @@ pub fn CancelToken.wait(tok: CancelToken) needs { Tasks } {
 /// cancelled or `false` on timeout (`0` FDs; `0 B` heap natively; under VM fibers parks on a local
 /// wait word raced against a virtual-clock timer fiber so cancellation wakes promptly).
 pub fn CancelToken.wait_timeout(tok: CancelToken, timeout_ns: u64) -> bool needs { Tasks } {
+    // Before the checks: a wait that has nothing to wait for never parks, so a loop of them must give way.
+    std.rt.fiber_budget_tick() // fork:fiber
     if Tasks.is_cancelled(tok) { return true }
     if timeout_ns == 0u64 { return false }
     let fibers: bool = std.rt.fibers_active()
@@ -1350,13 +1538,16 @@ pub fn CancelToken.wait_timeout(tok: CancelToken, timeout_ns: u64) -> bool needs
 /// scope) is already cancelled or is cancelled before `d` elapses. Non-positive durations still
 /// check cancellation and otherwise return immediately. Uses [[CancelToken.wait_timeout]] (`0` FDs;
 /// `0 B` heap natively; virtual clock under VM fibers). Outside a scope, waits the full duration.
+/// On a cheap task a sleep of no time counts against the task's budget as [[std.sync.wait_any]] does, so a
+/// loop of them lets the other tasks run. (fork:fiber)
 pub fn sleep(d: std.time.Duration) needs { Tasks } fails { Cancelled } {
     let tok = Tasks.scope_context(.None)
     if d.ns <= 0 {
-        if Tasks.is_cancelled(tok) { fail Cancelled {} }
+        std.rt.fiber_budget_tick() // fork:fiber the longer sleep below is counted in `wait_timeout`
+        if Tasks.is_cancelled(tok) { std.rt.cancel_notice(); fail Cancelled {} } // fork:fiber
         return
     }
-    if CancelToken.wait_timeout(tok, d.ns.to_u64()) { fail Cancelled {} }
+    if CancelToken.wait_timeout(tok, d.ns.to_u64()) { std.rt.cancel_notice(); fail Cancelled {} } // fork:fiber
 }
 
 /// Byte offset of `CancelSource`'s inline cancel cell (`0` until cancelled, then `SCOPE_CANCELLED`).
@@ -1474,6 +1665,7 @@ pub fn CancelSource.close(move s: CancelSource) {
             std.rt.atomic_load_at<u32>(ha.lock_a, std.sync.Ordering.Acquire) == 0u32
                 && std.rt.atomic_load_at<u64>(ha.waiters_a, std.sync.Ordering.Acquire) == 0u64
                 && std.rt.atomic_load_at<u64>(ha.coop_waiters_a, std.sync.Ordering.Acquire) == 0u64
+                && cancel_lists_idle(ptr + align) // fork:fiber
                 && std.rt.atomic_load_at<u64>(ha.children_a, std.sync.Ordering.Acquire) == 0u64,
         )
         std.rt.atomic_store_at<u32>(ha.linked_a, HUB_UNINIT, std.sync.Ordering.Release)
@@ -1512,7 +1704,7 @@ priv fn det_release(live_addr: u64) { let _ = std.rt.atomic_fetch_sub_at<u64>(li
 priv fn det_reap(live_addr: u64, id: u64) { fiber_join(id); det_release(live_addr) }
 /// Whether the scope has begun to close: a fork that arrives now could never be given a slot before
 /// the exit pops the frame its cells live in, so it runs its job over the cap instead.
-priv fn det_scope_closed(frame: ScopeFrame) -> bool { cell_load(frame.cancel_cell, std.sync.Ordering.SeqCst) == SCOPE_CANCELLED }
+priv fn det_scope_closed(frame: ScopeFrame) -> bool { scope_word_cancelled(cell_load(frame.cancel_cell, std.sync.Ordering.SeqCst)) } // fork:fiber
 /// Takes one of the scope's `cap` slots or parks until a reaper frees one, so a fork past the cap
 /// waits for whichever child ends first, never for one chosen child (which may itself wait on the
 /// parent), and a sleeping child lets the VM's clock jump instead of spinning. `live` rises only
@@ -1624,7 +1816,7 @@ priv fn det_join_raw(move task: Task<(), NoError>) {
 priv fn det_cancel(tok: CancelToken) {
     let ca = cancel_token_cell(tok)
     if ca != 0u64 {
-        std.rt.atomic_store_at<u64>(ca, SCOPE_CANCELLED, std.sync.Ordering.SeqCst)
+        scope_word_cancel(ca) // fork:fiber
     }
     let hub_a = cancel_token_hub(tok)
     if hub_a != 0u64 {
@@ -1635,7 +1827,7 @@ priv fn det_cancel(tok: CancelToken) {
 priv fn native_cancel(tok: CancelToken) {
     let ca = cancel_token_cell(tok)
     if ca != 0u64 {
-        std.rt.atomic_store_at<u64>(ca, SCOPE_CANCELLED, std.sync.Ordering.SeqCst)
+        scope_word_cancel(ca) // fork:fiber
     }
     let hub_a = cancel_token_hub(tok)
     if hub_a != 0u64 {
@@ -1647,8 +1839,8 @@ priv fn det_is_cancelled_at(start: u64) -> bool {
         if addr == 0u64 { break false }
         if depth >= SCOPE_MAX_DEPTH { break true }
         let up = std.rt.atomic_load_at<u64>(addr, std.sync.Ordering.Acquire)
-        if up == SCOPE_CANCELLED { break true }
-        continue(up, depth + 1u64)
+        if scope_word_cancelled(up) { break true } // fork:fiber
+        continue(scope_word_up(up), depth + 1u64) // fork:fiber
     }
 }
 /// Walks the token's scope and every enclosing one through the parent addresses their cancel
@@ -1740,13 +1932,15 @@ pub fn std.rt.vm_wait_disarm(cell: u64) {
 }
 /// Waits until fiber `id` has run to the end.
 pub fn fiber_join(id: u64) { let _ = id }
-pub fn fiber_yield() {}
+/// Under the VM, and inside a [[FiberTasks]] scope, gives the other ready tasks a turn.
+pub fn fiber_yield() { if std.rt.det_sched_slot() != 0u64 { std.rt.fiber_yield_now() } } // fork:fiber
 /// Parks this fiber for `ns` of virtual time; the VM's clock jumps to the earliest sleeper once no fiber can run.
-pub fn fiber_sleep(ns: u64) { let _ = ns }
-/// The VM's virtual clock in nanoseconds; 0 natively.
-pub fn fiber_now() -> u64 { 0u64 }
-/// Seeds the VM's schedule: one seed replays one interleaving.
-pub fn fiber_seed(seed: u64) { let _ = seed }
+pub fn fiber_sleep(ns: u64) { if std.rt.fiber_clock() != 0u64 { let _ = std.rt.det_sched_dispatch(std.rt.DET_OP_SLEEP, std.rt.det_sched_slot(), ns, 0u64, 0u64) } } // fork:fiber
+/// The VM's virtual clock in nanoseconds; natively the clock of a cheap task's thread in test mode, else 0. (fork:fiber)
+pub fn fiber_now() -> u64 { std.rt.fiber_clock() } // fork:fiber
+/// Seeds the VM's schedule: one seed replays one interleaving. On [[FiberTasks]] it seeds the tasks of this
+/// thread from its next outermost scope on, or the open one if it has not forked, and stops their clock. (fork:fiber)
+pub fn fiber_seed(seed: u64) { std.rt.fiber_seed_next(seed) } // fork:fiber
 /// Virtual time: `now` and `wall` read the VM's clock (the Unix epoch plus its nanoseconds),
 /// the zone is UTC, and a sleep parks the fiber on the VM's clock instead of the machine's.
 pub layer SimClock: std.sys.Clock {
@@ -1786,26 +1980,46 @@ pub layer std.tasks.Tasks.Deterministic: Tasks {
 /// Under the VM's fibers it runs as [[Tasks.Deterministic]] does. A program asks for it by name:
 /// `provide { std.tasks.PoolTasks } { ... }` (gated by `.Scheduler` on external `Dep` edges and explicit `caps` ceilings).
 pub layer PoolTasks: Tasks {
-    fn scope_enter(parent: CancelToken, max_concurrency: std.Option<u64>) -> ScopeFrame { det_scope_enter(parent, max_concurrency, 0x9e3779b97f4a7c15u64) }
-    fn scope_exit(frame: ScopeFrame) { if std.rt.fibers_active() { det_scope_exit(frame) } else { pool_scope_exit(frame) } }
+    fn scope_enter(parent: CancelToken, max_concurrency: std.Option<u64>) -> ScopeFrame {
+        if std.rt.fiber_gate() { std.rt.fiber_scope_open() } else { std.rt.fiber_other_threads_ok() } // fork:fiber
+        det_scope_enter(parent, max_concurrency, 0x9e3779b97f4a7c15u64)
+    }
+    fn scope_exit(frame: ScopeFrame) {
+        if std.rt.fiber_gate() { fiber_scope_exit(frame); return } // fork:fiber
+        if std.rt.fibers_active() { det_scope_exit(frame) } else { pool_scope_exit(frame) }
+    }
     fn scope_context(next: Option<CancelToken>) -> CancelToken { std.rt.exchange_scope(next) }
     fn token(frame: ScopeFrame) -> CancelToken { make_cancel_token(cell_addr(frame.cancel_cell), scope_hub_deferred(frame)) }
     fn fork(frame: ScopeFrame, job: || -> ()) -> Task<(), NoError> {
-        if std.rt.fibers_active() {
+        if std.rt.fiber_gate() { det_task_done(scope_task_cancel_key(frame), fiber_fork_id(frame, job)) } // fork:fiber
+        else if std.rt.fibers_active() {
             det_task_done(scope_task_cancel_key(frame), det_fork_id(frame, job))
         } else {
             det_task_done(pool_task_cancel_key(frame), pool_fork_id(frame, job))
         }
     }
     fn join(task_id: u64, cell: TaskCell) {
+        if std.rt.fiber_gate() { let _ = try_native_join(task_id, cell.addr); return } // fork:fiber
         if std.rt.fibers_active() { fiber_join(task_id) } else { std.rt.task_native_join(task_id, cell.addr) }
     }
-    fn join_raw(move task: Task<(), NoError>) { if std.rt.fibers_active() { det_join_raw(move task) } else { native_join_raw(move task, .Pool) } }
+    fn join_raw(move task: Task<(), NoError>) {
+        if std.rt.fiber_gate() { fiber_join_raw(move task) } // fork:fiber
+        else if std.rt.fibers_active() { det_join_raw(move task) } else { native_join_raw(move task, .Pool) }
+    }
     fn cancel(token: CancelToken) { if std.rt.fibers_active() { det_cancel(token) } else { native_cancel(token) } }
     fn is_cancelled(token: CancelToken) -> bool { det_is_cancelled(token) }
-    fn yield_now(frame: ScopeFrame) -> u64 { if std.rt.fibers_active() { det_yield(frame) } else { std.rt.pool_yield_now(); det_yield_rng(frame) } }
-    fn width() -> u64 { if std.rt.fibers_active() { 1u64 } else { provide { std.os.Libc } { std.rt.pool_width() } } }
-    fn carrier_limit() -> u64 { if std.rt.fibers_active() { std.rt.POOL_SLOTS } else { provide { std.os.Libc } { std.rt.pool_carrier_limit() } } }
+    fn yield_now(frame: ScopeFrame) -> u64 {
+        if std.rt.fiber_gate() { std.rt.fiber_yield_now(); return det_yield_rng(frame) } // fork:fiber
+        if std.rt.fibers_active() { det_yield(frame) } else { std.rt.pool_yield_now(); det_yield_rng(frame) }
+    }
+    fn width() -> u64 {
+        if std.rt.fiber_gate() { return fiber_tasks_width() } // fork:fiber
+        if std.rt.fibers_active() { 1u64 } else { provide { std.os.Libc } { std.rt.pool_width() } }
+    }
+    fn carrier_limit() -> u64 {
+        if std.rt.fiber_gate() { return FIBER_CARRIERS } // fork:fiber
+        if std.rt.fibers_active() { std.rt.POOL_SLOTS } else { provide { std.os.Libc } { std.rt.pool_carrier_limit() } }
+    }
 }
 /// A packed live word's child count (the high half tags a waiting thread, [[std.rt.pool_park_on]]).
 priv const POOL_LIVE_COUNT: u64 = 0xFFFF_FFFFu64
@@ -1957,6 +2171,7 @@ priv fn pool_fork_id(frame: ScopeFrame, job: || -> ()) -> u64 {
     // `TLS_EXPORT_DEPTH`; at depth 0 a trap aborts the process so `STATE_ACTIVE_SCOPE` is never unwound.
     let tracked = std.rt.task_tls_read(std.sync.TLS_EXPORT_DEPTH) != 0u64
     if tracked {
+        fork_scope_check(frame) // fork:fiber
         let (pending_box, pending_drop) = std.rt.scope_take_pending_box_for(cancel_addr, env, pay)
         if task_tid() == frame.owner {
             let hub_a = scope_hub_ready(frame)
@@ -2126,6 +2341,7 @@ priv fn blocking_fork_id(frame: ScopeFrame, job: || -> ()) -> u64 {
     task_box_check((live_addr & std.rt.TASK_ID_SCHED_MASK) == 0u64)
     let cancel_addr = cell_addr(frame.cancel_cell)
     let (code, env, pay) = job_parts(job)
+    fork_scope_check(frame) // fork:fiber
     let (pending_box, pending_drop) = std.rt.scope_take_pending_box_for(cancel_addr, env, pay)
     if task_tid() == frame.owner {
         let tracked = std.rt.task_tls_read(std.sync.TLS_EXPORT_DEPTH) != 0u64
@@ -2144,13 +2360,17 @@ priv fn blocking_fork_id(frame: ScopeFrame, job: || -> ()) -> u64 {
     }
     let cap: u64 = frame.max_concurrency ?? 0u64
     if cap > 0u64 { native_take_slot(frame, cap, .Blocking) } else { let _ = cell_add(frame.live, 1u64, std.sync.Ordering.AcqRel) }
-    let admitted = match std.rt.blocking_fork(live_addr, code, env, pay) {
+    // Every job, also one without values: it may set some, and its helper thread outlives it. (fork:fiber)
+    let packet = std.rt.locals_packet(code, env, pay, std.rt.locals_read()) // fork:fiber
+    let (code, env, pay) = job_parts(|| -> () { std.rt.blocking_locals_job(packet) }) // fork:fiber
+    let admitted = packet != 0u64 && match std.rt.blocking_fork(live_addr, code, env, pay) { // fork:fiber
         .Ok(_) => true,
         .Err(.Overloaded) => std.rt.blocking_run_inline(live_addr, code, env, pay),
         .Err(.SpawnFailed) => std.rt.blocking_run_inline(live_addr, code, env, pay),
         .Err(_) => false,
     }
     if !admitted {
+        if packet != 0u64 { std.rt.rt_free(packet) } // fork:fiber
         std.rt.blocking_done(live_addr)
         blocking_admitted_check(false)
     }
@@ -3245,7 +3465,7 @@ pub fn for_n_bounded<T: std.Portable>(n: u64, max_concurrency: u64, f: |u64| -> 
 pub fn for_n_unordered(n: u64, max_concurrency: u64, f: |u64| -> () from {}) needs { Tasks } requires max_concurrency > 0u64 {
     if n == 0u64 { return }
     let parent = Tasks.scope_context(.None)
-    if Tasks.is_cancelled(parent) { return }
+    if Tasks.is_cancelled(parent) { std.rt.cancel_notice(); return } // fork:fiber
     let workers = par_bounded_workers(n, max_concurrency)
     if workers <= 1u64 {
         let local = Tasks.scope_enter(parent, .None)
@@ -3254,7 +3474,7 @@ pub fn for_n_unordered(n: u64, max_concurrency: u64, f: |u64| -> () from {}) nee
         let displaced = Tasks.scope_context(.Some(tok))
         defer { let _ = Tasks.scope_context(.Some(displaced)) }
         for i in 0..n {
-            if Tasks.is_cancelled(tok) { break }
+            if Tasks.is_cancelled(tok) { std.rt.cancel_notice(); break } // fork:fiber
             f(i)
         }
         return
@@ -3278,7 +3498,7 @@ pub fn for_n_unordered(n: u64, max_concurrency: u64, f: |u64| -> () from {}) nee
             let displaced = Tasks.scope_context(.Some(Tasks.token(local)))
             defer { let _ = Tasks.scope_context(.Some(displaced)) }
             loop {
-                if Tasks.is_cancelled(dispatch) { break }
+                if Tasks.is_cancelled(dispatch) { std.rt.cancel_notice(); break } // fork:fiber
                 let idx = std.rt.atomic_fetch_add_at<u64>(next_addr, 1u64, std.sync.Ordering.AcqRel)
                 if idx >= n { break }
                 f(idx)

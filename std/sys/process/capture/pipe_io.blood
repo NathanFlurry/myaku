@@ -80,6 +80,9 @@ priv fn pipe_write_all_nonblock_posix(
 /// A write to a pipe whose reader has gone raises `SIGPIPE`, which ends a process that has not
 /// ignored it: call `std.sys.Process.ignore_sigpipe` before spawning a filter that may close
 /// `stdin` first, and the broken write fails `IoError` instead.
+/// A cancel of the caller's scope ends the write with `EINTR` ([[std.sys.IoError.is_interrupted]]); the child may then
+/// have part of `bytes`, and in a scope cancelled before the call it gets none. On a thread this holds only while
+/// `stdout` or `stderr` is captured: with neither, the write lasts until the child reads or ends. (fork:fiber)
 pub fn std.sys.PipeChild.write_all(mut c: std.sys.PipeChild, bytes: [u8]) needs { std.sys.Process } fails { std.sys.IoError } {
     if bytes.len == 0u64 { return };
     if std.os.target() is .Wasm {
@@ -94,7 +97,8 @@ pub fn std.sys.PipeChild.write_all(mut c: std.sys.PipeChild, bytes: [u8]) needs 
         fail std.sys.io(std.sys.IoKind.BrokenPipe, c.program)
     };
     provide { std.os.Libc } {
-        if !c.nonblock_in {
+        if !c.nonblock_in && c.poller.len() == 0u64 && task_wait_here() { pipe_park_writes(mut c.poller, in_fd, c.program)? }; // fork:fiber
+        if !c.nonblock_in && c.poller.len() == 0u64 { // fork:fiber
             try {
                 std.os.write_raw_all(in_fd, bytes)?
             } catch {
@@ -104,7 +108,7 @@ pub fn std.sys.PipeChild.write_all(mut c: std.sys.PipeChild, bytes: [u8]) needs 
         };
         pipe_write_all_nonblock_posix(
             in_fd, mut c.child, mut c.poller, mut c.events, mut c.scratch,
-            c.program, mut c.out_bytes, mut c.err_bytes, bytes, false,
+            c.program, mut c.out_bytes, mut c.err_bytes, bytes, true, // fork:fiber a cancel ends the wait
         )?
     }
 }
@@ -253,7 +257,7 @@ priv fn pipe_read_posix_loop(
             PipeStream.Stdout => raw_of(child.err.read),
             PipeStream.Stderr => raw_of(child.out.read),
         };
-        if init_sibling < 0 && deadline is std.Option.Some { value: end } {
+        if init_sibling < 0 && !task_wait_here() && deadline is std.Option.Some { value: end } { // fork:fiber
             let closed: bool = false;
             let n: u64 = io_read_single_fd_within(init_target, program, mut into, end, mut closed)?;
             if closed {
@@ -271,7 +275,7 @@ priv fn pipe_read_posix_loop(
             if scope_state == std.rt.CANCEL_SCOPE_CANCELLED {
                 fail std.sys.io_of(std.os.EINTR, program)
             };
-            scope_state == std.rt.CANCEL_SCOPE_LIVE
+            scope_state == std.rt.CANCEL_SCOPE_LIVE && !task_wait_here() // fork:fiber a cancel ends its wait
         } else {
             false
         };
@@ -323,6 +327,7 @@ priv fn pipe_read_posix_loop(
             PipeStream.Stdout => raw_of(child.err.read),
             PipeStream.Stderr => raw_of(child.out.read),
         };
+        if task_wait_here() { task_wait_child(0, target_fd, sibling_fd, deadline, cancel_slice); ms = 0 }; // fork:fiber
         let (target_ready, sibling_ready): (bool, bool) = pipe_poll_read(target_fd, sibling_fd, ms, step_dl, program)?;
         if sibling_ready && !target_ready {
             match stream {
@@ -604,7 +609,7 @@ priv fn pipe_close_posix_status(
             fail value
         },
         .None => {
-            let status: std.sys.Exit = abandon(mut child);
+            let status: std.sys.Exit = finish_child(mut child, program)?; // fork:fiber
             if child.spent {
                 fail std.sys.io(std.sys.IoKind.TimedOut, program)
             };

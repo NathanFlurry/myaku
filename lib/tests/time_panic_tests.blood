@@ -1,0 +1,25 @@
+/// Translated from tests/time_panic.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 6 tests: 2 translated, 4 dropped. They check that a panic names the caller's file. The report of a trap says
+/// which rule was broken and in which function.
+///
+/// Dropped:
+/// - pause_panic_caller: a second pause does nothing, see `test_clock_tests.blood`.
+/// - resume_panic_caller: there is no `time::resume`.
+/// - timeout_panic_caller, timeout_at_panic_caller: a runtime without timers. Every task layer has them, and
+///   code without one does not compile.
+namespace myaku_tokio_tests
+
+// time_panic.rs: interval_panic_caller
+test "time_panic: interval_panic_caller" {
+    provide { std.sys.Host, std.os.Libc, std.test.TrapChild } {
+        std.r#test.expect_trap_msg("myaku.time.check_period") { let _ = myaku.time.Interval.every(std.time.millis(0), myaku.time.Missed.Skip) }
+    }
+}
+
+// time_panic.rs: interval_at_panic_caller
+test "time_panic: interval_at_panic_caller" {
+    provide { std.sys.Host, std.os.Libc, std.test.TrapChild } {
+        std.r#test.expect_trap_msg("myaku.time.check_period") { let _ = myaku.time.interval_at(myaku.time.Deadline.at_ns(1), std.time.millis(0), myaku.time.Missed.Skip) }
+    }
+}

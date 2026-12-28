@@ -1,0 +1,97 @@
+/// Translated from tests/fs_dir.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 7 tests: 7 translated, 0 dropped. `create_dir` is `create_dir_mode`, `create_dir_all` and a recursive `DirBuilder` are
+/// `make_dir_all`, `read_dir` is `list`, which gives all entries at once and in the order of their names. The head of `fs_helpers_tests.blood` says what
+/// stands for Tokio's calls.
+namespace myaku_tokio_tests
+
+test "fs_dir: create_dir" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = files_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        scope {
+            let new = dir.join("foo")?
+            std.sys.Fs.create_dir_mode(new, 0o777)?
+            assert std.sys.Fs.stat(new)?.kind is .Dir
+        }
+    }
+}
+
+test "fs_dir: create_all" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = files_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        scope {
+            let new = dir.join("foo/bar")?
+            std.sys.Fs.make_dir_all(new)?
+            assert std.sys.Fs.stat(new)?.kind is .Dir
+        }
+    }
+}
+
+test "fs_dir: build_dir" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = files_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        scope {
+            let new = dir.join("foo/bar")?
+            std.sys.Fs.make_dir_all(new)?
+            assert std.sys.Fs.stat(new)?.kind is .Dir
+            // The call that makes one folder says that it is there.
+            assert (try std.sys.Fs.create_dir_mode(new, 0o777)) is .Err(e) && e.kind is .Exists
+        }
+    }
+}
+
+test "fs_dir: build_dir_mode_read_only" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = files_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        scope {
+            let new = dir.join("abc")?
+            std.sys.Fs.create_dir_mode(new, 0o444)?
+            assert std.sys.Fs.stat(new)?.mode & 0o222 == 0
+        }
+    }
+}
+
+test "fs_dir: remove" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = files_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        scope {
+            let new = dir.join("foo")?
+            std.sys.Fs.create_dir_mode(new, 0o777)?
+            std.sys.Fs.remove(new)?
+            assert !(std.sys.Fs.exists(new)?)
+        }
+    }
+}
+
+test "fs_dir: read_inherent" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = files_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        scope {
+            for name in ["cc", "aa", "bb"] { std.sys.Fs.create_dir_mode(dir.join(name)?, 0o777)? }
+            let names: Vec<str> = []
+            for e in std.sys.Fs.list(dir.path())? { names.push(e.name.clone()) }
+            assert names == ["aa", "bb", "cc"]
+        }
+    }
+}
+
+test "fs_dir: read_dir_entry_info" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = files_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        scope {
+            files_put(dir.join("a.txt")?, "Hello File!")?
+            let all = std.sys.Fs.list(dir.path())?
+            assert all.len() == 1
+            assert all[0].name == "a.txt"
+            assert all[0].kind is .File
+            assert std.sys.Fs.stat(dir.join(all[0].name)?)?.kind is .File
+        }
+    }
+}

@@ -1,0 +1,105 @@
+/// A bounded queue whose sender takes a place before it makes the item, and a question with one answer.
+namespace guide06
+
+/// Makes a report only when there is a place for it, so none is made for nothing. Returns how many it sent.
+fn produce(reports: myaku.queue.Tx<str>) -> u64 needs { std.sys.Poll } {
+    let made: u64 = 0
+    loop {
+        // Waits while the queue is full. Fails `Closed` once the reader wants no more.
+        let place = reports.reserve() catch { myaku.Closed { .. } => break, std.tasks.Cancelled { .. } => break }
+        made += 1
+        let _ = place.send("report $made")
+    }
+    made
+}
+
+/// Reads three reports, asks for no more, and reads what is on its way.
+fn read_some(reports: myaku.queue.Rx<str>) -> Vec<str> needs { std.sys.Poll } {
+    let got: Vec<str> = []
+    loop {
+        let report = reports.recv() catch { myaku.Closed { .. } => break, std.tasks.Cancelled { .. } => break }
+        got.push(move report)
+        // From here on `reserve` fails. What was sent or has a place still arrives.
+        if got.len() == 3 { reports.close_sending() }
+    }
+    got
+}
+
+/// How many were made, how many arrived, and whether they came in order.
+fn reports() -> (u64, u64, bool) needs { std.tasks.Tasks, std.sys.Poll } {
+    let (tx, rx) = myaku.queue.bounded<str>(2)
+    let (made, got) = scope {
+        let producer = fork { produce(tx) }
+        let got = read_some(rx)
+        (producer.join_ok(), got)
+    }
+    tx.close()
+    let left = rx.close()
+    let in_order = got[0] == "report 1" && got[1] == "report 2" && got[2] == "report 3"
+    (made, got.len() + left.len(), in_order)
+}
+
+/// A question carries the handle for its answer. Dropping that handle unused is a compile error.
+pub struct Question { pub n: u64, pub reply: myaku.oneshot.Sender<u64> }
+
+fn square_all(questions: std.sync.Receiver<Question>) needs { std.sys.Poll } {
+    loop {
+        let q = myaku.queue.recv<Question>(questions) catch { myaku.Closed { .. } => break, std.tasks.Cancelled { .. } => break }
+        let Question { n, reply } = move q
+        let _ = reply.send(n * n)
+    }
+}
+
+fn unasked(move q: Question) {
+    let Question { reply, .. } = move q
+    reply.abandon()
+}
+
+fn ask(to: std.sync.Channel<Question>, n: u64) -> Option<u64> needs { std.sys.Poll } {
+    let (reply, answer) = myaku.oneshot.new<u64>()
+    match move to.send(Question { n, reply }) {
+        .Ok(_) => (),
+        // Nobody reads questions any more. The handle came back, so give it up, and `recv` below fails.
+        .Err(std.sync.SendError.Closed { item }) => unasked(move item),
+        .Err(std.sync.SendError.Full { item }) => unasked(move item),
+    }
+    (try answer.recv()).ok()
+}
+
+/// Sends into a full queue under a limit. The item comes back with the failure.
+fn give_up(tx: myaku.queue.Tx<str>, item: str) -> str needs { std.sys.Poll } {
+    let sent = myaku.time.timeout(std.time.millis(100)) { tx.send_or_back(item.clone()) }
+    match move sent {
+        .Some(.Err(myaku.queue.Unsent.Cancelled { item })) => "not sent: $item",
+        .Some(.Err(myaku.queue.Unsent.Closed { item })) => "closed: $item",
+        .Some(.Ok(_)) => "sent",
+        .None => "lost",
+    }
+}
+
+fn say(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$line\n") }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.FiberTasks } {
+        let (made, arrived, in_order) = reports()
+        say("every report made arrived: ${made == arrived}, in order: $in_order")
+
+        let questions = std.sync.Channel.new<Question>(4)
+        let answer = scope {
+            let server = fork { let _ = questions.lend_receiver { rx => square_all(rx) } }
+            let answer = ask(questions, 12)
+            std.sync.Channel.close(questions)
+            server.join_ok()
+            answer
+        }
+        say("12 squared: ${answer ?? 0}")
+        std.sync.Channel.close_drain<Question>(move questions) { move q => unasked(move q) }
+
+        let (tx, rx) = myaku.queue.bounded<str>(1)
+        say(give_up(tx, "first"))
+        say(give_up(tx, "second"))
+        tx.close()
+        let _ = rx.close()
+        0
+    }
+}

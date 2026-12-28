@@ -1,0 +1,117 @@
+/// The [[FiberTasks]] layer. `BLOOD_TASKS=fibers` in the environment makes [[PoolTasks]] take the same
+/// paths ([[std.rt.fiber_gate]]), so a program or a test suite that names `PoolTasks` runs on
+/// stackful tasks unchanged.
+namespace std.tasks
+
+/// Stackful tasks: every fork a task with its own small stack on one of a few OS threads, one per core, every `std`
+/// wait (a join, a scope's end, `Channel`, `Mutex`, `Semaphore`, `WaitFlag`, [[sleep]]) a park of
+/// that task alone (`std/rt/fiber.blood`). Linux x86-64; anywhere else, and under the VM, it runs
+/// as [[PoolTasks]] does. A task that has not run yet goes to whichever thread is free and then stays
+/// there. Tasks switch only where they wait, yield or end, so a task that computes without waiting
+/// holds up the others that started on its thread.
+pub layer FiberTasks: Tasks {
+    fn scope_enter(parent: CancelToken, max_concurrency: std.Option<u64>) -> ScopeFrame {
+        if std.rt.fiber_supported() { std.rt.fiber_scope_open() }
+        det_scope_enter(parent, max_concurrency, 0x9e3779b97f4a7c15u64)
+    }
+    fn scope_exit(frame: ScopeFrame) {
+        if !std.rt.fiber_supported() { if std.rt.fibers_active() { det_scope_exit(frame) } else { pool_scope_exit(frame) } }
+        else { fiber_scope_exit(frame) }
+    }
+    fn scope_context(next: Option<CancelToken>) -> CancelToken { std.rt.exchange_scope(next) }
+    fn token(frame: ScopeFrame) -> CancelToken { ScopeFrame.token(frame) }
+    fn fork(frame: ScopeFrame, job: || -> ()) -> Task<(), NoError> {
+        if std.rt.fiber_supported() { det_task_done(scope_task_cancel_key(frame), fiber_fork_id(frame, job)) }
+        else if std.rt.fibers_active() { det_task_done(scope_task_cancel_key(frame), det_fork_id(frame, job)) }
+        else { det_task_done(pool_task_cancel_key(frame), pool_fork_id(frame, job)) }
+    }
+    fn join(task_id: u64, cell: TaskCell) {
+        if try_native_join(task_id, cell.addr) { return }
+        if std.rt.fibers_active() { fiber_join(task_id) }
+    }
+    fn join_raw(move task: Task<(), NoError>) {
+        if !std.rt.fiber_supported() { if std.rt.fibers_active() { det_join_raw(move task) } else { native_join_raw(move task, .Pool) } }
+        else { fiber_join_raw(move task) }
+    }
+    fn cancel(token: CancelToken) { if std.rt.fibers_active() { det_cancel(token) } else { native_cancel(token) } }
+    fn is_cancelled(token: CancelToken) -> bool { det_is_cancelled(token) }
+    fn yield_now(frame: ScopeFrame) -> u64 {
+        if std.rt.fiber_supported() { std.rt.fiber_yield_now(); det_yield_rng(frame) }
+        else if std.rt.fibers_active() { det_yield(frame) }
+        else { std.rt.pool_yield_now(); det_yield_rng(frame) }
+    }
+    /// The number of schedulers ([[schedulers]]): how many tasks compute at once. Any number may wait. With one
+    /// scheduler `par_map` and `par_for` run their items one after another on the caller, so items that wait for
+    /// each other need a `fork` each. In test mode it is 8 on every machine, so that a seed keeps its order.
+    fn width() -> u64 {
+        if std.rt.fiber_supported() { return fiber_tasks_width() }
+        if std.rt.fibers_active() { 1u64 } else { provide { std.os.Libc } { std.rt.pool_width() } }
+    }
+    /// A waiting task holds no thread, so nothing but memory limits how many may wait: the answer is
+    /// [[FIBER_CARRIERS]]. Do not start that many of anything; `width()` is the number to share out computing by.
+    fn carrier_limit() -> u64 {
+        if std.rt.fiber_supported() { return FIBER_CARRIERS }
+        if std.rt.fibers_active() { std.rt.POOL_SLOTS } else { provide { std.os.Libc } { std.rt.pool_carrier_limit() } }
+    }
+}
+/// What `carrier_limit()` answers on stackful tasks, and nowhere else: [[layer]] tells them by it. Far above any
+/// real number of tasks, and small enough for a caller to keep in 32 bits or to multiply.
+priv const FIBER_CARRIERS: u64 = 1_000_000_000u64
+/// Pieces `par_map` cuts its work into in test mode.
+priv const FIBER_WIDTH: u64 = 8u64
+priv fn fiber_tasks_width() -> u64 { if std.rt.fiber_test_mode() { FIBER_WIDTH } else { std.rt.fiber_width(1u64) } }
+/// Joins a task whose result nobody reads.
+priv fn fiber_join_raw(move task: Task<(), NoError>) {
+    let d = task_unwrap<(), NoError>(move task)
+    let tid = d.task_id
+    let slot = task_into_slot<(), NoError>(move d)
+    let _ = try_native_join(tid, 0u64)
+    if slot is TaskSlot.Boxed { .. } { let _ = task_take_slot<(), NoError>(move slot) }
+}
+/// Counts the child in `live` (waiting for a slot past `max_concurrency`, when the caller is the
+/// scope's owner) and queues it as a task.
+priv fn fiber_fork_id(frame: ScopeFrame, job: || -> ()) -> u64 {
+    // Before anything is counted: this one may trap. // fork:fiber
+    let below = std.rt.task_tls_read(std.sync.TLS_EXPORT_DEPTH) != 0u64
+    if below { fork_scope_check(frame) }
+    let live_addr = cell_addr(frame.live)
+    let (code, env, pay) = job_parts(job)
+    let cap: u64 = frame.max_concurrency ?? 0u64
+    if cap > 0u64 {
+        let waits = task_tid() == frame.owner
+        loop {
+            let cur = cell_load(frame.live, std.sync.Ordering.Relaxed)
+            if (cur & POOL_LIVE_COUNT) < cap || !waits || det_scope_closed(frame) { break }
+            std.rt.park_u32(live_addr, cur.to_u32())
+        }
+    }
+    // A trap that a catch point takes leaves the scope without its exit: the unwind then finds the scope here, cancels
+    // it and waits for its tasks, whose jobs lie in the frames that the trap drops. // fork:fiber
+    if below && task_tid() == frame.owner {
+        let _ = scope_hub_ready(frame)
+        let node = node_addr(frame.node)
+        if std.rt.atomic_load_at<u64>(node, std.sync.Ordering.Relaxed) == SCOPE_UNLINKED {
+            std.rt.pool_scope_link(node, cell_addr(frame.cancel_cell), live_addr | std.rt.SCOPE_FIBER_BIT)
+        }
+    }
+    let _ = cell_add(frame.live, 1u64, std.sync.Ordering.Relaxed)
+    std.rt.fiber_fork(live_addr, code, env, pay) | std.rt.TASK_ID_SCHED_FIBER
+}
+/// [[det_scope_exit]] on stackful tasks, then closes the scheduler's scope.
+priv fn fiber_scope_exit(frame: ScopeFrame) {
+    det_owner_check(task_tid() == frame.owner)
+    if frame.on_exit is .Cancel {
+        cell_store(frame.cancel_cell, SCOPE_CANCELLED, std.sync.Ordering.SeqCst)
+        if cell32_load(frame.hub.inner.linked, std.sync.Ordering.Acquire) != HUB_UNINIT { native_cancel_hub_fire_at(cancel_hub_slot_addr(frame.hub)) }
+    }
+    loop {
+        let held = cell_load(frame.live, std.sync.Ordering.SeqCst)
+        if (held & POOL_LIVE_COUNT) == 0u64 { break }
+        std.rt.park_u32(cell_addr(frame.live), held.to_u32())
+        continue
+    }
+    std.rt.retire_cancel_hub(frame.hub)
+    // Linked by [[fiber_fork_id]] below a catch point. // fork:fiber
+    std.rt.scope_unlink_linked(node_addr(frame.node))
+    std.rt.fiber_scope_close()
+}

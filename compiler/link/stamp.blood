@@ -1,0 +1,38 @@
+/// The stamp of the reload rule: what tells a running program, and a tool that reads the file, that every
+/// thread-local address in it is read anew after a call ([[compiler.tls_addr_call]]).
+///
+/// The scheduler of [[std.tasks.FiberTasks]] may hand a started task to another OS thread only in such a program.
+/// The standard library cannot know which compiler built it, so the compiler writes it down: an ELF note named
+/// `Blood`, type `1`, whose one word is the rule's version, with the weak symbol [[RELOAD_STAMP_SYMBOL]] on it.
+///
+/// - **A note, because it is found without a symbol.** `std` must link with a compiler that writes no stamp, and
+///   Blood has no weak reference; the note is mapped, and the kernel hands every program its own headers.
+/// - **Weak,** so that two runtime units in one link are no error. Each leaves its note, and they say the same.
+/// - **Only a program, on a target where tasks change threads.** An image that is loaded into a running process
+///   keeps LLVM's intrinsic. A host with exports (`--export-rt`) reads its own thread-locals anew, but the
+///   modules it exists to load do not, and they run on its scheduler: it gets no stamp.
+/// - It says how the Blood code was built, nothing about a C library in the same program.
+namespace blood.link;
+
+/// The weak symbol on the note.
+pub const RELOAD_STAMP_SYMBOL: str = "__blood_reload_rule"
+
+/// The rule's version. A change that makes the rule promise less needs a new one.
+pub const RELOAD_RULE: u32 = 1
+
+/// Whether the image that `rt` is the runtime of was built under the reload rule as a whole.
+pub fn reload_stamped(rt: compiler.RtInput) -> bool {
+    rt.mode is compiler.RtMode.Program
+        && (if compiler.target_from_triple(rt.target) is .Some(target) { compiler.tls_addr_fresh(rt.mode, target) } else { false })
+}
+
+/// The stamp as LLVM text, to append to the runtime unit; empty where [[reload_stamped]] is false.
+/// LLVM makes a section whose name starts with `.note` a note section, which `--gc-sections` keeps, and
+/// `@llvm.used` keeps the variable through link-time optimization.
+pub fn reload_stamp_ir(rt: compiler.RtInput) -> str {
+    if !reload_stamped(rt) { return "" }
+    let out = "\n@$RELOAD_STAMP_SYMBOL = weak hidden constant { i32, i32, i32, [8 x i8], i32 } "
+    out.push("{ i32 6, i32 4, i32 1, [8 x i8] c\"Blood\\00\\00\\00\", i32 $RELOAD_RULE }, section \".note.blood.reload\", align 4\n")
+    out.push("@llvm.used = appending global [1 x ptr] [ptr @$RELOAD_STAMP_SYMBOL], section \"llvm.metadata\"\n")
+    out
+}

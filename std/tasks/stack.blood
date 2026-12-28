@@ -1,0 +1,65 @@
+/// Larger stacks for what needs them, and how many more tasks there is room for.
+namespace std.tasks
+
+/// Runs `f` on a stack of at least `kib` KiB and returns what it returns: 64, 256, 1024 or 8192 KiB, the next larger of
+/// them, and 8192 for more than that. For code that recurses as deep as its input says, such as a parser: a cheap task
+/// has 256 KiB unless it asked for more, and running out of stack ends the process. An `f` that can fail returns
+/// its `try`:
+///
+/// ```blood
+/// let doc = std.tasks.on_stack(8192) { try parse(text) }?
+/// ```
+///
+/// On cheap tasks `f` runs in a task of its own, which the caller waits for. A cancel of the caller reaches the waits
+/// inside `f` and does not end this call before `f` has returned. The task-locals `f` sees are the caller's, but what it
+/// sets there ends with it. It must not take a lock that the caller holds. On threads, whose stacks are of 8 MiB,
+/// `f` is called as it is.
+///
+/// Like a plain `fork`, the call ends the process when no stack of that size can be had. A program that may stand at the
+/// host's limit looks at [[room]] first and refuses the work at `0`.
+pub fn on_stack<R>(kib: u64, f: || -> R from {}) -> R {
+    if !std.rt.fiber_on() { return f() }
+    let out: Option<R> = .None
+    let live = Atomic.new(1u64)
+    let at = std.rt.atomic_addr<u64>(live)
+    let (code, env, pay) = job_parts(|| -> () { out = .Some(f()) })
+    std.rt.fiber_fork_far(at, code, env, pay, kib, false)
+    while live.load(std.sync.Ordering.Acquire) != 0 { std.rt.park_point(at, 1, .None) }
+    match move out { .Some(r) => r, .None => on_stack_lost<R>() }
+}
+
+/// Not reached: the task that ran `f` has ended, and it ends only after `f` returned.
+priv fn on_stack_lost<R>() -> R {
+    on_stack_returned(false)
+    std.rt.cell_load_at<R>(0u64)
+}
+
+priv fn on_stack_returned(ok: bool) requires ok {}
+
+/// Runs `f` in the calling task, and gives a stack of at least `kib` KiB to every task that it forks itself, sizes as
+/// in [[on_stack]]. Not to the forks of those tasks, and not to the members of a [[TaskSet]], which has
+/// [[SetOpts]]`.stack_kib`. Nothing changes on threads.
+///
+/// ```blood
+/// std.tasks.with_fork_stack(1024) { scope { fork { deep(a) }; fork { deep(b) } } }
+/// ```
+pub fn with_fork_stack<R>(kib: u64, f: || -> R from {}) -> R needs { Tasks } {
+    // Outside every scope the caller is no task yet, and there would be nowhere to note the size.
+    scope {
+        let before = std.rt.fiber_class_forks(kib)
+        defer std.rt.fiber_class_forks_back(before)
+        f()
+    }
+}
+
+/// How many more cheap tasks fit, of the process's stack size, before the host's limit on memory maps
+/// (`vm.max_map_count`) is reached. At `0` [[Spawner.start]] hands its state back; a plain `fork` that finds no stack
+/// ends the process. A sixteenth of the limit is kept out of the count for the rest of the program.
+///
+/// A lower bound: stacks that other cores keep for their next tasks, at most a quarter of all, are not in it. But a
+/// limit on address space or on memory may be met earlier. On threads, where a fork that finds no thread runs in the
+/// caller, it is the largest number.
+pub fn room() -> u64 {
+    if !std.rt.fiber_on() { return std.u64.MAX }
+    std.rt.det_sched_dispatch(std.rt.FIBER_OP_ROOM, std.rt.fiber_sched_here(), 0u64, 0u64, 0u64)
+}

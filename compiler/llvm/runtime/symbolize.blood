@@ -57,6 +57,10 @@ priv fn push_sym_allocas(mut out: str, is_darwin: bool) {
             "  %dyn_ent = alloca i64, align 8\n  store i64 0, ptr %dyn_ent, align 8",
             "  %dyn_str = alloca ptr, align 8\n  store ptr null, ptr %dyn_str, align 8",
             "  %dyn_ssz = alloca i64, align 8\n  store i64 0, ptr %dyn_ssz, align 8",
+            // The first segment of the file that may run, and then where it lies in memory. // fork:fiber
+            "  %run_va = alloca i64, align 8\n  store i64 0, ptr %run_va, align 8", // fork:fiber
+            "  %run_sz = alloca i64, align 8\n  store i64 0, ptr %run_sz, align 8", // fork:fiber
+            "  %run_at = alloca i64, align 8\n  store i64 0, ptr %run_at, align 8", // fork:fiber
         ])
     }
 }
@@ -238,6 +242,9 @@ priv fn push_sym_init_linux_elf_phdr(mut out: str) {
         "  %p_end = add i64 %p_va, %p_msz\n  %elt_lo = icmp ult i64 %p_va, %eclo0\n  %eclo1 = select i1 %elt_lo, i64 %p_va, i64 %eclo0",
         "  %egt_hi = icmp ugt i64 %p_end, %echi0\n  %echi1 = select i1 %egt_hi, i64 %p_end, i64 %echi0",
         "  store i64 %eclo1, ptr %code_lo, align 8\n  store i64 %echi1, ptr %code_hi, align 8",
+        "  %p_flp = getelementptr inbounds i8, ptr %ph_p, i64 4\n  %p_fl = load i32, ptr %p_flp, align 1\n  %p_x = and i32 %p_fl, 1\n  %p_xb = icmp ne i32 %p_x, 0", // fork:fiber
+        "  %run_s0 = load i64, ptr %run_sz, align 8\n  %run_v0 = load i64, ptr %run_va, align 8\n  %run_no = icmp eq i64 %run_s0, 0\n  %run_is = and i1 %run_no, %p_xb", // fork:fiber
+        "  %run_s1 = select i1 %run_is, i64 %p_msz, i64 %run_s0\n  %run_v1 = select i1 %run_is, i64 %p_va, i64 %run_v0\n  store i64 %run_s1, ptr %run_sz, align 8\n  store i64 %run_v1, ptr %run_va, align 8", // fork:fiber
         "  br i1 %from_maps, label %elf_ph_mchk, label %elf_ph_next",
         "elf_ph_mchk:\n  %fo_ge = icmp uge i64 %self_foff, %p_off\n  %fo_d = sub i64 %self_foff, %p_off\n  %fo_lt = icmp ult i64 %fo_d, %p_fsz",
         "  %fo_hit = and i1 %fo_ge, %fo_lt\n  br i1 %fo_hit, label %elf_ph_mset, label %elf_ph_next",
@@ -249,7 +256,8 @@ priv fn push_sym_init_linux_elf_phdr(mut out: str) {
         "  %fin_rng = icmp ugt i64 %fin_hi, %fin_lo\n  %fin_sge = icmp uge i64 %self_va, %fin_b",
         "  %fin_srel = sub i64 %self_va, %fin_b\n  %fin_sin0 = icmp uge i64 %fin_srel, %fin_lo\n  %fin_sin1 = icmp ult i64 %fin_srel, %fin_hi",
         "  %fin0 = and i1 %fin_bok, %fin_rng\n  %fin1 = and i1 %fin0, %fin_sge\n  %fin2 = and i1 %fin1, %fin_sin0\n  %fin_ok = and i1 %fin2, %fin_sin1",
-        "  br i1 %fin_ok, label %elf_sec_chk, label %bt_hdr",
+        "  br i1 %fin_ok, label %elf_run, label %bt_hdr", // fork:fiber
+        "elf_run:\n  %run_v = load i64, ptr %run_va, align 8\n  %run_a = add i64 %run_v, %fin_b\n  store i64 %run_a, ptr %run_at, align 8\n  br label %elf_sec_chk", // fork:fiber
         "elf_unmap_fb:\n  %ef_ma = load i64, ptr %map_addr, align 8\n  %ef_ml = load i64, ptr %map_len, align 8",
         "  %ef_um = call i32 @munmap(i64 %ef_ma, i64 %ef_ml)\n  store i64 0, ptr %map_addr, align 8\n  store i64 0, ptr %map_len, align 8",
         "  br label %elf_fail_fb",
@@ -640,6 +648,14 @@ priv fn push_unwind_writer(mut out: str, link: str, target: LlvmTarget, layout: 
     out.push("  br label %pr_after_pc\npr_raw:\n")
     push_buf_copy_cstr(mut out, "hx", CRASH_HEX)
     push_buf_hex(mut out, "fpc", "%fpc")
+    if !is_darwin { // fork:fiber
+        // The address is another in each run. The offset is not, and `tools/fork/symbolize.sh` turns it into a name.
+        out.push("  %run_b = load i64, ptr %run_at, align 8\n  %run_l = load i64, ptr %run_sz, align 8\n  %run_ok = icmp ne i64 %run_b, 0\n  %run_o = sub i64 %fpc, %run_b\n  %run_in = icmp ult i64 %run_o, %run_l\n  %run_y = and i1 %run_ok, %run_in\n  br i1 %run_y, label %pr_ofs, label %pr_plain\npr_ofs:\n")
+        push_buf_copy_cstr(mut out, "olp", CRASH_OFS)
+        push_buf_hex(mut out, "ofs", "%run_o")
+        push_buf_copy_cstr(mut out, "orp", CRASH_RP_NL)
+        out.push("  br label %pr_after_pc\npr_plain:\n")
+    }
     push_buf_copy_cstr(mut out, "fnl", CRASH_NL)
     out.push("  br label %pr_after_pc\npr_after_pc:\n")
     push_ir_lines(mut out, [

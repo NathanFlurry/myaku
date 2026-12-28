@@ -57,7 +57,7 @@ pub fn std.sys.sleep_step_us(ns: u64, elapsed: u64) -> i32 {
 /// `std.rt.pool_host_wait_slice_ns()`, calling `std.rt.pool_block_hint()` after each partial slice
 /// so queued work cannot strand when no rescue thread is running.
 pub layer std.sys.Clock.Live: std.sys.Clock {
-    fn now() -> u64 = @intrinsic("monotonic_ns");
+    fn now() -> u64 { std.rt.monotonic_ns() } // fork:fiber
     fn wall() -> std.time.Timestamp = @intrinsic("wall_ns");
     fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } {
         if std.os.target() is .Windows {
@@ -76,6 +76,8 @@ pub layer std.sys.Clock.Live: std.sys.Clock {
     fn sleep(d: std.time.Duration) {
         if d.ns <= 0 { return }
         let ns: u64 = d.ns.to_u64()
+        let fibers = std.rt.det_sched_slot() // fork:fiber
+        if fibers != 0u64 { let _ = std.rt.det_sched_dispatch(std.rt.DET_OP_SLEEP, fibers, ns, 0u64, 0u64); return }
         let start = std.rt.monotonic_ns()
         let is_wasm = std.os.target() is .Wasm
         let tok = if !is_wasm { std.rt.enter_blocking(.Syscall) } else { std.rt.block_token_none() }

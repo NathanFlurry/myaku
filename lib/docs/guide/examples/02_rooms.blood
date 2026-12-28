@@ -1,0 +1,47 @@
+/// Rooms by name, one task each. Whoever holds the set can open and close them.
+namespace guide02
+
+/// One room: open for `ms`, then it answers how long that was.
+fn room(ms: i64) -> i64 needs { std.tasks.Tasks } {
+    // A cancel cuts the sleep. The room still leaves in its own way.
+    let _ = try std.tasks.sleep(std.time.millis(ms))
+    ms
+}
+
+/// Opens four rooms under three names, closes one, and tells how each ended.
+fn manage(rooms: myaku.task.Keyed<str, i64, i64>) -> Vec<str> needs { std.sys.Poll } {
+    let _ = rooms.start("garden", 5)
+    let _ = rooms.start("lobby", 60_000)
+    // The name is taken, so the first lobby is cancelled.
+    let _ = rooms.start("lobby", 30)
+    let _ = rooms.start("attic", 60_000)
+    let _ = rooms.cancel("attic")
+    let lines: Vec<str> = []
+    loop {
+        // Fails `Closed` once no room is open and every end was taken.
+        let (name, end) = rooms.next() catch { _ => break }
+        match end {
+            .Finished(ms) => lines.push("$name: finished after $ms ms"),
+            _ => lines.push("$name: closed"),
+        }
+    }
+    lines.sort()
+    lines
+}
+
+/// The body that every room runs is written once, here. Leaving the second block closes the rooms that are
+/// still open and waits for them.
+fn run_rooms() -> Vec<str> needs { std.tasks.Tasks, std.sys.Poll } {
+    myaku.task.Keyed.run<str, i64, i64, Vec<str>>(myaku.task.SetOpts {}, { move ms: i64 => room(ms) }) { rooms => manage(rooms) }
+}
+
+fn say(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$line\n") }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.FiberTasks } {
+        for line in run_rooms() { say(line) }
+        let sizes = myaku.task.all<str, u64>(["one", "three", "fifteen"]) { word => word.len() }
+        say("sizes: ${sizes[0]} ${sizes[1]} ${sizes[2]}")
+        0
+    }
+}

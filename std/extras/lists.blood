@@ -1,0 +1,32 @@
+/// List and slice functions by the names people look for first.
+namespace std;
+
+/// Makes `v` exactly `len` items long: drops the items past `len`, or appends clones of `fill`.
+/// [[std.Vec.resize_u8]] does it for bytes that start at zero.
+pub fn std.Vec.resize<T: std.Clone>(mut v: Vec<T>, len: u64, move fill: T) {
+    let n: u64 = v.len()
+    if len <= n {
+        v.truncate(len)
+        return
+    }
+    v.reserve(len - n)
+    for _ in n + 1..len { v.push(fill.clone()) }
+    v.push(move fill)
+}
+
+/// Appends a clone of every item of `more`, in order. [[std.Vec.append_cloned]] and
+/// [[std.Vec.append_copy]] take a `Vec`; this takes any part of one, and a fixed array.
+pub fn std.Vec.extend_from_slice<T: std.Clone>(mut v: Vec<T>, more: [T]) {
+    if more.len == 0 { return }
+    v.reserve(more.len)
+    for i in 0..more.len { v.push(more[i].clone()) }
+}
+
+/// Whether an item of `xs` equals `x`, as [[std.Vec.contains]] answers for a `Vec`. Takes a fixed
+/// array too.
+pub fn std.slice.contains<T: std.Eq>(xs: [T], x: T) -> bool {
+    for i in 0..xs.len {
+        if std.Eq.eq(xs[i], x) { return true }
+    }
+    false
+}

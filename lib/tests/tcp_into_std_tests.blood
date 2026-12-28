@@ -1,0 +1,27 @@
+/// Translated from tests/tcp_into_std.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 1 test, translated. A socket has one form, so turning Tokio's into std's and back is setting it to blocking and to
+/// non-blocking. In the second state a read that finds nothing says so, and a `Select` waits.
+namespace myaku_tokio_tests
+
+test "tcp_into_std: tcp_into_std" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (client, stream) = bidi_socketpair()?
+        net_set_nonblocking(stream, false)
+        net_send(client, b"Hello world!")
+        let blocking = bidi_exact(stream, 12)
+        net_set_nonblocking(stream, true)
+        let buf = std.bytes.Bytes.new()
+        let nothing = net_try_read(stream, mut buf, 12)
+        net_send(client, b"Hello tokio!")
+        while buf.len() < 12 {
+            assert net_wait(stream.borrow(), .Readable)
+            let _ = net_try_read(stream, mut buf, 12 - buf.len())
+        }
+        std.sys.Net.close_quiet(move client)
+        std.sys.Net.close_quiet(move stream)
+        assert blocking == "Hello world!"
+        assert nothing is .None
+        assert buf.to_str()? == "Hello tokio!"
+    }
+}

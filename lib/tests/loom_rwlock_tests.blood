@@ -1,0 +1,104 @@
+/// Translated from src/sync/tests/loom_rwlock.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 3 tests: 3 translated. A test runs once for each of 1,000 seeds, and the seed picks which task goes next.
+/// **That explores the order of tasks on one scheduler, not the order of memory between cores**, which loom
+/// does explore. The last test runs the same rounds on real cores, in the orders that chance gives. See
+/// loom_notify_tests.blood, which also has the helpers.
+///
+/// `write` and `write_owned` are one call here: a [[myaku.WriteHeld]] borrows nothing.
+namespace myaku_tokio_tests
+
+/// Adds 5 in two halves, so that a task that gets in between would show.
+priv fn loom_rwlock_add_five(l: myaku.RwLock<u64>) needs { std.sys.Poll } {
+    loom_turn()
+    let h = sync_rwlock_write<u64>(l)
+    l.get_write(h) { mut v => v += 2 }
+    loom_turn()
+    l.get_write(h) { mut v => v += 3 }
+    l.unlock_write(move h)
+}
+/// Reads twice under one lock. Both reads must see the same value.
+priv fn loom_rwlock_read(l: myaku.RwLock<u64>) -> u64 needs { std.sys.Poll } {
+    loom_turn()
+    let h = sync_rwlock_read<u64>(l)
+    let v = l.get_read(h) { v => v }
+    loom_turn()
+    loom_check(l.get_read(h) { again => again == v })
+    l.unlock_read(move h)
+    v
+}
+
+// loom_rwlock.rs: concurrent_write
+priv fn loom_rwlock_concurrent_write_round() needs { std.tasks.Tasks, std.sys.Poll } {
+    let l = myaku.RwLock.new<u64>(0)
+    scope {
+        let t1 = fork { loom_rwlock_add_five(l) }
+        let t2 = fork { loom_rwlock_add_five(l) }
+        t1.join_ok()
+        t2.join_ok()
+    }
+    loom_check(loom_rwlock_read(l) == 10)
+    l.release()
+}
+test "loom_rwlock: concurrent_write" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { loom_model() { => loom_rwlock_concurrent_write_round() } }
+}
+
+// loom_rwlock.rs: concurrent_read_write
+priv fn loom_rwlock_concurrent_read_write_round() needs { std.tasks.Tasks, std.sys.Poll } {
+    let l = myaku.RwLock.new<u64>(0)
+    scope {
+        let t1 = fork { loom_rwlock_add_five(l) }
+        let t2 = fork { loom_rwlock_add_five(l) }
+        let t3 = fork { loom_rwlock_read(l) }
+        let here = loom_rwlock_read(l)
+        loom_check(here == 0 || here == 5 || here == 10)
+        t1.join_ok()
+        t2.join_ok()
+        let there = t3.join_ok()
+        loom_check(there == 0 || there == 5 || there == 10)
+    }
+    loom_check(loom_rwlock_read(l) == 10)
+    l.release()
+}
+test "loom_rwlock: concurrent_read_write" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { loom_model() { => loom_rwlock_concurrent_read_write_round() } }
+}
+
+/// `*lock.write().await = 2`.
+priv fn loom_rwlock_set_two(l: myaku.RwLock<u64>) needs { std.sys.Poll } {
+    loom_turn()
+    let h = sync_rwlock_write<u64>(l)
+    l.get_write(h) { mut v => v = 2 }
+    l.unlock_write(move h)
+}
+
+// loom_rwlock.rs: downgrade
+priv fn loom_rwlock_downgrade_round() needs { std.tasks.Tasks, std.sys.Poll } {
+    let l = myaku.RwLock.new<u64>(1)
+    scope {
+        let w = sync_rwlock_write<u64>(l)
+        let t = fork { loom_rwlock_set_two(l) }
+        loom_turn()
+        let r = l.downgrade(move w)
+        loom_turn()
+        // The waiting writer does not get in between.
+        loom_check(l.get_read(r) { v => v == 1 })
+        l.unlock_read(move r)
+        t.join_ok()
+    }
+    loom_check(loom_rwlock_read(l) == 2)
+    l.release()
+}
+test "loom_rwlock: downgrade" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { loom_model() { => loom_rwlock_downgrade_round() } }
+}
+
+// The same rounds without a seed: on several cores if the run has them, in whatever order they get.
+test "loom_rwlock: without a seed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        loom_free() { => loom_rwlock_concurrent_write_round() }
+        loom_free() { => loom_rwlock_concurrent_read_write_round() }
+        loom_free() { => loom_rwlock_downgrade_round() }
+    }
+}

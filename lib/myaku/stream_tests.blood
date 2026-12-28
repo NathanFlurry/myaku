@@ -1,0 +1,660 @@
+/// Every test runs on the task layer the test command picks; see the README.
+namespace myaku.stream
+
+/// A closed queue that holds `0..n`.
+priv fn numbers(n: u64) -> std.sync.Channel<u64> {
+    let q = std.sync.Channel.unbounded<u64>()
+    for i in 0..n { let _ = q.try_send(i) }
+    q.close()
+    q
+}
+
+/// A sleep whose end says nothing: the time is up or the scope was cancelled.
+priv fn nap(ms: u64) needs { std.tasks.Tasks } { let _ = try std.tasks.sleep(std.time.millis(ms.to_i64())) }
+
+/// Waits until `a` reads `n`. `false` after 10 seconds.
+priv fn reads(a: Atomic<u64>, n: u64) -> bool needs { std.tasks.Tasks } {
+    for _ in 0..10_000 {
+        if a.load(std.sync.Ordering.SeqCst) == n { return true }
+        nap(1)
+    }
+    false
+}
+
+/// Waits until `q` holds `n` items. `false` after 10 seconds.
+priv fn holds(q: std.sync.Channel<u64>, n: u64) -> bool needs { std.tasks.Tasks } {
+    for _ in 0..10_000 {
+        if q.len() == n { return true }
+        nap(1)
+    }
+    false
+}
+
+/// How many calls run now, and the most there ever were.
+priv struct Gauge { now: Atomic<u64>, most: Atomic<u64> }
+priv fn gauge() -> Gauge { Gauge { now: Atomic.new<u64>(0), most: Atomic.new<u64>(0) } }
+priv fn enter(g: Gauge) {
+    let now = g.now.fetch_add(1, std.sync.Ordering.SeqCst) + 1
+    while true {
+        let most = g.most.load(std.sync.Ordering.SeqCst)
+        if now <= most { return }
+        let (_, set) = g.most.compare_exchange(most, now, std.sync.Ordering.SeqCst, std.sync.Ordering.SeqCst)
+        if set { return }
+    }
+}
+priv fn leave(g: Gauge) { let _ = g.now.fetch_sub(1, std.sync.Ordering.SeqCst) }
+
+/// `input` through [[map_ordered]] or [[map_unordered]], doubling each number after a sleep of `n % 4` ms.
+priv fn doubled(ordered: bool, input: std.sync.Channel<u64>, out: std.sync.Channel<u64>, limit: u64, g: Gauge) needs { std.tasks.Tasks } {
+    let tx = out.sink()
+    input.with_receiver { rx => {
+        if ordered {
+            map_ordered<u64, u64>(rx, tx, limit) { n => { enter(g); nap(n % 4); leave(g); n * 2 } }
+        } else {
+            map_unordered<u64, u64>(rx, tx, limit) { n => { enter(g); nap(n % 4); leave(g); n * 2 } }
+        }
+    } }
+    tx.release()
+}
+
+/// The same with calls that wait until `limit` of them have run at once.
+priv fn crowded(ordered: bool, input: std.sync.Channel<u64>, out: std.sync.Channel<u64>, limit: u64, g: Gauge) needs { std.tasks.Tasks } {
+    let tx = out.sink()
+    input.with_receiver { rx => {
+        if ordered {
+            map_ordered<u64, u64>(rx, tx, limit) { n => { enter(g); let _ = reads(g.most, limit); nap(n % 3); leave(g); n * 2 } }
+        } else {
+            map_unordered<u64, u64>(rx, tx, limit) { n => { enter(g); let _ = reads(g.most, limit); nap(n % 3); leave(g); n * 2 } }
+        }
+    } }
+    tx.release()
+}
+
+/// The same with calls that never end by themselves. They count in `g`.
+priv fn stuck(ordered: bool, input: std.sync.Channel<u64>, out: std.sync.Channel<u64>, limit: u64, g: Gauge) needs { std.tasks.Tasks } {
+    let tx = out.sink()
+    input.with_receiver { rx => {
+        if ordered {
+            map_ordered<u64, u64>(rx, tx, limit) { n => { enter(g); nap(600_000); leave(g); n } }
+        } else {
+            map_unordered<u64, u64>(rx, tx, limit) { n => { enter(g); nap(600_000); leave(g); n } }
+        }
+    } }
+    tx.release()
+}
+
+/// Sends 1,000 numbers through a map with a limit of 1,000 and calls that take half a second. Returns how
+/// many results came out before 8 seconds passed without one. `early` closes the input before the map
+/// starts; otherwise it stays open until the results are in. A cancel ends the map, so a map that is
+/// stuck fails the test instead of hanging it.
+priv fn over_the_top(ordered: bool, early: bool) -> u64 needs { std.tasks.Tasks } {
+    let input = std.sync.Channel.unbounded<u64>()
+    for i in 0..1_000 { let _ = input.try_send(i) }
+    if early { input.close() }
+    let output = std.sync.Channel.unbounded<u64>()
+    let got: u64 = 0
+    scope {
+        let stop = std.tasks.scope_token()
+        scope {
+            let work = fork { long_calls(ordered, input, output, 1_000) }
+            while got < 1_000 {
+                let v = output.recv_timeout(8_000_000_000).ok() ?? break
+                if ordered && v != got { break }
+                got += 1
+            }
+            stop.cancel()
+            work.join_ok()
+        }
+    }
+    std.sync.Channel.release(move input)
+    std.sync.Channel.release(move output)
+    got
+}
+
+/// Sends 5 numbers through a map of its own and returns how many came out.
+priv fn inner_map(ordered: bool) -> u64 needs { std.tasks.Tasks } {
+    let input = numbers(5)
+    let output = std.sync.Channel.unbounded<u64>()
+    doubled(ordered, input, output, 3, gauge())
+    let n = output.len()
+    std.sync.Channel.release(move input)
+    std.sync.Channel.release(move output)
+    n
+}
+
+/// Numbers unchanged, after half a second each.
+priv fn long_calls(ordered: bool, input: std.sync.Channel<u64>, out: std.sync.Channel<u64>, limit: u64) needs { std.tasks.Tasks } {
+    let tx = out.sink()
+    input.with_receiver { rx => {
+        if ordered {
+            map_ordered<u64, u64>(rx, tx, limit) { n => { nap(500); n } }
+        } else {
+            map_unordered<u64, u64>(rx, tx, limit) { n => { nap(500); n } }
+        }
+    } }
+    tx.release()
+}
+
+/// Numbers unchanged; the call for 0 does not end until `open` reads 1. `ran` counts the calls that ended.
+priv fn slow_zero(ordered: bool, input: std.sync.Channel<u64>, out: std.sync.Channel<u64>, limit: u64, open: Atomic<u64>, ran: Atomic<u64>) needs { std.tasks.Tasks } {
+    let tx = out.sink()
+    input.with_receiver { rx => {
+        if ordered {
+            map_ordered<u64, u64>(rx, tx, limit) { n => { if n == 0 { let _ = reads(open, 1) }; let _ = ran.fetch_add(1, std.sync.Ordering.SeqCst); n } }
+        } else {
+            map_unordered<u64, u64>(rx, tx, limit) { n => { if n == 0 { let _ = reads(open, 1) }; let _ = ran.fetch_add(1, std.sync.Ordering.SeqCst); n } }
+        }
+    } }
+    tx.release()
+}
+
+/// Calls that take no time and make a text too long to be stored in place. Closes `out` at the end.
+priv fn named(input: std.sync.Channel<u64>, out: std.sync.Channel<str>, limit: u64) needs { std.tasks.Tasks } {
+    let tx = out.sink()
+    input.with_receiver { rx => map_ordered<u64, str>(rx, tx, limit) { n => "item number $n of a long run" } }
+    tx.close()
+    tx.release()
+}
+
+/// A receiver of its own on `q`. The last one to go closes the queue, so a test keeps it to the end.
+priv fn reader(q: std.sync.Channel<u64>) -> std.sync.Receiver<u64> { q.with_receiver { r => r.share() } }
+
+/// Runs [[merge]] and says how it ended: 1 done, 3 cancelled.
+priv fn merged(a: std.sync.Receiver<u64>, b: std.sync.Receiver<u64>, out: std.sync.Channel<u64>) -> u64 needs { std.sys.Poll } {
+    let tx = out.sink()
+    let end = try merge<u64>(a, b, tx)
+    tx.release()
+    match end { .Ok(_) => 1, .Err(_) => 3 }
+}
+
+/// Runs [[recv_batch]]. 1000 closed, 2000 cancelled, else what it returned.
+priv fn batch(rx: std.sync.Receiver<u64>, mut into: Vec<u64>, max: u64) -> u64 needs { std.sys.Poll } {
+    recv_batch<u64>(rx, mut into, max) catch { myaku.Closed { .. } => 1000, std.tasks.Cancelled { .. } => 2000 }
+}
+
+test "merge forwards both inputs until both close" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let a = std.sync.Channel.unbounded<u64>()
+        let b = std.sync.Channel.unbounded<u64>()
+        let ra = reader(a)
+        let rb = reader(b)
+        let out = std.sync.Channel.unbounded<u64>()
+        scope {
+            let end = fork { merged(ra, rb, out) }
+            for i in 0..50 { let _ = a.try_send(i); let _ = b.try_send(1000 + i) }
+            assert holds(out, 100)
+            // One closed input does not end it.
+            a.close()
+            nap(5)
+            for i in 50..60 { let _ = b.try_send(1000 + i) }
+            assert holds(out, 110)
+            b.close()
+            assert end.join_ok() == 1
+        }
+        let next_a: u64 = 0
+        let next_b: u64 = 1000
+        for v in out.into_vec() {
+            if v < 1000 { assert v == next_a; next_a += 1 } else { assert v == next_b; next_b += 1 }
+        }
+        assert next_a == 50 && next_b == 1060
+        ra.release()
+        rb.release()
+        std.sync.Channel.release(move a)
+        std.sync.Channel.release(move b)
+    }
+}
+
+test "merge lets two busy inputs take turns" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let a = numbers(100)
+        let b = std.sync.Channel.unbounded<u64>()
+        let ra = reader(a)
+        let rb = reader(b)
+        for i in 0..100 { let _ = b.try_send(1000 + i) }
+        b.close()
+        let out = std.sync.Channel.unbounded<u64>()
+        assert merged(ra, rb, out) == 1
+        let got = out.into_vec()
+        assert got.len() == 200
+        let from_b: u64 = 0
+        for i in 0..20 { if got[i] >= 1000 { from_b += 1 } }
+        assert from_b == 10
+        ra.release()
+        rb.release()
+        std.sync.Channel.release(move a)
+        std.sync.Channel.release(move b)
+    }
+}
+
+test "merge returns when the output is closed, with both inputs still open" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let a = std.sync.Channel.unbounded<u64>()
+        let b = std.sync.Channel.unbounded<u64>()
+        let ra = reader(a)
+        let rb = reader(b)
+        let out = std.sync.Channel.unbounded<u64>()
+        out.close()
+        let _ = b.try_send(1)
+        let _ = b.try_send(2)
+        assert merged(ra, rb, out) == 1
+        // It stopped at the first item it could not deliver.
+        assert b.len() == 1
+        ra.release()
+        rb.release()
+        std.sync.Channel.release(move a)
+        std.sync.Channel.release(move b)
+        std.sync.Channel.release(move out)
+    }
+}
+
+test "merge ends with Cancelled while it waits for an item and while it waits for room" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let a = std.sync.Channel.unbounded<u64>()
+        let b = std.sync.Channel.unbounded<u64>()
+        let ra = reader(a)
+        let rb = reader(b)
+        // One output per call: the call's sender is the last one, so it closes the queue when it goes.
+        let unused = std.sync.Channel.new<u64>(1)
+        let out = std.sync.Channel.new<u64>(1)
+        let ends = Atomic.new<u64>(0)
+        let idle = try { with_timeout(std.time.millis(20)) { let _ = ends.fetch_add(merged(ra, rb, unused), std.sync.Ordering.SeqCst) } }
+        assert idle is .Err(_)
+        assert ends.load(std.sync.Ordering.SeqCst) == 3
+        for i in 0..5 { let _ = a.try_send(i) }
+        scope {
+            let stop = std.tasks.scope_token()
+            scope {
+                let work = fork { merged(ra, rb, out) }
+                assert holds(a, 3)
+                stop.cancel()
+                assert work.join_ok() == 3
+            }
+        }
+        // One delivered, one in hand and lost, three never taken.
+        assert out.len() == 1 && a.len() == 3
+        ra.release()
+        rb.release()
+        std.sync.Channel.release(move a)
+        std.sync.Channel.release(move b)
+        std.sync.Channel.release(move unused)
+        std.sync.Channel.release(move out)
+    }
+}
+
+test "merge cancelled right after an item was handed to it still delivers the item" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let lost: u64 = 0
+        for _ in 0..50 {
+            let a = std.sync.Channel.unbounded<u64>()
+            let b = std.sync.Channel.unbounded<u64>()
+            let ra = reader(a)
+            let rb = reader(b)
+            let out = std.sync.Channel.unbounded<u64>()
+            // The call's own sender must not be the last one, or the queue closes with it.
+            let keep = out.sink()
+            scope {
+                let stop = std.tasks.scope_token()
+                scope {
+                    let work = fork { merged(ra, rb, out) }
+                    nap(5)
+                    let _ = a.try_send(1)
+                    stop.cancel()
+                    work.join_ok()
+                }
+            }
+            // Delivered, or never taken.
+            lost += 1 - (out.len() + a.len())
+            keep.release()
+            ra.release()
+            rb.release()
+            std.sync.Channel.release(move a)
+            std.sync.Channel.release(move b)
+            std.sync.Channel.release(move out)
+        }
+        assert lost == 0
+    }
+}
+
+test "recv_batch waits for one item and takes what is ready" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let q = std.sync.Channel.unbounded<u64>()
+        let rx = reader(q)
+        let into: Vec<u64> = [77]
+        for i in 0..5 { let _ = q.try_send(i) }
+        assert batch(rx, mut into, 3) == 3
+        assert batch(rx, mut into, 0) == 0
+        assert batch(rx, mut into, 100) == 2
+        let want: Vec<u64> = [77, 0, 1, 2, 3, 4]
+        assert into == want
+        // Nothing is there: it waits, for one item and no longer.
+        scope {
+            let later = fork { nap(10); let _ = q.try_send(9) }
+            assert batch(rx, mut into, 4) == 1
+            later.join_ok()
+        }
+        assert into[6] == 9
+        rx.release()
+        std.sync.Channel.release(move q)
+    }
+}
+
+test "recv_batch hands out what is left before it says Closed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let q = numbers(3)
+        let rx = reader(q)
+        let into: Vec<u64> = []
+        assert batch(rx, mut into, 10) == 3
+        assert batch(rx, mut into, 10) == 1000
+        assert into.len() == 3
+        rx.release()
+        std.sync.Channel.release(move q)
+        // Closed while it waits.
+        let p = std.sync.Channel.unbounded<u64>()
+        let rp = reader(p)
+        scope {
+            let later = fork { nap(10); p.close() }
+            assert batch(rp, mut into, 10) == 1000
+            later.join_ok()
+        }
+        rp.release()
+        std.sync.Channel.release(move p)
+    }
+}
+
+test "recv_batch ends with Cancelled and leaves the items of a cancelled scope alone" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let q = std.sync.Channel.unbounded<u64>()
+        let rx = reader(q)
+        let ends = Atomic.new<u64>(0)
+        let r = try { with_timeout(std.time.millis(20)) {
+            let mine: Vec<u64> = []
+            let first = batch(rx, mut mine, 4)
+            let _ = q.try_send(1)
+            let _ = ends.fetch_add(first + batch(rx, mut mine, 4), std.sync.Ordering.SeqCst)
+        } }
+        assert r is .Err(_)
+        assert ends.load(std.sync.Ordering.SeqCst) == 4000
+        assert q.len() == 1
+        rx.release()
+        std.sync.Channel.release(move q)
+    }
+}
+
+test "map_ordered keeps input order" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let input = numbers(200)
+        let output = std.sync.Channel.unbounded<u64>()
+        let out = output.sink()
+        input.with_receiver { rx => map_ordered<u64, u64>(rx, out, 8) { n => {
+            // Later items are faster, so results get ready out of order.
+            nap(8 - n % 8)
+            n * 2
+        } } }
+        out.release()
+        let got = output.into_vec()
+        assert got.len() == 200
+        for i in 0..200 { assert got[i] == i * 2 }
+        std.sync.Channel.release(move input)
+    }
+}
+
+test "map_ordered keeps order and loses nothing with fast calls and a small output" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let input = numbers(20_000)
+        let output = std.sync.Channel.new<str>(4)
+        scope {
+            let work = fork { named(input, output, 16) }
+            let next: u64 = 0
+            loop {
+                let s = output.recv() ?? break
+                assert s == "item number $next of a long run"
+                next += 1
+            }
+            assert next == 20_000
+            work.join_ok()
+        }
+        std.sync.Channel.release(move input)
+        std.sync.Channel.release(move output)
+    }
+}
+
+test "map_ordered holds back at most limit results behind a slow first item" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let input = numbers(20)
+        let output = std.sync.Channel.unbounded<u64>()
+        let ran = Atomic.new<u64>(0)
+        let open = Atomic.new<u64>(0)
+        scope {
+            let work = fork { slow_zero(true, input, output, 4, open, ran) }
+            // Items 1, 2 and 3 are done. Item 4 may not start before item 0 is out.
+            assert reads(ran, 3)
+            nap(20)
+            assert ran.load(std.sync.Ordering.SeqCst) == 3
+            assert input.len() == 16 && output.len() == 0
+            open.store(1, std.sync.Ordering.SeqCst)
+            work.join_ok()
+        }
+        let got = output.into_vec()
+        assert got.len() == 20
+        for i in 0..20 { assert got[i] == i }
+        std.sync.Channel.release(move input)
+    }
+}
+
+test "map_unordered sends results as they are ready" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let input = numbers(6)
+        let output = std.sync.Channel.unbounded<u64>()
+        let ran = Atomic.new<u64>(0)
+        let open = Atomic.new<u64>(0)
+        scope {
+            let work = fork { slow_zero(false, input, output, 2, open, ran) }
+            // All others pass the first one.
+            assert holds(output, 5)
+            open.store(1, std.sync.Ordering.SeqCst)
+            work.join_ok()
+        }
+        let got = output.into_vec()
+        assert got.len() == 6 && got[5] == 0
+        std.sync.Channel.release(move input)
+    }
+}
+
+test "no more than limit items run at once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for ordered in [true, false] {
+            for limit in [1u64, 3, 200] {
+                let input = numbers(400)
+                let output = std.sync.Channel.unbounded<u64>()
+                let g = gauge()
+                crowded(ordered, input, output, limit, g)
+                assert g.most.load(std.sync.Ordering.SeqCst) == limit
+                let sum: u64 = 0
+                let got = output.into_vec()
+                for v in got { sum += v }
+                assert got.len() == 400 && sum == 400 * 399
+                std.sync.Channel.release(move input)
+            }
+        }
+    }
+}
+
+test "a full output stops the intake after limit items" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for ordered in [true, false] {
+            let input = numbers(20)
+            let output = std.sync.Channel.new<u64>(1)
+            let g = gauge()
+            scope {
+                let work = fork { doubled(ordered, input, output, 3, g) }
+                // One result is in the output, three items are taken and wait for room.
+                assert holds(input, 16)
+                nap(20)
+                assert input.len() == 16 && output.len() == 1
+                let sum: u64 = 0
+                for _ in 0..20 { sum += output.recv() ?? 100_000 }
+                assert sum == 20 * 19
+                work.join_ok()
+            }
+            std.sync.Channel.release(move input)
+            std.sync.Channel.release(move output)
+        }
+    }
+}
+
+test "a limit of 0 is 1, a huge limit starts only what there is, and an empty input ends at once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for ordered in [true, false] {
+            for (limit, items, most) in [(0u64, 5u64, 1u64), (std.u64.MAX, 7, 7), (4, 0, 0)] {
+                let input = numbers(items)
+                let output = std.sync.Channel.unbounded<u64>()
+                let g = gauge()
+                doubled(ordered, input, output, limit, g)
+                assert g.most.load(std.sync.Ordering.SeqCst) <= most
+                assert output.len() == items
+                std.sync.Channel.release(move input)
+                std.sync.Channel.release(move output)
+            }
+        }
+    }
+}
+
+// A layer may run fewer tasks at once than `limit` and keep the others waiting for a place: std's threads
+// stop at some hundreds. A task that waits like that must not hold an item.
+test "map_ordered with a limit above what the task layer runs at once loses nothing and ends" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert over_the_top(true, true) == 1_000
+        assert over_the_top(true, false) == 1_000
+    }
+}
+
+test "map_unordered with a limit above what the task layer runs at once handles every item while its input is open" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert over_the_top(false, false) == 1_000
+        assert over_the_top(false, true) == 1_000
+    }
+}
+
+// The calls of the outer map take every place there is, and then each needs tasks of its own.
+test "maps inside the calls of a map end when the task layer is full" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for ordered in [true, false] {
+            let input = numbers(1_000)
+            let output = std.sync.Channel.unbounded<u64>()
+            let tx = output.sink()
+            input.with_receiver { rx => map_unordered<u64, u64>(rx, tx, 1_000) { _ => { nap(200); inner_map(ordered) } } }
+            tx.release()
+            let got = output.into_vec()
+            assert got.len() == 1_000
+            for n in got { assert n == 5 }
+            std.sync.Channel.release(move input)
+        }
+    }
+}
+
+test "a closed output ends the map while its input is open and a call is still running" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for ordered in [true, false] {
+            let input = std.sync.Channel.unbounded<u64>()
+            let output = std.sync.Channel.unbounded<u64>()
+            output.close()
+            let _ = input.try_send(0)
+            let _ = input.try_send(1)
+            let out = output.sink()
+            // Item 1 never ends by itself, and the call itself waits for an item that never comes.
+            input.with_receiver { rx => {
+                if ordered {
+                    map_ordered<u64, u64>(rx, out, 3) { n => { nap(if n == 0 { 10 } else { 600_000 }); n } }
+                } else {
+                    map_unordered<u64, u64>(rx, out, 3) { n => { nap(if n == 0 { 10 } else { 600_000 }); n } }
+                }
+            } }
+            out.release()
+            assert output.len() == 0
+            std.sync.Channel.release(move input)
+            std.sync.Channel.release(move output)
+        }
+    }
+}
+
+test "a cancel ends every call and sends nothing more" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for ordered in [true, false] {
+            // With fewer items than the limit the call waits for input; with more, for its tasks.
+            for items in [2u64, 20] {
+                let input = std.sync.Channel.unbounded<u64>()
+                for i in 0..items { let _ = input.try_send(i) }
+                let output = std.sync.Channel.unbounded<u64>()
+                let g = gauge()
+                let running = if items < 4 { items } else { 4 }
+                scope {
+                    let stop = std.tasks.scope_token()
+                    scope {
+                        let work = fork { stuck(ordered, input, output, 4, g) }
+                        assert reads(g.now, running)
+                        stop.cancel()
+                        work.join_ok()
+                    }
+                }
+                assert g.most.load(std.sync.Ordering.SeqCst) == running
+                assert g.now.load(std.sync.Ordering.SeqCst) == 0
+                assert output.len() == 0
+                assert input.len() == if items < 4 { 0 } else { items - 4 }
+                std.sync.Channel.release(move input)
+                std.sync.Channel.release(move output)
+            }
+        }
+    }
+}
+
+test "a cancel ends a map that waits for room in its output" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for ordered in [true, false] {
+            let input = numbers(20)
+            let output = std.sync.Channel.new<u64>(1)
+            let g = gauge()
+            scope {
+                let stop = std.tasks.scope_token()
+                scope {
+                    let work = fork { doubled(ordered, input, output, 3, g) }
+                    // One result is out, and three calls have ended whose results have no room.
+                    assert holds(input, 16) && reads(g.now, 0)
+                    stop.cancel()
+                    work.join_ok()
+                }
+            }
+            assert output.len() == 1 && input.len() == 16
+            std.sync.Channel.release(move input)
+            std.sync.Channel.release(move output)
+        }
+    }
+}
+
+test "a map cut short at any moment ends, and what it sent in order has no gap" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cut: u64 = 0
+        for round in 0..120 {
+            let input = numbers(400)
+            let output = std.sync.Channel.unbounded<u64>()
+            let g = gauge()
+            // Every third round the reader leaves instead: its queue closes while results are on their way.
+            if round % 3 == 0 {
+                scope {
+                    let work = fork { doubled(true, input, output, 6, g) }
+                    nap(round % 7)
+                    output.close()
+                    work.join_ok()
+                }
+            } else {
+                let r = try { with_timeout(std.time.nanos((round % 11 + 1) * 700_000)) { doubled(true, input, output, 6, g) } }
+                if r is .Err(_) { cut += 1 }
+            }
+            assert g.now.load(std.sync.Ordering.SeqCst) == 0
+            let next: u64 = 0
+            for v in output.into_vec() { assert v == next * 2; next += 1 }
+            std.sync.Channel.release(move input)
+        }
+        // Not all 80: a machine under load may let a call finish before its timer runs.
+        assert cut > 40
+    }
+}

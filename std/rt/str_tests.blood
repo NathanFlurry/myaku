@@ -306,6 +306,8 @@ test "cross-thread small strs drop to owner slabs without entering caller TLS ca
     let outs: Vec<WorkerStrs> = provide { Arena, std.tasks.Tasks = std.tasks.PoolTasks } { std.tasks.par_map(jobs.view_of(), worker_carve_strs) }
     assert outs.len() == 16u64
     buf_flush()
+    // Slabs of its own, so this thread takes over none that a worker gave up. fork:fiber
+    let (hold0, hold1): (u64, u64) = slab_reuse_none()
     let lit: str = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
     let (lp, _, _) = rt_str_parts(lit)
     let main_pin0: str = str_copy_bytes(lp, 24u64, 0u64)
@@ -325,6 +327,9 @@ test "cross-thread small strs drop to owner slabs without entering caller TLS ca
         assert str_cap(mut w.s0) == 24u64 && str_cap(mut w.s1) == want_cap1
         let check0: bool = foreign && slab_holds(p0) && slab_of(p0) == slab_of(pp0)
         let check1: bool = foreign && slab_holds(p1) && slab_of(p1) == slab_of(pp1)
+        // A thread of another test may take over a slab its worker gave up: then its count says nothing here. fork:fiber
+        let own0: u64 = if check0 { rt_atomic_load_u64(slab_of(p0), SLAB_OWNER) } else { 0u64 }
+        let own1: u64 = if check1 { rt_atomic_load_u64(slab_of(p1), SLAB_OWNER) } else { 0u64 }
         let rem0: u64 = if check0 { rt_atomic_load_u64(slab_of(p0), SLAB_REMOTE) } else { 0u64 }
         let rem1: u64 = if check1 { rt_atomic_load_u64(slab_of(p1), SLAB_REMOTE) } else { 0u64 }
         assert drop_str_in_scope(move w.s0) == 24u64
@@ -332,12 +337,12 @@ test "cross-thread small strs drop to owner slabs without entering caller TLS ca
         if foreign {
             assert cache_count(0u64) == 0u64 && cache_count(1u64) == 0u64
             if check0 {
-                assert rt_atomic_load_u64(slab_of(p0), SLAB_REMOTE) == rem0 + 1u64
-                assert slab_remote_freed(slab_of(p0), p0, 0u64)
+                let counted: bool = rt_atomic_load_u64(slab_of(p0), SLAB_REMOTE) == rem0 + 1u64 && slab_remote_freed(slab_of(p0), p0, 0u64) // fork:fiber
+                assert counted || rt_atomic_load_u64(slab_of(p0), SLAB_OWNER) != own0
             }
             if check1 {
-                assert rt_atomic_load_u64(slab_of(p1), SLAB_REMOTE) == rem1 + 1u64
-                assert slab_remote_freed(slab_of(p1), p1, 1u64)
+                let counted: bool = rt_atomic_load_u64(slab_of(p1), SLAB_REMOTE) == rem1 + 1u64 && slab_remote_freed(slab_of(p1), p1, 1u64) // fork:fiber
+                assert counted || rt_atomic_load_u64(slab_of(p1), SLAB_OWNER) != own1
             }
             remote_seen = remote_seen + 1u64
         } else {
@@ -352,6 +357,8 @@ test "cross-thread small strs drop to owner slabs without entering caller TLS ca
     // slow path too, so the TLS cache is still empty after the drop, not just before it.
     assert drop_strs_in_scope(move kept_pins) == 32u64
     assert cache_count(0u64) == 0u64 && cache_count(1u64) == 0u64
+    buf_free_sized(hold0, 24u64, 8u64) // fork:fiber
+    buf_free_sized(hold1, 40u64, 8u64)
     buf_flush()
     assert cache_count(0u64) == 0u64 && cache_count(1u64) == 0u64
     if !nocache && remote_seen > 0u64 {

@@ -11,16 +11,11 @@
 ///   a single inline wake word guarantees a recovered `@export` trap wakes every parked waiter
 ///   across all overlapping generations immediately (before `@__blood_scope_unwind` joins siblings)
 ///   with zero heap allocations and zero stack-node lifetime hazards.
-/// - Because 64-bit generations project onto a 32-bit futex word, natively (`!fibers_active()`)
-///   each individual park call is bounded to [[BARRIER_WRAP_SLICE_NS]] (50 ms via `park_point`).
-///   Normal generation completions and trap-unwind poisons still wake immediately via
-///   `wake_all_u32`; the bounded slice guarantees a waiter suspended between reading `gen` and
-///   entering `park_u32` across an exact `2^32`-generation wrap cannot sleep forever. Under VM
-///   fibers (`fibers_active()`), waits call `park_point` with `.None` without arming recurring
-///   synthetic timers: in cooperative VM execution `2^32` generations cannot elapse between
-///   reading `wake` and calling `park_point` within finite step budgets (and `@export` trap unwind
-///   is inactive under VM fibers), so unbounded parking preserves VM deadlock detection and O(1)
-///   memory, matching `channel.blood` and `wait_flag.blood`.
+/// - A wait parks until its generation completes or a poison ends it, on every layer, with no timer:
+///   an idle waiter costs no processor time. Rejected: waking natively every 50 ms to look again, as
+///   Blood does upstream. It guarded against one case only, a thread stopped between reading `wake`
+///   and parking while exactly a multiple of `2^32` rounds complete. With no more callers than
+///   `parties` that cannot happen, since the next round needs the stopped caller too. (fork:fiber)
 /// - Under an `@export` boundary, `barrier_wait_multi` links a [[MutexUnwindNode]] before
 ///   incrementing `arrived`. Followers unlink it immediately (their slot is already counted and
 ///   their peers can still finish the round); the generation leader keeps it linked until `gen`
@@ -35,10 +30,9 @@
 /// on the BIR VM (see `docs/design/memory.md`).
 namespace std.sync;
 
-/// Maximum duration of a single native park call on the 32-bit `wake` word so a thread suspended
-/// across an exact `2^32`-generation wrap re-checks the 64-bit `gen` counter instead of sleeping
-/// forever.
-priv const BARRIER_WRAP_SLICE_NS: u64 = 50_000_000u64;
+/// How often [[Barrier.wait_cancel]] looks for a cancel inside an `@export` frame, where no cancel can
+/// wake it. (fork:fiber)
+priv const BARRIER_EXPORT_LOOK_NS: u64 = 50_000_000u64;
 
 /// Reusable generation-based barrier for `parties` cooperating tasks.
 pub struct Barrier {
@@ -73,33 +67,52 @@ pub fn Barrier.parties(b: Barrier) -> u64 {
     b.num_parties
 }
 
-/// Parks once on `wake_addr` while `*wake_addr == expected`. Under VM fibers (`fibers == true`),
-/// parks directly with `.None` (0 synthetic timers) to preserve VM deadlock detection and O(1)
-/// memory; natively, bounds each park to [[BARRIER_WRAP_SLICE_NS]] (50 ms) so a thread suspended
-/// across an exact `2^32`-generation wrap re-checks `gen` and `poison`.
-priv fn barrier_park_once(wake_addr: u64, expected: u32, fibers: bool) {
-    if fibers {
-        std.rt.park_point(wake_addr, expected, .None);
-        return
-    }
-    std.rt.park_point(wake_addr, expected, .Some(BARRIER_WRAP_SLICE_NS));
-}
-
+// fork:fiber: the 50 ms park slice is gone.
 priv fn barrier_wait_until(b: Barrier, target_gen: u64) {
     barrier_check_unpoisoned(b);
     if b.gen.load(Ordering.Acquire) >= target_gen { return }
     let wake_addr: u64 = atomic_addr_of(b.wake);
-    let fibers: bool = std.rt.fibers_active();
+    // fork:fiber: the 50 ms park slice is gone.
     loop {
         let w: u32 = b.wake.load(Ordering.Acquire);
         fence(Ordering.SeqCst);
         barrier_check_unpoisoned(b);
         if b.gen.load(Ordering.Acquire) >= target_gen { return }
-        barrier_park_once(wake_addr, w, fibers);
+        std.rt.park_point(wake_addr, w, .None); // fork:fiber
     }
 }
 
-priv fn barrier_wait_multi(b: Barrier) -> bool {
+// fork:fiber
+/// [[barrier_wait_until]] that the caller's scope can end: `false` once it is cancelled before `target_gen`.
+priv fn barrier_wait_armed(b: Barrier, target_gen: u64) -> bool {
+    let fibers: bool = std.rt.fibers_active();
+    loop {
+        let w: u32 = b.wake.load(Ordering.Acquire);
+        fence(Ordering.SeqCst);
+        barrier_check_unpoisoned(b);
+        if b.gen.load(Ordering.Acquire) >= target_gen { break true }
+        if !barrier_park_armed(atomic_addr_of(b.wake), w, fibers) { break b.gen.load(Ordering.Acquire) >= target_gen }
+    }
+}
+
+/// Parks once while the word at `wake_addr` reads `expected`, with a wait node on the caller's scope, whose cancel changes the wake word. On
+/// threads another caller's cancel wakes this one too; it then parks again. `false` once the caller's scope is cancelled.
+priv fn barrier_park_armed(wake_addr: u64, expected: u32, fibers: bool) -> bool {
+    if !fibers && !std.rt.cancel_poll_trackable() {
+        // Inside an `@export` frame a node could outlive its frame: look again now and then instead.
+        if std.rt.cancel_scope_state() == std.rt.CANCEL_SCOPE_CANCELLED { return false }
+        std.rt.park_point(wake_addr, expected, .Some(BARRIER_EXPORT_LOOK_NS));
+        return true
+    }
+    let node = std.rt.cancel_wait_futex_node(wake_addr); // fork:fiber
+    if !std.rt.cancel_poll_arm(node) { return false }
+    defer std.rt.cancel_wait_unregister(node);
+    std.rt.park_point(wake_addr, expected, .None);
+    true
+}
+
+/// One arrival: whether this caller led its generation, `.None` when `cancel` is set and a cancel ended the wait.
+priv fn barrier_wait_multi(b: Barrier, cancel: bool) -> Option<bool> { // fork:fiber
     barrier_check_unpoisoned(b);
     let wake_addr: u64 = atomic_addr_of(b.wake);
     let node = mutex_unwind_blank();
@@ -135,22 +148,43 @@ priv fn barrier_wait_multi(b: Barrier) -> bool {
         fence(Ordering.SeqCst);
         let _ = b.wake.fetch_add(1u32, Ordering.AcqRel);
         std.rt.wake_all_u32(wake_addr);
-        return true
+        return .Some(true) // fork:fiber
     }
     // Followers have already recorded their arrival; unlink before waiting so a trap inside this
     // follower's wait does not poison healthy peers that can still finish `my_gen`.
     std.rt.mutex_unwind_leave(tok);
+    if cancel { return if barrier_wait_armed(b, next_gen) { .Some(false) } else { .None } } // fork:fiber
     barrier_wait_until(b, next_gen);
-    false
+    .Some(false) // fork:fiber
 }
 
 /// Blocks until all `parties` callers in the current generation have called `wait`.
 ///
 /// Returns `true` for the single leader caller that completed the generation, and `false` for all
 /// other callers in that generation. For a 1-party barrier, returns `true` immediately. Traps if
-/// the barrier was poisoned by a leader trap across an `@export` boundary.
+/// the barrier was poisoned by a leader trap across an `@export` boundary. Cancelling the caller's scope
+/// does not end the wait; see [[Barrier.wait_cancel]]. (fork:fiber)
 @inline
 pub fn Barrier.wait(b: Barrier) -> bool {
+    std.rt.fiber_budget_tick() // fork:fiber the last caller of a round and a party of one never park
     if b.num_parties == 1u64 { return true }
-    barrier_wait_multi(b)
+    barrier_wait_multi(b, false) ?? false
+}
+
+// fork:fiber
+/// [[Barrier.wait]] that a cancel of the caller's task scope (or an enclosing one) ends with
+/// [[std.tasks.Cancelled]].
+///
+/// A caller whose scope is already cancelled does not arrive, also at a barrier for one. One cancelled while it waits has arrived and
+/// stays counted, so its generation completes once the others come, as in Tokio when a waiting future is
+/// dropped. Rejected: taking the arrival back. A later caller may already hold the next place, and the round
+/// would then have two leaders or none. A completed generation wins over a cancel.
+pub fn Barrier.wait_cancel(b: Barrier) -> bool fails { std.tasks.Cancelled } {
+    std.rt.fiber_budget_tick()
+    if std.tasks.scope_cancelled() { fail std.tasks.Cancelled {} }
+    if b.num_parties == 1u64 { return true }
+    match barrier_wait_multi(b, true) {
+        .Some(led) => led,
+        .None => { std.rt.cancel_notice(); fail std.tasks.Cancelled {} },
+    }
 }

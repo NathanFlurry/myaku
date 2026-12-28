@@ -1,0 +1,285 @@
+/// Translated from tests/io_async_fd.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 27 tests: 11 translated, 16 dropped.
+///
+/// `AsyncFd` is an arm of a `Select` that watches a descriptor. It asks the kernel each time, so there is no guard and
+/// no `clear_ready`: a descriptor stops being ready when it was read empty or written full. What stays of the tests
+/// about clearing is that the arm then waits, and that the next event ends the wait.
+///
+/// drop_closes: an arm borrows its descriptor. So the part about a dropped `AsyncFd` that closes is a plain close, and
+/// the two parts about one that must not close are a `Select` that is closed.
+///
+/// register_error, register_with_interest_error: Tokio hands the source back with the failure. Here it was only
+/// borrowed. What stays is that the failure is told, and that the `Select` still works.
+///
+/// await_error_readiness_invalid_address: an error cannot be asked for alone; the kernel reports it with any interest.
+///
+/// Dropped:
+/// - guard_try_io, try_io_readable, try_io_writable, clear_ready_matching_clears_ready,
+///   clear_ready_matching_clears_ready_mut: they check when a remembered readiness is cleared. None is remembered.
+/// - driver_shutdown_wakes_currently_pending, driver_shutdown_wakes_future_pending, driver_shutdown_wakes_pending_race,
+///   driver_shutdown_wakes_currently_pending_polls, driver_shutdown_wakes_poll, driver_shutdown_then_clear_readiness,
+///   driver_shutdown_wakes_poll_race: there are not several runtimes, so none can go away under a descriptor.
+/// - priority_event_on_oob_data: std cannot ask for urgent data. It asks for reading and writing.
+/// - await_error_readiness_timestamping: the same check as await_error_readiness_invalid_address, with an error queue
+///   that std cannot read.
+/// - try_new, try_with_interest: the older names of register and register_with_interest. There is one function here.
+namespace myaku_tokio_tests
+
+/// How long a wait that must not end is watched, as in Tokio's tests.
+priv const ASYNC_FD_QUIET_NS: u64 = 10_000_000
+/// `IPPROTO_IP` and `IP_RECVERR` of Linux.
+priv const ASYNC_FD_SOL_IP: i32 = 0
+priv const ASYNC_FD_RECVERR: i32 = 11
+/// `F_DUPFD_CLOEXEC` of Linux.
+priv const ASYNC_FD_DUP: i32 = 1030
+
+/// Whether nothing fires for a while.
+priv fn async_fd_quiet(mut sel: myaku.Select) -> bool needs { std.sys.Poll } { arm_by(mut sel, std.sync.wait_clock_ns() + ASYNC_FD_QUIET_NS) == 99 }
+/// Which arm fires, however busy the machine is.
+priv fn async_fd_fires(mut sel: myaku.Select) -> u32 needs { std.sys.Poll } { arm_by(mut sel, std.sync.wait_clock_ns() + NET_LONG_NS) }
+/// What a read of one byte gives: `None` if it would have to wait.
+priv fn async_fd_byte(s: std.os.Fd) -> Option<u64> needs { std.sys.Net } {
+    let b = std.bytes.Bytes.new()
+    net_try_read(s, mut b, 1)
+}
+
+/// Watches `fd` for something to read. Whether that went well.
+priv fn async_fd_watch(mut sel: myaku.Select, fd: std.os.BorrowedFd) -> bool needs { std.sys.Poll } { (try sel.io(fd, std.sys.Interest.of(.Readable))) is .Ok(_) }
+/// Two sockets that are tied together and never wait.
+priv fn async_fd_pair() -> (std.os.Fd, std.os.Fd) needs { std.sys.Net, std.sys.Unix, std.sys.Env, std.sys.Fs } {
+    uds_stream_pair() catch { std.sys.IoError { .. } => { assert false; (std.os.from_raw(-1), std.os.from_raw(-1)) } }
+}
+/// A second descriptor for the same socket.
+priv fn async_fd_copy(s: std.os.Fd) -> std.os.Fd needs { std.os.Libc } {
+    let raw: i32 = std.os.Libc.fcntl(s.borrow().raw_fd(), ASYNC_FD_DUP, 0) catch { std.os.Errno { .. } => -1 }
+    assert raw >= 0
+    std.os.from_raw(raw)
+}
+
+test "io_async_fd: initially_writable" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (a, b) = uds_stream_pair()?
+        defer std.sys.Net.close_quiet(move a)
+        defer std.sys.Net.close_quiet(move b)
+        let write_a = net_ready(a.borrow(), .Writable)
+        let write_b = net_ready(b.borrow(), .Writable)
+        let sel = myaku.Select.new()
+        defer myaku.Select.close(move sel)
+        let _ = sel.io(a.borrow(), std.sys.Interest.of(.Readable))?
+        let _ = sel.io(b.borrow(), std.sys.Interest.of(.Readable))?
+        let quiet = async_fd_quiet(mut sel)
+        assert write_a && write_b
+        assert quiet
+    }
+}
+
+test "io_async_fd: reset_readable" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (a, b) = uds_stream_pair()?
+        defer std.sys.Net.close_quiet(move a)
+        defer std.sys.Net.close_quiet(move b)
+        let sel = myaku.Select.new()
+        defer myaku.Select.close(move sel)
+        let readable = sel.io(a.borrow(), std.sys.Interest.of(.Readable))?
+        for _ in 0u64..2 {
+            assert async_fd_quiet(mut sel)
+            net_send(b, b"0")
+            assert async_fd_fires(mut sel) == readable.index()
+            // Still there, as it was not read.
+            assert async_fd_fires(mut sel) == readable.index()
+            assert async_fd_byte(a) == .Some(1)
+        }
+        assert async_fd_quiet(mut sel)
+    }
+}
+
+test "io_async_fd: reset_writable" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (a, b) = uds_stream_pair()?
+        defer std.sys.Net.close_quiet(move a)
+        defer std.sys.Net.close_quiet(move b)
+        let sel = myaku.Select.new()
+        defer myaku.Select.close(move sel)
+        let writable = sel.io(a.borrow(), std.sys.Interest.of(.Writable))?
+        assert async_fd_fires(mut sel) == writable.index()
+        let filled = net_fill(a)
+        assert filled > 0
+        assert async_fd_quiet(mut sel)
+        // The other side reads, so there is room again.
+        assert net_read_all_there(b) == filled
+        assert async_fd_fires(mut sel) == writable.index()
+    }
+}
+
+test "io_async_fd: drop_closes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (a, b) = uds_stream_pair()?
+        assert async_fd_byte(b) is .None
+        std.sys.Net.close_quiet(move a)
+        assert async_fd_byte(b) == .Some(0)
+        std.sys.Net.close_quiet(move b)
+
+        // A `Select` does not close what it watched.
+        let (c, d) = uds_stream_pair()?
+        let sel = myaku.Select.new()
+        assert async_fd_watch(mut sel, c.borrow())
+        sel.close()
+        assert async_fd_byte(d) is .None
+        net_send(c, b"0")
+        assert async_fd_byte(d) == .Some(1)
+        std.sys.Net.close_quiet(move c)
+        std.sys.Net.close_quiet(move d)
+    }
+}
+
+test "io_async_fd: reregister" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (a, b) = uds_stream_pair()?
+        defer std.sys.Net.close_quiet(move a)
+        defer std.sys.Net.close_quiet(move b)
+        net_send(b, b"0")
+        let sel = myaku.Select.new()
+        defer myaku.Select.close(move sel)
+        let first = sel.io(a.borrow(), std.sys.Interest.of(.Readable))?
+        assert async_fd_fires(mut sel) == first.index()
+        assert sel.remove(first)
+        let again = sel.io(a.borrow(), std.sys.Interest.of(.Readable))?
+        assert async_fd_fires(mut sel) == again.index()
+        // And in another one.
+        assert net_ready(a.borrow(), .Readable)
+    }
+}
+
+test "io_async_fd: multiple_waiters" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (a, b) = uds_stream_pair()?
+        let waiting = Atomic.new<u64>(0)
+        let woken = Atomic.new<u64>(0)
+        let (early, saw) = scope {
+            let tasks: Vec<std.tasks.Task<bool, std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<bool, std.tasks.NoError>>()
+            for _ in 0u64..10 {
+                tasks.push_linear(fork {
+                    let _ = waiting.fetch_add(1, .SeqCst)
+                    let hit = net_wait(a.borrow(), .Readable)
+                    let _ = woken.fetch_add(1, .SeqCst)
+                    hit
+                })
+            }
+            while waiting.load(.SeqCst) < 10 { let _ = try std.tasks.sleep(std.time.millis(1)) }
+            let _ = try std.tasks.sleep(std.time.millis(10))
+            let early = woken.load(.SeqCst)
+            net_send(b, b"0")
+            let saw: u64 = 0
+            for t in move tasks { if t.join_ok() { saw += 1 } }
+            (early, saw)
+        }
+        std.sys.Net.close_quiet(move a)
+        std.sys.Net.close_quiet(move b)
+        assert early == 0
+        assert saw == 10
+    }
+}
+
+test "io_async_fd: poll_fns" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (a, b) = uds_stream_pair()?
+        let filled = net_fill(a)
+        let wrote = Atomic.new<u64>(0)
+        let (read_early, write_early, drained) = scope {
+            let reader = fork { net_wait(a.borrow(), .Readable) }
+            let writer = fork {
+                let hit = net_wait(a.borrow(), .Writable)
+                wrote.store(1, .SeqCst)
+                hit
+            }
+            let read_early = net_ready_in(a.borrow(), .Readable, ASYNC_FD_QUIET_NS)
+            // This wakes the task that reads and not the one that writes.
+            net_send(b, b"0")
+            assert reader.join_ok()
+            let _ = try std.tasks.sleep(std.time.millis(5))
+            let write_early = wrote.load(.SeqCst)
+            // And this the one that writes.
+            let drained = net_read_all_there(b)
+            assert writer.join_ok()
+            (read_early, write_early, drained)
+        }
+        std.sys.Net.close_quiet(move a)
+        std.sys.Net.close_quiet(move b)
+        assert !read_early
+        assert write_early == 0
+        assert drained == filled
+    }
+}
+
+test "io_async_fd: await_error_readiness_invalid_address" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let s = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move s)
+        net_set_nonblocking(s, true)
+        std.os.Libc.setsockopt(s.borrow().raw_fd(), ASYNC_FD_SOL_IP, ASYNC_FD_RECVERR, std.os.SockOpt { value: 1 }, 4)?
+        let quiet = !net_ready_in(s.borrow(), .Readable, ASYNC_FD_QUIET_NS)
+        let hit = scope {
+            // Nobody listens at this port, and no other test can be given one below 1024.
+            let sender = fork { (try std.sys.Net.send_to(s, std.sys.SocketAddr.localhost(512), "Hello, Socket!")) is .Ok(_) }
+            let hit = net_wait(s.borrow(), .Readable)
+            assert sender.join_ok()
+            hit
+        }
+        let state = net_state(s.borrow(), std.sys.Interest.of(.Readable))
+        assert quiet && hit
+        assert state is .Some(e) && e.error
+    }
+}
+
+/// Whether watching a descriptor that is none fails, and the `Select` works after it.
+priv fn async_fd_refuses(interest: std.sys.Interest) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let (a, b) = uds_stream_pair()?
+    defer std.sys.Net.close_quiet(move a)
+    defer std.sys.Net.close_quiet(move b)
+    let none = std.os.from_raw(-1)
+    let sel = myaku.Select.new()
+    defer myaku.Select.close(move sel)
+    let refused = (try sel.io(none.borrow(), interest)) is .Err(_)
+    let _ = std.os.into_raw(move none)
+    let good = sel.io(a.borrow(), std.sys.Interest.of(.Readable))?
+    let quiet = async_fd_quiet(mut sel)
+    net_send(b, b"0")
+    let hit = async_fd_fires(mut sel) == good.index()
+    refused && quiet && hit
+}
+test "io_async_fd: register_error" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert async_fd_refuses(std.sys.Interest.of(.Readable).with(.Writable))? }
+}
+test "io_async_fd: register_with_interest_error" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert async_fd_refuses(std.sys.Interest.of(.Readable))? }
+}
+
+// While a copy of the descriptor is open, the kernel keeps watching for a closed one, and it cannot be told to stop. The
+// number of the closed one goes to the next socket, which must not see its events.
+test "io_async_fd: drop_after_closing_raw_fd_with_live_duplicate" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let (a, peer) = uds_stream_pair()?
+        let copy = async_fd_copy(a)
+        let sel = myaku.Select.new()
+        assert async_fd_watch(mut sel, a.borrow())
+        assert async_fd_quiet(mut sel)
+        let number = a.borrow().raw_fd()
+        std.sys.Net.close_quiet(move a)
+        sel.close()
+        let (c, d) = async_fd_pair()
+        // The lowest free number is given out first. Another test may take it before, so this is no assertion.
+        let _ = c.borrow().raw_fd() == number || d.borrow().raw_fd() == number
+        net_send(peer, b"x")
+        let quiet = !net_ready_in(c.borrow(), .Readable, ASYNC_FD_QUIET_NS) && !net_ready_in(d.borrow(), .Readable, ASYNC_FD_QUIET_NS)
+        net_send(d, b"y")
+        let hit = net_wait(c.borrow(), .Readable)
+        let there = async_fd_byte(copy)
+        std.sys.Net.close_quiet(move c)
+        std.sys.Net.close_quiet(move d)
+        std.sys.Net.close_quiet(move peer)
+        std.sys.Net.close_quiet(move copy)
+        assert quiet && hit
+        assert there == .Some(1)
+    }
+}

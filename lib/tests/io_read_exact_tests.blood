@@ -1,0 +1,44 @@
+/// Translated from tests/io_read_exact.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 2 tests: 2 translated.
+///
+/// read_exact: also with a stream that gives its bytes in two pieces.
+///
+/// read_exact_retries_interrupted: `read_exact` hands the failure on, and the caller asks for what is still missing.
+/// Besides the failure before the first byte, as in Tokio's test, there is one in the middle.
+namespace myaku_tokio_tests
+
+test "io_read_exact: read_exact" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let rd = myaku.testkit.Script.new()
+        rd.read(b"hello world")
+        let buf = std.bytes.Bytes.new()
+        myaku.io.read_exact({ b, max => rd.play_read(mut b, max)? }, mut buf, 8)?
+        assert buf.view_of() == b"hello wo"
+        // The rest is still in the stream.
+        assert rd.play_read(mut buf, 64)? == 3
+        assert buf.view_of() == b"hello world"
+
+        // The same in two pieces: the second read must not take more than what is missing.
+        let two = myaku.testkit.Script.new()
+        two.read(b"hel")
+        two.read(b"lo world")
+        buf.clear()
+        myaku.io.read_exact({ b, max => two.play_read(mut b, max)? }, mut buf, 8)?
+        assert buf.view_of() == b"hello wo"
+    }
+}
+
+test "io_read_exact: read_exact_retries_interrupted" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let rd = myaku.testkit.Script.new()
+        rd.fail()
+        rd.read(b"hel")
+        rd.fail()
+        rd.read(b"lo")
+        let buf = std.bytes.Bytes.new()
+        assert io_exact_through(mut rd, mut buf, 5) == .Some(2)
+        assert buf.view_of() == b"hello"
+        assert rd.is_done()
+    }
+}

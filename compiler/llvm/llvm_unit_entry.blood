@@ -1100,6 +1100,7 @@ priv fn emit_entry_ir_direct(spec: EntryIrSpec) -> UnitEmission fails { BodyGap 
     out.push(body)
     out.push(main_ir)
     out.push(unit_attrs_for(unit_unwind_for(target, spec.apple_objc, spec.rt_mode), target, spec.target_attrs))
+    tls_text_fresh(mut out, spec.rt_mode, target)
     UnitEmission { ir: out, meta }
 }
 

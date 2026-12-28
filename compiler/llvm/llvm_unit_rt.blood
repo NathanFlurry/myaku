@@ -299,7 +299,8 @@ priv fn write_unit_runtime(rt: RtInput, image: CrashImage) -> str fails { BodyGa
     if mode is RtMode.Shared { fail BodyGap { reason: "shared runtime is supplied by the host" } }
     let target = rt_input_target(rt)?
     if target is LlvmTarget.Wasm32Unknown { return rt.emit_wasm_rt_ir()? }
-    let exports = mode is RtMode.Library || mode is RtMode.HostExport
+    // A program with catch points for tasks needs the trap handlers that look for one, and their globals. // fork:fiber
+    let exports = mode is RtMode.Library || mode is RtMode.HostExport || (has_task_catch(mode, target) && !rt.no_task_catch)
     let pal = ptr_bytes(target_ptr_width(target))
     let out: str = str_cap_seed(75000u64, "source_filename = \"blood\"\n; Shared per-unit runtime\n")
     if target_is_wasm(target) || target_is_windows(target) { out.push("target datalayout = \"${shard_layout(target)}\"\ntarget triple = \"${rt.target}\"\n") }
@@ -362,6 +363,9 @@ priv fn write_unit_runtime(rt: RtInput, image: CrashImage) -> str fails { BodyGa
         push_cstr_global(mut out, "@.exp_trap_loc_fmt", "trap: %s in %.*s at %s")
         push_cstr_global(mut out, "@.exp_trap_bounds_fmt", "trap: %s in %.*s (expr %d): index %llu out of bounds for len %llu")
         push_cstr_global(mut out, "@.exp_trap_bounds_loc_fmt", "trap: %s in %.*s at %s: index %llu out of bounds for len %llu")
+    } else if has_task_catch(mode, target) { // fork:fiber
+        // Entries that C calls save and clear it, also those of `std` that were compiled before this program was known.
+        push_rt_global_def(mut out, mode, target, link, "@__blood_export_jmp", "null")
     }
     push_blame_runtime_for(mut out, link, target)
     push_check_text_writer(mut out, link)
@@ -387,13 +391,14 @@ priv fn write_unit_runtime(rt: RtInput, image: CrashImage) -> str fails { BodyGa
     // A native `--cdylib` is loaded into a process Blood does not own: a foreign thread keeps its
     // arena and every `@export` it calls is guarded, so a trap refuses that call instead of the process.
     if cdylib_firewall(mode, target) { write_cdylib_embed_runtime(mut out, link, target) }
+    if has_task_words(target) { push_task_words(mut out, link, exports) } // fork:fiber
     // A job runs on whichever thread took it, over that thread's arena: what the job allocated
     // there is its own scratch, so the watermark goes back to where the job found it. Under native
     // `RtMode.Library`, guard each job invocation with its own firewall ([[write_cdylib_run_job]]).
     if cdylib_firewall(mode, target) {
         write_cdylib_run_job(mut out, link, target, pal, rt.apple_objc)
     } else {
-        out.push("define ${link}void @blood_rt_run_job(i64 %code, i64 %env) #0 {\nentry:\n  %fp = inttoptr i64 %code to ptr\n  %ep = inttoptr i64 %env to ptr\n  %wmp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_wm)\n  %wm = load i64, ptr %wmp, align 8\n  %r = call fastcc i8 %fp(ptr %ep)\n  %dp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_drops)\n  %dh = load ptr, ptr %dp, align $pal\n  %has = icmp ne ptr %dh, null\n  br i1 %has, label %restore, label %fast\nrestore:\n  call void @__blood_arena_restore(i64 %wm)\n  ret void\nfast:\n  store i64 %wm, ptr %wmp, align 8\n  ret void\n}\n\n")
+        out.push("define ${link}void @blood_rt_run_job(i64 %code, i64 %env) #0 {\nentry:\n  %fp = inttoptr i64 %code to ptr\n  %ep = inttoptr i64 %env to ptr\n  %wmp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_wm)\n  %wm = load i64, ptr %wmp, align 8\n  %r = call fastcc i8 %fp(ptr %ep)\n  %dp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_drops)\n  %dh = load ptr, ptr %dp, align $pal\n  %has = icmp ne ptr %dh, null\n  br i1 %has, label %restore, label %fast\nrestore:\n  call void @__blood_arena_restore(i64 %wm)\n  ret void\nfast:\n  %wmq = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_wm)\n  store i64 %wm, ptr %wmq, align 8\n  ret void\n}\n\n")
     }
     push_crash_unwind_runtime(mut out, link, target, cdylib_firewall(mode, target), mode, image)
     if target is LlvmTarget.Wasm32Wasi {
@@ -405,6 +410,8 @@ priv fn write_unit_runtime(rt: RtInput, image: CrashImage) -> str fails { BodyGa
         push_objc_try_thunk(mut out, target, rt.apple_objc, mode)
         out.push("\n${unit_attrs_for(unit_unwind_for(target, rt.apple_objc, mode), target, rt.target_attrs)}")
     }
+    // Every runtime template writes the intrinsic; this one line gives all of them the fresh form.
+    tls_text_fresh(mut out, mode, target)
     out
 }
 

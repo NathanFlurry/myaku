@@ -1,0 +1,157 @@
+/// `testkit`: helpers for tests of code that waits.
+///
+/// They stand on std's test mode: one scheduler, a clock that moves only when told to, and a task order
+/// picked by a seed. Use them in tests only.
+///
+/// - **Cheap tasks only.** On threads a clock cannot be stopped nor an order fixed, and std traps at the first
+///   scope opened after a try. Start a test that may run on both layers with [[test_mode]].
+/// - **Test mode starts before the first fork** and stays until the test ends, also after [[paused]] returns.
+/// - Sockets, child processes and `std.sys.Clock.wall()` keep to real time.
+///
+/// ```blood
+/// fn an_hour_in_no_time() -> bool needs { std.tasks.Tasks } {
+///     myaku.testkit.paused() {
+///         let t0 = std.sync.wait_clock_ns()
+///         let _ = try std.tasks.sleep(std.time.seconds(3600))
+///         std.sync.wait_clock_ns() - t0 >= 3_600_000_000_000
+///     }
+/// }
+/// ```
+namespace myaku.testkit
+
+/// Stops the clock and fixes the task order, as seed 0 of [[sweep]] does, and returns `true`. On threads it
+/// changes nothing and returns `false`. In a test that already stopped the clock or
+/// set a seed it only returns `true`.
+///
+/// ```blood
+/// fn on_both_layers() -> bool needs { std.tasks.Tasks } {
+///     if !myaku.testkit.test_mode() { return true }
+///     let t0 = std.sync.wait_clock_ns()
+///     let _ = try std.tasks.sleep(std.time.seconds(60))
+///     std.sync.wait_clock_ns() - t0 == 60_000_000_000
+/// }
+/// ```
+// std has no call that only asks which layer runs, so this one enters test mode and looks at the clock.
+// Rejected: a name such as `is_cheap`, which would hide that the clock stops.
+pub fn test_mode() -> bool needs { std.tasks.Tasks } {
+    // A seed set just before takes effect when a scope opens. Look first, so that seed 0 does not replace it.
+    if testkit_stopped() { return true }
+    std.tasks.fiber_seed(0)
+    testkit_stopped()
+}
+
+priv fn testkit_stopped() -> bool needs { std.tasks.Tasks } { scope { std.tasks.fiber_now() != 0 } }
+
+/// Runs `f` with the clock paused. When every task waits, the clock jumps to the next deadline, so
+/// sleeps take no real time. The clock stays paused after `f`, until the test ends: std cannot start it
+/// again, and a clock that jumped ahead has no honest time to go back to.
+///
+/// `f` may fork, `assert` and fail like code outside it.
+// It does not say `needs { std.tasks.Tasks }`: the compiler would then treat `f` as a job for another task,
+// where it could not assert, fail, or change a variable outside it.
+pub fn paused<R>(f: || -> R from { f } fails E) -> R fails E {
+    std.tasks.clock_pause()
+    f()?
+}
+
+/// Moves the paused clock forward by `d` and runs what falls due. The clock jumps once, so a task due
+/// earlier than the new time sees the new time. Traps if the clock is not paused.
+///
+/// ```blood
+/// fn not_yet_then_due() -> bool needs { std.tasks.Tasks } {
+///     let woke = std.sync.Atomic.new(false)
+///     myaku.testkit.paused() {
+///         scope {
+///             let t = fork {
+///                 let _ = try std.tasks.sleep(std.time.seconds(10))
+///                 woke.store(true, std.sync.Ordering.SeqCst)
+///             }
+///             // The sleep starts here. Without this line it would start after the first advance.
+///             myaku.testkit.run_until_idle()
+///             myaku.testkit.advance(std.time.seconds(9))
+///             let early = woke.load(std.sync.Ordering.SeqCst)
+///             myaku.testkit.advance(std.time.seconds(1))
+///             let due = woke.load(std.sync.Ordering.SeqCst)
+///             t.join_ok()
+///             !early && due
+///         }
+///     }
+/// }
+/// ```
+pub fn advance(d: std.time.Duration) { std.tasks.clock_advance(d) }
+
+/// Runs every task that can run until each one waits or is done. The clock does not move.
+pub fn run_until_idle() { std.tasks.run_until_idle() }
+
+/// How many tasks are waiting now. After [[run_until_idle]] this shows whether a task is blocked. A task
+/// that has not run yet does not count.
+///
+/// A `std.tasks.TaskSet` keeps a waiting task of its own, which counts too. Compare two counts, or ask the
+/// set about one member with its `is_parked`.
+///
+/// ```blood
+/// /// A receiver that has nothing to receive is parked, and an advance of the clock does not change that.
+/// fn is_stuck(rx: std.sync.Receiver<u64>) -> bool needs { std.tasks.Tasks } {
+///     myaku.testkit.paused() {
+///         scope {
+///             let t = fork { let _ = rx.recv() catch { std.sync.ChannelClosed { .. } => 0 } }
+///             myaku.testkit.run_until_idle()
+///             myaku.testkit.advance(std.time.seconds(1))
+///             let stuck = myaku.testkit.parked() == 1
+///             t.cancel()
+///             stuck
+///         }
+///     }
+/// }
+/// ```
+pub fn parked() -> u64 { std.tasks.parked_tasks() }
+
+/// Runs `f` once per seed from 0, with the task order picked by the seed, and returns the first seed for
+/// which `f` returned `false`. That seed is also written to standard error, which `blood test` shows for a
+/// test that fails.
+///
+/// - **To repeat one seed,** call `std.tasks.fiber_seed(seed)` and run the body once.
+/// - **Return `false`, do not `assert`, inside `f`:** a failed assert ends the process before the seed is
+///   written.
+/// - The clock is stopped once `f` opens a scope. If `f` reads the clock before that, put [[paused]] around
+///   its body.
+/// - If every task waits and no deadline is left, the run traps with a message that says so: a deadlock.
+/// - Call it outside every scope. On threads the seed has no effect: `f` just runs `seeds` times.
+///
+/// ```blood
+/// /// Two tasks each read a count and write it back one higher. If both read first, one count is lost.
+/// fn a_lost_count() -> Option<u64> needs { std.tasks.Tasks, std.sys.Stdio } {
+///     myaku.testkit.sweep(100) { _ =>
+///         let n = std.sync.Atomic.new(0u64)
+///         scope {
+///             let a = fork { bump(n) }
+///             let b = fork { bump(n) }
+///             a.join_ok()
+///             b.join_ok()
+///         }
+///         n.load(std.sync.Ordering.SeqCst) == 2
+///     }
+/// }
+/// fn bump(n: std.sync.Atomic<u64>) {
+///     let seen = n.load(std.sync.Ordering.SeqCst)
+///     std.tasks.fiber_yield()
+///     n.store(seen + 1, std.sync.Ordering.SeqCst)
+/// }
+/// ```
+pub fn sweep(seeds: u64, f: |u64| -> bool from { f }) -> Option<u64> needs { std.sys.Stdio } {
+    for seed in 0..seeds {
+        std.tasks.fiber_seed(seed)
+        if !f(seed) {
+            testkit_report(seed)
+            return .Some(seed)
+        }
+    }
+    .None
+}
+
+priv fn testkit_report(seed: u64) needs { std.sys.Stdio } {
+    // Without a seeded order there is no digest.
+    let how = if std.tasks.schedule_digest() == 0 { "the seed did not pick the order, so it may not fail again" }
+        else { "std.tasks.fiber_seed($seed) before the body repeats it" }
+    std.sys.Stdio.eprintln("myaku.testkit.sweep: failed at seed $seed; $how")
+}

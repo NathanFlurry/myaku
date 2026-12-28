@@ -1,0 +1,131 @@
+/// Tests that a cheap task whose waits ([[wait_any]], a sleep of no time, an accept) never have to park still lets the other tasks of its
+/// scheduler run.
+namespace std.sync;
+
+/// Waits on `slot` until `ran` is set, at most `turns` times; answers the waits made. `poll`: waits on
+/// nothing with a deadline that has passed, otherwise on a timer that is always due.
+priv fn wf_spin(ran: Atomic<bool>, turns: u64, poll: bool) -> u64 needs { std.sys.Poll } {
+    let slot = IoSlot.new();
+    let due = slot.timer(1u64);
+    let sources: Vec<WaitSource> = if poll { [] } else { [due] };
+    let dl: Option<u64> = if poll { .Some(1u64) } else { .None };
+    let made: u64 = 0u64;
+    while made < turns && !ran.load(Ordering.SeqCst) {
+        let _ = wait_any(mut slot, sources, dl) catch { _ => break };
+        made += 1u64;
+    }
+    IoSlot.close(move slot) catch { std.sys.IoError { .. } => () };
+    made
+}
+
+test "wait_any that is always ready gives way to a task forked before it within one budget" {
+    provide { std.sys.Host, std.tasks.FiberTasks } {
+        for poll in [false, true] {
+            let ran = Atomic.new<bool>(false);
+            let made = scope {
+                let t = fork { ran.store(true, Ordering.SeqCst) };
+                let n = wf_spin(ran, 1_000_000u64, poll);
+                t.join_ok();
+                n
+            };
+            // With several schedulers the task may run on another one, whenever that one wakes.
+            assert made <= 128u64 || std.rt.fiber_workers() > 1u64;
+        }
+    }
+}
+
+test "wait_any that is always ready lets a sleeping task wake" {
+    provide { std.sys.Host, std.tasks.FiberTasks } {
+        let ran = Atomic.new<bool>(false);
+        let made = scope {
+            let t = fork { let _ = try std.tasks.sleep(std.time.millis(1)); ran.store(true, Ordering.SeqCst) };
+            let n = wf_spin(ran, 20_000_000u64, false);
+            t.join_ok();
+            n
+        };
+        assert made < 20_000_000u64;
+    }
+}
+
+test "wait_any that is always ready ends Cancelled when another task of its scheduler cancels the scope" {
+    provide { std.sys.Host, std.tasks.FiberTasks } {
+        let never = Atomic.new<bool>(false);
+        let made = race {
+            wf_spin(never, 20_000_000u64, false),
+            { std.tasks.fiber_yield(); 0u64 },
+        };
+        assert made < 20_000_000u64;
+    }
+}
+
+/// Waits for no time until `ran` is set, at most `turns` times; answers the waits made.
+priv fn wf_naps(ran: Atomic<bool>, tok: std.tasks.CancelToken, turns: u64, on_token: bool) -> u64 needs { std.tasks.Tasks } {
+    let made: u64 = 0u64;
+    while made < turns && !ran.load(Ordering.SeqCst) {
+        if on_token { let _ = tok.wait_timeout(0u64); } else { let _ = try std.tasks.sleep(std.time.nanos(0)); }
+        made += 1u64;
+    }
+    made
+}
+
+test "a sleep of no time and an empty wait on a token give way within one budget" {
+    provide { std.tasks.FiberTasks } {
+        for on_token in [false, true] {
+            let ran = Atomic.new<bool>(false);
+            let made = scope {
+                let t = fork { ran.store(true, Ordering.SeqCst) };
+                let n = wf_naps(ran, std.tasks.scope_token(), 1_000_000u64, on_token);
+                t.join_ok();
+                n
+            };
+            // With several schedulers the task may run on another one, whenever that one wakes.
+            assert made <= 128u64 || std.rt.fiber_workers() > 1u64;
+        }
+    }
+}
+
+test "a sleeping task wakes at the first turn a loop of ready waits gives" {
+    provide { std.sys.Host, std.tasks.FiberTasks } {
+        for kind in 0u64..3u64 {
+            let ran = Atomic.new<bool>(false);
+            let made = scope {
+                let t = fork { let _ = try std.tasks.sleep(std.time.nanos(1_000)); ran.store(true, Ordering.SeqCst) };
+                // Lets the task start its sleep, then outlasts it, so its timer is due from here on.
+                std.tasks.fiber_yield();
+                let past = wait_clock_ns() + 2_000_000u64;
+                while wait_clock_ns() < past {}
+                let n = if kind == 0u64 { wf_spin(ran, 100_000u64, false) } else { wf_naps(ran, std.tasks.scope_token(), 100_000u64, kind == 1u64) };
+                t.join_ok();
+                n
+            };
+            // With several schedulers the task may sleep on another one, whose turns this loop does not give.
+            assert made <= 128u64 || std.rt.fiber_workers() > 1u64;
+        }
+    }
+}
+
+/// Calls accept on `door`, where no client waits, until `ran` is set, at most `turns` times; answers the calls made.
+priv fn wf_accepts(ran: Atomic<bool>, door: std.os.Fd, turns: u64) -> u64 needs { std.sys.Net } {
+    let made: u64 = 0u64;
+    while made < turns && !ran.load(Ordering.SeqCst) {
+        if (try std.sys.Net.accept(door)) is .Ok(fd) { std.sys.Net.close_quiet(move fd) };
+        made += 1u64;
+    }
+    made
+}
+
+test "a loop of accepts gives way, after more calls than another wait" {
+    provide { std.sys.Host, std.tasks.FiberTasks } {
+        let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16 })?;
+        defer std.sys.Net.close_quiet(move door);
+        std.sys.Net.set_nonblocking(door, true)?;
+        let ran = Atomic.new<bool>(false);
+        let made = scope {
+            let t = fork { ran.store(true, Ordering.SeqCst) };
+            let n = wf_accepts(ran, door, 1_000_000u64);
+            t.join_ok();
+            n
+        };
+        assert std.rt.fiber_workers() > 1u64 || (made > 512u64 && made <= 1_024u64);
+    }
+}

@@ -1,0 +1,176 @@
+/// Translated from tests/sync_mutex.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 9 tests: 7 translated, 2 dropped. `Mutex` is [[myaku.Lock]]. A guard is a ticket, [[myaku.Held]], and goes
+/// back with `unlock` where the source drops it. Where the source polls a lock future by hand and finds it
+/// pending, a task asks for the lock here, and the test sees that it has not got it.
+///
+/// Dropped:
+/// - debug_format, mutex_debug: they print a guard and a lock. Neither can be shown as text.
+///
+/// The source also has a test named `lock`, inside of a comment. It is not counted.
+namespace myaku_tokio_tests
+
+/// `lock().await`.
+priv fn sync_mutex_lock(l: myaku.Lock<u64>) -> myaku.Held needs { std.sys.Poll } {
+    l.acquire() catch {
+        // The assert ends the process. The call after it only gives this arm its type.
+        std.tasks.Cancelled { .. } => { assert false; sync_mutex_lock(l) },
+    }
+}
+/// `try_lock().is_ok()`, and unlocks again.
+priv fn sync_mutex_free(l: myaku.Lock<u64>) -> bool {
+    if l.try_acquire() is .Some(h) { l.unlock(move h); true } else { false }
+}
+/// Waits for the lock, says so in `got`, and unlocks. `false` if a cancel ended the wait.
+priv fn sync_mutex_visit(l: myaku.Lock<u64>, got: Atomic<bool>) -> bool needs { std.sys.Poll } {
+    let h = l.acquire() catch { std.tasks.Cancelled { .. } => return false }
+    got.store(true, std.sync.Ordering.SeqCst)
+    l.unlock(move h)
+    true
+}
+/// Writes `id` down while holding the lock.
+priv fn sync_mutex_sign(l: myaku.Lock<u64>, order: std.sync.Channel<u64>, id: u64) needs { std.sys.Poll } {
+    let h = sync_mutex_lock(l)
+    let _ = order.send(id)
+    l.unlock(move h)
+}
+/// Gives many turns away first, as the source uses its budget up with `consume_budget`.
+priv fn sync_mutex_spent() { for _ in 0..256 { std.tasks.fiber_yield() } }
+/// [[sync_mutex_visit]] by a task whose turn is used up, until `token` ends it.
+priv fn sync_mutex_give_up(token: myaku.Cancel, l: myaku.Lock<u64>, got: Atomic<bool>) needs { std.tasks.Tasks, std.sys.Poll } {
+    let _ = token.scope() { sync_mutex_spent(); sync_mutex_visit(l, got) }
+}
+/// Long enough for other tasks to run until they wait. A test that goes on too early checks less, but it
+/// cannot fail for it.
+priv fn sync_mutex_settle() needs { std.tasks.Tasks } { let _ = try std.tasks.sleep(std.time.millis(5)) }
+
+// sync_mutex.rs: straight_execution
+test "sync_mutex: straight_execution" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let l = myaku.Lock.new<u64>(100)
+        let g = sync_mutex_lock(l)
+        assert l.get(g) { mut v => v } == 100
+        l.get(g) { mut v => { v = 99 } }
+        l.unlock(move g)
+        let g = sync_mutex_lock(l)
+        assert l.get(g) { mut v => v } == 99
+        l.get(g) { mut v => { v = 98 } }
+        l.unlock(move g)
+        let g = sync_mutex_lock(l)
+        assert l.get(g) { mut v => v } == 98
+        l.unlock(move g)
+        l.release()
+    }
+}
+
+// sync_mutex.rs: readiness
+test "sync_mutex: readiness" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let l1 = myaku.Lock.new<u64>(100)
+        let l2 = l1.share()
+        let got = Atomic.new<bool>(false)
+        scope {
+            let g = sync_mutex_lock(l1)
+            let t2 = fork { sync_mutex_visit(l2, got) }
+            sync_mutex_settle()
+            assert !got.load(std.sync.Ordering.SeqCst)
+            l1.unlock(move g)
+            assert t2.join_ok()
+        }
+        assert got.load(std.sync.Ordering.SeqCst)
+        l2.release()
+        l1.release()
+    }
+}
+
+// sync_mutex.rs: aborted_future_1. The second limit is 1 ms in the source. A free lock is taken without a
+// wait, but on a busy machine 1 ms can pass before the block runs at all.
+test "sync_mutex: aborted_future_1" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let m1 = myaku.Lock.new<u64>(0)
+        let cut = myaku.time.timeout(std.time.millis(1)) {
+            m1.with { mut v => { v += 1; let _ = try std.tasks.sleep(std.time.seconds(3600)) } }
+        }
+        assert cut is .None
+        let second = myaku.time.timeout(std.time.seconds(20)) { m1.with { mut v => v } }
+        assert second == .Some(1)
+        m1.release()
+    }
+}
+
+// sync_mutex.rs: aborted_future_2
+test "sync_mutex: aborted_future_2" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let m1 = myaku.Lock.new<u64>(0)
+        let got = Atomic.new<bool>(false)
+        let held = sync_mutex_lock(m1)
+        let cut = myaku.time.timeout(std.time.millis(1)) { sync_mutex_visit(m1, got) }
+        assert cut is .None
+        m1.unlock(move held)
+        assert !got.load(std.sync.Ordering.SeqCst)
+        let second = myaku.time.timeout(std.time.seconds(20)) { sync_mutex_visit(m1, got) }
+        assert second == .Some(true)
+        m1.release()
+    }
+}
+
+// sync_mutex.rs: try_lock
+test "sync_mutex: try_lock" {
+    let m = myaku.Lock.new<u64>(0)
+    let g1 = m.try_acquire()
+    assert g1 is .Some(_)
+    assert !sync_mutex_free(m)
+    if move g1 is .Some(h) { m.unlock(move h) }
+    assert sync_mutex_free(m)
+    m.release()
+}
+
+// sync_mutex.rs: mutex_fifo_with_coop_budget. A task whose turn is used up when it asks for the lock is in
+// line all the same, before the task that asks after it. The source sees which of two wakers fired. Here the
+// tasks write down the order in which they got the lock.
+test "sync_mutex: mutex_fifo_with_coop_budget" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let m = myaku.Lock.new<u64>(0)
+        let order = std.sync.Channel.new<u64>(0)
+        scope {
+            let g0 = sync_mutex_lock(m)
+            let a = fork { sync_mutex_spent(); sync_mutex_sign(m, order, 1) }
+            // Nothing public says that a task is in line, so this waits longer than elsewhere.
+            for _ in 0..20 { sync_mutex_settle() }
+            let b = fork { sync_mutex_sign(m, order, 2) }
+            for _ in 0..4 { sync_mutex_settle() }
+            m.unlock(move g0)
+            a.join_ok()
+            b.join_ok()
+        }
+        assert std.sync.Channel.into_vec(move order) == [1, 2]
+        m.release()
+    }
+}
+
+// sync_mutex.rs: mutex_coop_drop_after_take_permit. A task that is handed the lock and gives up before it takes
+// it does not keep it. The source leaves the lock free and has the budget alone hold the task back. A wait
+// for a free lock ends at once here, so another ticket holds the task back, and goes back right after the
+// cancel: the lock is then handed to a waiter that is leaving. Which of the two the task sees first is up to
+// the scheduler, so it may get the lock after all, and the test runs many rounds.
+test "sync_mutex: mutex_coop_drop_after_take_permit" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for _ in 0..200 {
+            let m = myaku.Lock.new<u64>(0)
+            let got = Atomic.new<bool>(false)
+            let g0 = sync_mutex_lock(m)
+            let token = myaku.Cancel.new()
+            scope {
+                let a = fork { sync_mutex_give_up(token, m, got) }
+                sync_mutex_settle()
+                token.cancel()
+                // Before the join. After it nobody would be in line, and nothing would be handed over.
+                m.unlock(move g0)
+                a.join_ok()
+            }
+            token.release()
+            assert sync_mutex_free(m)
+            m.release()
+        }
+    }
+}

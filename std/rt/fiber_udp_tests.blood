@@ -1,0 +1,151 @@
+/// Datagrams under the public task syntax: `send_to` and `recv_from` wait on the event loop like a stream's reads
+/// and writes. The same answers on both task layers; `BLOOD_TASKS` picks the layer.
+namespace std.rt.fiber_udp_tests
+
+/// Sends every datagram back to where it came from until an empty one comes; answers how many.
+priv fn echo(fd: std.os.Fd) -> u64 needs { std.sys.Net } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.new()
+    loop (n: u64 = 0) {
+        b.clear()
+        let from = std.sys.Net.recv_from(fd, mut b, 2_048)?
+        if from.len == 0 { break n }
+        let _ = std.sys.Net.send_to(fd, from.addr, b)?
+        continue(n + 1)
+    }
+}
+
+/// Sends `rounds` numbers to `to` from a socket of its own, each after the answer to the last; answers how many
+/// came back right.
+priv fn ask(to: std.sys.SocketAddr, first: u64, rounds: u64) -> u64 needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    defer std.sys.Net.close_quiet(move fd)
+    let out = std.bytes.Bytes.new()
+    let b = std.bytes.Bytes.new()
+    let good: u64 = 0
+    for i in 0..rounds {
+        out.clear()
+        out.push_u64(first + i)
+        let _ = std.sys.Net.send_to(fd, to, out)?
+        b.clear()
+        let from = std.sys.Net.recv_from(fd, mut b, 2_048)?
+        if from.addr == to && b.view_of() == out.view_of() { good += 1 }
+    }
+    good
+}
+
+priv fn end(fd: std.os.Fd, to: std.sys.SocketAddr) needs { std.sys.Net } { let _ = try std.sys.Net.send_to(fd, to, []) }
+
+/// `clients` tasks ask one echo task `rounds` times each: how many answers were right, how many were echoed, and
+/// the `epoll_ctl` calls of it all.
+priv fn talk(clients: u64, rounds: u64) -> (u64, u64, u64) needs { std.tasks.Tasks, std.sys.Net } fails { std.sys.IoError } {
+    let l = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    defer std.sys.Net.close_quiet(move l)
+    let to = std.sys.SocketAddr.localhost(std.sys.Net.local_port(l)?)
+    let before = std.rt.fiber_fd_ctls()
+    let (asked, echoed) = scope {
+        let server = fork { echo(l) catch { _ => 0 } }
+        let ts = Vec.new_linear<std.tasks.Task<u64, std.tasks.NoError>>()
+        for c in 0..clients { ts.push_linear(fork { ask(to, c * 1_000_000, rounds) catch { _ => 0 } }) }
+        let asked: u64 = 0
+        ts.drain_with { move t => asked += t.join_ok() }
+        end(l, to)
+        (asked, server.join_ok())
+    }
+    (asked, echoed, std.rt.fiber_fd_ctls() - before)
+}
+
+test "a datagram echo of five thousand rounds registers its two sockets once" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (asked, echoed, calls) = talk(1, 5_000)?
+        assert asked == 5_000 && echoed == 5_000
+        // Each scheduler that waits for the first time adds its eventfd.
+        assert calls <= 64
+        assert std.rt.fiber_gate() == (calls > 0)
+    }
+}
+
+test "many tasks talk to one datagram socket at once" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        // One datagram each on the way, so the socket's buffer holds them all.
+        let clients: u64 = if std.rt.fiber_gate() { 100 } else { 16 }
+        let (asked, echoed, _) = talk(clients, 100)?
+        assert asked == clients * 100 && echoed == clients * 100
+    }
+}
+
+/// Reads datagrams until an empty one comes: how many bytes they held.
+priv fn drain(fd: std.os.Fd) -> u64 needs { std.sys.Net } {
+    let b = std.bytes.Bytes.new()
+    while (std.sys.Net.recv_from(fd, mut b, 2_048) catch { _ => return 0 }).len > 0 {}
+    b.len()
+}
+
+test "tasks that read one datagram socket share the datagrams, each to one of them" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let l = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move l)
+        let to = std.sys.SocketAddr.localhost(std.sys.Net.local_port(l)?)
+        let sum = scope {
+            let ts = Vec.new_linear<std.tasks.Task<u64, std.tasks.NoError>>()
+            for _ in 0..8 { ts.push_linear(fork { drain(l) }) }
+            // A task sends and eight read on the same descriptor. The pause keeps its buffer from filling up.
+            for i in 0..400 {
+                let _ = try std.sys.Net.send_to(l, to, b"x")
+                if i % 4 == 0 { let _ = try std.tasks.sleep(std.time.nanos(50_000)) }
+            }
+            for _ in 0..8 { end(l, to) }
+            let sum: u64 = 0
+            ts.drain_with { move t => sum += t.join_ok() }
+            sum
+        }
+        assert sum == 400
+    }
+}
+
+test "a deadline ends a datagram read on time, and the next read gets the next datagram" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let l = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move l)
+        let to = std.sys.SocketAddr.localhost(std.sys.Net.local_port(l)?)
+        let b = std.bytes.Bytes.new()
+        let (cut, took, got) = scope {
+            let t0 = std.sync.wait_clock_ns()
+            let r = std.tasks.with_deadline(t0 + 20_000_000) { try std.sys.Net.recv_from(l, mut b, 16) }
+            let took = std.sync.wait_clock_ns() - t0
+            let _ = try std.sys.Net.send_to(l, to, b"late")
+            let got = try { std.sys.Net.recv_from(l, mut b, 16)?.len } catch { _ => 99 }
+            (r is .None, took, got)
+        }
+        assert cut && took >= 20_000_000 && took < 120_000_000
+        assert got == 4 && b.to_str()? == "late"
+    }
+}
+
+/// Dials the echo task and asks with `send` and `recv_upto`, as a connected socket may.
+priv fn ask_dialled(to: std.sys.SocketAddr, rounds: u64) -> u64 needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.dial_udp(to)?
+    defer std.sys.Net.close_quiet(move fd)
+    let b = std.bytes.Bytes.new()
+    for i in 0..rounds {
+        std.sys.Net.send(fd, b"ping")?
+        b.clear()
+        if std.sys.Net.recv_upto(fd, mut b, 16)? != 4 { return i }
+    }
+    rounds
+}
+
+test "a dialled datagram socket waits in its reads like a stream" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let l = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move l)
+        let to = std.sys.SocketAddr.localhost(std.sys.Net.local_port(l)?)
+        let (asked, echoed) = scope {
+            let server = fork { echo(l) catch { _ => 0 } }
+            let client = fork { ask_dialled(to, 500) catch { _ => 0 } }
+            let asked = client.join_ok()
+            end(l, to)
+            (asked, server.join_ok())
+        }
+        assert asked == 500 && echoed == 500
+    }
+}

@@ -281,6 +281,7 @@ priv fn emit_build_rt_input(prog: blood.query.ClosedBundle, flags: EmitFlags, ap
 /// runs). Every unit that carries BIR functions reaches its writer through `VerifiedBir`.
 priv fn emit_render_rt_unit(rt_in: compiler.RtInput, key: compiler.DefHash) -> EmittedUnit fails { EmitFault } {
     let ir = try { compiler.unit_rt_ir(rt_in)? } catch { compiler.BodyGap { reason } => fail EmitFault.BodyGap { item: "rt", reason } }
+    ir.push(blood.link.reload_stamp_ir(rt_in))
     EmittedUnit { name: "rt", key, bytes_hex: emit_bytes_hex(ir), ir, shared: [] }
 }
 

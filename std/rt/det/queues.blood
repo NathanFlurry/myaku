@@ -57,6 +57,43 @@ priv fn slot_deadline(state: DetTaskState) -> Option<u64> {
     }
 }
 
+/// Puts `slot` into the free slots, a binary heap with the lowest at index 0. (fork:fiber)
+///
+/// A heap, so that a fork costs the same however many tasks have ended. It was a plain list that `spawn` searched for the
+/// lowest slot: with 100,000 free the next 100,000 forks took 26 s. Rejected: taking the slot freed last, which is
+/// cheaper still but gives a seed another order of tasks than it has upstream.
+priv fn free_slot_put(mut s: DetSchedCore, slot: u32) {
+    s.free_slots.push(slot)
+    loop (at: u64 = s.free_slots.len() - 1u64) {
+        if at == 0u64 { break }
+        let up = (at - 1u64) / 2u64
+        if s.free_slots[up] <= slot { break }
+        s.free_slots[at] = s.free_slots[up]
+        s.free_slots[up] = slot
+        continue(up)
+    }
+}
+
+/// Takes the lowest free slot. There must be one.
+priv fn free_slot_take(mut s: DetSchedCore) -> u32 {
+    let lowest = s.free_slots[0u64]
+    let n = s.free_slots.len() - 1u64
+    let moved = s.free_slots[n]
+    s.free_slots.truncate(n)
+    if n == 0u64 { return lowest }
+    s.free_slots[0u64] = moved
+    loop (at: u64 = 0u64) {
+        let down = at * 2u64 + 1u64
+        if down >= n { break }
+        if down + 1u64 < n && s.free_slots[down + 1u64] < s.free_slots[down] { down += 1u64 }
+        if moved <= s.free_slots[down] { break }
+        s.free_slots[at] = s.free_slots[down]
+        s.free_slots[down] = moved
+        continue(down)
+    }
+    lowest
+}
+
 priv fn ready_push(mut s: DetSchedCore, slot: u32) {
     let si = slot.to_u64()
     if s.slots[si].ready_pos != NO_POS { return }

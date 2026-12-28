@@ -1,0 +1,174 @@
+/// Translated from tests/task_id.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 17 tests: 11 translated, 6 dropped.
+///
+/// `task::id()` is `std.tasks.job_id()`. What a `JoinHandle` tells about its task from outside is the `TaskKey` that
+/// `Spawner.start` answers, and the end of a member carries the same key. The two are different numbers: a task cannot
+/// ask for its own key, and is told it where it needs it. A task on a `LocalSet` is a member of a set too.
+///
+/// Dropped:
+/// - task_id_output_destructor_handle_dropped_before_completion,
+///   task_id_output_destructor_handle_dropped_after_completion: they ask for the id inside the destructor of what a task
+///   returned. A returned value has no destructor here, so no code runs that could ask.
+/// - task_try_id_outside_task, task_try_id_inside_block_on: they want no id outside a task and in `block_on`. Code
+///   outside every task has an id here too, its thread's; the test of ours at the end shows it.
+/// - task_id_outside_task_panic_caller, task_id_inside_block_on_panic_caller: they want a panic in the same two places,
+///   where `job_id` answers.
+namespace myaku_tokio_tests
+
+// task_id.rs: task_id_spawn, task_id_spawn_blocking, task_id_spawn_local. The source prints the id.
+test "task_id: task_id_spawn, task_id_spawn_blocking and task_id_spawn_local" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (spawned, blocking) = scope {
+            let a = fork { std.tasks.job_id() }
+            let b = fork { std.tasks.blocking() { std.tasks.job_id() } }
+            (a.join_ok(), b.join_ok())
+        }
+        let local = std.tasks.TaskSet.run<u64, u64, u64>(.{ keep_results: true }, { move _ => std.tasks.job_id() }) { set =>
+            let p = set.spawner()
+            let _ = p.start(0)
+            p.release()
+            task_id_finished(set)
+        }
+        assert spawned != 0 && blocking != 0 && local != 0
+    }
+}
+/// What the next member returned, or 0.
+priv fn task_id_finished(set: std.tasks.TaskSet<u64, u64>) -> u64 { if task_abort_end(set) is .Finished(id) { id } else { 0 } }
+
+// task_id.rs: task_id_collision_current_thread, task_id_collision_multi_thread. There with two tasks. Here also with
+// 200 that live at the same time, and 200 more on the stacks they leave.
+test "task_id: task_id_collision_current_thread and task_id_collision_multi_thread" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (id1, id2) = scope {
+            let h1 = fork { std.tasks.job_id() }
+            let h2 = fork { std.tasks.job_id() }
+            (h1.join_ok(), h2.join_ok())
+        }
+        assert id1 != id2
+        let ids = std.sync.Channel.unbounded<u64>()
+        for _ in 0..2 {
+            scope {
+                let ts = rt_tasks()
+                for _ in 0..200 { ts.push_linear(fork { let _ = ids.try_send(std.tasks.job_id()); rt_pause(1) }) }
+                rt_join(move ts)
+            }
+        }
+        let seen: Set<u64> = Set.new<u64>()
+        while ids.try_recv() is .Ok(id) { let _ = seen.insert(id) }
+        ids.release()
+        assert seen.len() == 400 && !seen.contains(0)
+    }
+}
+
+// task_id.rs: task_ids_match_current_thread, task_ids_match_multi_thread. The member is sent the key that its start
+// answered, and returns it. Its end must carry that key, and no other member's.
+test "task_id: task_ids_match_current_thread and task_ids_match_multi_thread" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let a = std.sync.Channel.new<std.tasks.TaskKey>(1)
+        let b = std.sync.Channel.new<std.tasks.TaskKey>(1)
+        let right = std.tasks.TaskSet.run<bool, Option<std.tasks.TaskKey>, u64>(.{ keep_results: true }, { move first => if first { rt_soon(a) } else { rt_soon(b) } }) { set =>
+            let p = set.spawner()
+            let ended = set.done()
+            // Told in the other order, so that the ends do not come in the order of the starts by themselves.
+            let first = p.start(true)
+            if p.start(false) is .Ok(key) { let _ = b.try_send(key) }
+            if first is .Ok(key) { let _ = a.try_send(key) }
+            let right = 0u64
+            for _ in 0..2 { if (try ended.recv()) is .Ok(d) && d.end is .Finished(.Some(key)) && key == d.key { right += 1 } }
+            std.sync.Receiver.release(move ended)
+            p.release()
+            right
+        }
+        a.release()
+        b.release()
+        assert right == 2
+    }
+}
+
+/// The id that a member's cleanup reads, and the one its body read. It is cancelled if it `waits`.
+priv fn task_id_in_cleanup(waits: bool) -> (u64, u64) needs { std.tasks.Tasks } {
+    let body = Atomic.new<u64>(0)
+    let cleanup = Atomic.new<u64>(0)
+    let cut = std.tasks.TaskSet.run<u64, u64, bool>(.{ keep_results: true }, { move i => {
+        polled_set(body, std.tasks.job_id())
+        defer polled_set(cleanup, std.tasks.job_id())
+        if waits { let _ = try std.tasks.sleep(std.time.seconds(3_600)) }
+        i
+    } }) { set =>
+        let p = set.spawner()
+        let started = p.start(5)
+        p.release()
+        if waits && started is .Ok(key) {
+            while !set.is_parked(key) { rt_pause(1) }
+            let _ = set.cancel(key)
+        }
+        task_abort_end(set) is .Cancelled
+    }
+    polled_must(cut == waits)
+    (polled_now(body), polled_now(cleanup))
+}
+// task_id.rs: task_id_future_destructor_completion
+test "task_id: task_id_future_destructor_completion" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (body, cleanup) = task_id_in_cleanup(false)
+        assert body != 0 && cleanup == body
+    }
+}
+// task_id.rs: task_id_future_destructor_abort
+test "task_id: task_id_future_destructor_abort" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (body, cleanup) = task_id_in_cleanup(true)
+        assert body != 0 && cleanup == body
+    }
+}
+
+/// In a member: opens a set of its own, and answers whether the member of that has another id while its own stays.
+priv fn task_id_nested() -> bool needs { std.tasks.Tasks } {
+    let parent = std.tasks.job_id()
+    let child = std.tasks.TaskSet.run<u64, u64, u64>(.{ keep_results: true }, { move _ => { rt_pause(1); std.tasks.job_id() } }) { set =>
+        let p = set.spawner()
+        let _ = p.start(0)
+        p.release()
+        task_id_finished(set)
+    }
+    child != 0 && child != parent && std.tasks.job_id() == parent
+}
+// task_id.rs: task_id_nested_spawn_local
+test "task_id: task_id_nested_spawn_local" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let right = std.tasks.TaskSet.run<u64, u64, u64>(.{ keep_results: true }, { move _ => if task_id_nested() { 1 } else { 0 } }) { set =>
+            let p = set.spawner()
+            let _ = p.start(0)
+            p.release()
+            task_id_finished(set)
+        }
+        assert right == 1
+    }
+}
+
+// task_id.rs: task_id_block_in_place_block_on_spawn
+test "task_id: task_id_block_in_place_block_on_spawn" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let right = scope {
+            let t = fork {
+                let parent = std.tasks.job_id()
+                let child = std.tasks.blocking() { scope { let inner = fork { std.tasks.job_id() }; inner.join_ok() } }
+                child != 0 && child != parent && std.tasks.job_id() == parent
+            }
+            t.join_ok()
+        }
+        assert right
+    }
+}
+
+test "task_id, here: code outside every task has an id of its own, which a scope does not change" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let outside = std.tasks.job_id()
+        let (inside, task) = scope { let t = fork { std.tasks.job_id() }; (std.tasks.job_id(), t.join_ok()) }
+        assert outside != 0
+        assert inside == outside
+        assert task != outside
+        assert std.tasks.job_id() == outside
+    }
+}

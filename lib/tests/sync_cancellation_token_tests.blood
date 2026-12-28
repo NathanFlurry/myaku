@@ -1,0 +1,546 @@
+/// Translated from tests/sync_cancellation_token.rs of tokio-util 0.7.20 (MIT, see NOTICE).
+///
+/// 19 tests: 17 translated, 2 dropped. One test at the end is not in that file: it is the drop guard.
+///
+/// - A `cancelled()` future that is polled by hand is an arm of a `Select`: making the arm is the first
+///   poll, and an arm that fires is a wake. Tokio counts wakes; `token_woken` names the arms, so a wake
+///   of the wrong future cannot pass for one of the right future.
+/// - `cancelled()` itself is `wait`, so the tests about it also have tasks that are parked in it.
+/// - `clone` is `share`, and every `drop` is a `release`.
+/// - `run_until_cancelled` is `scope`. Both keep a result that is there when the cancel comes, and neither
+///   starts the work under a token that is cancelled already.
+/// - A token cannot be compared. The three tests about equality ask what it stands for: whether a
+///   cancel of one is a cancel of the other.
+///
+/// Dropped:
+/// - cloned_cancellation_tokens_have_same_hash, different_cancellation_tokens_have_different_hash: a
+///   token has no hash. It must be used up, so it cannot be the key of a map.
+namespace myaku_tokio_tests
+
+/// The numbers of the arms that fired since the last call, in the order they were made.
+priv fn token_woken(mut sel: myaku.Select) -> Vec<u32> needs { std.sys.Poll } {
+    let hits: Vec<u32> = []
+    loop {
+        let hit = sel.wait_until(.Some(0)) catch { std.tasks.Cancelled { .. } => { hits.push(9998); break } }
+        let .Some(a) = hit else { break }
+        hits.push(a.index())
+        // The arm of a cancelled token is ready on every wait, but a wake counts once.
+        sel.enable(a, false)
+    }
+    hits.sort()
+    hits
+}
+/// Whether a wait on `c` returned because of `c`. Parks if `c` is not cancelled.
+priv fn token_waited(c: myaku.Cancel) -> bool needs { std.sys.Poll } { (try c.wait()) is .Ok(_) }
+/// The same for a task that owns its handle, as `cancelled_owned` does.
+priv fn token_waited_owned(move c: myaku.Cancel) -> bool needs { std.sys.Poll } {
+    let hit = token_waited(c)
+    c.release()
+    hit
+}
+/// A task may borrow what is outside of it but not take it, so a token that a task is to own comes by
+/// queue. This is the queue with the token in it.
+priv fn token_handed(move c: myaku.Cancel) -> std.sync.Channel<myaku.Cancel> {
+    let ch = std.sync.Channel.new<myaku.Cancel>(1)
+    // An empty queue with a receiver takes it; the two other cases are written out because a token may
+    // not be dropped.
+    match move ch.send(move c) {
+        .Ok(_) => {},
+        .Err(.Full { item }) => item.release(),
+        .Err(.Closed { item }) => item.release(),
+    }
+    ch
+}
+priv fn token_from(handed: std.sync.Channel<myaku.Cancel>) -> Option<myaku.Cancel> { (try handed.recv()).ok() }
+/// Long enough for other tasks to run until they wait. A check after it can miss a wake that came too
+/// early; it cannot fail a run that is right.
+priv fn token_settle() needs { std.tasks.Tasks } { let _ = try std.tasks.sleep(std.time.millis(5)) }
+
+test "sync_cancellation_token: cancel_token" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let token = myaku.Cancel.new()
+        assert !token.is_cancelled()
+        let sel = myaku.Select.new()
+        let wait_fut = token.arm(mut sel)
+        assert token_woken(mut sel) == []
+        let done = Atomic.new<bool>(false)
+        scope {
+            let t = fork { done.store(token_waited(token), std.sync.Ordering.SeqCst) }
+            token_settle()
+            assert !done.load(std.sync.Ordering.SeqCst)
+            token.cancel()
+            assert token_woken(mut sel) == [wait_fut.index()]
+            assert token.is_cancelled()
+            t.join_ok()
+        }
+        assert Atomic.into_inner<bool>(move done)
+        // The second future, first polled after the cancel.
+        let wait_fut_2 = token.arm(mut sel)
+        assert token_woken(mut sel) == [wait_fut_2.index()]
+        assert token_waited(token)
+        sel.close()
+        token.release()
+    }
+}
+
+test "sync_cancellation_token: cancel_token_owned" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let token = myaku.Cancel.new()
+        assert !token.is_cancelled()
+        let sel = myaku.Select.new()
+        // The handle goes away at once. The arm keeps waiting, as the future that owns a clone does.
+        let first = token.share()
+        let wait_fut = first.arm(mut sel)
+        first.release()
+        assert token_woken(mut sel) == []
+        let done = Atomic.new<bool>(false)
+        scope {
+            let t = fork { done.store(token_waited_owned(token.share()), std.sync.Ordering.SeqCst) }
+            token_settle()
+            assert !done.load(std.sync.Ordering.SeqCst)
+            token.cancel()
+            assert token_woken(mut sel) == [wait_fut.index()]
+            assert token.is_cancelled()
+            t.join_ok()
+        }
+        assert Atomic.into_inner<bool>(move done)
+        assert token_waited_owned(token.share())
+        sel.close()
+        token.release()
+    }
+}
+
+// Tokio drops the future while it is pending, to find memory errors. Here a wait ends early in two
+// ways: its select is closed, or its task is cancelled. In both the token has no other handle.
+test "sync_cancellation_token: cancel_token_owned_drop_test" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let token = myaku.Cancel.new()
+        let sel = myaku.Select.new()
+        let _ = token.arm(mut sel)
+        token.release()
+        assert token_woken(mut sel) == []
+        sel.close()
+
+        let handed = token_handed(myaku.Cancel.new())
+        let hit = Atomic.new<bool>(true)
+        scope {
+            let t = fork {
+                if move token_from(handed) is .Some(owned) { hit.store(token_waited_owned(move owned), std.sync.Ordering.SeqCst) }
+            }
+            token_settle()
+            t.cancel()
+        }
+        // The wait ended because of its task, not because of the token.
+        assert !Atomic.into_inner<bool>(move hit)
+        handed.close_drain() { move c => c.release() }
+    }
+}
+
+test "sync_cancellation_token: cancel_child_token_through_parent" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let token = myaku.Cancel.new()
+        let child_token = token.child()
+        assert !child_token.is_cancelled()
+        let sel = myaku.Select.new()
+        let child_fut = child_token.arm(mut sel)
+        let parent_fut = token.arm(mut sel)
+        assert token_woken(mut sel) == []
+        let done = Atomic.new<u64>(0)
+        scope {
+            let a = fork { if token_waited(child_token) { let _ = done.fetch_add(1, std.sync.Ordering.SeqCst) } }
+            let b = fork { if token_waited(token) { let _ = done.fetch_add(1, std.sync.Ordering.SeqCst) } }
+            token_settle()
+            assert done.load(std.sync.Ordering.SeqCst) == 0
+            token.cancel()
+            assert token_woken(mut sel) == [child_fut.index(), parent_fut.index()]
+            assert token.is_cancelled()
+            assert child_token.is_cancelled()
+            a.join_ok()
+            b.join_ok()
+        }
+        assert Atomic.into_inner<u64>(move done) == 2
+        sel.close()
+        child_token.release()
+        token.release()
+    }
+}
+
+test "sync_cancellation_token: cancel_grandchild_token_through_parent_if_child_was_dropped" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let token = myaku.Cancel.new()
+        let intermediate_token = token.child()
+        let child_token = intermediate_token.child()
+        intermediate_token.release()
+        assert !child_token.is_cancelled()
+        let sel = myaku.Select.new()
+        let child_fut = child_token.arm(mut sel)
+        let parent_fut = token.arm(mut sel)
+        assert token_woken(mut sel) == []
+
+        token.cancel()
+        assert token_woken(mut sel) == [child_fut.index(), parent_fut.index()]
+        assert token.is_cancelled()
+        assert child_token.is_cancelled()
+        assert token_waited(child_token)
+        assert token_waited(token)
+        sel.close()
+        child_token.release()
+        token.release()
+    }
+}
+
+test "sync_cancellation_token: cancel_child_token_without_parent" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let token = myaku.Cancel.new()
+        let child_token_1 = token.child()
+        let sel = myaku.Select.new()
+        let child_fut = child_token_1.arm(mut sel)
+        let parent_fut = token.arm(mut sel)
+        assert token_woken(mut sel) == []
+
+        child_token_1.cancel()
+        assert token_woken(mut sel) == [child_fut.index()]
+        assert !token.is_cancelled()
+        assert child_token_1.is_cancelled()
+        assert token_waited(child_token_1)
+
+        let child_token_2 = token.child()
+        let child_fut_2 = child_token_2.arm(mut sel)
+        assert token_woken(mut sel) == []
+
+        token.cancel()
+        assert token_woken(mut sel) == [parent_fut.index(), child_fut_2.index()]
+        assert token.is_cancelled()
+        assert child_token_2.is_cancelled()
+        assert token_waited(child_token_2)
+        assert token_waited(token)
+        sel.close()
+        child_token_2.release()
+        child_token_1.release()
+        token.release()
+    }
+}
+
+test "sync_cancellation_token: create_child_token_after_parent_was_cancelled" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let orders: Vec<bool> = [true, false]
+        for drop_child_first in orders {
+            let token = myaku.Cancel.new()
+            token.cancel()
+            let child_token = token.child()
+            assert child_token.is_cancelled()
+            // Both return without a wake: nothing is left that could give one.
+            assert token_waited(child_token)
+            assert token_waited(token)
+            if drop_child_first {
+                child_token.release()
+                token.release()
+            } else {
+                token.release()
+                child_token.release()
+            }
+        }
+    }
+}
+
+test "sync_cancellation_token: drop_multiple_child_tokens" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let orders: Vec<bool> = [true, false]
+        for drop_first_child_first in orders {
+            let token = myaku.Cancel.new()
+            let first = token.child()
+            let second = token.child()
+            let third = token.child()
+            assert !token.is_cancelled()
+            assert !first.is_cancelled()
+            if drop_first_child_first {
+                first.release()
+                assert !token.is_cancelled()
+                second.release()
+                assert !token.is_cancelled()
+                third.release()
+            } else {
+                third.release()
+                assert !token.is_cancelled()
+                second.release()
+                assert !token.is_cancelled()
+                first.release()
+            }
+            assert !token.is_cancelled()
+            token.release()
+        }
+    }
+}
+
+test "sync_cancellation_token: cancel_only_all_descendants" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let parent_token = myaku.Cancel.new()
+        let token = parent_token.child()
+        let sibling_token = parent_token.child()
+        let child1_token = token.child()
+        let child2_token = token.child()
+        let grandchild_token = child1_token.child()
+        let grandchild2_token = child1_token.child()
+        let great_grandchild_token = grandchild_token.child()
+        // From here on a token is its place in this list. The parent is 0 and the sibling is 2; the
+        // other six are `token` and everything under it.
+        let all = Vec.new_linear<myaku.Cancel>()
+        all.push_linear(move parent_token)
+        all.push_linear(move token)
+        all.push_linear(move sibling_token)
+        all.push_linear(move child1_token)
+        all.push_linear(move child2_token)
+        all.push_linear(move grandchild_token)
+        all.push_linear(move grandchild2_token)
+        all.push_linear(move great_grandchild_token)
+
+        let sel = myaku.Select.new()
+        for c in all {
+            assert !c.is_cancelled()
+            // The first arm of a select is number 0, so an arm has the number of its token.
+            let _ = c.arm(mut sel)
+        }
+        assert token_woken(mut sel) == []
+        let done = Atomic.new<u64>(0)
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for i in 0..all.len() {
+                let t = fork { if token_waited(all[i]) { let _ = done.fetch_add(1, std.sync.Ordering.SeqCst) } }
+                tasks.push_linear(move t)
+            }
+            token_settle()
+            assert done.load(std.sync.Ordering.SeqCst) == 0
+
+            all[1].cancel()
+
+            assert token_woken(mut sel) == [1, 3, 4, 5, 6, 7]
+            for i in 0..all.len() { assert all[i].is_cancelled() == (i != 0 && i != 2) }
+            // The six end however slow the machine is; then the other two get time to end by mistake.
+            while done.load(std.sync.Ordering.SeqCst) < 6 { token_settle() }
+            token_settle()
+            assert done.load(std.sync.Ordering.SeqCst) == 6
+            assert token_woken(mut sel) == []
+
+            // Only so that the last two tasks end.
+            all[0].cancel()
+            for t in move tasks { t.join_ok() }
+        }
+        assert Atomic.into_inner<u64>(move done) == 8
+        sel.close()
+        all.drain_with { move c => c.release() }
+    }
+}
+
+test "sync_cancellation_token: drop_parent_before_child_tokens" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let token = myaku.Cancel.new()
+        let child1 = token.child()
+        let child2 = token.child()
+        token.release()
+        assert !child1.is_cancelled()
+        child1.release()
+        child2.release()
+    }
+}
+
+priv fn token_is_portable<T: ?Discard + std.Portable>() {}
+
+// `Send` is `Portable`, which the compiler checks here. `Sync` is that tasks may borrow one token at the
+// same time. A wait is no value, so nothing is left to ask of `WaitForCancellationFuture`.
+test "sync_cancellation_token: derives_send_sync" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        token_is_portable<myaku.Cancel>()
+        let token = myaku.Cancel.new()
+        scope {
+            let a = fork { assert !token.is_cancelled() }
+            let b = fork { assert !token.is_cancelled() }
+            a.join_ok()
+            b.join_ok()
+        }
+        let handed = token_handed(token.share())
+        scope {
+            let t = fork {
+                if move token_from(handed) is .Some(mine) {
+                    mine.cancel()
+                    mine.release()
+                }
+            }
+            t.join_ok()
+        }
+        assert token.is_cancelled()
+        token.release()
+        handed.close_drain() { move c => c.release() }
+    }
+}
+
+// The blocks are in functions of their own, so that these tests do not depend on whether `scope` may be
+// called right inside a `fork`: that is refused for a function that is inlined.
+/// Work that never ends.
+priv fn token_scope_pending(c: myaku.Cancel) -> bool needs { std.tasks.Tasks, std.sys.Poll } {
+    (c.scope() { let _ = try std.tasks.sleep(std.time.seconds(3600)) }) is .None
+}
+/// Work that ends with 42 when something comes from the queue.
+priv fn token_scope_recv(c: myaku.Cancel, ch: std.sync.Channel<u64>) -> Option<u64> needs { std.tasks.Tasks, std.sys.Poll } {
+    c.scope() { let _ = ch.recv() catch { std.sync.ChannelClosed { .. } => 0 }; 42u64 }
+}
+priv fn token_scope_owned(move c: myaku.Cancel, ch: std.sync.Channel<u64>) -> Option<u64> needs { std.tasks.Tasks, std.sys.Poll } {
+    let r = token_scope_recv(c, ch)
+    c.release()
+    r
+}
+
+test "sync_cancellation_token: run_until_cancelled_test" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // Work that never ends is cut.
+        let token = myaku.Cancel.new()
+        let state = Atomic.new<u64>(0)
+        scope {
+            let t = fork { state.store(if token_scope_pending(token) { 1 } else { 2 }, std.sync.Ordering.SeqCst) }
+            token_settle()
+            assert state.load(std.sync.Ordering.SeqCst) == 0
+            token.cancel()
+            t.join_ok()
+        }
+        assert Atomic.into_inner<u64>(move state) == 1
+        token.release()
+
+        // Work that ends gives its value.
+        let quiet = myaku.Cancel.new()
+        let ch = std.sync.Channel.new<u64>(1)
+        let got = Atomic.new<u64>(0)
+        scope {
+            let t = fork { got.store(token_scope_recv(quiet, ch) ?? 1, std.sync.Ordering.SeqCst) }
+            token_settle()
+            assert got.load(std.sync.Ordering.SeqCst) == 0
+            assert ch.send(1) is .Ok(_)
+            t.join_ok()
+        }
+        assert Atomic.into_inner<u64>(move got) == 42
+        ch.release()
+        quiet.release()
+
+        // The work does not even start when the token is cancelled already.
+        let late = myaku.Cancel.new()
+        late.cancel()
+        let ran = Atomic.new<bool>(false)
+        let r = late.scope() { ran.store(true, std.sync.Ordering.SeqCst) }
+        assert r is .None
+        assert !Atomic.into_inner<bool>(move ran)
+        late.release()
+    }
+}
+
+test "sync_cancellation_token: run_until_cancelled_owned_test" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let ch = std.sync.Channel.new<u64>(1)
+        // Cut through another handle, while nothing comes from the queue.
+        let token = myaku.Cancel.new()
+        let state = Atomic.new<u64>(0)
+        scope {
+            let t = fork { state.store(token_scope_owned(token.share(), ch) ?? 1, std.sync.Ordering.SeqCst) }
+            token_settle()
+            assert state.load(std.sync.Ordering.SeqCst) == 0
+            token.cancel()
+            t.join_ok()
+        }
+        assert Atomic.into_inner<u64>(move state) == 1
+        token.release()
+
+        let other = myaku.Cancel.new()
+        let got = Atomic.new<u64>(0)
+        scope {
+            let t = fork { got.store(token_scope_owned(other.share(), ch) ?? 1, std.sync.Ordering.SeqCst) }
+            token_settle()
+            assert got.load(std.sync.Ordering.SeqCst) == 0
+            assert ch.send(1) is .Ok(_)
+            t.join_ok()
+        }
+        assert Atomic.into_inner<u64>(move got) == 42
+        other.release()
+        ch.release()
+    }
+}
+
+test "sync_cancellation_token: cloned_cancellation_tokens_are_considered_equal" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let token = myaku.Cancel.new()
+        let token_clone = token.share()
+        token_clone.cancel()
+        assert token.is_cancelled()
+        token_clone.release()
+        token.release()
+    }
+}
+
+test "sync_cancellation_token: child_cancellation_tokens_are_not_considered_equal" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let token = myaku.Cancel.new()
+        let child = token.child()
+        child.cancel()
+        assert !token.is_cancelled()
+        child.release()
+        token.release()
+    }
+}
+
+test "sync_cancellation_token: independent_cancellation_tokens_are_not_considered_equal" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let token1 = myaku.Cancel.new()
+        let token2 = myaku.Cancel.new()
+        token1.cancel()
+        assert !token2.is_cancelled()
+        token2.release()
+        token1.release()
+    }
+}
+
+// Tokio's waker makes a child of the root in the middle of `cancel`, which would hang if the wake came
+// with a lock held. A wake here runs no code of the caller, so the task it wakes makes the child. That
+// asks less: it cannot hang, but it must find the root cancelled. Many rounds, because on several cores
+// the task may start before `cancel` returns.
+test "sync_cancellation_token: cancel_descendant_waker_can_access_ancestor" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let woken = Atomic.new<u64>(0)
+        for _ in 0..200 {
+            let root = myaku.Cancel.new()
+            let child = root.child()
+            scope {
+                let t = fork {
+                    if token_waited(child) {
+                        let late = root.child()
+                        if late.is_cancelled() { let _ = woken.fetch_add(1, std.sync.Ordering.SeqCst) }
+                        late.release()
+                    }
+                }
+                let _ = try std.tasks.sleep(std.time.millis(1))
+                root.cancel()
+                t.join_ok()
+            }
+            child.release()
+            root.release()
+        }
+        assert Atomic.into_inner<u64>(move woken) == 200
+    }
+}
+
+@derive(Copy) priv struct TokenStop {}
+priv fn token_guarded(c: myaku.Cancel, stop: bool) -> bool fails { TokenStop } {
+    defer c.cancel()
+    if stop { fail TokenStop {} }
+    c.is_cancelled()
+}
+
+// Not a test of that file. Tokio's drop guard (src/sync/cancellation_token/guard.rs) cancels when it goes
+// out of scope; here that is one `defer`.
+test "sync_cancellation_token: a drop guard is one defer" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let token = myaku.Cancel.new()
+        assert (try token_guarded(token, false)) is .Ok(false)
+        assert token.is_cancelled()
+        token.release()
+        let failed = myaku.Cancel.new()
+        assert (try token_guarded(failed, true)) is .Err(_)
+        assert failed.is_cancelled()
+        failed.release()
+    }
+}

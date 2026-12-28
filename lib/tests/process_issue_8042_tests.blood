@@ -1,0 +1,85 @@
+/// Translated from tests/process_issue_8042.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 3 tests: 3 translated, 0 dropped. The head of `process_helpers_tests.blood` says what stands for Tokio's calls. Where the
+/// source polls a read once by hand, a read that may take no time at all has to say that nothing is there.
+///
+/// child_stdin_rearms_after_pipe_is_full: the source holds its child back with a socket that the child has as its stderr.
+/// std gives a child no descriptor of one's own choice, so here the child looks for a file.
+namespace myaku_tokio_tests
+
+priv fn proc_read(mut c: std.sys.IoChild, from_err: bool, mut into: std.bytes.Bytes, limit_ns: u64) -> u64 fails { std.sys.IoError } {
+    if from_err { c.read_stderr_within(mut into, limit_ns)? } else { c.read_stdout_within(mut into, limit_ns)? }
+}
+
+/// Reads until `into` holds as much as `want`: whether it is `want`.
+priv fn proc_read_is(mut c: std.sys.IoChild, from_err: bool, want: [u8]) -> bool fails { std.sys.IoError } {
+    let got = std.bytes.Bytes.new()
+    while got.len() < want.len() {
+        if proc_read(mut c, from_err, mut got, 5_000_000_000)? == 0 { return false }
+    }
+    got.view_of() == want
+}
+
+/// Two chunks from a child that waits for a line after each, then its end.
+priv fn proc_two_chunks(from_err: bool, script: str, first: str, second: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    std.sys.with_child(proc_sh(script), proc_streams(true, !from_err, from_err)) { mut c => proc_talk(mut c, from_err, first, second)? }?
+}
+priv fn proc_talk(mut c: std.sys.IoChild, from_err: bool, first: str, second: str) fails { std.sys.IoError } {
+    assert proc_read_is(mut c, from_err, first)?
+    // The child waits for our word, so there is nothing to read now.
+    let more = std.bytes.Bytes.new()
+    let quiet = try { let _ = proc_read(mut c, from_err, mut more, 0)?; false } catch { std.sys.IoError { kind, .. } => kind is .TimedOut }
+    assert quiet
+    c.write_all("continue\n")?
+    assert proc_read_is(mut c, from_err, second)?
+    // The child has lived until here: its end cannot be what woke the read.
+    c.write_all("exit\n")?
+    assert proc_read(mut c, from_err, mut more, 5_000_000_000)? == 0
+    assert proc_ended_well(mut c)
+}
+
+test "process_issue_8042: child_stdout_receives_second_chunk_before_exit" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        scope { proc_two_chunks(false, "printf 'chunk1\\n'; read gate; printf 'chunk2\\n'; read gate", "chunk1\n", "chunk2\n")? }
+    }
+}
+
+test "process_issue_8042: child_stderr_receives_second_chunk_before_exit" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        scope { proc_two_chunks(true, "printf 'err1\\n' >&2; read gate; printf 'err2\\n' >&2; read gate", "err1\n", "err2\n")? }
+    }
+}
+
+test "process_issue_8042: child_stdin_rearms_after_pipe_is_full" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("proc_gate")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let gate = dir.join("gate")?
+        scope {
+            let c = std.sys.spawn_io(proc_sh("while [ ! -e '$gate' ]; do sleep 0.01; done; wc -c"), proc_streams(true, true, false))?
+            defer std.sys.IoChild.abort(move c)
+            let chunk: Vec<u8> = Vec.filled<u8>(8192, 'x')
+            let written: u64 = 0
+            let full = loop {
+                let n = c.write_some(chunk) catch { std.sys.IoError { kind, .. } => break kind is .WouldBlock }
+                assert n > 0
+                written += n
+            }
+            assert full
+            assert written > 0
+            let opener = fork {
+                let _ = try std.tasks.sleep(std.time.millis(50))
+                let _ = try std.sys.Fs.write(gate, [])
+            }
+            // The pipe is full, so this waits until the child reads.
+            let last = try c.write_all("x")
+            opener.join_ok()
+            assert last is .Ok(_)
+            c.close_stdin()
+            let count = std.bytes.Bytes.new()
+            while c.read_stdout_within(mut count, 5_000_000_000)? > 0 {}
+            assert std.num.parse_u64(count.to_str()?.trim())? == written + 1
+            assert proc_ended_well(mut c)
+        }
+    }
+}

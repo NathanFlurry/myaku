@@ -1,0 +1,278 @@
+/// Cancellation and deadlines around a block that stays in the calling task.
+///
+/// None of these names `needs { Tasks }`, though each works on the caller's task layer: the compiler takes
+/// a callback handed to a function that needs `Tasks` for one that may run on another thread, and refuses
+/// a failure that would leave it.
+namespace std.tasks
+
+/// A cancel scope inside the caller's that takes no forks: what a `scope` has beyond that costs several times
+/// what the rest of a call here does.
+priv struct BlockScope {
+    cell: ScopeCell
+    outer_cell: ScopeCell
+    outer_hub: ScopeCell
+    hub: CancelHubSlot
+}
+
+priv fn BlockScope.new() -> BlockScope {
+    let outer = std.rt.exchange_scope(.None)
+    BlockScope {
+        cell: ScopeCell { cell: cancel_token_cell(outer) },
+        outer_cell: ScopeCell { cell: outer.cancel_addr }, outer_hub: ScopeCell { cell: outer.parent_addr },
+        hub: CancelHubSlot { inner: cancel_hub_new(cancel_token_hub(outer)) },
+    }
+}
+
+/// Whether a [[BlockScope]] will do: on a cheap task that is not below a catch point or an `@export` frame. A trap that is
+/// caught there skips [[BlockScope.leave]], and its unwind finds a `scope` but not a `BlockScope`: the scheduler's timer and
+/// the hub around would keep an address in a frame that is gone.
+priv fn block_scope_will_do() -> bool {
+    std.rt.fiber_on() && std.rt.task_tls_read(std.sync.TLS_EXPORT_DEPTH) == 0u64
+}
+
+/// Makes `b` the calling task's scope. `b` stays where it is until [[BlockScope.leave]].
+priv fn BlockScope.enter(b: BlockScope) -> CancelToken {
+    cell_store(b.hub.inner.cancel_at, cell_addr(b.cell), std.sync.Ordering.Release)
+    // Linked to the outer hub by the first wait that needs it.
+    cell32_store(b.hub.inner.linked, HUB_DEFERRED, std.sync.Ordering.Release)
+    let tok = make_cancel_token(cell_addr(b.cell), cancel_hub_slot_addr(b.hub))
+    let _ = std.rt.exchange_scope(.Some(tok))
+    tok
+}
+
+/// Nothing may cancel `b` any more.
+priv fn BlockScope.leave(b: BlockScope) {
+    let outer = make_cancel_token(cell_load(b.outer_cell, std.sync.Ordering.Relaxed), cell_load(b.outer_hub, std.sync.Ordering.Relaxed))
+    let _ = std.rt.exchange_scope(.Some(outer))
+    cancel_hub_unlink_parent_with(b.hub, false, 0u64)
+    cancel_hub_retire_lockdep(b.hub)
+}
+
+/// Cancels `tok`'s scope from a cheap task. Through the layer and not by `native_cancel`, which it comes to: that wakes
+/// threads by a C call, and called directly it would make every layer above a deadline or a cancel need `.Ffi`.
+priv fn block_cancel(tok: CancelToken) { provide { Tasks = FiberTasks } { Tasks.cancel(tok) } }
+
+/// The memory of one deadline of the scheduler's timer, on the stack of the task that waits: a deadline makes no
+/// allocation. It is as long as `std.rt.FIBER_DEADLINE_BYTES`, which a test holds it to.
+///
+/// It outlives its deadline: [[std.rt.fiber_deadline_end]] returns only when no scheduler looks at the record any more. A
+/// trap that is caught skips that call, and [[block_scope_will_do]] keeps such a task away from here.
+priv struct DeadlineRecord {
+    w0: ScopeCell, w1: ScopeCell, w2: ScopeCell, w3: ScopeCell, w4: ScopeCell, w5: ScopeCell, w6: ScopeCell,
+    w7: ScopeCell, w8: ScopeCell, w9: ScopeCell, w10: ScopeCell, w11: ScopeCell, w12: ScopeCell,
+    /// The scheduler has its address.
+    _pin: std.Pinned,
+}
+
+priv fn deadline_record_addr(r: DeadlineRecord) -> u64 = @intrinsic("atomic_addr");
+
+@inline
+priv fn DeadlineRecord.new() -> DeadlineRecord {
+    DeadlineRecord {
+        w0: ScopeCell { cell: 0u64 }, w1: ScopeCell { cell: 0u64 }, w2: ScopeCell { cell: 0u64 }, w3: ScopeCell { cell: 0u64 },
+        w4: ScopeCell { cell: 0u64 }, w5: ScopeCell { cell: 0u64 }, w6: ScopeCell { cell: 0u64 }, w7: ScopeCell { cell: 0u64 },
+        w8: ScopeCell { cell: 0u64 }, w9: ScopeCell { cell: 0u64 }, w10: ScopeCell { cell: 0u64 }, w11: ScopeCell { cell: 0u64 },
+        w12: ScopeCell { cell: 0u64 }, _pin: std.Pinned {},
+    }
+}
+
+/// Runs `f` in the calling task and ends the waits inside it at `at_ns` on [[std.sync.wait_clock_ns]]'s clock. What `f`
+/// returned counts, however late, unless the deadline cut a wait inside it. The answer is `.None` if it cut one, and if
+/// `at_ns` has passed at the start: then `f` does not run.
+///
+/// So an item that `f` received is in the answer. Before, an answer past the deadline was dropped, and the item with it,
+/// whenever the task got its core back late; that rule is [[with_deadline_strict]] now.
+///
+/// The deadline cancels the waits inside `f` as a cancelled scope does, and so does the scope around the call. If only that
+/// scope was cancelled, what `f` returned counts, and [[scope_cancelled]] says so afterwards. A failure that `f` lets
+/// out leaves this call too, so wrap the one call that waits: `with_deadline(at) { try jobs.recv() }`.
+///
+/// It ends the waits that a cancel ends: `sleep`, a channel, `wait_any`, a socket. A block that only computes runs to
+/// its end.
+pub fn with_deadline<R>(at_ns: u64, f: || -> R from { f } fails E) -> Option<R> fails E {
+    if std.sync.wait_clock_ns() >= at_ns {
+        // The turn a wait inside `f` would have given: a loop that is always too late must not keep its core.
+        if std.rt.fiber_on() || std.rt.fibers_active() { fiber_yield() } else { std.rt.pool_yield_now() }
+        return .None
+    }
+    let (r, cut) = with_deadline_cut<R>(at_ns, f)?
+    if cut { .None } else { .Some(r) }
+}
+
+/// [[with_deadline]] for a value that must not come late: `.None` whenever the clock is at or past `at_ns` once `f` has
+/// ended, whatever `f` answered, so what `f` took from a queue is lost then. `f` always runs, also when `at_ns` has
+/// passed before; its first wait is cut then.
+pub fn with_deadline_strict<R>(at_ns: u64, f: || -> R from { f } fails E) -> Option<R> fails E {
+    let (r, _) = with_deadline_cut<R>(at_ns, f)?
+    if std.sync.wait_clock_ns() >= at_ns { .None } else { .Some(r) }
+}
+
+/// [[with_deadline]] for a caller that wants the value however late it came: what `f` returned, and whether
+/// the deadline cut a wait inside it. `false` for a block that was only slow, and for a wait that the scope
+/// around the call ended.
+pub fn with_deadline_cut<R>(at_ns: u64, f: || -> R from { f } fails E) -> (R, bool) fails E {
+    if block_scope_will_do() {
+        let block = BlockScope.new()
+        let tok = block.enter()
+        defer block.leave()
+        // The scheduler's own timer has the block cancelled.
+        let (code, env, _) = job_parts(|| -> () { block_cancel(tok) })
+        let record = DeadlineRecord.new()
+        let timer = deadline_record_addr(record)
+        std.rt.fiber_deadline_put(timer, at_ns, code, env)
+        std.rt.fiber_deadline_roams(timer)
+        defer std.rt.fiber_deadline_end(timer)
+        let r = f()?
+        (r, scope_told(tok))
+    } else if std.rt.fiber_on() { with_deadline_task<R>(at_ns, f)? } else { with_deadline_thread<R>(at_ns, f)? }
+}
+
+// The two forms that need a task are functions of their own: a frame has room for all branches of its function, and a
+// block under a deadline would wait on top of 1.5 KB that belong to the other two.
+
+/// [[with_deadline_cut]] on a cheap task below a catch point.
+@inline(never)
+priv fn with_deadline_task<R>(at_ns: u64, f: || -> R from { f } fails E) -> (R, bool) fails E {
+    // With a task for the deadline, which the unwind of a trap cancels and waits for. So its wait must be one that
+    // a cancel ends, and `fired` tells the deadline from a cancel of the scope around the call.
+    provide { Tasks = FiberTasks } { scope {
+        let tok = scope_token()
+        let fired = Atomic.new(false)
+        let watch = fork {
+            let left = at_ns.saturating_sub(std.sync.wait_clock_ns())
+            if (try sleep(std.time.nanos(left))) is .Ok(_) {
+                fired.store(true, std.sync.Ordering.SeqCst)
+                block_cancel(tok)
+            }
+        }
+        // Nothing else runs in this scope once `f` has returned.
+        defer {
+            block_cancel(tok)
+            watch.join_ok()
+        }
+        let r = f()?
+        (r, fired.load(std.sync.Ordering.SeqCst) && scope_told(tok))
+    } }
+}
+
+/// [[with_deadline_cut]] on a thread.
+@inline(never)
+priv fn with_deadline_thread<R>(at_ns: u64, f: || -> R from { f } fails E) -> (R, bool) fails E {
+    provide { Tasks = PoolTasks } { scope {
+        let tok = scope_token()
+        let done = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move done)
+        let watch = fork {
+            let left = at_ns.saturating_sub(std.sync.wait_clock_ns())
+            // Not `wait_cancel`: a cancel of the scope around the call would end that wait and mark the scope as
+            // told, and a deadline around this one would say that it cut a wait of the block. The block sees
+            // such a cancel by itself, and the `defer` below ends this wait with it.
+            if !done.wait_timeout(left) && !Tasks.is_cancelled(tok) { Tasks.cancel(tok) }
+        }
+        defer {
+            done.notify_all()
+            watch.join_ok()
+        }
+        let r = f()?
+        (r, scope_told(tok))
+    } }
+}
+
+/// Whether a wait was told of the cancel of `tok`'s own scope. Not [[CancelToken.noticed]], which also answers
+/// for a cancelled scope around it.
+priv fn scope_told(tok: CancelToken) -> bool {
+    std.rt.atomic_load_at<u64>(cancel_token_cell(tok), std.sync.Ordering.Acquire) == SCOPE_NOTICED
+}
+
+/// Runs `f` in the calling task so that cancelling `src` ends the waits inside it, as does the scope
+/// around the call. `.None` means `src` was cancelled by the time `f` had ended, even if `f` answered; a caller that must
+/// not lose that answer takes [[with_cancel_cut]]. `f` always runs. No task is started.
+pub fn with_cancel<R>(src: CancelSource, f: || -> R from { f } fails E) -> Option<R> fails E {
+    let (r, _) = with_cancel_cut<R>(src, f)?
+    if src.is_cancelled() { .None } else { .Some(r) }
+}
+
+/// [[with_cancel]] for a caller that wants the value in any case: what `f` returned, and whether the cancel of `src` cut a
+/// wait inside it. `false` for a wait that the scope around the call ended.
+pub fn with_cancel_cut<R>(src: CancelSource, f: || -> R from { f } fails E) -> (R, bool) fails E {
+    if block_scope_will_do() {
+        let block = BlockScope.new()
+        let tok = block.enter()
+        defer block.leave()
+        let word = ScopeCell32 { cell: 0u32 }
+        let node = cancel_carrier(cell32_addr(word), tok)
+        if !std.rt.cancel_wait_register(src.token(), node) { block_cancel(tok) }
+        defer std.rt.cancel_wait_unregister(node)
+        let r = f()?
+        (r, scope_told(tok))
+    } else if std.rt.fiber_on() {
+        // As on threads below.
+        provide { Tasks = FiberTasks } { scope {
+            let tok = scope_token()
+            let word = ScopeCell32 { cell: 0u32 }
+            let node = cancel_carrier(cell32_addr(word), tok)
+            if !std.rt.cancel_wait_register(src.token(), node) { block_cancel(tok) }
+            defer std.rt.cancel_wait_unregister(node)
+            let r = f()?
+            (r, scope_told(tok))
+        } }
+    } else {
+        // A scope and not a `BlockScope`: a trap inside an `@export` frame has to find it.
+        provide { Tasks = PoolTasks } { scope {
+            let tok = scope_token()
+            let word = ScopeCell32 { cell: 0u32 }
+            let node = cancel_carrier(cell32_addr(word), tok)
+            if !std.rt.cancel_wait_register(src.token(), node) { Tasks.cancel(tok) }
+            defer std.rt.cancel_wait_unregister(node)
+            let r = f()?
+            (r, scope_told(tok))
+        } }
+    }
+}
+
+/// A node for the waiters of another scope or source that wakes nobody: the cancel that finds it cancels `tok`'s scope, in
+/// the task that cancels. A scope has one parent, and that is the scope around the block, so a second cancel has to be
+/// carried over. `word` is the word that a cancel changes before it wakes a waiter; nobody waits on it.
+///
+/// Once [[std.rt.cancel_wait_unregister]] has returned, no cancel is on its way to the scope any more. Rejected: a task
+/// that waits for the source, as before: a stack and two switches for each block.
+priv fn cancel_carrier(word: u64, tok: CancelToken) -> CancelWaitNode {
+    let node = std.rt.cancel_wait_futex_node(word)
+    cell_store(node.inner.task, cancel_token_hub(tok) | CANCEL_KEY_IS_HUB, std.sync.Ordering.Relaxed)
+    node
+}
+
+/// Runs `f` so that no cancel reaches it: every wait inside completes, even once the scope around the
+/// call is cancelled. For cleanup that must wait, such as a close frame. Give it a deadline of its own,
+/// `shielded() { with_deadline(at) { .. } }`, or one dead peer holds up a shutdown.
+pub fn shielded<R>(f: || -> R from { f } fails E) -> R fails E {
+    // Every wait asks the scope it runs in, so `f` runs outside any. Not std's interrupt mask, the other
+    // way to hide a cancel: under it a deadline inside `f` would not end a wait either.
+    let before = std.rt.exchange_scope(.Some(make_cancel_token(0u64, 0u64)))
+    defer { let _ = std.rt.exchange_scope(.Some(before)) }
+    f()?
+}
+
+/// A point where a long computation lets other tasks run, and fails if its scope is cancelled. It gives way
+/// as a wait that is ready does, once every so many calls, so it is cheap enough for an inner loop. On
+/// threads it gives its place in the pool to a fork that waits for one: with one core there is one place, and
+/// a loop whose waits are all ready would keep it for good.
+pub fn checkpoint() fails { Cancelled } {
+    if std.rt.fiber_on() { std.rt.fiber_budget_tick() }
+    else if !std.rt.fibers_active() { std.rt.pool_yield_now() }
+    if scope_cancelled() { fail Cancelled {} }
+}
+
+/// Parks on `addr` while it reads `seq`. `false` once the calling task's scope is cancelled, which it marks
+/// as told ([[CancelToken.noticed]]).
+priv fn park_cancel(addr: u64, seq: u32) -> bool {
+    if std.rt.cancel_scope_state() == std.rt.CANCEL_SCOPE_NONE {
+        std.rt.park_point(addr, seq, .None)
+        return true
+    }
+    let node = std.rt.cancel_wait_futex_node(addr)
+    if !std.rt.cancel_poll_arm(node) { std.rt.cancel_notice(); return false }
+    defer std.rt.cancel_wait_unregister(node)
+    std.rt.park_point(addr, seq, .None)
+    !scope_cancelled()
+}

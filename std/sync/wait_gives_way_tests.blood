@@ -1,0 +1,171 @@
+/// Every public wait of `std.sync` and `std.tasks` lets other tasks run when it is ready at once, and ends within
+/// 50 ms of a cancel while it waits, or has a form beside it that does.
+namespace std.sync;
+
+/// The waits that a cancel ends.
+@derive(std.Eq, std.Show, Copy)
+priv enum GivesWait {
+    Recv, RecvCancel, Send, SendCancel, Acquire, Latch, Flag, FlagTimed, Barrier, Any, AnyTimed, Sleep, Token,
+}
+priv const GIVES_WAITS: [GivesWait; 13] = [
+    GivesWait.Recv, GivesWait.RecvCancel, GivesWait.Send, GivesWait.SendCancel, GivesWait.Acquire, GivesWait.Latch, GivesWait.Flag,
+    GivesWait.FlagTimed, GivesWait.Barrier, GivesWait.Any, GivesWait.AnyTimed, GivesWait.Sleep, GivesWait.Token,
+];
+priv const GIVES_HOUR_NS: u64 = 3_600_000_000_000u64;
+priv const GIVES_CUT_NS: u64 = 50_000_000u64;
+
+priv struct GivesThings { empty: Channel<u64>, full: Channel<u64>, sem: Semaphore, latch: Latch, flag: WaitFlag, barrier: Barrier }
+
+/// Makes a wait that nothing but a cancel ends. Answers whether it said that a cancel ended it.
+priv fn gives_cut(kind: GivesWait, t: GivesThings) -> bool needs { std.tasks.Tasks, std.sys.Poll } {
+    match kind {
+        // These two say "closed" for a cancel, as every caller of theirs expects.
+        .Recv => (try t.empty.recv()) is .Err && std.tasks.scope_cancelled(),
+        .Send => t.full.send(1).is_err() && std.tasks.scope_cancelled(),
+        .RecvCancel => { let _ = t.empty.recv_cancel() catch { std.tasks.Cancelled { .. } => return true, ChannelClosed { .. } => return false }; false },
+        .SendCancel => t.full.send_cancel(1) is .Err(.Cancelled { item: 1 }),
+        .Acquire => (try t.sem.acquire_cancel(1)) is .Err,
+        .Latch => (try t.latch.wait_cancel()) is .Err,
+        .Flag => !t.flag.wait_cancel(.None),
+        .FlagTimed => !t.flag.wait_cancel(.Some(GIVES_HOUR_NS)),
+        .Barrier => (try t.barrier.wait_cancel()) is .Err,
+        .Any => gives_any_cut(.None),
+        .AnyTimed => gives_any_cut(.Some(wait_clock_ns() + GIVES_HOUR_NS)),
+        .Sleep => (try std.tasks.sleep(std.time.millis(3_600_000))) is .Err,
+        .Token => { scope { std.tasks.scope_token().wait() }; true },
+    }
+}
+
+/// A `wait_any` on a timer that is an hour away.
+priv fn gives_any_cut(deadline: Option<u64>) -> bool needs { std.sys.Poll } {
+    let slot = IoSlot.new()
+    let far = slot.timer(wait_clock_ns() + GIVES_HOUR_NS)
+    let list: Vec<WaitSource> = [far]
+    let cut = false
+    let _ = wait_any(mut slot, list, deadline) catch {
+        std.tasks.Cancelled { .. } => { cut = true; .None },
+        std.sys.IoError { .. } => .None,
+    }
+    IoSlot.close(move slot) catch { std.sys.IoError { .. } => () }
+    cut
+}
+
+/// Parks `kind`, cancels its scope, and answers whether it told the cancel and how long it took to end.
+priv fn gives_cut_after(kind: GivesWait) -> (bool, u64) needs { std.tasks.Tasks, std.sys.Poll, std.test.Asserts } {
+    let t = GivesThings { empty: Channel.new<u64>(1), full: Channel.new<u64>(1), sem: Semaphore.new(0), latch: Latch.new(1), flag: WaitFlag.new(), barrier: Barrier.new(2) }
+    assert t.full.try_send(0).is_ok()
+    let out = scope {
+        let w = fork { let told = gives_cut(kind, t); (told, wait_clock_ns()) }
+        std.tasks.shielded() { let _ = try std.tasks.sleep(std.time.millis(5)) }
+        let at = wait_clock_ns()
+        std.tasks.scope_token().cancel()
+        let (told, end) = w.join_ok()
+        // Below `at` it ended before the cancel, so it never waited.
+        (told && end >= at, if end > at { end - at } else { 0u64 })
+    }
+    let GivesThings { empty, full, sem: _, latch: _, flag: _, barrier: _ } = move t
+    Channel.release(move empty)
+    full.close_drain() { move _ => () }
+    out
+}
+
+test "a cancel ends every wait that has a form for it within 50 ms" {
+    if std.os.target_os() == 3u8 { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for kind in GIVES_WAITS {
+            let (told, took) = gives_cut_after(kind)
+            if !told || took > GIVES_CUT_NS { dbg((kind, told, took)) }
+            assert told && took <= GIVES_CUT_NS
+        }
+    }
+}
+
+/// Waits that are ready at once, each made in a loop.
+@derive(std.Eq, std.Show, Copy)
+priv enum GivesReady {
+    Recv, RecvTimed, RecvCancel, Send, SendCancel, Acquire, AcquireTimed, AcquireCancel, WithPermit, Latch, LatchTimed, LatchCancel,
+    Flag, FlagCancel, Barrier, BarrierCancel, Any, Sleep, TokenTimed,
+}
+priv const GIVES_READY: [GivesReady; 19] = [
+    GivesReady.Recv, GivesReady.RecvTimed, GivesReady.RecvCancel, GivesReady.Send, GivesReady.SendCancel, GivesReady.Acquire,
+    GivesReady.AcquireTimed, GivesReady.AcquireCancel, GivesReady.WithPermit, GivesReady.Latch, GivesReady.LatchTimed, GivesReady.LatchCancel,
+    GivesReady.Flag, GivesReady.FlagCancel, GivesReady.Barrier, GivesReady.BarrierCancel, GivesReady.Any, GivesReady.Sleep, GivesReady.TokenTimed,
+];
+priv const GIVES_LOOPS: u64 = 1_000_000u64;
+priv const GIVES_TURN_NS: u64 = 10_000_000u64;
+
+/// Makes the wait `kind` up to `n` times, until `stop` is set. Answers how many it made. What a wait takes or
+/// leaves is put right with a try, which is no wait and does not count.
+priv fn gives_loop(kind: GivesReady, n: u64, stop: Atomic<u32>) -> u64 needs { std.tasks.Tasks, std.sys.Poll, std.test.Asserts } {
+    let ch = Channel.new<u64>(4)
+    let sem = Semaphore.new(1)
+    let latch = Latch.new(0)
+    let flag = WaitFlag.new()
+    let one = Barrier.new(1)
+    flag.notify_all()
+    let slot = IoSlot.new()
+    let due: Vec<WaitSource> = [slot.timer(1)]
+    let src = std.tasks.CancelSource.new()
+    src.token().cancel()
+    let nap = std.time.millis(50)
+    let made = loop (i: u64 = 0u64) {
+        if i == n || stop.load(Ordering.Relaxed) != 0u32 { break i }
+        match kind {
+            .Recv => { let _ = ch.try_send(1); let _ = try ch.recv() },
+            .RecvTimed => { let _ = ch.try_send(1); let _ = ch.recv_timeout(50_000_000) },
+            .RecvCancel => { let _ = ch.try_send(1); let _ = ch.recv_cancel() catch { ChannelClosed { .. } => 0, std.tasks.Cancelled { .. } => 0 } },
+            .Send => { let _ = ch.send(1); let _ = ch.try_recv() },
+            .SendCancel => { let _ = ch.send_cancel(1); let _ = ch.try_recv() },
+            .Acquire => { sem.acquire(1); sem.release(1) },
+            .AcquireTimed => { assert sem.acquire_timeout(1, nap); sem.release(1) },
+            .AcquireCancel => { sem.acquire_cancel(1) catch { std.tasks.Cancelled { .. } => break i }; sem.release(1) },
+            .WithPermit => sem.with_permit(1) { () },
+            .Latch => latch.wait(),
+            .LatchTimed => { let _ = latch.wait_timeout(nap) },
+            .LatchCancel => latch.wait_cancel() catch { std.tasks.Cancelled { .. } => break i },
+            .Flag => { let _ = flag.wait_timeout(50_000_000) },
+            .FlagCancel => { let _ = flag.wait_cancel(.None) },
+            .Barrier => { let _ = one.wait() },
+            .BarrierCancel => { let _ = one.wait_cancel() catch { std.tasks.Cancelled { .. } => break i } },
+            .Any => { let _: Option<Option<u32>> = try wait_any(mut slot, due, .None) },
+            .Sleep => { let _ = try std.tasks.sleep(std.time.millis(0)) },
+            .TokenTimed => { let _ = src.token().wait_timeout(50_000_000) },
+        }
+        continue(i + 1u64)
+    }
+    std.tasks.CancelSource.close(move src)
+    IoSlot.close(move slot) catch { std.sys.IoError { .. } => () }
+    ch.close_drain() { move _ => () }
+    made
+}
+
+/// Starts a task beside a loop of waits that are ready. Answers how long the task had to wait for its first turn, and
+/// how many waits were made meanwhile. The task ends the loop.
+priv fn gives_first_turn(kind: GivesReady) -> (u64, u64) needs { std.tasks.Tasks, std.sys.Poll, std.test.Asserts } {
+    let stop = Atomic.new<u32>(0u32)
+    scope {
+        let asked = wait_clock_ns()
+        let beside = fork { let at = wait_clock_ns(); stop.store(1u32, Ordering.SeqCst); at }
+        let made = gives_loop(kind, GIVES_LOOPS, stop)
+        let at = beside.join_ok()
+        (if at > asked { at - asked } else { 0u64 }, made)
+    }
+}
+
+test "a loop of a million waits that are ready lets a neighbour run within 10 ms, whatever the wait" {
+    if std.os.target_os() == 3u8 { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for kind in GIVES_READY {
+            // A busy machine may take the core away for longer than that now and then. A wait that keeps its turn does it every time.
+            let best = loop (i: u64 = 0u64, best: u64 = std.u64.MAX) {
+                let (took, made) = gives_first_turn(kind)
+                assert made < GIVES_LOOPS
+                let b = std.num.min<u64>(best, took)
+                if b <= GIVES_TURN_NS || i == 4u64 { break b }
+                continue(i + 1u64, b)
+            }
+            if best > GIVES_TURN_NS { dbg((kind, best)) }
+            assert best <= GIVES_TURN_NS
+        }
+    }
+}

@@ -12,6 +12,8 @@ priv const WAL_FRAME_BUF_CAP: u64 = WAL_SCRATCH_RETAIN_CAP
 /// `scan.had_torn_tail` is `true`) the `BLAKE3` digest of the raw torn-tail bytes.
 priv struct WalStreamScan {
     priv scan: WalScan,
+    /// The last whole frame is a close mark.
+    priv sealed: bool,
     priv file_len: u64,
     priv tail_digest: [u8; 32],
 }
@@ -445,13 +447,13 @@ priv fn wal_stream_tail_hash_feed(
     true
 }
 
-/// Streaming equivalent of [[wal_tail_is_torn]] over `phys[ps..EOF)` in `O(chunk_size)` memory.
+/// Streaming equivalent of [[wal_tail_is_cut]] over `phys[ps..EOF)` in `O(chunk_size)` memory.
 /// Verifies that the reread `pass1_len`-byte raw prefix matches `pass1_digest` (so concurrent
 /// rewriting between frame scan and tail reread cannot disguise corruption as a torn tail) and
 /// returns `(is_torn, phys_len, tail_digest)`, where `tail_digest` is the `BLAKE3` digest of the
 /// full raw tail `[ps..phys_len)` on `true`.
 priv fn wal_stream_tail_is_torn(
-    fd: std.os.Fd, mut r: WalStreamBuf, at: u64, ps: u64, seq: u64,
+    fd: std.os.Fd, mut r: WalStreamBuf, at: u64, ps: u64, seq: u64, marked: bool,
     pass1_len: u64, pass1_digest: [u8; 32],
 ) -> (bool, u64, [u8; 32]) needs { std.sys.Fs } fails { Error } {
     wal_stream_seek(mut r, WAL_SEG_HEADER_LEN + ps)
@@ -470,6 +472,7 @@ priv fn wal_stream_tail_is_torn(
     let body_active: bool = false
     let body_declared_len: u64 = 0u64
     let body_val: WalBodyPrefix = wal_body_prefix_empty()
+    let place: WalPlace = WalPlace { marked, start: at }
     let seq_ok: bool = seq != 0u64 && seq <= MAX_SEQ
 
     while wal_stream_refill(fd, mut r)? {
@@ -514,8 +517,8 @@ priv fn wal_stream_tail_is_torn(
                 off = copy_n
                 if tail_hdr_len == WAL_HEADER_LEN && !hdr_checked {
                     hdr_checked = true
-                    if wal_header_crc_ok(tail_hdr, 0u64) {
-                        if wal_decode_header_at(tail_hdr, 0u64) is .Some(hdr) && hdr.base_seq == seq {
+                    if wal_header_crc_ok(tail_hdr, 0u64, place) {
+                        if wal_decode_header_at(tail_hdr, 0u64, place) is .Some(hdr) && hdr.base_seq == seq {
                             body_active = true
                             body_declared_len = hdr.body_len
                             body_val = wal_body_prefix_new(hdr.body_len, hdr.op_count)
@@ -535,7 +538,7 @@ priv fn wal_stream_tail_is_torn(
                 let lzs_rel: u64 = if lzs <= at { 0u64 } else { lzs - at }
                 let check_to: u64 = if lzs_rel < tail_hdr_len { lzs_rel } else { tail_hdr_len }
                 while hdr_ok_up_to < check_to {
-                    if !wal_header_byte_ok(hdr_ok_up_to, tail_hdr[hdr_ok_up_to], seq) { return (false, p, zero_digest) }
+                    if !wal_header_byte_ok(hdr_ok_up_to, tail_hdr[hdr_ok_up_to], seq, marked) { return (false, p, zero_digest) }
                     hdr_ok_up_to += 1u64
                 }
                 if body_active {
@@ -560,7 +563,7 @@ priv fn wal_stream_tail_is_torn(
     let logical_zs: u64 = wal_logical_before(zs)
     let logical_zs_rel: u64 = if logical_zs <= at { 0u64 } else { logical_zs - at }
     let work: WalScanWork = WalScanWork { header_probes: 0u64, bytes_hashed: 0u64, tail_steps: 0u64 }
-    let torn: bool = match wal_tail_head(tail_hdr[0u64..tail_hdr_len], 0u64, seq, logical_zs_rel, mut work) {
+    let torn: bool = match wal_tail_head(tail_hdr[0u64..tail_hdr_len], 0u64, seq, place, logical_zs_rel, mut work) {
         WalTailHead.Bad => false
         WalTailHead.Cut => true
         WalTailHead.Whole { csum, body_len, op_count: _ } => {
@@ -590,11 +593,13 @@ priv fn wal_stream_scan_fd(
     let seg_hdr: [u8; 32] = [0u8; 32]
     let seg_got: u64 = wal_stream_read_raw(fd, mut r, mut seg_hdr, WAL_SEG_HEADER_LEN)?
     wal_verify_seg_header(seg_hdr[0u64..seg_got], expected_wal_id, expected_start_seq)?
+    let marked: bool = wal_seg_is_marked(seg_hdr)
 
     let at: u64 = 0u64
     let ps: u64 = 0u64
     let last_seq: u64 = flushed_seq
     let frame_count: u64 = 0u64
+    let sealed: bool = false
     let has_prev: bool = false
     let prev_end_seq: u64 = 0u64
     let has_tail: bool = false
@@ -611,7 +616,7 @@ priv fn wal_stream_scan_fd(
         let all_marked: bool = true
         let hdr_got: u64 = wal_stream_read_fixed(fd, mut r, mut hdr_bytes, WAL_HEADER_LEN, mut all_marked)?
         if hdr_got < WAL_HEADER_LEN { has_tail = true; break }
-        let .Some(hdr) = wal_decode_header_at(hdr_bytes, 0u64) else { has_tail = true; break }
+        let .Some(hdr) = wal_decode_header_at(hdr_bytes, 0u64, WalPlace { marked, start: at }) else { has_tail = true; break }
         wal_stream_hasher_reset(mut hasher, hdr.csum)
         wal_stream_hasher_update(mut hasher, hdr_bytes)
 
@@ -659,8 +664,7 @@ priv fn wal_stream_scan_fd(
             if !wal_body_prefix_is_valid_full(body_val) { has_tail = true; break }
         }
 
-        if hdr.op_count == 0u32 || hdr.base_seq == 0u64 || hdr.base_seq > MAX_SEQ
-            || hdr.op_count.to_u64() - 1u64 > MAX_SEQ - hdr.base_seq {
+        if !wal_read_fields_ok(hdr.body_len, hdr.base_seq, hdr.op_count, marked) {
             fail Error.Corrupt
         }
         if !has_prev && hdr.base_seq != expected_start_seq { fail Error.Corrupt }
@@ -678,7 +682,8 @@ priv fn wal_stream_scan_fd(
                 )?
             }
         }
-        let end_seq: u64 = hdr.base_seq + hdr.op_count.to_u64() - 1u64
+        let end_seq: u64 = hdr.base_seq - 1u64 + hdr.op_count.to_u64()
+        sealed = hdr.op_count == 0u32
         prev_end_seq = end_seq
         has_prev = true
         if end_seq > last_seq { last_seq = end_seq }
@@ -691,10 +696,18 @@ priv fn wal_stream_scan_fd(
     let tail_digest: [u8; 32] = [0u8; 32]
     if has_tail {
         let (pass1_len, pass1_digest) = wal_stream_raw_stop(mut r)
+        let next_seq: u64 = sat_add_u64(last_seq, 1u64)
         let (is_torn, tail_phys_len, digest) = wal_stream_tail_is_torn(
-            fd, mut r, at, ps, sat_add_u64(last_seq, 1u64),
-            pass1_len, pass1_digest,
+            fd, mut r, at, ps, next_seq, marked, pass1_len, pass1_digest,
         )?
+        if !is_torn && marked {
+            let (hole_torn, hole_phys_len, hole_digest) = wal_stream_hole_is_torn(
+                fd, mut r, at, ps, next_seq, pass1_len, pass1_digest,
+            )?
+            is_torn = hole_torn
+            tail_phys_len = hole_phys_len
+            digest = hole_digest
+        }
         if !is_torn { fail Error.Corrupt }
         phys_len = tail_phys_len
         tail_digest = digest
@@ -702,6 +715,7 @@ priv fn wal_stream_scan_fd(
     if last_seq + 1u64 < min_next_seq { fail Error.Corrupt }
     WalStreamScan {
         scan: WalScan { valid_end: ps, last_seq, frame_count, had_torn_tail: ps < phys_len },
+        sealed,
         file_len: WAL_SEG_HEADER_LEN + phys_len,
         tail_digest,
     }

@@ -1,0 +1,133 @@
+/// The rows of the task sets.
+namespace myaku_tokio_tests.matrix
+
+pub fn task_rows() -> Vec<str> {
+    let rows: Vec<str> = []
+    for n in ["myaku.task.Keyed.next", "myaku.task.Keyed.wait_idle", "myaku.task.Keyed.shutdown", "myaku.task.WorkSet.shutdown", "myaku.task.Work.finish", "myaku.task.all"] { rows.push(n.clone()) }
+    rows
+}
+/// What a task of a set does: 99 sleeps until it is cancelled, 5 waits for the gate and makes the lower arm ready before it
+/// ends, 6 sleeps a little and says that it got through, any other number ends at once.
+priv fn task_body(n: u64, low: myaku.Cancel, g: myaku.Gate, through: std.sync.Atomic<u64>) -> u64 needs { std.tasks.Tasks, std.sys.Poll } {
+    if n == 99 { let _ = try std.tasks.sleep(std.time.seconds(3600)) }
+    if n == 5 { g.pass() catch { _ => return 0 }; low.cancel() }
+    if n == 6 { std.tasks.sleep(std.time.nanos(20_000)) catch { _ => return 0 }; note(through, 0) }
+    n
+}
+priv fn task_cell(name: str, rule: u64, seed: u64) -> Saw needs { std.tasks.Tasks, std.sys.Poll } {
+    if name == "myaku.task.all" { return task_all(rule, seed) }
+    let low = myaku.Cancel.new()
+    let g = myaku.Gate.new(false)
+    let through = std.sync.Atomic.new<u64>(0)
+    let s = if name.starts_with("myaku.task.Keyed.") {
+        myaku.task.Keyed.run<u64, u64, u64, Saw>(myaku.task.SetOpts {}, { move n: u64 => task_body(n, low, g, through) }) { set => task_keyed(name, rule, seed, set, low, g) }
+    } else {
+        myaku.task.WorkSet.run<u64, u64, Saw>(myaku.task.SetOpts {}, { move n: u64 => task_body(n, low, g, through) }) { set => task_work(name, rule, seed, set, low, g, through) }
+    }
+    let _ = std.sync.Atomic.into_inner<u64>(move through)
+    g.release()
+    low.release()
+    s
+}
+/// Notes the ends that nobody took.
+priv fn task_rest(set: myaku.task.Keyed<u64, u64, u64>, sum: std.sync.Atomic<u64>) needs { std.sys.Poll } {
+    let _ = try set.wait_idle()
+    loop { let (k, _) = set.next() catch { _ => return }; note(sum, k) }
+}
+priv fn task_keyed(name: str, rule: u64, seed: u64, set: myaku.task.Keyed<u64, u64, u64>, low: myaku.Cancel, g: myaku.Gate) -> Saw needs { std.tasks.Tasks, std.sys.Poll } {
+    if name == "myaku.task.Keyed.next" {
+        if rule == 1 {
+            return keeps_items(seed, { sum => {
+                let (k, _) = set.next() catch { std.tasks.Cancelled { .. } => return false, _ => { std.tasks.fiber_yield(); return true } }
+                note(sum, k)
+                true
+            } }, { i => { let _ = set.start(i, i) } }, { sum => task_rest(set, sum) })
+        }
+        if rule == 3 { let _ = set.start(5, 5); return ordered_by(seed, false, low, { => g.open() }, { mut sel => .Some(set.arm(mut sel)) }) }
+        if rule == 5 { let _ = set.start(99, 99) }
+        // An empty set says so to every call. Its arm stands for an end to take, which an empty set has not.
+        return judge(rule, seed, .Closed, .Cut, { what => {
+            if what == .Feed { if !set.contains(7) { let _ = set.start(7, 7) }; return .Ready }
+            if what == .Last { return .Ready }
+            let (k, _) = set.next() catch { std.tasks.Cancelled { .. } => return .Cut, _ => return .Closed }
+            ready(k == 7)
+        } }, { mut sel => { let _ = sel.signal(); .None } })
+    }
+    if name == "myaku.task.Keyed.wait_idle" {
+        if rule == 5 { let _ = set.start(99, 99) }
+        if rule == 2 { let _ = set.start(5, 5) }
+        return judge(rule, seed, .Ready, .Cut, { what => if what == .Call { set.wait_idle() catch { _ => return .Cut }; .Ready } else { g.open(); .Ready } }, { mut sel => { let _ = sel.signal(); .None } })
+    }
+    if rule == 1 {
+        // Every end can still be taken afterwards, also when the caller was cancelled.
+        let sum = std.sync.Atomic.new<u64>(0)
+        for i in 0u64..3 { let _ = set.start(i, i) }
+        let names = std.sync.Atomic.new<u64>(0)
+        cut_beside(seed, { => names.store(set.shutdown(std.time.seconds(5)).len(), std.sync.Ordering.SeqCst) }, { => () })
+        task_rest(set, sum)
+        let n = std.sync.Atomic.into_inner<u64>(move sum)
+        let left = std.sync.Atomic.into_inner<u64>(move names)
+        return saw(n == 0x111 && left == 0, "ends by digit $n, tasks named as still running $left")
+    }
+    judge(rule, seed, .Ready, .Ready, { what => if what == .Call { ready(set.shutdown(std.time.seconds(5)).is_empty()) } else { .Ready } }, { mut sel => { let _ = sel.signal(); .None } })
+}
+
+/// Starts work, waits until it has ended even in a cancelled scope, and takes the end.
+priv fn task_finish(set: myaku.task.WorkSet<u64, u64>) -> Got needs { std.sys.Poll } {
+    let sel = myaku.Select.new()
+    let got = match move myaku.task.work<u64, u64>(set, 7, mut sel) {
+        .Ok(w) => {
+            let _ = std.tasks.shielded() { sel.wait() catch { _ => w.arm() } }
+            ready(w.finish() is .Finished(7))
+        },
+        .Err(_) => .Wrong,
+    }
+    sel.close()
+    got
+}
+priv fn task_work(name: str, rule: u64, seed: u64, set: myaku.task.WorkSet<u64, u64>, low: myaku.Cancel, g: myaku.Gate, through: std.sync.Atomic<u64>) -> Saw needs { std.tasks.Tasks, std.sys.Poll } {
+    if name == "myaku.task.WorkSet.shutdown" {
+        return judge(rule, seed, .Ready, .Ready, { what => if what == .Call { ready(set.shutdown(std.time.seconds(5)).is_empty()) } else { .Ready } }, { mut sel => { let _ = sel.signal(); .None } })
+    }
+    if rule == 1 {
+        // The work got through its wait exactly if its value comes out.
+        let sel = myaku.Select.new()
+        let got = match move myaku.task.work<u64, u64>(set, 6, mut sel) {
+            .Ok(w) => { let _ = try std.tasks.sleep(std.time.nanos(pick(seed, 1, 5) * 10_000)); w.finish() is .Finished(6) },
+            .Err(_) => false,
+        }
+        sel.close()
+        let done = noted(through) == 1
+        return Saw { bad: if got == done { "" } else { "the work got through: $done, its value came out: $got" }, cut: !done, took: got }
+    }
+    if rule == 3 {
+        let hold = std.sync.Channel.new<myaku.task.Work<u64>>(1)
+        let s = ordered_by(seed, false, low, { => g.open() }, { mut sel => match move myaku.task.work<u64, u64>(set, 5, mut sel) { .Ok(w) => { let a = w.arm(); put(hold, move w); .Some(a) }, .Err(_) => .None } })
+        std.sync.Channel.close_drain<myaku.task.Work<u64>>(move hold) { move w => { let _ = w.finish() } }
+        return s
+    }
+    judge(rule, seed, .Ready, .Ready, { what => if what == .Call { task_finish(set) } else { .Ready } }, { mut sel => { let _ = sel.signal(); .None } })
+}
+
+priv fn task_each(g: myaku.Gate, sum: std.sync.Atomic<u64>) -> Got needs { std.tasks.Tasks, std.sys.Poll } {
+    let out = myaku.task.all<u64, u64>([0, 1, 2]) { n => { let cut = (try g.pass()) is .Err(_); note(sum, n); if cut { n + 10 } else { n } } }
+    if out == [0, 1, 2] { .Ready } else if out.len() == 3 { .Cut } else { .Wrong }
+}
+priv fn task_all(rule: u64, seed: u64) -> Saw needs { std.tasks.Tasks, std.sys.Poll } {
+    let g = myaku.Gate.new(false)
+    let sum = std.sync.Atomic.new<u64>(0)
+    let s = if rule == 1 {
+        let how = std.sync.Atomic.new<u64>(0)
+        cut_beside(seed, { => match task_each(g, sum) { .Ready => note(how, 0), .Cut => note(how, 1), _ => note(how, 2) } }, { => g.open() })
+        let h = std.sync.Atomic.into_inner<u64>(move how)
+        Saw { bad: if (h == 1 || h == 16) && noted(sum) == 0x111 { "" } else { "answer $h, items that ran by digit ${noted(sum)}" }, cut: h == 16, took: h == 1 }
+    } else if rule == 5 { judge(rule, seed, .Ready, .Cut, { _ => task_each(g, sum) }, { mut sel => { let _ = sel.signal(); .None } }) }
+    else { judge(rule, seed, .Ready, .Ready, { what => if what == .Call { ready(myaku.task.all<u64, u64>([1, 2]) { n => n } == [1, 2]) } else { .Ready } }, { mut sel => { let _ = sel.signal(); .None } }) }
+    let _ = std.sync.Atomic.into_inner<u64>(move sum)
+    g.release()
+    s
+}
+
+test "matrix: tasks" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert run_rows(task_rows()) { name, rule, seed => task_cell(name, rule, seed) } == 0 }
+}

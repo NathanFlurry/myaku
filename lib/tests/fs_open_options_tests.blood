@@ -1,0 +1,113 @@
+/// Translated from tests/fs_open_options.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 9 tests: 7 translated, 2 dropped. `OpenOptions` is `std.sys.OpenHow`, a list of the ways to open a file. The source looks
+/// for the option in the debug text of the builder. Here each test opens a file that way and looks at what it does. The head of `fs_helpers_tests.blood` says what
+/// stands for Tokio's calls.
+///
+/// Dropped:
+/// - open_options_custom_flags_linux, open_options_custom_flags_bsd_family: `OpenHow` is a closed list, no other flag can be
+///   passed on.
+namespace myaku_tokio_tests
+
+/// Opens the file as `how` says, writes "xy" and closes it: whether all of it went well.
+priv fn files_write_as(path: str, how: std.sys.OpenHow) -> bool needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, how) catch { std.sys.IoError { .. } => return false }
+    let wrote = (try std.sys.Fs.write_all(fd, "xy")) is .Ok(_)
+    std.sys.Fs.close_quiet(move fd)
+    wrote
+}
+
+test "fs_open_options: open_with_open_options_and_read" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = files_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        scope {
+            let path = dir.join("f")?
+            files_put(path, FILES_HELLO)?
+            let fd = std.sys.Fs.open(path, .Read)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let buf = std.bytes.Bytes.new()
+            assert std.sys.Fs.read_some_max(fd, mut buf, 1024)? == FILES_HELLO.len()
+            assert buf.to_str()? == FILES_HELLO
+        }
+    }
+}
+
+test "fs_open_options: open_options_write" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = files_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        scope {
+            let path = dir.join("f")?
+            assert !files_write_as(path, .WriteOnly)
+            files_put(path, "abcd")?
+            assert !files_write_as(path, .Read)
+            assert files_write_as(path, .WriteOnly)
+            assert files_hold(path, "xycd")
+        }
+    }
+}
+
+test "fs_open_options: open_options_append" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = files_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        scope {
+            let path = dir.join("f")?
+            files_put(path, "abcd")?
+            assert files_write_as(path, .Append)
+            assert files_hold(path, "abcdxy")
+        }
+    }
+}
+
+test "fs_open_options: open_options_truncate" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = files_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        scope {
+            let path = dir.join("f")?
+            files_put(path, "abcd")?
+            assert files_write_as(path, .Truncate)
+            assert files_hold(path, "xy")
+        }
+    }
+}
+
+test "fs_open_options: open_options_create" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = files_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        scope {
+            let path = dir.join("f")?
+            assert files_write_as(path, .ReadWriteCreate)
+            assert files_hold(path, "xy")
+        }
+    }
+}
+
+test "fs_open_options: open_options_create_new" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = files_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        scope {
+            let path = dir.join("f")?
+            assert files_write_as(path, .CreateNew)
+            assert files_open_fails(path, .CreateNew) is .Some(std.sys.IoKind.Exists)
+            assert files_hold(path, "xy")
+        }
+    }
+}
+
+test "fs_open_options: open_options_mode" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = files_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        scope {
+            let path = dir.join("f")?
+            // No umask takes the owner's bits away.
+            std.sys.Fs.close(move std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?)?
+            assert std.sys.Fs.stat(path)?.mode & 0o777 == 0o600
+        }
+    }
+}

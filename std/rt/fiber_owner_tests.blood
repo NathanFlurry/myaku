@@ -1,0 +1,124 @@
+/// Who owns a runtime lock when the holder is a cheap task: the task, under its own number, on whatever thread it goes
+/// on. What a trap leaves locked is given back by comparing that number.
+namespace std.rt
+
+priv fn owner_page() -> u64 {
+    let page: u64 = rt_alloc(POOL_PAGE_BYTES)
+    assert page != 0
+    for n in 0u64..POOL_PAGE_BYTES >> 3 { rt_store_u64(page, n << 3, 0) }
+    page
+}
+
+priv fn owner_lock(page: u64) {
+    std.rt.mutex_lock_at(page + INJ_LOCK_OFF, page + INJ_OWNER_OFF)
+    std.rt.mutex_lock_at(page + SCOPE_META_LOCK_OFF, page + SCOPE_META_OWNER_OFF)
+    std.rt.mutex_lock_at(page + BLK_LOCK_OFF, page + BLK_OWNER_OFF)
+}
+
+priv fn owner_locked(page: u64) -> u64 {
+    let n: u64 = 0
+    for off in [INJ_LOCK_OFF, SCOPE_META_LOCK_OFF, BLK_LOCK_OFF] {
+        if std.rt.atomic_load_at<u32>(page + off, std.sync.Ordering.SeqCst) != 0 { n = n + 1 }
+    }
+    n
+}
+
+test "a task gives back the pool's locks that a trap left with it" {
+    let left = std.sync.Atomic.new<u64>(99)
+    provide { std.tasks.Tasks = std.tasks.FiberTasks } {
+        scope {
+            let t = fork {
+                let page = owner_page()
+                let live = std.sync.Atomic.new<u64>(0)
+                owner_lock(page)
+                assert owner_locked(page) == 3
+                scope_unwind_wait(page, std.rt.atomic_addr<u64>(live), false)
+                left.store(owner_locked(page), std.sync.Ordering.SeqCst)
+                rt_free(page)
+            }
+            let _ = t.join()
+        }
+    }
+    assert left.load(std.sync.Ordering.SeqCst) == 0
+}
+
+test "a task leaves alone the pool's locks that another task holds" {
+    let left = std.sync.Atomic.new<u64>(99)
+    let done = std.sync.Atomic.new<u32>(0)
+    let page = owner_page()
+    defer rt_free(page)
+    provide { std.tasks.Tasks = std.tasks.FiberTasks } {
+        scope {
+            let holder = fork {
+                owner_lock(page)
+                while done.load(std.sync.Ordering.SeqCst) == 0 { std.rt.fiber_yield_now() }
+            }
+            let t = fork {
+                while owner_locked(page) != 3 { std.rt.fiber_yield_now() }
+                let live = std.sync.Atomic.new<u64>(0)
+                scope_unwind_wait(page, std.rt.atomic_addr<u64>(live), false)
+                left.store(owner_locked(page), std.sync.Ordering.SeqCst)
+                done.store(1, std.sync.Ordering.SeqCst)
+            }
+            let _ = t.join()
+            let _ = holder.join()
+        }
+    }
+    assert left.load(std.sync.Ordering.SeqCst) == 3
+}
+
+/// What a task finds after a wait: whether it is on another thread than `thread`, still the owner `me`, and rid of its
+/// locks after an unwind. Out of line, so that nothing of the caller's from before the wait is used here.
+@inline(never)
+priv fn owner_after(page: u64, thread: u64, me: u64, moved: std.sync.Atomic<u64>, wrong: std.sync.Atomic<u64>) {
+    let live = std.sync.Atomic.new<u64>(0)
+    if pool_thread_tid() != thread { let _ = moved.fetch_add(1, std.sync.Ordering.SeqCst) }
+    if pool_tid() != me { let _ = wrong.fetch_add(1, std.sync.Ordering.SeqCst) }
+    scope_unwind_wait(page, std.rt.atomic_addr<u64>(live), false)
+    let _ = wrong.fetch_add(owner_locked(page), std.sync.Ordering.SeqCst)
+}
+
+@inline(never)
+priv fn owner_before(page: u64) -> (u64, u64) {
+    owner_lock(page)
+    (pool_thread_tid(), pool_tid())
+}
+
+priv fn owner_goes(moved: std.sync.Atomic<u64>, wrong: std.sync.Atomic<u64>) {
+    let page = owner_page()
+    let home = fiber_sched_here()
+    let s = home
+    for _ in 0..1_000u64 {
+        let (thread, me) = owner_before(page)
+        s = det_sched_dispatch(FIBER_OP_GO, s, 0, 0, 0)
+        owner_after(page, thread, me, moved, wrong)
+    }
+    // A raw task ends where it started, as in fiber_handoff_tests.blood.
+    if s != home { let _ = det_sched_dispatch(FIBER_OP_GO, s, home, 0, 0) }
+    rt_free(page)
+}
+
+test "a task that goes on on another thread still owns the locks it took" {
+    if !std.rt.fiber_supported() { return }
+    let moved = std.sync.Atomic.new<u64>(0)
+    let wrong = std.sync.Atomic.new<u64>(0)
+    provide { std.tasks.Tasks = std.tasks.FiberTasks } {
+        scope {
+            std.rt.fiber_handoff_test(true, 0, false)
+            defer std.rt.fiber_handoff_test(false, 0, false)
+            let live = std.sync.Atomic.new<u64>(4)
+            for _ in 0..4u64 {
+                let (code, env, pay) = rt_job_parts_fn(|| -> () { owner_goes(moved, wrong) })
+                let _ = std.rt.fiber_fork_on(0, std.rt.atomic_addr<u64>(live), code, env, pay)
+            }
+            loop {
+                let left = live.load(std.sync.Ordering.SeqCst)
+                if left == 0 { break }
+                std.rt.park_u32(std.rt.atomic_addr<u64>(live), left.to_u32())
+            }
+            assert wrong.load(std.sync.Ordering.SeqCst) == 0
+            // One that is taken on its way may come back to the thread it left.
+            if std.rt.fiber_workers() > 1 { assert moved.load(std.sync.Ordering.SeqCst) >= (if std.rt.fiber_steals() { 100u64 } else { 2_000 }) }
+        }
+    }
+}

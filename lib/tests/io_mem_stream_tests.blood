@@ -1,0 +1,299 @@
+/// Translated from tests/io_mem_stream.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 17 tests: 16 translated, 1 dropped.
+///
+/// - `duplex` is `pipe`, `shutdown` is `finish`, and every `drop` is a `close`.
+/// - `write` always writes everything, as Tokio's `write_all` does. Where Tokio looks at how much one
+///   `write` took, the write here is cut short by a timeout and the test reads what went in.
+/// - There is no vectored write; two slices are two writes.
+/// - A future that is polled by hand is a task that is parked in the same call. Tokio's tests about
+///   wakes "outside the lock" poll the future from inside the wake, which hangs if the pipe still holds
+///   its lock. A wake here only marks a task as ready, so what is left to test is that the one wake
+///   comes and that the task then finishes.
+///
+/// Dropped:
+/// - wake_reader_on_write_vectored_outside_lock: it differs from wake_reader_on_write_outside_lock only
+///   in the vectored write.
+namespace myaku_tokio_tests
+
+/// Writes all of `data`. 1: written. 2: closed. 3: cancelled.
+priv fn mem_put(p: myaku.io.PipeEnd, data: [u8]) -> u64 needs { std.sys.Poll } {
+    p.write(data) catch { myaku.Closed { .. } => return 2, std.tasks.Cancelled { .. } => return 3 }
+    1
+}
+/// The same, given up after 100 ms: long enough for the part that fits to go in on a busy machine.
+priv fn mem_put_briefly(p: myaku.io.PipeEnd, data: [u8]) -> u64 needs { std.sys.Poll, std.tasks.Tasks } {
+    try { with_timeout(std.time.millis(100)) { mem_put(p, data) } } catch { std.tasks.Timeout { .. } => 3 }
+}
+/// How many bytes one read of up to `max` got. 9999: cancelled.
+priv fn mem_read(p: myaku.io.PipeEnd, max: u64) -> u64 needs { std.sys.Poll } {
+    let buf = std.bytes.Bytes.new()
+    p.read(mut buf, max) catch { std.tasks.Cancelled { .. } => 9999 }
+}
+/// What one read of up to `max` bytes got.
+priv fn mem_text(p: myaku.io.PipeEnd, max: u64) -> str needs { std.sys.Poll } {
+    let buf = std.bytes.Bytes.new()
+    let _ = p.read(mut buf, max) catch { std.tasks.Cancelled { .. } => return "cancelled" }
+    buf.to_str() catch { std.Malformed { .. } => "not text" }
+}
+/// Exactly `n` bytes, as `read_exact` gives them.
+priv fn mem_exact(p: myaku.io.PipeEnd, n: u64) -> str needs { std.sys.Poll } {
+    let buf = std.bytes.Bytes.new()
+    myaku.io.read_exact({ b, max => p.read(mut b, max)? }, mut buf, n) catch {
+        myaku.Closed { .. } => return "short",
+        std.tasks.Cancelled { .. } => return "cancelled",
+    }
+    buf.to_str() catch { std.Malformed { .. } => "not text" }
+}
+/// Long enough for other tasks to run until they wait. A check after it can miss a wake that came too
+/// early; it cannot fail a run that is right.
+priv fn mem_settle() needs { std.tasks.Tasks } { let _ = try std.tasks.sleep(std.time.millis(5)) }
+
+test "io_mem_stream: ping_pong" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (a, b) = myaku.io.pipe(32)
+        assert mem_put(a, b"ping") == 1
+        assert mem_exact(b, 4) == "ping"
+        assert mem_put(b, b"pong") == 1
+        assert mem_exact(a, 4) == "pong"
+        a.close()
+        b.close()
+    }
+}
+
+test "io_mem_stream: across_tasks" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (a, b) = myaku.io.pipe(32)
+        scope {
+            let t1 = fork { if mem_put(a, b"ping") == 1 { mem_exact(a, 4) } else { "not written" } }
+            let t2 = fork {
+                let got = mem_exact(b, 4)
+                if mem_put(b, b"pong") == 1 { got } else { "not written" }
+            }
+            assert t1.join_ok() == "pong"
+            assert t2.join_ok() == "ping"
+        }
+        a.close()
+        b.close()
+    }
+}
+
+test "io_mem_stream: disconnect" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (a, b) = myaku.io.pipe(32)
+        scope {
+            let t2 = fork { (mem_text(b, 32), mem_read(b, 32)) }
+            assert mem_put(a, b"ping") == 1
+            // Tokio's first task ends here and drops its end.
+            a.close()
+            let (got, end) = t2.join_ok()
+            assert got == "ping" && end == 0
+        }
+        b.close()
+    }
+}
+
+test "io_mem_stream: disconnect_reader" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (a, b) = myaku.io.pipe(2)
+        scope {
+            // This waits, as not all of it fits.
+            let t1 = fork { mem_put(b, b"ping") }
+            a.close()
+            assert t1.join_ok() == 2
+        }
+        b.close()
+    }
+}
+
+test "io_mem_stream: max_write_size" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (a, b) = myaku.io.pipe(32)
+        // 32 of the first write go in.
+        assert mem_put_briefly(a, "a".repeat(64)) == 3
+        assert mem_exact(b, 4) == "aaaa"
+        // 4 of the second.
+        assert mem_put_briefly(a, "b".repeat(64)) == 3
+        assert mem_text(b, 64) == "${"a".repeat(28)}bbbb"
+        assert b.try_read(mut std.bytes.Bytes.new(), 64) is .None
+        a.close()
+        b.close()
+    }
+}
+
+test "io_mem_stream: zero_length_operations" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (reader, peer) = myaku.io.pipe(1)
+        assert mem_read(reader, 0) == 0
+        assert reader.try_read(mut std.bytes.Bytes.new(), 0) == .Some(0)
+        reader.close()
+        peer.close()
+        let (writer, other) = myaku.io.pipe(1)
+        assert mem_put(writer, b"x") == 1
+        // The pipe is full now.
+        assert mem_put(writer, b"") == 1
+        assert mem_put(writer, b"") == 1
+        writer.close()
+        other.close()
+    }
+}
+
+test "io_mem_stream: zero_length_writes_to_closed_stream" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (writer, peer) = myaku.io.pipe(1)
+        peer.close()
+        assert mem_put(writer, b"") == 2
+        assert mem_put(writer, b"") == 2
+        writer.close()
+    }
+}
+
+/// Writes and reads without ever having to wait. Returns 0 once it is cancelled.
+priv fn mem_hog(tx: myaku.io.PipeEnd, rx: myaku.io.PipeEnd) -> u64 needs { std.sys.Poll } {
+    let block = std.bytes.Bytes.zeroed(4096)
+    loop {
+        if mem_put(tx, block.view_of()) != 1 { return 0 }
+        if mem_read(rx, 4096) == 9999 { return 0 }
+    }
+}
+
+test "io_mem_stream: duplex_is_cooperative" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = myaku.io.pipe(1024 * 8)
+        let winner = race {
+            mem_hog(tx, rx),
+            1u64,
+        }
+        assert winner == 1
+        tx.close()
+        rx.close()
+    }
+}
+
+test "io_mem_stream: wake_reader_on_write_outside_lock" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (writer, reader) = myaku.io.pipe(1)
+        let woken = Atomic.new<bool>(false)
+        scope {
+            let t = fork { let n = mem_read(reader, 1); woken.store(true, std.sync.Ordering.SeqCst); n }
+            mem_settle()
+            assert !woken.load(std.sync.Ordering.SeqCst)
+            assert mem_put(writer, b"x") == 1
+            assert t.join_ok() == 1
+        }
+        writer.close()
+        reader.close()
+    }
+}
+
+test "io_mem_stream: wake_reader_on_shutdown_outside_lock" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (writer, reader) = myaku.io.pipe(1)
+        let woken = Atomic.new<bool>(false)
+        scope {
+            let t = fork { let n = mem_read(reader, 1); woken.store(true, std.sync.Ordering.SeqCst); n }
+            mem_settle()
+            assert !woken.load(std.sync.Ordering.SeqCst)
+            writer.finish()
+            assert t.join_ok() == 0
+        }
+        writer.close()
+        reader.close()
+    }
+}
+
+test "io_mem_stream: wake_reader_on_drop_outside_lock" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (writer, reader) = myaku.io.pipe(1)
+        let woken = Atomic.new<bool>(false)
+        scope {
+            let t = fork { let n = mem_read(reader, 1); woken.store(true, std.sync.Ordering.SeqCst); n }
+            mem_settle()
+            assert !woken.load(std.sync.Ordering.SeqCst)
+            writer.close()
+            assert t.join_ok() == 0
+        }
+        reader.close()
+    }
+}
+
+test "io_mem_stream: wake_writer_on_read_outside_lock" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (writer, reader) = myaku.io.pipe(1)
+        let woken = Atomic.new<bool>(false)
+        scope {
+            let t = fork { let r = mem_put(writer, b"xy"); woken.store(true, std.sync.Ordering.SeqCst); r }
+            mem_settle()
+            assert !woken.load(std.sync.Ordering.SeqCst)
+            assert mem_text(reader, 1) == "x"
+            assert t.join_ok() == 1
+        }
+        assert mem_text(reader, 1) == "y"
+        writer.close()
+        reader.close()
+    }
+}
+
+test "io_mem_stream: wake_writer_on_drop_outside_lock" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (writer, reader) = myaku.io.pipe(1)
+        let woken = Atomic.new<bool>(false)
+        scope {
+            let t = fork { let r = mem_put(writer, b"xy"); woken.store(true, std.sync.Ordering.SeqCst); r }
+            mem_settle()
+            assert !woken.load(std.sync.Ordering.SeqCst)
+            reader.close()
+            assert t.join_ok() == 2
+        }
+        writer.close()
+    }
+}
+
+// The next three: Tokio polls a future with one waker and then with another, and the first waker owns
+// the peer, so replacing it closes the pipe from inside the poll. No wait here owns anything that belongs
+// to its caller, so nothing can be closed by replacing one. What stays: a first wait ends, a second
+// takes its place, and the close of the peer reaches the second.
+
+test "io_mem_stream: drop_replaced_read_waker_outside_lock" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (reader, peer) = myaku.io.pipe(1)
+        let first = try { with_timeout(std.time.millis(5)) { mem_read(reader, 1) } } catch { std.tasks.Timeout { .. } => 9999 }
+        assert first == 9999
+        scope {
+            let t = fork { mem_read(reader, 1) }
+            mem_settle()
+            peer.close()
+            assert t.join_ok() == 0
+        }
+        reader.close()
+    }
+}
+
+test "io_mem_stream: drop_replaced_write_waker_outside_lock" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (writer, peer) = myaku.io.pipe(1)
+        assert mem_put_briefly(writer, b"xy") == 3
+        scope {
+            let t = fork { mem_put(writer, b"y") }
+            mem_settle()
+            peer.close()
+            assert t.join_ok() == 2
+        }
+        writer.close()
+    }
+}
+
+test "io_mem_stream: drop_replaced_write_vectored_waker_outside_lock" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (writer, peer) = myaku.io.pipe(1)
+        assert mem_put(writer, b"x") == 1
+        assert mem_put_briefly(writer, b"y") == 3
+        scope {
+            let t = fork { mem_put(writer, b"y") }
+            mem_settle()
+            peer.close()
+            assert t.join_ok() == 2
+        }
+        writer.close()
+    }
+}

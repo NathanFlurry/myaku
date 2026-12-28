@@ -1,0 +1,100 @@
+/// Translated from tests/tcp_accept.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 7 tests: 6 translated, 1 dropped. Five of them come from one macro that names the address in five ways. std takes
+/// an address as a value, so each way is the function that makes that value from what the test is given.
+///
+/// accept_many: every task that waits is woken and all of them end; that needs one connection for each task here,
+/// since a wait that found none goes on.
+///
+/// Dropped:
+/// - no_extra_poll: it counts how often a future is polled.
+namespace myaku_tokio_tests
+
+/// Accepts one connection on the first of `addrs` that can be bound. Whether both ends name each other.
+priv fn accept_on(addrs: [std.sys.SocketAddr]) -> bool needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
+    for addr in addrs {
+        let listener = net_listen(addr) catch { std.sys.IoError { .. } => continue }
+        defer std.sys.Net.close_quiet(move listener)
+        let to = addr.with_port(std.sys.Net.local_port(listener)?)
+        let (caller, mine) = all { accept_caller(listener), accept_call(to) }
+        return caller is .Some(c) && mine is .Some(m) && c == m
+    }
+    false
+}
+/// Connects, and says from where.
+priv fn accept_call(to: std.sys.SocketAddr) -> Option<std.sys.SocketAddr> needs { std.sys.Net } {
+    let s = std.sys.Net.connect(to, .None) catch { std.sys.IoError { .. } => return .None }
+    let port = net_port(s)
+    std.sys.Net.close_quiet(move s)
+    .Some(to.with_port(port))
+}
+/// Takes one connection and says who called.
+priv fn accept_caller(listener: std.os.Fd) -> Option<std.sys.SocketAddr> needs { std.sys.Net } {
+    let s = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => return .None }
+    let who = try std.sys.Net.peer_addr(s)
+    std.sys.Net.close_quiet(move s)
+    who.ok()
+}
+
+test "tcp_accept: ip_str" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert accept_on([std.sys.SocketAddr.parse("127.0.0.1:0")?])? }
+}
+
+test "tcp_accept: host_str" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert accept_on(net_lookup("localhost", 0))? }
+}
+
+test "tcp_accept: socket_addr" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert accept_on([std.sys.SocketAddr.localhost(0)])? }
+}
+
+test "tcp_accept: str_port_tuple" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert accept_on([std.sys.SocketAddr.parse_ip("127.0.0.1", 0)?])? }
+}
+
+test "tcp_accept: ip_port_tuple" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let ip = std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]))
+        assert accept_on([std.sys.SocketAddr.from_ip(ip, 0)])?
+    }
+}
+
+test "tcp_accept: accept_many" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let n_tasks: u64 = 50
+        let listener = net_listen(std.sys.SocketAddr.localhost(0))?
+        let addr = std.sys.SocketAddr.localhost(net_port(listener))
+        let waiting = Atomic.new<u64>(0)
+        let served = Atomic.new<u64>(0)
+        let after_one: u64 = 0
+        let accepted: u64 = 0
+        scope {
+            let tasks: Vec<std.tasks.Task<bool, std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<bool, std.tasks.NoError>>()
+            for _ in 0..n_tasks {
+                let t: std.tasks.Task<bool, std.tasks.NoError> = fork {
+                    let _ = waiting.fetch_add(1, std.sync.Ordering.SeqCst)
+                    let got = accept_caller(listener) is .Some(_)
+                    let _ = served.fetch_add(1, std.sync.Ordering.SeqCst)
+                    got
+                }
+                tasks.push_linear(move t)
+            }
+            // All of them have started; a moment later all of them wait.
+            while waiting.load(std.sync.Ordering.SeqCst) < n_tasks { let _ = try std.tasks.sleep(std.time.millis(1)) }
+            let _ = try std.tasks.sleep(std.time.millis(20))
+            for i in 0..n_tasks {
+                assert net_call([addr])
+                if i == 0 {
+                    while served.load(std.sync.Ordering.SeqCst) == 0 { let _ = try std.tasks.sleep(std.time.millis(1)) }
+                    let _ = try std.tasks.sleep(std.time.millis(20))
+                    after_one = served.load(std.sync.Ordering.SeqCst)
+                }
+            }
+            for t in move tasks { if std.tasks.Task.join_ok<bool>(move t) { accepted += 1 } }
+        }
+        std.sys.Net.close_quiet(move listener)
+        // One connection is given to one task, and none of the others takes it for its own.
+        assert after_one == 1
+        assert accepted == n_tasks
+    }
+}

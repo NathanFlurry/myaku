@@ -1,0 +1,433 @@
+/// What this module promises. All but the last test need cheap tasks and end at once on threads.
+///
+/// The cases with an advance have the shapes of tests/time_pause.rs of tokio 1.55.0 and of the poll-and-check
+/// helpers in `tokio_test::task`.
+namespace myaku.testkit
+
+priv const TESTKIT_SEQ: std.sync.Ordering = std.sync.Ordering.SeqCst
+priv const TESTKIT_MS: u64 = 1_000_000
+priv const TESTKIT_HOUR: u64 = 3_600_000_000_000
+
+priv fn testkit_now() -> u64 { std.sync.wait_clock_ns() }
+
+/// The same text in both runs, except that `tests/scripts/test.sh cheap` rewrites the layer's name in it. So
+/// a mistake in `test_mode` cannot make every test here end early unseen.
+priv fn testkit_cheap() -> bool needs { std.sys.Env } {
+    "std.tasks.PoolTasks".ends_with("FiberTasks") || std.sys.Env.var("BLOOD_TASKS") == .Some("fibers")
+}
+
+test "test_mode tells cheap tasks from threads, and leaves threads alone" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert test_mode() == testkit_cheap()
+        assert test_mode() == testkit_cheap()
+        let real = std.sys.Clock.wall().ns
+        let t0 = testkit_now()
+        scope {
+            let t = fork { let _ = try std.tasks.sleep(std.time.millis(30)) }
+            t.join_ok()
+        }
+        let took = testkit_now() - t0
+        if testkit_cheap() { assert took == 30 * TESTKIT_MS }
+        else {
+            assert took >= 30 * TESTKIT_MS
+            assert std.sys.Clock.wall().ns - real >= 25_000_000
+        }
+    }
+}
+
+test "test_mode after paused keeps the time" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if !testkit_cheap() { return }
+        let t0 = paused() { testkit_now() }
+        assert test_mode()
+        assert testkit_now() == t0
+    }
+}
+
+test "paused: an hour of sleep takes no real time" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if !testkit_cheap() { return }
+        let real = std.sys.Clock.wall().ns
+        let took = paused() {
+            let t0 = testkit_now()
+            let _ = try std.tasks.sleep(std.time.seconds(3600))
+            testkit_now() - t0
+        }
+        assert took == TESTKIT_HOUR
+        assert std.sys.Clock.wall().ns - real < 5_000_000_000
+    }
+}
+
+test "paused: forked sleeps end in the order of their deadlines, each exactly on time" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if !testkit_cheap() { return }
+        let log = std.sync.Mutex.new<Vec<u64>>([])
+        paused() {
+            let t0 = testkit_now()
+            scope {
+                let a = fork { testkit_note_at(log, t0, 3) }
+                let b = fork { testkit_note_at(log, t0, 1) }
+                let c = fork { testkit_note_at(log, t0, 2) }
+                a.join_ok()
+                b.join_ok()
+                c.join_ok()
+            }
+        }
+        assert std.sync.Mutex.into_inner(move log) == [TESTKIT_HOUR, 2 * TESTKIT_HOUR, 3 * TESTKIT_HOUR]
+    }
+}
+priv fn testkit_note_at(log: std.sync.Mutex<Vec<u64>>, t0: u64, hours: i64) needs { std.tasks.Tasks } {
+    let _ = try std.tasks.sleep(std.time.seconds(3600 * hours))
+    let at = testkit_now() - t0
+    testkit_note(log, at)
+}
+
+@derive(std.Eq, std.Show, Copy) priv struct TestkitOdd { n: u64 }
+
+test "paused passes a failure on" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if !testkit_cheap() { return }
+        let r = try paused<u64>() { if testkit_now() > 0 { fail TestkitOdd { n: 7 } }; 1 }
+        assert r == .Err(TestkitOdd { n: 7 })
+    }
+}
+
+test "paused inside paused goes on with the same clock, which stays paused afterwards" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if !testkit_cheap() { return }
+        let t0 = paused() { testkit_now() }
+        let _ = try std.tasks.sleep(std.time.seconds(3600))
+        let inner = paused() { paused() { testkit_now() } }
+        assert inner == t0 + TESTKIT_HOUR
+    }
+}
+
+test "the clock runs again in the next test" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert std.tasks.fiber_now() == 0
+        let real = std.sys.Clock.wall().ns
+        scope {
+            let t = fork { let _ = try std.tasks.sleep(std.time.millis(20)) }
+            t.join_ok()
+        }
+        assert std.sys.Clock.wall().ns - real >= 15_000_000
+    }
+}
+
+// time_pause.rs: advance_after_poll, sleep_no_poll
+test "advance runs what falls due and nothing earlier" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if !testkit_cheap() { return }
+        let woke = std.sync.Atomic.new(0u64)
+        paused() {
+            let t0 = testkit_now()
+            scope {
+                let t = fork {
+                    let _ = try std.tasks.sleep(std.time.millis(300))
+                    woke.store(testkit_now() - t0, TESTKIT_SEQ)
+                }
+                run_until_idle()
+                advance(std.time.millis(100))
+                assert testkit_now() == t0 + 100 * TESTKIT_MS
+                assert woke.load(TESTKIT_SEQ) == 0 && parked() == 1
+                advance(std.time.millis(199))
+                assert woke.load(TESTKIT_SEQ) == 0
+                advance(std.time.millis(1))
+                assert woke.load(TESTKIT_SEQ) == 300 * TESTKIT_MS && parked() == 0
+                t.join_ok()
+            }
+        }
+    }
+}
+
+test "advance past two deadlines wakes both at the new time" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if !testkit_cheap() { return }
+        paused() {
+            let t0 = testkit_now()
+            scope {
+                let a = fork { let _ = try std.tasks.sleep(std.time.millis(1)); testkit_now() }
+                let b = fork { let _ = try std.tasks.sleep(std.time.millis(5)); testkit_now() }
+                run_until_idle()
+                assert parked() == 2
+                advance(std.time.millis(10))
+                assert parked() == 0
+                assert a.join_ok() == t0 + 10 * TESTKIT_MS
+                assert b.join_ok() == t0 + 10 * TESTKIT_MS
+            }
+        }
+    }
+}
+
+test "advance drives a time limit and an interval" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if !testkit_cheap() { return }
+        let ticks = std.sync.Atomic.new(0u64)
+        paused() {
+            scope {
+                let t = fork { testkit_tick(ticks) }
+                run_until_idle()
+                assert ticks.load(TESTKIT_SEQ) == 1
+                for n in 2..12u64 {
+                    advance(std.time.seconds(60))
+                    assert ticks.load(TESTKIT_SEQ) == n
+                }
+                t.cancel()
+            }
+            let t0 = testkit_now()
+            let late: std.Result<(), std.tasks.Timeout> = try { with_timeout(std.time.seconds(30)) { let _ = try std.tasks.sleep(std.time.seconds(3600)) } }
+            assert late is .Err(_)
+            assert testkit_now() == t0 + 30_000 * TESTKIT_MS
+        }
+    }
+}
+priv fn testkit_tick(ticks: std.sync.Atomic<u64>) needs { std.tasks.Tasks } {
+    let every = myaku.time.Interval.every(std.time.seconds(60), myaku.time.Missed.Skip)
+    while (try every.tick()) is .Ok(_) { let _ = ticks.fetch_add(1, TESTKIT_SEQ) }
+}
+
+test "run_until_idle leaves a blocked task parked" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if !testkit_cheap() { return }
+        let bell = myaku.Notify.new()
+        let done = std.sync.Atomic.new(false)
+        paused() {
+            let t0 = testkit_now()
+            scope {
+                let t = fork {
+                    let _ = try bell.wait()
+                    done.store(true, TESTKIT_SEQ)
+                }
+                assert parked() == 0
+                run_until_idle()
+                assert parked() == 1
+                advance(std.time.seconds(3600))
+                assert parked() == 1 && !done.load(TESTKIT_SEQ)
+                bell.notify_one()
+                run_until_idle()
+                assert parked() == 0 && done.load(TESTKIT_SEQ)
+                assert testkit_now() == t0 + TESTKIT_HOUR
+                t.join_ok()
+            }
+        }
+        bell.release()
+    }
+}
+
+test "parked counts waiting tasks only" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if !testkit_cheap() { return }
+        let gate = std.sync.Semaphore.new(0)
+        paused() {
+            assert parked() == 0
+            scope {
+                let ts = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+                for _ in 0..10u64 { ts.push_linear(fork { gate.acquire(1) }) }
+                run_until_idle()
+                assert parked() == 10
+                for left in 0..10u64 {
+                    gate.release(1)
+                    run_until_idle()
+                    assert parked() == 9 - left
+                }
+                ts.drain_with() { move t => t.join_ok() }
+            }
+        }
+    }
+}
+
+test "a blocked member of a task set counts as parked" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if !testkit_cheap() { return }
+        let gate = std.sync.Semaphore.new(0)
+        let seen = paused() {
+            // The two blocks of a set may not assert, so the owner hands back what it saw. The set itself
+            // keeps a task that waits, so only the steps between the counts say something.
+            std.tasks.TaskSet.run<u64, u64, Vec<u64>>(std.tasks.SetOpts {}, { move n => { if n > 0 { gate.acquire(1) }; n } }) { set =>
+                let p = set.spawner()
+                for n in 0..3u64 { let _ = p.start(n) }
+                p.release()
+                run_until_idle()
+                let got = [parked()]
+                gate.release(1)
+                run_until_idle()
+                got.push(parked())
+                gate.release(1)
+                run_until_idle()
+                got.push(parked())
+                got
+            }
+        }
+        assert seen[0] == seen[1] + 1 && seen[1] == seen[2] + 1
+    }
+}
+
+test "a member of a task set can be asked whether it is parked" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if !testkit_cheap() { return }
+        let gate = std.sync.Semaphore.new(0)
+        let seen = paused() {
+            std.tasks.TaskSet.run<u64, u64, Vec<bool>>(std.tasks.SetOpts {}, { move n => { if n > 0 { gate.acquire(1) }; n } }) { set =>
+                let p = set.spawner()
+                let quick = p.start(0)
+                let stuck = p.start(1)
+                p.release()
+                run_until_idle()
+                let got: Vec<bool> = []
+                if quick is .Ok(key) { got.push(set.is_parked(key)) }
+                if stuck is .Ok(key) {
+                    got.push(set.is_parked(key))
+                    gate.release(1)
+                    run_until_idle()
+                    got.push(set.is_parked(key))
+                }
+                got
+            }
+        }
+        assert seen == [false, true, false]
+    }
+}
+
+/// Reads a count, gives up its turn, writes the count back one higher: two of these can lose a count.
+priv fn testkit_bump(n: std.sync.Atomic<u64>) {
+    let seen = n.load(TESTKIT_SEQ)
+    std.tasks.fiber_yield()
+    n.store(seen + 1, TESTKIT_SEQ)
+}
+
+/// Whether two racing bumps kept both counts.
+priv fn testkit_race_ok() -> bool needs { std.tasks.Tasks } {
+    let n = std.sync.Atomic.new(0u64)
+    scope {
+        let a = fork { testkit_bump(n) }
+        let b = fork { testkit_bump(n) }
+        a.join_ok()
+        b.join_ok()
+    }
+    n.load(TESTKIT_SEQ) == 2
+}
+
+test "sweep finds a count that two tasks lose" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if !testkit_cheap() { return }
+        let .Some(bad) = sweep(100) { _ => testkit_race_ok() } else { assert false; return }
+        for _ in 0..20u64 {
+            std.tasks.fiber_seed(bad)
+            assert !testkit_race_ok()
+        }
+    }
+}
+
+priv fn testkit_note(log: std.sync.Mutex<Vec<u64>>, i: u64) { log.with() { mut v => v.push(i) } }
+
+/// A mistake that shows in one order of 24: four tasks that run in the order they were forked.
+priv fn testkit_rare_ok() -> bool needs { std.tasks.Tasks } {
+    let log = std.sync.Mutex.new<Vec<u64>>([])
+    scope {
+        let ts = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for i in 0..4u64 { ts.push_linear(fork { testkit_note(log, i) }) }
+        ts.drain_with() { move t => t.join_ok() }
+    }
+    std.sync.Mutex.into_inner(move log) != [0, 1, 2, 3]
+}
+
+test "sweep returns the first failing seed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if !testkit_cheap() { return }
+        let .Some(bad) = sweep(1000) { _ => testkit_rare_ok() } else { assert false; return }
+        // It is not the first seed tried, every seed before it passes, and it alone brings the failure back.
+        assert bad > 0
+        for seed in 0..bad {
+            std.tasks.fiber_seed(seed)
+            assert testkit_rare_ok()
+        }
+        std.tasks.fiber_seed(bad)
+        assert !testkit_rare_ok()
+        assert sweep(1000) { _ => testkit_rare_ok() } == .Some(bad)
+        assert sweep(bad) { _ => testkit_rare_ok() } is .None
+    }
+}
+
+/// Four tasks note their number three times each, with a turn or a sleep between: the notes.
+priv fn testkit_order() -> str needs { std.tasks.Tasks } {
+    let log = std.sync.Mutex.new<Vec<u64>>([])
+    scope {
+        let ts = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for i in 0..4u64 { ts.push_linear(fork { testkit_notes(log, i) }) }
+        ts.drain_with() { move t => t.join_ok() }
+    }
+    "${std.sync.Mutex.into_inner(move log)}"
+}
+priv fn testkit_notes(log: std.sync.Mutex<Vec<u64>>, i: u64) needs { std.tasks.Tasks } {
+    for round in 0..3u64 {
+        testkit_note(log, i)
+        if round == 1 { let _ = try std.tasks.sleep(std.time.millis(1)) } else { std.tasks.fiber_yield() }
+    }
+}
+
+test "sweep tries many orders, the same ones in every run" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if !testkit_cheap() { return }
+        let first: Vec<str> = []
+        assert sweep(200) { _ => { first.push(testkit_order()); true } } is .None
+        let again: Vec<str> = []
+        assert sweep(200) { _ => { again.push(testkit_order()); true } } is .None
+        assert first == again
+        let orders: Set<str> = Set.new()
+        for o in first { let _ = orders.insert(o.clone()) }
+        assert orders.len() > 150
+    }
+}
+
+test "sweep with paused inside reads one start time for every seed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if !testkit_cheap() { return }
+        let starts: Vec<u64> = []
+        let took: Vec<u64> = []
+        assert sweep(10) { _ =>
+            paused() {
+                let t0 = testkit_now()
+                starts.push(t0)
+                let _ = testkit_order()
+                took.push(testkit_now() - t0)
+            }
+            true
+        } is .None
+        for i in 0..10u64 { assert starts[i] == starts[0] && took[i] == TESTKIT_MS }
+    }
+}
+
+test "sweep counts seeds from 0, stops at the first false, and works on both layers" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let seen: Vec<u64> = []
+        assert sweep(10) { seed => { seen.push(seed); scope { let t = fork { seed < 3 }; t.join_ok() } } } == .Some(3)
+        assert seen == [0, 1, 2, 3]
+        assert sweep(0) { _ => false } is .None
+        assert sweep(5) { _ => true } is .None
+    }
+}
+
+test "sweep writes the failing seed to standard error, and says when the seed cannot repeat it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Stdio.Capture } {
+            assert sweep(10) { seed => { scope { let t = fork { seed != 4 }; t.join_ok() } } } == .Some(4)
+            let said = std.sys.Stdio.Capture.stderr_text() ?? ""
+            assert said.starts_with("myaku.testkit.sweep: failed at seed 4; ") && said.ends_with("\n")
+            assert said.contains("std.tasks.fiber_seed(4)") == testkit_cheap()
+            assert said.contains("may not fail again") != testkit_cheap()
+        }
+    }
+}
+
+test "test_mode keeps a seed that was set before it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if !testkit_cheap() { return }
+        std.tasks.fiber_seed(41)
+        assert test_mode()
+        let kept = testkit_order()
+        std.tasks.fiber_seed(41)
+        let want = testkit_order()
+        std.tasks.fiber_seed(0)
+        assert kept == want && kept != testkit_order()
+    }
+}

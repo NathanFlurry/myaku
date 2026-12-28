@@ -1,0 +1,250 @@
+/// Translated from tests/rt_spawn_blocking.rs, tests/rt_blocking_thread_exhaust.rs, tests/rt_handle.rs and
+/// tests/rt_handle_block_on.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// Tests of blocking calls and of `Handle::block_on`. How the pieces map is said at the top of
+/// `rt_common_tests.blood`. `Handle::block_on` on a thread of the caller's own is a wait inside
+/// `std.tasks.blocking`. A runtime that has been shut down is a scope that is cancelled.
+///
+/// From tests/rt_spawn_blocking.rs: 1 tests, 1 translated, 0 dropped.
+/// From tests/rt_blocking_thread_exhaust.rs: 1 tests, 1 translated, 0 dropped.
+/// From tests/rt_handle.rs: 8 tests, 0 translated, 8 dropped.
+/// From tests/rt_handle_block_on.rs: 26 tests, 17 translated, 9 dropped.
+///
+/// Dropped:
+/// - rt_handle.rs: basic_enter, interleave_enter_different_rt, interleave_enter_same_rt, interleave_then_enter,
+///   runtime_id_is_same, runtime_ids_different: they set up a runtime value: its builder, its handles, its
+///   name, its number. There is no such value here. The layer comes from outside, and the environment says how
+///   many schedulers it has.
+/// - rt_handle.rs: drop_tasks_with_reference_cycle: a runtime that is dropped while a task of it holds a handle
+///   to it. A task cannot hold the scope it runs in.
+/// - rt_handle.rs: spawn_blocking_after_shutdown_drops_outside_lock: work that is refused is dropped, and its
+///   destructor starts more work, which must not meet a held lock. There are no destructors here: a refused start
+///   gives its state back to the caller.
+/// - rt_handle_block_on.rs: thread_park_ok: it parks the thread of the runtime by hand and wakes it with a
+///   token. A task here never sees its thread.
+/// - rt_handle_block_on.rs: nesting: it wants a panic when a thread that runs tasks waits for a future. A wait
+///   in a task gives the thread away here.
+/// - rt_handle_block_on.rs: tcp_listener_connect_after_shutdown, tcp_listener_connect_before_shutdown,
+///   udp_stream_bind_after_shutdown, udp_stream_bind_before_shutdown, unix_listener_bind_after_shutdown: they
+///   want an error when a socket is bound after the shutdown. A bind does not wait, so a cancel has nothing to
+///   end: it binds as usual.
+/// - rt_handle_block_on.rs: fs_shutdown_before_started, stdout_shutdown_before_started: they want an error when
+///   a file is read or stdout is written after the shutdown. A cancel here ends waits for others. A read of a
+///   file and a write to stdout still finish, as in Go.
+namespace myaku_tokio_tests
+
+/// Two blocking calls that each take what a channel gives, and end when it is closed.
+priv fn rt_drive_writer() needs { std.tasks.Tasks } {
+    // Two calls that end at once leave helper threads that are about to fall idle.
+    for _ in 0..2 { std.tasks.blocking() { () } }
+    let inboxes = rt_channels(2)
+    scope {
+        let ts = rt_tasks()
+        for i in 0..2u64 { ts.push_linear(fork { std.tasks.blocking() { while rt_recv(inboxes[i], false) {} } }) }
+        for i in 0..2u64 { let _ = inboxes[i].send(true); inboxes[i].close() }
+        rt_join(move ts)
+    }
+    rt_release(move inboxes)
+}
+// rt_spawn_blocking.rs: issue_8056_regression_test. No blocking call is lost when a helper thread falls idle as it comes.
+test "rt_spawn_blocking: issue_8056_regression_test" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let writers = Atomic.new<u64>(0)
+        scope {
+            let ts = rt_tasks()
+            for _ in 0..8 { ts.push_linear(fork { for _ in 0..50 { rt_drive_writer(); let _ = rt_add(writers) } }) }
+            rt_join(move ts)
+        }
+        assert rt_count(writers) == 400
+    }
+}
+
+@derive(Copy) @repr(C) priv struct RtLimit { now: u64, most: u64 }
+@target(os: "linux")
+priv shareable extern service RtLimits {
+    fn setrlimit(what: i32, limit: RtLimit) -> i32 fails { std.os.Errno } = "setrlimit"
+}
+
+// rt_blocking_thread_exhaust.rs: spawn_blocking_with_only_scheduler_workers. The kernel refuses every new thread, in a
+// child process of its own, and no helper thread has been started. Tokio's call panics. Here it is made by the caller,
+// on cheap tasks after a second without a helper. A child that hangs is ended after 5 s, and the test fails.
+@target(os: "linux")
+test "rt_blocking_thread_exhaust: spawn_blocking_with_only_scheduler_workers" {
+    provide { std.sys.Host, std.os.Libc, std.test.TrapChild, RtLimits, std.tasks.PoolTasks } {
+        std.r#test.expect_clean() {
+            // The first scope starts the schedulers.
+            scope { let t = fork { std.tasks.fiber_yield() }; t.join_ok() }
+            // 6 is RLIMIT_NPROC. It counts the threads of the user, so 1 is always used up.
+            assert (try RtLimits.setrlimit(6, RtLimit { now: 1, most: 1 })) is .Ok(_)
+            let got = scope { std.tasks.blocking() { 42u64 } }
+            assert got == 42
+        }
+    }
+}
+
+/// Starts a task in a set that has ended. Whether the state came back.
+priv fn rt_start_after_end() -> bool needs { std.tasks.Tasks } {
+    let kept = std.tasks.TaskSet.run<u64, (), std.tasks.Spawner<u64>>(.{}, { move _ => () }) { set => set.spawner() }
+    let back = kept.start(7) is .Err(7)
+    kept.release()
+    back
+}
+// rt_handle_block_on.rs: spawn_after_runtime_dropped
+test "rt_handle_block_on: spawn_after_runtime_dropped" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert rt_start_after_end() }
+}
+
+// rt_handle_block_on.rs: basic
+test "rt_handle_block_on: basic" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let one = std.tasks.blocking() { rt_hello() }
+        assert one == "hello"
+    }
+}
+
+// rt_handle_block_on.rs: bounded_mpsc_channel, unbounded_mpsc_channel
+test "rt_handle_block_on: bounded_mpsc_channel and unbounded_mpsc_channel" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let a = std.sync.Channel.new<u64>(1_024)
+        let b = std.sync.Channel.unbounded<u64>()
+        let (x, y) = std.tasks.blocking() {
+            let _ = a.send(42)
+            let _ = b.try_send(42)
+            (rt_recv(a, 0), rt_recv(b, 0))
+        }
+        a.release()
+        b.release()
+        assert x == 42 && y == 42
+    }
+}
+
+// rt_handle_block_on.rs: yield_in_block_in_place
+test "rt_handle_block_on: yield_in_block_in_place" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let ended = std.tasks.blocking() { std.tasks.blocking() { rt_yield(); true } }
+        assert ended
+    }
+}
+
+// rt_handle_block_on.rs: basic_fs
+test "rt_handle_block_on: basic_fs" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let text: Option<str> = std.tasks.blocking() { try std.sys.Fs.read_text("/proc/self/status") }
+        assert (text ?? "").contains("Threads:")
+    }
+}
+
+// rt_handle_block_on.rs: basic_spawn_blocking
+test "rt_handle_block_on: basic_spawn_blocking" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let n = scope { let t = fork { std.tasks.blocking() { rt_pause(100); 42u64 } }; t.join_ok() }
+        assert n == 42
+    }
+}
+
+/// A task that does `what` once its set is being shut down, and what came of it: `ended`, `done` or `nothing`.
+priv fn rt_after_shutdown(what: str, path: str) -> str needs { std.tasks.Tasks, std.sys.Net, std.sys.Unix } {
+    let out = std.sync.Channel.new<str>(1)
+    std.tasks.TaskSet.run<u64, (), ()>(.{}, { move _ => {
+        while !std.tasks.scope_cancelled() { rt_pause(1) }
+        let _ = out.try_send(rt_do_cancelled(what, path))
+    } }) { set => let p = set.spawner(); let _ = p.start(0); p.release(); rt_pause(5) }
+    let said = out.try_recv() catch { _ => "nothing" }
+    out.release()
+    said
+}
+priv fn rt_do_cancelled(what: str, path: str) -> str needs { std.tasks.Tasks, std.sys.Net, std.sys.Unix } {
+    if what == "sleep" { return if (try std.tasks.sleep(std.time.millis(100))) is .Ok(_) { "done" } else { "ended" } }
+    if what == "blocking" {
+        let n: Option<u64> = try std.tasks.blocking_cancel() { 42u64 }
+        return if n is .Some(_) { "done" } else { "ended" }
+    }
+    let l = std.sys.Unix.listen(path, 4) catch { _ => return "no listener" }
+    let said = match (try std.sys.Unix.accept(l)) {
+        .Ok(c) => { std.sys.Net.close_quiet(move c); "done" },
+        .Err(e) => if e.is_cancelled() { "ended" } else { "another error" },
+    }
+    std.sys.Net.close_quiet(move l)
+    said
+}
+
+// rt_handle_block_on.rs: spawn_blocking_after_shutdown_fails
+test "rt_handle_block_on: spawn_blocking_after_shutdown_fails" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert rt_after_shutdown("blocking", "") == "ended" }
+}
+
+// rt_handle_block_on.rs: spawn_blocking_started_before_shutdown_continues
+test "rt_handle_block_on: spawn_blocking_started_before_shutdown_continues" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let begun = std.sync.Channel.new<bool>(1)
+        let answer = Atomic.new<u64>(0)
+        std.tasks.TaskSet.run<u64, (), ()>(.{}, { move _ => {
+            let n = std.tasks.blocking() { let _ = begun.try_send(true); rt_real_pause(200); 42u64 }
+            answer.store(n, std.sync.Ordering.SeqCst)
+        } }) { set => let p = set.spawner(); let _ = p.start(0); p.release(); let _ = rt_soon(begun) }
+        begun.release()
+        assert rt_count(answer) == 42
+    }
+}
+
+/// Binds a socket and closes it. The port it had, `0` if that failed.
+priv fn rt_listen_once(udp: bool) -> u16 needs { std.sys.Net } {
+    let bound = if udp { try std.sys.bind_udp(std.sys.SocketAddr.localhost(0)) } else { try std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 }) }
+    match move bound {
+        .Ok(s) => { let port = std.sys.Net.local_port(s) catch { _ => 0u16 }; std.sys.Net.close_quiet(move s); port },
+        .Err(_) => 0,
+    }
+}
+// rt_handle_block_on.rs: tcp_listener_bind
+test "rt_handle_block_on: tcp_listener_bind" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let port = std.tasks.blocking() { rt_listen_once(false) }
+        assert port > 0
+    }
+}
+
+// rt_handle_block_on.rs: udp_socket_bind
+test "rt_handle_block_on: udp_socket_bind" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let port = std.tasks.blocking() { rt_listen_once(true) }
+        assert port > 0
+    }
+}
+
+/// Runs `rt_after_shutdown` with a socket in a folder of its own.
+priv fn rt_unix_after_shutdown() -> str needs { std.tasks.Tasks, std.sys.Net, std.sys.Unix, std.sys.Fs, std.os.Libc } fails { std.os.Errno } {
+    let dir = std.os.temp_dir("/tmp", "rt_unix")?
+    let said = rt_after_shutdown("accept", std.path.join(dir, "socket"))
+    let _ = try std.sys.Fs.remove_tree(dir)
+    said
+}
+// rt_handle_block_on.rs: unix_listener_bind, unix_listener_shutdown_after_bind, unix_listener_shutdown_after_accept
+test "rt_handle_block_on: unix_listener_bind, unix_listener_shutdown_after_bind and unix_listener_shutdown_after_accept" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert rt_unix_after_shutdown()? == "ended" }
+}
+
+// rt_handle_block_on.rs: sleep
+test "rt_handle_block_on: sleep" {
+    provide { std.sys.Host, std.tasks.PoolTasks, PipeSys } {
+        time_run_natively()
+        let t0 = time_now()
+        let slept = std.tasks.blocking() { (try std.tasks.sleep(std.time.millis(100))) is .Ok(_) }
+        assert slept && time_now() - t0 >= 100 * TIME_MS
+    }
+}
+
+// rt_handle_block_on.rs: sleep_before_shutdown_panics, sleep_after_shutdown_panics. A sleep ends early there with a
+// panic, here with `Cancelled`.
+test "rt_handle_block_on: sleep_before_shutdown_panics and sleep_after_shutdown_panics" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert rt_after_shutdown("sleep", "") == "ended"
+        let ended = Atomic.new<u64>(0)
+        std.tasks.TaskSet.run<u64, (), ()>(.{}, { move _ => { if (try std.tasks.sleep(std.time.seconds(1_000))) is .Err(_) { let _ = rt_add(ended) } } }) { set =>
+            let p = set.spawner()
+            let _ = p.start(0)
+            p.release()
+            rt_pause(5)
+        }
+        assert rt_count(ended) == 1
+    }
+}

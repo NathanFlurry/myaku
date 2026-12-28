@@ -2760,6 +2760,12 @@ pub layer std.sys.SimFs: std.sys.Fs needs { std.sim.Disk } {
             }
         } catch { e => fail e.with_path(dir.display_safe()) }
     }
+    fn list_lossless_os(dir: std.path.OsPath) -> std.os.DirListing fails { std.sys.IoError } { // fork:fiber
+        let k: str = std.sys.os_path_vkey(dir)?; // fork:fiber
+        try { // fork:fiber
+            match std.sim.Disk.run(std.sim.SimOp.List { path: k })? { std.sim.SimOut.Entries { entries } => std.os.DirListing { entries, invalid: Vec.new() }, _ => fail simfs_odd() } // fork:fiber
+        } catch { e => fail e.with_path(dir.display_safe()) } // fork:fiber
+    } // fork:fiber
     fn mmap_ro_os(path: std.path.OsPath) -> std.ReadMap fails { std.sys.IoError } {
         let k: str = std.sys.os_path_vkey(path)?;
         let bytes: Vec<u8> = try {

@@ -1,0 +1,174 @@
+/// A poller opened on a cheap task: parked on the scheduler's queue while it watches one descriptor. (fork:fiber)
+namespace std.sys;
+
+priv fn task_queue_open_files() -> u64 needs { std.sys.Fs } fails { IoError } { std.sys.Fs.list("/proc/self/fd")?.len() }
+
+/// The one event within `ns` as decimal digits `token readable writable hangup`, `0` for none.
+priv fn task_queue_ask(mut p: Poller, ns: Option<u64>) -> u64 needs { std.sys.Poll } fails { IoError } {
+    let out: Vec<PollEvent> = []
+    let n = std.sys.Poll.wait(mut p, mut out, ns)?
+    if n != 1u64 { return n }
+    let e = out[0u64]
+    e.token.raw * 1000u64 + (if e.readable { 100u64 } else { 0u64 }) + (if e.writable { 10u64 } else { 0u64 }) + (if e.hangup { 1u64 } else { 0u64 })
+}
+
+priv fn task_queue_kind(mut p: Poller, fd: i32, interest: Interest) -> Option<IoKind> needs { std.sys.Poll } {
+    try { std.sys.Poll.register(mut p, fd, Token { raw: 5u64 }, interest)?; Option<IoKind>.None } catch { IoError { kind, .. } => .Some(kind) }
+}
+
+test "a poller on a cheap task needs no descriptor for its first registration and one for its second" {
+    if !std.rt.fiber_supported() { return }
+    provide { std.sys.Host, std.os.Libc, std.tasks.FiberTasks } {
+        let (a, b) = std.os.unix_pair_nonblocking()?
+        defer std.os.close_quiet(move a)
+        defer std.os.close_quiet(move b)
+        scope {
+            // The scheduler's own queue opens at the first registration.
+            let q = std.sys.Poll.open()?
+            std.sys.Poll.register(mut q, a.borrow().raw_fd(), Token { raw: 1u64 }, Interest.of(.Readable))?
+            let before = task_queue_open_files()?
+            let p = std.sys.Poll.open()?
+            std.sys.Poll.register(mut p, b.borrow().raw_fd(), Token { raw: 1u64 }, Interest.of(.Readable))?
+            assert p.is_system()
+            assert task_queue_open_files()? == before
+            std.sys.Poll.register(mut p, a.borrow().raw_fd(), Token { raw: 2u64 }, Interest.of(.Writable))?
+            assert task_queue_open_files()? == before + 1u64
+            // Both registrations are on the kernel queue now.
+            assert task_queue_ask(mut p, .Some(0u64))? == 2010u64
+            let _ = std.os.Libc.write(a.borrow().raw_fd(), [120u8])?
+            std.sys.Poll.deregister(mut p, a.borrow().raw_fd())?
+            assert task_queue_ask(mut p, .None)? == 1100u64
+            std.sys.Poll.close(mut p)?
+            assert task_queue_open_files()? == before
+            std.sys.Poll.close(mut q)?
+        }
+    }
+}
+
+test "a poller on a cheap task reports readiness by level, times out, follows modify and sees a hangup" {
+    if !std.rt.fiber_supported() { return }
+    provide { std.sys.Host, std.os.Libc, std.tasks.FiberTasks } {
+        let (a, b) = std.os.unix_pair_nonblocking()?
+        defer std.os.close_quiet(move a)
+        let far = std.os.into_raw(move b)
+        scope {
+            let p = std.sys.Poll.open()?
+            defer { let _ = try std.sys.Poll.close(mut p) }
+            std.sys.Poll.register(mut p, a.borrow().raw_fd(), Token { raw: 7u64 }, Interest.of(.Readable))?
+            assert task_queue_ask(mut p, .Some(0u64))? == 0u64
+            let start = std.rt.monotonic_ns()
+            assert task_queue_ask(mut p, .Some(5_000_000u64))? == 0u64
+            assert std.rt.monotonic_ns() - start >= 5_000_000u64
+            let t = fork {
+                std.tasks.sleep(std.time.millis(5)) catch { std.tasks.Cancelled { .. } => () }
+                let _ = try std.os.Libc.write(far, [120u8])
+            }
+            let first = try task_queue_ask(mut p, .None)
+            t.join_ok()
+            assert first is .Ok(7100u64)
+            assert task_queue_ask(mut p, .Some(0u64))? == 7100u64
+            assert task_queue_ask(mut p, .None)? == 7100u64
+            std.sys.Poll.modify(mut p, a.borrow().raw_fd(), Token { raw: 8u64 }, Interest.of(.Writable))?
+            assert task_queue_ask(mut p, .None)? == 8010u64
+            std.sys.Poll.modify(mut p, a.borrow().raw_fd(), Token { raw: 9u64 }, Interest.of(.Readable))?
+            std.os.close_quiet(move std.os.from_raw(far))
+            assert task_queue_ask(mut p, .None)? == 9101u64
+        }
+    }
+}
+
+test "a poller on a cheap task refuses what a kernel queue refuses" {
+    if !std.rt.fiber_supported() { return }
+    provide { std.sys.Host, std.os.Libc, std.tasks.FiberTasks } {
+        let (a, b) = std.os.unix_pair_nonblocking()?
+        defer std.os.close_quiet(move b)
+        let raw = std.os.into_raw(move a)
+        scope {
+            let p = std.sys.Poll.open()?
+            let read = Interest.of(.Readable)
+            assert task_queue_kind(mut p, 999_999i32, read) is .Some(_)
+            assert (try { std.sys.Poll.modify(mut p, raw, Token { raw: 1u64 }, read)?; false } catch { IoError { kind, .. } => kind.eq(IoKind.NotFound) })
+            assert task_queue_kind(mut p, raw, read) is .None
+            assert task_queue_kind(mut p, raw, read) is .Some(k) && k.eq(IoKind.Exists)
+            // Closed while registered: forgotten, not ready.
+            std.os.close_quiet(move std.os.from_raw(raw))
+            assert task_queue_ask(mut p, .Some(2_000_000u64))? == 0u64
+            assert task_queue_ask(mut p, .Some(0u64))? == 0u64
+            std.sys.Poll.deregister(mut p, raw)?
+            std.sys.Poll.close(mut p)?
+            std.sys.Poll.close(mut p)?
+            assert task_queue_kind(mut p, b.borrow().raw_fd(), read) is .Some(k) && k.eq(IoKind.Invalid)
+        }
+    }
+}
+
+test "a waker, an edge and a wait from a thread give a cheap task's poller its kernel queue" {
+    if !std.rt.fiber_supported() { return }
+    provide { std.sys.Host, std.os.Libc } {
+        let (a, b) = std.os.unix_pair_nonblocking()?
+        defer std.os.close_quiet(move a)
+        defer std.os.close_quiet(move b)
+        let p = std.sys.Poll.open()?
+        provide { std.tasks.FiberTasks } {
+            scope {
+                let q = std.sys.Poll.open()?
+                std.sys.Poll.register(mut q, a.borrow().raw_fd(), Token { raw: 3u64 }, Interest.of(.Readable))?
+                let w = q.waker(Token { raw: 4u64 })?
+                w.wake()
+                let woken = try task_queue_ask(mut q, .None)
+                w.release()
+                assert woken is .Ok(4100u64)
+                std.sys.Poll.close(mut q)?
+                let e = std.sys.Poll.open()?
+                std.sys.Poll.register(mut e, a.borrow().raw_fd(), Token { raw: 3u64 }, Interest.of(.Writable).with(.Edge))?
+                assert task_queue_ask(mut e, .None)? == 3010u64
+                assert task_queue_ask(mut e, .Some(0u64))? == 0u64
+                std.sys.Poll.close(mut e)?
+                std.sys.Poll.close(mut p)?
+                p = std.sys.Poll.open()?
+                std.sys.Poll.register(mut p, a.borrow().raw_fd(), Token { raw: 6u64 }, Interest.of(.Writable))?
+            }
+        }
+        assert task_queue_ask(mut p, .None)? == 6010u64
+        std.sys.Poll.close(mut p)?
+    }
+}
+
+priv fn task_queue_wait_forever(fd: std.os.BorrowedFd) needs { std.sys.Poll } fails { IoError } {
+    let p = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut p) }
+    std.sys.Poll.register(mut p, fd.raw_fd(), Token { raw: 1u64 }, Interest.of(.Readable))?
+    let _ = task_queue_ask(mut p, .None)?
+}
+
+/// Milliseconds until a scope ends whose owner cancels it 20 ms after `body` starts in it.
+priv fn task_queue_cancelled_after(body: || -> ()) -> u64 needs { std.tasks.Tasks } {
+    let start = std.rt.monotonic_ns()
+    scope {
+        let t = fork { body() }
+        std.tasks.sleep(std.time.millis(20)) catch { std.tasks.Cancelled { .. } => () }
+        std.tasks.scope_token().cancel()
+        t.join_ok()
+    }
+    (std.rt.monotonic_ns() - start) / 1_000_000u64
+}
+
+test "a cancel ends a cheap task's wait on its poller at once, from a task and from a thread" {
+    if !std.rt.fiber_supported() { return }
+    provide { std.sys.Host, std.os.Libc } {
+        let (a, b) = std.os.unix_pair_nonblocking()?
+        defer std.os.close_quiet(move a)
+        defer std.os.close_quiet(move b)
+        // The wait would otherwise notice at its one second backstop.
+        let by_task = provide { std.tasks.FiberTasks } {
+            task_queue_cancelled_after(|| { let _ = try task_queue_wait_forever(a.borrow()) })
+        }
+        assert by_task >= 19u64 && by_task < 500u64
+        let by_thread = provide { std.tasks.Tasks = std.rt.OffPoolTasks } {
+            task_queue_cancelled_after(|| {
+                provide { std.tasks.FiberTasks } { scope { let _ = try task_queue_wait_forever(a.borrow()) } }
+            })
+        }
+        assert by_thread >= 19u64 && by_thread < 500u64
+    }
+}

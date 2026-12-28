@@ -1,0 +1,7 @@
+/// Translated from tests/io_poll_aio.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 5 tests, all dropped.
+///
+/// Dropped:
+/// - fsync, ll_fsync, reuse, onewrite, reuse: the POSIX aio calls of FreeBSD, compiled only there.
+namespace myaku_tokio_tests

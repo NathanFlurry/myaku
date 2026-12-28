@@ -1,0 +1,156 @@
+/// Translated from tests/sync_once_cell.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 12 tests: 8 translated, 4 dropped. `OnceCell` is [[myaku.Once]]. `get` returns a clone of the value,
+/// and `get_or_init` and `get_or_try_init` are one call. The
+/// source orders its tasks with a paused clock. Here `init` waits until the test lets it go on.
+///
+/// Dropped:
+/// - drop_cell, drop_cell_new_with, drop_into_inner, drop_into_inner_new_with: they count calls of a
+///   destructor. There are no destructors, and a cell is shared by handles, so none of them can take the
+///   value out.
+namespace myaku_tokio_tests
+
+/// How a task that asks for the value is held up and watched.
+priv struct OnceCellGate {
+    /// `init` runs.
+    started: Atomic<bool>,
+    /// `init` may end.
+    open: Atomic<bool>,
+}
+priv fn once_cell_gate() -> OnceCellGate { OnceCellGate { started: Atomic.new<bool>(false), open: Atomic.new<bool>(false) } }
+/// Waits until `flag` is set. `false` if that takes more than 10 s.
+priv fn once_cell_until(flag: Atomic<bool>) -> bool needs { std.tasks.Tasks } {
+    for _ in 0..10_000 {
+        if flag.load(std.sync.Ordering.SeqCst) { return true }
+        let _ = try std.tasks.sleep(std.time.millis(1))
+    }
+    false
+}
+/// `get_or_try_init` with an `init` that waits at the gate and then answers `r`. An `Err(1000)` is a wait
+/// that failed.
+priv fn once_cell_ask_slow(o: myaku.Once<u64>, g: OnceCellGate, r: Result<u64, u64>) -> Result<u64, u64> needs { std.tasks.Tasks, std.sys.Poll } {
+    o.get_or_init<u64, u64>({ => {
+        g.started.store(true, std.sync.Ordering.SeqCst)
+        if once_cell_until(g.open) { r } else { .Err(1000) }
+    } }) catch { std.tasks.Cancelled { .. } => .Err(1000) }
+}
+/// The same with an `init` that answers at once.
+priv fn once_cell_ask(o: myaku.Once<u64>, r: Result<u64, u64>) -> Result<u64, u64> needs { std.sys.Poll } {
+    o.get_or_init<u64, u64>({ => r }) catch { std.tasks.Cancelled { .. } => .Err(1000) }
+}
+/// The same with an `init` that ends the process if it is ever run.
+priv fn once_cell_ask_trap(o: myaku.Once<u64>) -> Result<u64, u64> needs { std.sys.Poll } {
+    o.get_or_init<u64, u64>({ => { assert false; .Err(1000) } }) catch { std.tasks.Cancelled { .. } => .Err(1000) }
+}
+priv fn once_cell_settle() needs { std.tasks.Tasks } { let _ = try std.tasks.sleep(std.time.millis(5)) }
+
+// sync_once_cell.rs: from
+test "sync_once_cell: from" {
+    let cell = myaku.Once.new<u64>()
+    assert cell.set(2) is .Ok(_)
+    assert cell.get() == .Some(2)
+    cell.release()
+}
+
+// sync_once_cell.rs: get_or_init
+test "sync_once_cell: get_or_init" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let once = myaku.Once.new<u64>()
+        let g = once_cell_gate()
+        scope {
+            let first = fork { once_cell_ask_slow(once, g, .Ok(5)) }
+            assert once_cell_until(g.started)
+            let second = fork { once_cell_ask(once, .Ok(10)) }
+            once_cell_settle()
+            g.open.store(true, std.sync.Ordering.SeqCst)
+            assert first.join_ok() == .Ok(5)
+            assert second.join_ok() == .Ok(5)
+        }
+        once.release()
+    }
+}
+
+// sync_once_cell.rs: get_or_init_panic. The second `init` must never run.
+test "sync_once_cell: get_or_init_panic" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let once = myaku.Once.new<u64>()
+        let g = once_cell_gate()
+        scope {
+            let first = fork { once_cell_ask_slow(once, g, .Ok(5)) }
+            assert once_cell_until(g.started)
+            let second = fork { once_cell_ask_trap(once) }
+            once_cell_settle()
+            g.open.store(true, std.sync.Ordering.SeqCst)
+            assert first.join_ok() == .Ok(5)
+            assert second.join_ok() == .Ok(5)
+        }
+        once.release()
+    }
+}
+
+// sync_once_cell.rs: set_and_get
+test "sync_once_cell: set_and_get" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let once = myaku.Once.new<u64>()
+        scope {
+            let t = fork { once.set(5) is .Ok(_) }
+            assert t.join_ok()
+        }
+        assert once.get() == .Some(5)
+        once.release()
+    }
+}
+
+// sync_once_cell.rs: get_uninit
+test "sync_once_cell: get_uninit" {
+    let once = myaku.Once.new<u64>()
+    assert once.get() is .None
+    once.release()
+}
+
+// sync_once_cell.rs: set_twice
+test "sync_once_cell: set_twice" {
+    let once = myaku.Once.new<u64>()
+    assert once.set(5) is .Ok(_)
+    assert once.set(6) is .Err(myaku.SetError.AlreadySet { item: 6 })
+    assert once.get() == .Some(5)
+    once.release()
+}
+
+// sync_once_cell.rs: set_while_initializing
+test "sync_once_cell: set_while_initializing" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let once = myaku.Once.new<u64>()
+        let g = once_cell_gate()
+        scope {
+            let first = fork { once_cell_ask_slow(once, g, .Ok(5)) }
+            assert once_cell_until(g.started)
+            let second = fork { once.set(10) }
+            assert second.join_ok() is .Err(myaku.SetError.Initializing { item: 10 })
+            assert once.get() is .None
+            g.open.store(true, std.sync.Ordering.SeqCst)
+            assert first.join_ok() == .Ok(5)
+        }
+        assert once.get() == .Some(5)
+        once.release()
+    }
+}
+
+// sync_once_cell.rs: get_or_try_init
+test "sync_once_cell: get_or_try_init" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let once = myaku.Once.new<u64>()
+        let g = once_cell_gate()
+        scope {
+            let first = fork { once_cell_ask_slow(once, g, .Err(1)) }
+            assert once_cell_until(g.started)
+            let second = fork { once_cell_ask(once, .Ok(10)) }
+            once_cell_settle()
+            g.open.store(true, std.sync.Ordering.SeqCst)
+            assert first.join_ok() == .Err(1)
+            assert second.join_ok() == .Ok(10)
+        }
+        assert once.get() == .Some(10)
+        once.release()
+    }
+}

@@ -1,0 +1,712 @@
+/// What this module promises. The cases follow tests/sync_watch.rs of tokio 1.55.0 (MIT, see NOTICE)
+/// where Tokio has one. Every test runs on the task layer the test command picks; see the README.
+namespace myaku.watch
+
+// A `?` in a test would leave the handles open on the failure path, which the compiler refuses. So
+// the outcomes are plain values here.
+@derive(std.Eq, std.Show, Copy) priv enum Seen { New, Same, Closed, Cancelled }
+
+priv fn look<T: ?Discard + std.Portable>(rx: Receiver<T>) -> Seen {
+    let news = rx.has_changed() catch { myaku.Closed { .. } => return Seen.Closed }
+    if news { Seen.New } else { Seen.Same }
+}
+priv fn wait_next<T: ?Discard + std.Portable>(mut rx: Receiver<T>) -> Seen needs { std.sys.Poll } {
+    rx.changed() catch { myaku.Closed { .. } => return Seen.Closed, std.tasks.Cancelled { .. } => return Seen.Cancelled }
+    Seen.New
+}
+priv fn sent(tx: Sender<u64>, v: u64) -> bool { (try tx.send(v)) is .Ok(_) }
+/// The first value of at least `n`, or 0 if the watch closed before there was one.
+priv fn reach(mut rx: Receiver<u64>, n: u64) -> u64 needs { std.sys.Poll } {
+    rx.wait_for({ v => v >= n }) catch { myaku.Closed { .. } => 0, std.tasks.Cancelled { .. } => 1_000_000 }
+}
+priv fn nap(ms: i64) needs { std.tasks.Tasks } { let _ = try std.tasks.sleep(std.time.millis(ms)) }
+/// Lets the other tasks run.
+// Not a sleep of zero: on cheap tasks that gives a turn only once in many calls, so tasks meant to mix would
+// run one after another.
+priv fn pause() needs { std.tasks.Tasks } { let _ = try std.tasks.sleep(std.time.nanos(1000)) }
+priv fn waiting(tx: Sender<u64>) -> u64 { tx.hub.with { h => h.readers.with { mut w => w.list.len() } } }
+/// Returns once `n` waits are registered, so that a test knows its tasks are parked.
+priv fn until_waiting(tx: Sender<u64>, n: u64) needs { std.tasks.Tasks } { while waiting(tx) < n { nap(1) } }
+
+test "a new receiver has seen the first value" {
+    let (tx, rx) = new<u64>(5)
+    assert look<u64>(rx) == Seen.Same && rx.get() == 5
+    assert sent(tx, 6)
+    assert look<u64>(rx) == Seen.New
+    let late = tx.subscribe()
+    assert look<u64>(late) == Seen.Same && late.get() == 6
+    // A shared receiver has seen what the first one has, and then goes its own way.
+    let twin = rx.share()
+    assert look<u64>(twin) == Seen.New
+    assert twin.take() == 6
+    assert look<u64>(twin) == Seen.Same && look<u64>(rx) == Seen.New
+    assert tx.receivers() == 3
+    twin.close()
+    late.close()
+    rx.close()
+    tx.close()
+}
+
+test "changed returns once per change and skips old values" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = new<u64>(0)
+        assert sent(tx, 1) && sent(tx, 2) && sent(tx, 3)
+        assert wait_next<u64>(mut rx) == Seen.New
+        assert look<u64>(rx) == Seen.Same && rx.get() == 3
+        // An equal value is a change too.
+        assert sent(tx, 3)
+        assert wait_next<u64>(mut rx) == Seen.New
+        // `get` does not mark a value as seen; `take` does.
+        assert sent(tx, 4)
+        assert rx.get() == 4 && look<u64>(rx) == Seen.New
+        assert rx.take() == 4 && look<u64>(rx) == Seen.Same
+        rx.close()
+        tx.close()
+    }
+}
+
+test "changed waits for a send from another task" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = new<u64>(0)
+        scope {
+            let t = fork { until_waiting(tx, 1); let _ = tx.replace(9) }
+            assert wait_next<u64>(mut rx) == Seen.New
+            assert rx.get() == 9
+            t.join_ok()
+        }
+        rx.close()
+        tx.close()
+    }
+}
+
+test "send fails Closed with no receiver and keeps the old value" {
+    let (tx, rx) = new<u64>(1)
+    rx.close()
+    assert tx.receivers() == 0
+    assert !sent(tx, 2) && tx.get() == 1
+    // A new receiver opens it again.
+    let again = tx.subscribe()
+    assert sent(tx, 3) && again.get() == 3
+    again.close()
+    tx.close()
+}
+
+test "replace works with no receiver" {
+    let (tx, rx) = new<str>("one")
+    rx.close()
+    assert tx.replace("two") == "one"
+    assert tx.replace("a value that is too long to be kept inline") == "two"
+    assert tx.get() == "a value that is too long to be kept inline"
+    tx.close()
+}
+
+test "modify wakes receivers only when it says so" {
+    let (tx, rx) = new<u64>(1)
+    assert !tx.modify({ mut v => { v += 1; false } })
+    assert look<u64>(rx) == Seen.Same && rx.get() == 2
+    assert tx.modify({ mut v => { v += 1; true } })
+    assert look<u64>(rx) == Seen.New && rx.take() == 3
+    rx.close()
+    tx.close()
+}
+
+test "wait_for checks the value there now first" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = new<u64>(5)
+        assert reach(mut rx, 5) == 5
+        assert sent(tx, 6)
+        assert reach(mut rx, 6) == 6
+        assert look<u64>(rx) == Seen.Same
+        scope {
+            let t = fork { for v in 7u64..=20 { let _ = tx.replace(v); pause() } }
+            assert reach(mut rx, 20) == 20
+            t.join_ok()
+        }
+        // The last value counts after the close as well, seen or not; a value it is not, ends in Closed.
+        tx.close()
+        assert reach(mut rx, 20) == 20
+        assert reach(mut rx, 21) == 0
+        rx.close()
+    }
+}
+
+test "receivers see the last value before Closed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = new<u64>(0)
+        let polled = rx.share()
+        assert sent(tx, 1)
+        tx.close()
+        assert wait_next<u64>(mut rx) == Seen.New && rx.get() == 1
+        assert wait_next<u64>(mut rx) == Seen.Closed && rx.get() == 1
+        // The same for a receiver that polls.
+        assert look<u64>(polled) == Seen.New && polled.take() == 1
+        assert look<u64>(polled) == Seen.Closed
+        polled.close()
+        rx.close()
+    }
+}
+
+test "only the last sender to close ends the watch" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = new<u64>(0)
+        let other = tx.share()
+        tx.close()
+        assert look<u64>(rx) == Seen.Same
+        assert sent(other, 1) && rx.take() == 1
+        let watching = rx.share()
+        let ended: Atomic<u64> = Atomic.new<u64>(0)
+        scope {
+            let t = fork {
+                let mine = watching.share()
+                if wait_next<u64>(mut mine) == Seen.Closed { ended.store(1, std.sync.Ordering.SeqCst) }
+                mine.close()
+            }
+            until_waiting(other, 1)
+            assert ended.load(std.sync.Ordering.SeqCst) == 0
+            other.close()
+            t.join_ok()
+        }
+        assert ended.load(std.sync.Ordering.SeqCst) == 1
+        watching.close()
+        rx.close()
+    }
+}
+
+priv fn all_left(tx: Sender<u64>) -> bool needs { std.sys.Poll } { (try tx.wait_closed()) is .Ok(_) }
+
+test "wait_closed returns when the last receiver closes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = new<u64>(0)
+        let left: Atomic<u64> = Atomic.new<u64>(0)
+        let second = rx.share()
+        scope {
+            let t = fork { if all_left(tx) { left.store(1, std.sync.Ordering.SeqCst) } }
+            nap(5)
+            rx.close()
+            nap(5)
+            assert left.load(std.sync.Ordering.SeqCst) == 0
+            second.close()
+            t.join_ok()
+        }
+        assert left.load(std.sync.Ordering.SeqCst) == 1
+        assert all_left(tx)
+        tx.close()
+    }
+}
+
+priv struct Snapshot { rows: Vec<u64> }
+priv fn snapshot(n: u64) -> Shared<Snapshot> { Shared.new<Snapshot>(Snapshot { rows: [n, n] }) }
+priv fn sum_and_drop(move s: Shared<Snapshot>) -> u64 {
+    let sum = s.with { v => v.rows[0] + v.rows[1] }
+    Shared.release<Snapshot>(move s)
+    sum
+}
+
+/// Whether arm `a` fires without a wait.
+priv fn fired_now(mut sel: myaku.Select, a: myaku.Arm) -> bool needs { std.sys.Poll } {
+    (sel.wait_until(.Some(0)) catch { std.tasks.Cancelled { .. } => .None }) == .Some(a)
+}
+
+test "the arm for no receiver fires at once if there is none, and each time the last one leaves" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, first) = new<u64>(0)
+        let sel = myaku.Select.new()
+        let a = tx.arm_closed(mut sel)
+        assert !fired_now(mut sel, a)
+        first.close()
+        assert fired_now(mut sel, a)
+        for _ in 0u64..3 {
+            let one = tx.subscribe()
+            let two = one.share()
+            one.close()
+            assert !fired_now(mut sel, a)
+            two.close()
+            assert fired_now(mut sel, a) && fired_now(mut sel, a)
+        }
+        // An arm that is bound when there is no receiver already.
+        sel.enable(a, false)
+        let late = tx.arm_closed(mut sel)
+        assert fired_now(mut sel, late)
+        sel.close()
+        tx.close()
+    }
+}
+
+/// Whether the arm ended the wait, once there was no receiver.
+priv fn until_unwatched(tx: Sender<u64>) -> bool needs { std.sys.Poll } {
+    let sel = myaku.Select.new()
+    defer myaku.Select.close(move sel)
+    let a = tx.arm_closed(mut sel)
+    let hit = sel.wait() catch { std.tasks.Cancelled { .. } => return false }
+    hit == a && tx.receivers() == 0
+}
+test "the arm for no receiver wakes a select that waits in another task" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = new<u64>(0)
+        scope {
+            let t = fork { until_unwatched(tx) }
+            nap(5)
+            rx.close()
+            assert t.join_ok()
+        }
+        tx.close()
+    }
+}
+
+test "mark_changed makes the value there now news, for this receiver only" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = new<u64>(7)
+        let other = rx.share()
+        rx.mark_changed()
+        assert look<u64>(rx) == Seen.New && look<u64>(other) == Seen.Same
+        let twin = rx.share()
+        assert wait_next<u64>(mut rx) == Seen.New && rx.get() == 7 && look<u64>(rx) == Seen.Same
+        assert look<u64>(twin) == Seen.New
+        twin.close()
+        // Also after sends, and once more before Closed.
+        assert sent(tx, 8)
+        assert rx.take() == 8
+        rx.mark_changed()
+        let sel = myaku.Select.new()
+        let a = rx.arm(mut sel)
+        assert fired_now(mut sel, a)
+        sel.close()
+        tx.close()
+        assert look<u64>(rx) == Seen.New && rx.take() == 8 && look<u64>(rx) == Seen.Closed
+        rx.mark_changed()
+        assert look<u64>(rx) == Seen.New
+        rx.mark_unchanged()
+        assert look<u64>(rx) == Seen.Closed
+        rx.close()
+        other.close()
+    }
+}
+
+test "with reads a value that cannot be cloned" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = new<Shared<Snapshot>>(snapshot(1))
+        assert rx.with({ s => s.with { v => v.rows[0] } }) == 1
+        // A second owner of the shared value leaves the lock, and outlives the value's place in the watch.
+        let mine = rx.with { s => s.share() }
+        let old = tx.replace(snapshot(2))
+        assert sum_and_drop(move old) == 2
+        assert wait_next<Shared<Snapshot>>(mut rx) == Seen.New
+        assert sum_and_drop(move mine) == 2
+        assert sum_and_drop(rx.with { s => s.share() }) == 4
+        // Only the last handle of the two sides gets the value to use up.
+        let freed: Atomic<u64> = Atomic.new<u64>(0)
+        tx.close_with { move s => { let _ = freed.fetch_add(sum_and_drop(move s), std.sync.Ordering.SeqCst) } }
+        assert freed.load(std.sync.Ordering.SeqCst) == 0
+        rx.close_with { move s => { let _ = freed.fetch_add(sum_and_drop(move s), std.sync.Ordering.SeqCst) } }
+        assert freed.load(std.sync.Ordering.SeqCst) == 4
+    }
+}
+
+/// Whether `a` is ready now.
+priv fn fired(mut sel: myaku.Select, a: myaku.Arm) -> bool needs { std.sys.Poll } {
+    let hit = sel.wait_until(.Some(0)) catch { std.tasks.Cancelled { .. } => return false }
+    hit is .Some(b) && b == a
+}
+
+test "an arm fires on a change, and at once on an unseen one" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = new<u64>(0)
+        let sel = myaku.Select.new()
+        let a = rx.arm(mut sel)
+        assert !fired(mut sel, a)
+        assert sent(tx, 1)
+        assert fired(mut sel, a) && !fired(mut sel, a)
+        // It stays bound, and several changes before a wait count as one.
+        assert sent(tx, 2) && sent(tx, 3)
+        assert fired(mut sel, a) && !fired(mut sel, a)
+        // Unseen when it is bound: ready at once. The arm made first keeps its place.
+        let early = sel.signal()
+        rx.attach(sel, early)
+        assert fired(mut sel, early)
+        assert rx.take() == 3
+        // A close fires both, the older arm first, and lasts.
+        tx.close()
+        assert fired(mut sel, a) && fired(mut sel, a)
+        sel.enable(a, false)
+        assert fired(mut sel, early) && fired(mut sel, early)
+        sel.enable(early, false)
+        assert look<u64>(rx) == Seen.Closed
+        let late = rx.arm(mut sel)
+        assert fired(mut sel, late)
+        sel.close()
+        rx.close()
+    }
+}
+
+/// Follows a watch in a select until it closes, and returns the last value.
+priv fn follow(mut rx: Receiver<u64>) -> u64 needs { std.sys.Poll } {
+    let sel = myaku.Select.new()
+    let news = rx.arm(mut sel)
+    let last: u64 = 0
+    loop {
+        let hit = sel.wait() catch { std.tasks.Cancelled { .. } => break }
+        if hit != news { break }
+        while look<u64>(rx) == Seen.New { last = rx.take() }
+        if look<u64>(rx) == Seen.Closed { break }
+    }
+    sel.close()
+    last
+}
+
+test "many receivers in many tasks all get the last value" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = new<u64>(0)
+        let total: Atomic<u64> = Atomic.new<u64>(0)
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for i in 0u64..60 {
+                let t = fork {
+                    let mine = rx.share()
+                    let last = if i % 2 == 0 { follow(mut mine) } else { let _ = reach(mut mine, 500); mine.get() }
+                    let _ = total.fetch_add(last, std.sync.Ordering.SeqCst)
+                    mine.close()
+                }
+                tasks.push_linear(move t)
+            }
+            until_waiting(tx, 60)
+            for v in 1u64..=500 { let _ = tx.replace(v) }
+            tx.close()
+            for t in move tasks { t.join_ok() }
+        }
+        assert total.load(std.sync.Ordering.SeqCst) == 60 * 500
+        rx.close()
+    }
+}
+
+/// Counts how often the work of one task is followed by that of another, to show that tasks took
+/// turns. Eight tasks that run one after another change over 8 times.
+priv struct Mix { last: Atomic<u64>, changes: Atomic<u64> }
+priv fn mix_new() -> Mix { Mix { last: Atomic.new<u64>(0), changes: Atomic.new<u64>(0) } }
+priv fn mix_note(m: Mix, who: u64) {
+    if m.last.swap(who, std.sync.Ordering.SeqCst) != who { let _ = m.changes.fetch_add(1, std.sync.Ordering.SeqCst) }
+}
+priv fn mixed(m: Mix) -> bool { m.changes.load(std.sync.Ordering.SeqCst) > 80 }
+
+test "senders in many tasks lose no change" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = new<u64>(0)
+        let mix = mix_new()
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for k in 1u64..=8 {
+                let t = fork { for _ in 0..250 { add_one(tx); mix_note(mix, k); pause() } }
+                tasks.push_linear(move t)
+            }
+            assert reach(mut rx, 2000) == 2000
+            for t in move tasks { t.join_ok() }
+        }
+        assert tx.get() == 2000
+        assert mixed(mix)
+        rx.close()
+        tx.close()
+    }
+}
+
+test "replace in many tasks hands every old value back once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = new<u64>(0)
+        let back: Atomic<u64> = Atomic.new<u64>(0)
+        let mix = mix_new()
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for k in 0u64..8 {
+                let t = fork {
+                    for i in 1u64..=500 {
+                        let _ = back.fetch_add(tx.replace(k * 500 + i), std.sync.Ordering.SeqCst)
+                        mix_note(mix, k + 1)
+                        // Not after every one, so that on threads some of them meet inside `replace`.
+                        if i % 10 == 0 { pause() }
+                    }
+                }
+                tasks.push_linear(move t)
+            }
+            for t in move tasks { t.join_ok() }
+        }
+        // 1 to 4000 went in; all but the one that is there now came back.
+        assert back.load(std.sync.Ordering.SeqCst) + rx.get() == 4000 * 4001 / 2
+        assert mixed(mix)
+        rx.close()
+        tx.close()
+    }
+}
+
+test "a sender that finds the shared queue taken still swaps" {
+    let (tx, rx) = new<str>("one")
+    tx.hub.with { h => h.lift_taken.store(1, std.sync.Ordering.SeqCst) }
+    assert tx.replace("two") == "one"
+    tx.hub.with { h => h.lift_taken.store(0, std.sync.Ordering.SeqCst) }
+    assert tx.replace("three") == "two" && rx.get() == "three"
+    rx.close()
+    tx.close()
+}
+priv fn add_one(tx: Sender<u64>) { let _ = tx.modify { mut v => { v += 1; true } } }
+
+/// Waits for a change that does not come, in a scope that is cut after 5 ms.
+priv fn give_up(rx: Receiver<u64>) -> bool needs { std.tasks.Tasks, std.sys.Poll } {
+    let r = try {
+        with_timeout(std.time.millis(5)) {
+            let mine = rx.share()
+            let end = wait_next<u64>(mut mine)
+            mine.close()
+            end == Seen.Cancelled
+        }
+    }
+    match r { .Ok(v) => v, .Err(_) => true }
+}
+
+test "a cancelled wait ends, and waits given up do not pile up" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = new<u64>(0)
+        for _ in 0..40 { assert give_up(rx) }
+        assert waiting(tx) <= 8
+        assert tx.receivers() == 1
+        // A send clears what is left.
+        assert sent(tx, 1)
+        assert waiting(tx) == 0
+        rx.close()
+        tx.close()
+    }
+}
+
+/// The waits of a watch that can be ready every time, as in the `is_cooperative` tests of Tokio.
+@derive(std.Eq, Copy) priv enum Ready { Changed, ChangedClosed, WaitFor, WaitForClosed, NoReceiver }
+
+/// What a loop over ready waits works on: a watch that is open, one without a sender and one without
+/// a receiver.
+priv struct Bench { tx: Sender<u64>, rx: Receiver<u64>, ended: Receiver<u64>, alone: Sender<u64> }
+priv fn bench_new() -> Bench {
+    let (tx, rx) = new<u64>(0)
+    let (gone, ended) = new<u64>(0)
+    let (alone, left) = new<u64>(0)
+    gone.close()
+    left.close()
+    Bench { tx, rx, ended, alone }
+}
+priv fn bench_close(move b: Bench) {
+    let Bench { tx, rx, ended, alone } = b
+    tx.close()
+    rx.close()
+    ended.close()
+    alone.close()
+}
+/// One wait that is ready. `false` if it was cancelled.
+priv fn ready_wait(mut b: Bench, what: Ready) -> bool needs { std.sys.Poll } {
+    match what {
+        Ready.Changed => { let _ = b.tx.replace(1); wait_next<u64>(mut b.rx) != Seen.Cancelled },
+        Ready.ChangedClosed => wait_next<u64>(mut b.ended) != Seen.Cancelled,
+        Ready.WaitFor => { let _ = b.tx.replace(1); reach(mut b.rx, 1) != 1_000_000 },
+        Ready.WaitForClosed => reach(mut b.ended, 1) != 1_000_000,
+        Ready.NoReceiver => all_left(b.alone),
+    }
+}
+/// Whether a task forked before a loop of ready waits gets to run while the loop goes on.
+priv fn gives_way(what: Ready) -> bool needs { std.tasks.Tasks, std.sys.Poll } {
+    let b = bench_new()
+    let ran: Atomic<u64> = Atomic.new<u64>(0)
+    // Ends by itself, so that a wait that never gives way is a failed test and not a hang.
+    let end = std.sync.wait_clock_ns() + 10_000_000_000
+    let seen = false
+    scope {
+        let t = fork { ran.store(1, std.sync.Ordering.SeqCst) }
+        while !seen && std.sync.wait_clock_ns() < end {
+            let _ = ready_wait(mut b, what)
+            seen = ran.load(std.sync.Ordering.SeqCst) == 1
+        }
+        t.join_ok()
+    }
+    bench_close(move b)
+    seen
+}
+/// Whether a deadline ends a loop of ready waits.
+priv fn hears_deadline(what: Ready) -> bool needs { std.tasks.Tasks, std.sys.Poll } {
+    let end = std.sync.wait_clock_ns() + 10_000_000_000
+    let heard: Atomic<u64> = Atomic.new<u64>(0)
+    let r = try {
+        with_timeout(std.time.millis(10)) {
+            let b = bench_new()
+            while std.sync.wait_clock_ns() < end {
+                if !ready_wait(mut b, what) { heard.store(1, std.sync.Ordering.SeqCst); break }
+            }
+            bench_close(move b)
+        }
+    }
+    let _ = r
+    heard.load(std.sync.Ordering.SeqCst) == 1
+}
+
+test "changed that is always ready lets other tasks run" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert gives_way(Ready.Changed) }
+}
+test "changed on a closed watch lets other tasks run" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert gives_way(Ready.ChangedClosed) }
+}
+test "wait_for that is always ready lets other tasks run" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert gives_way(Ready.WaitFor) }
+}
+test "wait_for on a closed watch lets other tasks run" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert gives_way(Ready.WaitForClosed) }
+}
+test "wait_closed with no receiver lets other tasks run" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert gives_way(Ready.NoReceiver) }
+}
+test "a deadline ends a loop over changed that is always ready" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert hears_deadline(Ready.Changed) && hears_deadline(Ready.ChangedClosed) }
+}
+test "a deadline ends a loop over wait_for that is always ready" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert hears_deadline(Ready.WaitFor) && hears_deadline(Ready.WaitForClosed) }
+}
+test "a deadline ends a loop over wait_closed with no receiver" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert hears_deadline(Ready.NoReceiver) }
+}
+
+test "a deadline reaches a follower that is slower than its sender" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = new<u64>(0)
+        let stop: Atomic<u64> = Atomic.new<u64>(0)
+        let heard: Atomic<u64> = Atomic.new<u64>(0)
+        scope {
+            let t = fork { while stop.load(std.sync.Ordering.SeqCst) == 0 { let _ = tx.replace(1); nap(1) } }
+            let end = std.sync.wait_clock_ns() + 10_000_000_000
+            let r = try {
+                with_timeout(std.time.millis(30)) {
+                    let mine = rx.share()
+                    while std.sync.wait_clock_ns() < end {
+                        if wait_next<u64>(mut mine) == Seen.Cancelled { heard.store(1, std.sync.Ordering.SeqCst); break }
+                        // Work that never waits, so only the watch can notice the deadline.
+                        let busy = std.sync.wait_clock_ns() + 5_000_000
+                        while std.sync.wait_clock_ns() < busy {}
+                    }
+                    mine.close()
+                }
+            }
+            let _ = r
+            stop.store(1, std.sync.Ordering.SeqCst)
+            t.join_ok()
+        }
+        assert heard.load(std.sync.Ordering.SeqCst) == 1
+        rx.close()
+        tx.close()
+    }
+}
+
+test "a cancelled changed leaves an unseen value unseen" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = new<u64>(0)
+        assert sent(tx, 1)
+        let kept: Atomic<u64> = Atomic.new<u64>(0)
+        let r = try {
+            with_timeout(std.time.millis(1)) {
+                let mine = rx.share()
+                nap(1000)
+                if wait_next<u64>(mut mine) == Seen.Cancelled && look<u64>(mine) == Seen.New { kept.store(1, std.sync.Ordering.SeqCst) }
+                mine.close()
+            }
+        }
+        let _ = r
+        assert kept.load(std.sync.Ordering.SeqCst) == 1
+        rx.close()
+        tx.close()
+    }
+}
+
+/// Three tasks, one after the other: an edit that traps, and two changes, which trap on the broken watch. How many trapped.
+priv fn broken_by_edit(tx: Sender<u64>) -> u64 needs { std.tasks.Tasks, std.sys.Poll } {
+    std.tasks.TaskSet.run<u64, u64, u64>(.{ isolate: true, keep_results: true }, { move job => {
+        let none: Vec<u64> = []
+        if job == 0 { let _ = tx.modify { mut v => { v = 1; none[0] == 0 } } } else { let _ = tx.replace(job * 10) }
+        job
+    } }) { set =>
+        let p = set.spawner()
+        let ends = set.done()
+        let trapped = 0u64
+        for job in 0..3u64 {
+            let _ = p.start(job)
+            let d = ends.recv() ?? break
+            if d.end is .Trapped { .. } { trapped += 1 }
+        }
+        std.sync.Receiver.release(move ends)
+        p.release()
+        trapped
+    }
+}
+test "a watch that an edit broke can be closed after a replace that trapped on it" {
+    // Only some compilers can contain a trap. In a program of any other one it ends the program.
+    if !std.tasks.isolates() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = new<u64>(0)
+        let other = tx.share()
+        let trapped = broken_by_edit(tx)
+        // Not the last sender: the value that was left stays where it is.
+        other.close()
+        tx.close()
+        let seen = look<u64>(rx)
+        rx.close()
+        assert trapped == 3
+        assert seen == Seen.Closed
+    }
+}
+test "close_with of the last sender gets the value of a replace that trapped" {
+    if !std.tasks.isolates() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = new<u64>(0)
+        let other = tx.share()
+        let trapped = broken_by_edit(tx)
+        let sum: Atomic<u64> = Atomic.new<u64>(0)
+        other.close_with { move v => { let _ = sum.fetch_add(v + 1000, std.sync.Ordering.SeqCst) } }
+        let early = sum.load(std.sync.Ordering.SeqCst)
+        tx.close_with { move v => { let _ = sum.fetch_add(v, std.sync.Ordering.SeqCst) } }
+        rx.close_with { move v => { let _ = sum.fetch_add(v + 1000, std.sync.Ordering.SeqCst) } }
+        assert trapped == 3
+        assert early == 0
+        // The first of the two: the second had a lift of its own, which went with its task.
+        assert sum.load(std.sync.Ordering.SeqCst) == 10
+    }
+}
+/// A replace that waits for the lock while the edit that holds it traps. How many trapped.
+priv fn broken_while_waited(tx: Sender<u64>) -> u64 needs { std.tasks.Tasks, std.sys.Poll } {
+    let inside: Atomic<u64> = Atomic.new<u64>(0)
+    std.tasks.TaskSet.run<u64, u64, u64>(.{ isolate: true, keep_results: true }, { move job => {
+        let none: Vec<u64> = []
+        if job == 0 {
+            let _ = tx.modify { mut v => {
+                inside.store(1, std.sync.Ordering.SeqCst)
+                // Long enough for the other one to be at the lock.
+                let end = std.sync.wait_clock_ns() + 50_000_000
+                while std.sync.wait_clock_ns() < end { }
+                v = 1
+                none[0] == 0
+            } }
+        } else {
+            while inside.load(std.sync.Ordering.SeqCst) == 0 { nap(1) }
+            let _ = tx.replace(7)
+        }
+        job
+    } }) { set =>
+        let p = set.spawner()
+        let ends = set.done()
+        let trapped = 0u64
+        for job in 0..2u64 { let _ = p.start(job) }
+        for _ in 0..2u64 {
+            let d = ends.recv() ?? break
+            if d.end is .Trapped { .. } { trapped += 1 }
+        }
+        std.sync.Receiver.release(move ends)
+        p.release()
+        trapped
+    }
+}
+test "a watch can be closed after an edit trapped while a replace waited for it" {
+    if !std.tasks.isolates() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = new<u64>(0)
+        let trapped = broken_while_waited(tx)
+        tx.close()
+        rx.close()
+        assert trapped == 2
+    }
+}

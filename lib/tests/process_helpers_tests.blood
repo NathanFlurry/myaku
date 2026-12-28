@@ -1,0 +1,43 @@
+/// What the translated process tests share. Not a translation itself.
+///
+/// - `Command::spawn` is `std.sys.spawn_io`, a `Child` is a `std.sys.IoChild`. The child owns its three streams, so
+///   `child.stdin.take()` has no counterpart: whoever writes or reads has the child.
+/// - `wait` that keeps the child is `wait_within`; `wait_with_output` is `close`; `kill` is `abort`, which also reaps.
+/// - An `IoChild` is linear: a test that forgot one would not compile. `kill_on_drop` is `std.sys.with_child`.
+namespace myaku_tokio_tests
+
+/// No wait here takes as long as this unless something is broken.
+priv const PROC_LONG_NS: u64 = 20_000_000_000
+
+/// `program` with `args`, its output thrown away. The tests that read it say so.
+priv fn proc_cmd(program: str, args: Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd
+}
+priv fn proc_sh(script: str) -> std.sys.Command { proc_cmd("/bin/sh", ["-c", script.clone()]) }
+
+/// Which streams the test holds: the others come from and go to the null device.
+priv fn proc_streams(input: bool, out: bool, err: bool) -> std.sys.SpawnOptions {
+    let o = std.sys.SpawnOptions.piped()
+    if !input { o.stdin = .Null }
+    if !out { o.stdout = .Null }
+    if !err { o.stderr = .Null }
+    o
+}
+
+/// How the child ended, `.None` if it has not after 20 s.
+priv fn proc_wait(mut c: std.sys.IoChild) -> Option<std.sys.Exit> {
+    try { c.wait_within(PROC_LONG_NS)? } catch { std.sys.IoError { .. } => .None }
+}
+priv fn proc_ended_well(mut c: std.sys.IoChild) -> bool { proc_wait(mut c) is .Some(e) && e == std.sys.Exit.Code { code: 0 } }
+
+/// Whether no process has this id, not even one that ended and was not waited for.
+priv fn proc_gone(pid: u32) -> bool needs { std.sys.Process } {
+    try { std.sys.Process.kill(pid.to_u64(), 0)?; false } catch { std.os.Errno { code } => code == std.os.ESRCH }
+}
+
+/// The kind of failure a write to the child's stdin ends with, `.None` if it does not fail.
+priv fn proc_write_fails(mut c: std.sys.IoChild, bytes: [u8]) -> Option<std.sys.IoKind> {
+    try { c.write_all(bytes)?; .None } catch { std.sys.IoError { kind, .. } => .Some(kind) }
+}

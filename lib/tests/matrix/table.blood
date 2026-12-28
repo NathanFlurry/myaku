@@ -1,0 +1,318 @@
+/// The cancel-safety matrix: every public wait of the library against five rules.
+///
+/// 1. **What was taken is never dropped.** A cancel may end a wait before it takes something, or show at the next
+///    wait. It never loses an item, a place, a permit, a wake or a value in between.
+/// 2. **A state that lasts stays ready.** Closed, cancelled, done or open is told to every wait, not only to the first.
+/// 3. **The order of the arms holds after a sleep.** A select that is woken looks at all its arms again, first to last.
+/// 4. **Every wait is a turn and a cancel point.** One that is ready at once still lets other tasks run, and in a scope
+///    that is cancelled already it fails and takes nothing.
+/// 5. **Every wait can be ended.** A cancel ends a wait for something that never comes.
+///
+/// A cell of the table is a test over 200 orders, or a refusal that says in plain words why the rule does not apply.
+/// `tests/scripts/matrix.sh` runs all cells in seeded orders on one scheduler, then on 1, 4 and 8 schedulers with tasks
+/// that are moved between them, and prints the table. A public wait without a row fails the first test.
+namespace myaku_tokio_tests.matrix
+
+/// How many orders each cell runs.
+pub const ORDERS: u64 = 200
+/// How often a state that lasts is looked at.
+priv const LOOKS: u64 = 20
+/// The most ready calls that may come before another task gets a turn. Less than 10 ms, counted because a time depends on
+/// what else the machine does.
+priv const TURN: u64 = 10_000
+
+/// What one order showed: what went wrong, or an empty text; whether the cancel left something undone; and whether a
+/// wait got what it waited for. A cell whose orders are all of one kind tests little, so both are counted.
+pub struct Saw { pub bad: str, pub cut: bool, pub took: bool }
+pub fn saw(ok: bool, what: str) -> Saw { Saw { bad: if ok { "" } else { what.clone() }, cut: true, took: true } }
+
+/// What a cell asks of its wait: call it, bring about what it waits for, or bring about the state that lasts.
+@derive(Copy, std.Eq) pub enum Do { Call, Feed, Last }
+/// What a call answered: what it waited for, that this never comes any more, or that it was cancelled.
+@derive(Copy, std.Eq, std.Show) pub enum Got { Ready, Closed, Cut, Wrong }
+pub fn ready(yes: bool) -> Got { if yes { .Ready } else { .Wrong } }
+priv fn code(g: Got) -> u64 { match g { .Ready => 1, .Closed => 2, .Cut => 3, .Wrong => 4 } }
+
+/// A small number that `seed` picks, another one for every `k`.
+pub fn pick(seed: u64, k: u64, n: u64) -> u64 { ((seed * 2_654_435_761 + k * 40_503 + 12_345) / 64) % n }
+
+/// Lets other tasks go first, for a time that the seed picks. A sleep is in it for the runs in real time.
+pub fn nap(seed: u64, k: u64) needs { std.tasks.Tasks } {
+    let n = pick(seed, k, 9)
+    if std.tasks.schedule_digest() != 0 || n < 5 { for _ in 0..n { std.tasks.fiber_yield() } }
+    else { let _ = try std.tasks.sleep(std.time.nanos((n - 4) * 15_000)) }
+}
+
+/// One order of a task that is cancelled while another task brings about what it waits for.
+pub fn cut_beside(seed: u64, wait: || -> () from {}, other: || -> () from {}) needs { std.tasks.Tasks } {
+    scope {
+        let o = fork { nap(seed, 1); other() }
+        // A scope of its own: a cancel reaches every task of its scope, and would end the nap of the other one too.
+        scope {
+            let w = fork { wait() }
+            nap(seed, 2)
+            w.cancel()
+        }
+        o.join_ok()
+    }
+}
+
+/// A list of numbers that several tasks add to. Each number below 15 has a digit of its own, so one that is lost or
+/// comes twice shows.
+pub fn note(sum: std.sync.Atomic<u64>, item: u64) { let _ = sum.fetch_add(1u64 << (item * 4), std.sync.Ordering.SeqCst) }
+pub fn noted(sum: std.sync.Atomic<u64>) -> u64 { sum.load(std.sync.Ordering.SeqCst) }
+
+/// Rule 1 for a wait that takes. `take` calls it once, notes what it got, and answers whether to go on. `left` notes what
+/// is still there afterwards.
+pub fn keeps_items(seed: u64, take: |std.sync.Atomic<u64>| -> bool from {}, give: |u64| -> () from {}, left: |std.sync.Atomic<u64>| -> () from {}) -> Saw needs { std.tasks.Tasks } {
+    let sum = std.sync.Atomic.new<u64>(0)
+    scope {
+        let w = fork { while take(sum) {} }
+        let o = fork { nap(seed, 1); for i in 0u64..3 { give(i); nap(seed, 5 + i) } }
+        nap(seed, 2)
+        w.cancel()
+        o.join_ok()
+    }
+    let got = noted(sum)
+    left(sum)
+    let all = std.sync.Atomic.into_inner<u64>(move sum)
+    Saw { bad: if all == 0x111 { "" } else { "of 3 items, by digit: took $got, with the rest $all, not 273" }, cut: got != 0x111, took: got != 0 }
+}
+/// Rule 1 for a wait that gives. An item arrives exactly if its call said so. `take` answers `None` when nothing is there.
+pub fn keeps_sends(seed: u64, send: |u64| -> Got from {}, take: || -> Option<u64> from {}) -> Saw needs { std.tasks.Tasks } {
+    let sent = std.sync.Atomic.new<u64>(0)
+    let came = std.sync.Atomic.new<u64>(0)
+    let wrong = std.sync.Atomic.new<u64>(0)
+    scope {
+        let w = fork {
+            for i in 0u64..3 {
+                let got = send(i)
+                if got == .Ready { note(sent, i); continue }
+                if got != .Cut { note(wrong, i) }
+                break
+            }
+        }
+        let o = fork { nap(seed, 1); for i in 0u64..3 { if take() is .Some(v) { note(came, v) }; nap(seed, 5 + i) } }
+        nap(seed, 2)
+        w.cancel()
+        o.join_ok()
+    }
+    while take() is .Some(v) { note(came, v) }
+    let s = std.sync.Atomic.into_inner<u64>(move sent)
+    let c = std.sync.Atomic.into_inner<u64>(move came)
+    let w = std.sync.Atomic.into_inner<u64>(move wrong)
+    Saw { bad: if s == c && w == 0 { "" } else { "by digit: said to be sent $s, arrived $c, wrong answers $w" }, cut: s != 0x111, took: s != 0 }
+}
+
+/// Rule 1 for a wait that asks for several at once and may hold a part of them while it sleeps. There are three, of which
+/// one is free. `wait` asks for all three and puts them back if it got them, `give` frees one more, and `free` counts what
+/// nobody has. A cancelled wait hands its part on. In every second order a task behind it in the line has to get all three.
+/// `cut` counts only the orders in which the cancelled wait did hold a part, so a cell that never gets there fails.
+pub fn keeps_parts(seed: u64, wait: || -> Got from {}, give: || -> () from {}, free: || -> u64 from {}) -> Saw needs { std.tasks.Tasks } {
+    let line = seed % 2 == 1
+    let (h, b, none_left) = parts_order(seed, line, wait, give, free)
+    let left = free()
+    let ok = left == 3 && (h == code(.Ready) || h == code(.Cut)) && (!line || b == code(.Ready))
+    // Without a task behind it, nobody else takes any.
+    let part = !line && none_left && h == code(.Cut)
+    Saw { bad: if ok { "" } else { "$left of 3 are free afterwards, cancelled with a part in its hands: $part, answers $h and $b" }, cut: part, took: h == code(.Ready) }
+}
+/// The answers of the cancelled wait and of the one behind it, and whether none was free right before the cancel.
+priv fn parts_order(seed: u64, line: bool, wait: || -> Got from {}, give: || -> () from {}, free: || -> u64 from {}) -> (u64, u64, bool) needs { std.tasks.Tasks } {
+    let how = std.sync.Atomic.new<u64>(0)
+    let behind = std.sync.Atomic.new<u64>(0)
+    let none_left = scope {
+        let o = fork { nap(seed, 1); give(); nap(seed, 5); give() }
+        let n = fork { if line { nap(seed, 3); behind.store(code(wait()), std.sync.Ordering.SeqCst) } }
+        // A scope of its own: a cancel reaches every task of its scope.
+        let none_left = scope {
+            let w = fork { how.store(code(wait()), std.sync.Ordering.SeqCst) }
+            nap(seed, 2)
+            let none_left = free() == 0
+            w.cancel()
+            none_left
+        }
+        o.join_ok()
+        if line { await_answer(behind) }
+        n.cancel()
+        none_left
+    }
+    let h = std.sync.Atomic.into_inner<u64>(move how)
+    let b = std.sync.Atomic.into_inner<u64>(move behind)
+    (h, b, none_left)
+}
+/// Up to 5 s, so that a task that is never served is an answer and no hang.
+priv fn await_answer(a: std.sync.Atomic<u64>) needs { std.tasks.Tasks } {
+    for _ in 0u64..5_000 {
+        if noted(a) != 0 { return }
+        let _ = try std.tasks.sleep(std.time.millis(1))
+    }
+}
+/// Two checks of one cell in one order.
+pub fn both(a: Saw, b: Saw) -> Saw { Saw { bad: if a.bad.is_empty() { b.bad.clone() } else { a.bad.clone() }, cut: a.cut && b.cut, took: a.took && b.took } }
+
+/// Rule 2. Two tasks wait while the state comes, and every later call and every look at the arm finds it.
+priv fn lasts(seed: u64, told: Got, act: |Do| -> Got from {}, arm: |mut myaku.Select| -> Option<myaku.Arm> from {}) -> Saw needs { std.tasks.Tasks, std.sys.Poll } {
+    let hits = std.sync.Atomic.new<u64>(0)
+    scope {
+        let a = fork { if act(.Call) == told { let _ = hits.fetch_add(1, std.sync.Ordering.SeqCst) } }
+        let b = fork { nap(seed, 3); if act(.Call) == told { let _ = hits.fetch_add(1, std.sync.Ordering.SeqCst) } }
+        nap(seed, 1)
+        let _ = act(.Last)
+        a.join_ok()
+        b.join_ok()
+    }
+    let late: u64 = 0
+    for _ in 0..LOOKS { if act(.Call) == told { late += 1 } }
+    let sel = myaku.Select.new()
+    let looks = LOOKS
+    if arm(mut sel) is .Some(a) {
+        looks = 0
+        for _ in 0..LOOKS { if (sel.wait_until(.Some(0)) catch { _ => .None }) == .Some(a) { looks += 1 } }
+    }
+    sel.close()
+    let both = std.sync.Atomic.into_inner<u64>(move hits)
+    saw(both == 2 && late == LOOKS && looks == LOOKS, "told $both of 2 waiting, $late of $LOOKS later calls, $looks of $LOOKS looks at the arm")
+}
+
+/// Rule 3. The select sleeps; then its second arm comes true, and right after it the first. The wait answers the first.
+/// On several schedulers the select may wake between the two; then the next wait must answer the first.
+priv fn ordered(seed: u64, act: |Do| -> Got from {}, arm: |mut myaku.Select| -> Option<myaku.Arm> from {}) -> Saw needs { std.tasks.Tasks, std.sys.Poll } {
+    let low = myaku.Cancel.new()
+    let seen = ordered_by(seed, false, low, { => low.cancel(); let _ = act(.Feed) }, arm)
+    low.release()
+    seen
+}
+/// [[ordered]] for a `fire` that makes both arms ready itself, `low` first and no wait between the two.
+/// `until`: with `Select.wait_until` in place of `Select.wait`.
+pub fn ordered_by(seed: u64, until: bool, low: myaku.Cancel, fire: || -> () from {}, arm: |mut myaku.Select| -> Option<myaku.Arm> from {}) -> Saw needs { std.tasks.Tasks, std.sys.Poll } {
+    let armed = std.sync.Atomic.new<u64>(0)
+    let seeded = std.tasks.schedule_digest() != 0
+    let (first, second) = scope {
+        let t = fork { ordered_wait(until, low, armed, arm) }
+        while noted(armed) == 0 { std.tasks.fiber_yield() }
+        nap(seed, 1)
+        fire()
+        t.join_ok()
+    }
+    let _ = std.sync.Atomic.into_inner<u64>(move armed)
+    Saw { bad: if first || second && !seeded { "" } else { "the later arm won, though the first was ready too" }, cut: true, took: first }
+}
+priv fn ordered_wait(until: bool, low: myaku.Cancel, armed: std.sync.Atomic<u64>, arm: |mut myaku.Select| -> Option<myaku.Arm> from {}) -> (bool, bool) needs { std.sys.Poll } {
+    let sel = myaku.Select.new()
+    let a = arm(mut sel)
+    let b = low.arm(mut sel)
+    note(armed, 0)
+    let far = std.sync.wait_clock_ns() + 3_600_000_000_000
+    let one = if until { (sel.wait_until(.Some(far)) catch { _ => .None }) ?? b } else { sel.wait() catch { _ => b } }
+    let first = a == .Some(one)
+    let second = first
+    if !first {
+        let _ = sel.remove(b)
+        second = (sel.wait_until(.Some(std.sync.wait_clock_ns() + 5_000_000_000)) catch { _ => .None }) == a
+    }
+    sel.close()
+    (first, second)
+}
+
+/// Rule 4. Calls in a cancelled scope answer `late` and take nothing; then ready calls run until another task had a turn.
+priv fn turns(late: Got, act: |Do| -> Got from {}) -> Saw needs { std.tasks.Tasks } {
+    let _ = act(.Feed)
+    let odd: u64 = 0
+    scope {
+        let own = std.tasks.scope_token()
+        own.cancel()
+        for _ in 0..LOOKS {
+            if late != .Cut { let _ = act(.Feed) }
+            if act(.Call) != late { odd += 1 }
+        }
+    }
+    if late != .Cut { let _ = act(.Feed) }
+    let kept = act(.Call)
+    let turn = std.sync.Atomic.new<u64>(0)
+    let calls: u64 = 0
+    let wrong: u64 = 0
+    let given = true
+    // With one scheduler the count decides. In real time the other task may be on a core that the machine took away, which
+    // says nothing about the wait, so there it has 5 s.
+    let seeded = std.tasks.schedule_digest() != 0
+    let end = std.sync.wait_clock_ns() + 5_000_000_000
+    scope {
+        let t = fork { turn.store(1, std.sync.Ordering.SeqCst) }
+        while turn.load(std.sync.Ordering.SeqCst) == 0 {
+            if calls >= TURN && (seeded || std.sync.wait_clock_ns() > end) { given = false; break }
+            let _ = act(.Feed)
+            if act(.Call) != .Ready { wrong += 1 }
+            calls += 1
+        }
+        t.join_ok()
+    }
+    let _ = std.sync.Atomic.into_inner<u64>(move turn)
+    saw(odd == 0 && kept == .Ready && wrong == 0 && given, "in a cancelled scope $odd of $LOOKS wrong answers, what it waits for was kept ${kept == .Ready}, $wrong wrong ready calls, another task got a turn within $calls calls: $given")
+}
+
+/// Rule 5. Nothing comes, and the cancel ends the wait.
+priv fn ends(seed: u64, act: |Do| -> Got from {}) -> Saw needs { std.tasks.Tasks } {
+    let how = std.sync.Atomic.new<u64>(0)
+    scope {
+        let w = fork { how.store(code(act(.Call)), std.sync.Ordering.SeqCst) }
+        nap(seed, 1)
+        w.cancel()
+    }
+    let h = std.sync.Atomic.into_inner<u64>(move how)
+    saw(h == code(.Cut), "the wait ended with answer $h, not ${code(.Cut)}")
+}
+
+/// Rules 2 to 5 for one wait. `told`: its answer once the lasting state is there. `late`: its answer in a cancelled scope.
+pub fn judge(rule: u64, seed: u64, told: Got, late: Got, act: |Do| -> Got from {}, arm: |mut myaku.Select| -> Option<myaku.Arm> from {}) -> Saw needs { std.tasks.Tasks, std.sys.Poll } {
+    if rule == 2 { lasts(seed, told, act, arm) }
+    else if rule == 3 { ordered(seed, act, arm) }
+    else if rule == 4 { turns(late, act) }
+    else if rule == 5 { ends(seed, act) }
+    else { saw(false, "no such cell") }
+}
+
+/// Takes what a cell put aside, to close it.
+pub fn held<T: ?Discard + std.Portable>(hold: std.sync.Channel<T>) -> Option<T> { hold.try_recv().ok() }
+
+/// Puts an end aside that a cell closes later. The queue has room and stays open, so nothing comes back.
+pub fn put<T: ?Discard + std.Portable>(hold: std.sync.Channel<T>, move v: T) {
+    match move hold.try_send(move v) { .Ok(_) => (), .Err(e) => match move e { .Closed { item } => put<T>(hold, move item), .Full { item } => put<T>(hold, move item) } }
+}
+
+/// Runs every cell of `rows` that is not refused and prints a line for each. How many failed.
+/// With `MYAKU_MATRIX=cores` in the environment the orders are the machine's, in real time.
+@inline
+pub fn run_rows(rows: Vec<str>, cell: |str, u64, u64| -> Saw from { cell }) -> u64 needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Env } {
+    let seeds = std.sys.Env.var("MYAKU_MATRIX") != .Some("cores")
+    if seeds { std.tasks.fiber_seed(0) }
+    // Tasks that are threads take no seed, so their orders are the machine's too.
+    let seeded = seeds && scope { std.tasks.fiber_now() != 0 }
+    let failed: u64 = 0
+    for name in rows {
+        for rule in 1u64..=5 {
+            if refused(name, rule) is .Some(_) { continue }
+            // Named first, because a wait that never ends says nothing.
+            std.sys.Stdio.eprintln("try $name $rule")
+            let cut: u64 = 0
+            let took: u64 = 0
+            let bad = ""
+            let seed: u64 = 0
+            // In real time the machine picks the orders, and some come up a few times in 200. Up to ten times as many
+            // are run until both ends have been seen.
+            let most = if seeded { ORDERS } else { ORDERS * 10 }
+            while bad.is_empty() && (seed < ORDERS || seed < most && (cut == 0 || took == 0)) {
+                if seeded { std.tasks.fiber_seed(seed) }
+                let s = cell(name, rule, seed)
+                if s.cut { cut += 1 }
+                if s.took { took += 1 }
+                if !s.bad.is_empty() { bad = "order $seed: ${s.bad}" }
+                seed += 1
+            }
+            if bad.is_empty() && (cut == 0 || took == 0) { bad = "every order went the same way: cut $cut, took $took" }
+            if !bad.is_empty() { failed += 1 }
+            std.sys.Stdio.eprintln("cell $name $rule ${if bad.is_empty() { "ok" } else { "FAILED" }} orders=$seed cut=$cut took=$took $bad")
+        }
+    }
+    failed
+}

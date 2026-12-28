@@ -1,0 +1,193 @@
+/// Translated from src/sync/tests/semaphore_batch.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// The 7 tests of that file that poll a future by hand, all translated. The other 14 are in
+/// semaphore_batch_tests.blood. No test of tests/sync_semaphore.rs is left to this file:
+/// sync_semaphore_tests.blood has all 35. The `polled_*` helpers are in polled_notify_tests.blood.
+///
+/// The source tests the inner semaphore, which hands out bare counts: taking is `acquire` and then
+/// `forget`, and its `release(n)` is `add(n)`.
+namespace myaku_tokio_tests
+
+/// `s.acquire(n).await` on the inner semaphore.
+priv fn polled_semaphore_take(s: myaku.Semaphore, n: u64, end: Atomic<u64>) needs { std.sys.Poll } {
+    let p = s.acquire(n) catch {
+        myaku.Closed { .. } => { polled_set(end, POLLED_CLOSED); return },
+        std.tasks.Cancelled { .. } => { polled_set(end, POLLED_CANCELLED); return },
+    }
+    p.forget()
+    polled_set(end, POLLED_READY)
+}
+/// Whether no permit is free. A task in line takes every free permit, so on threads this waits until the
+/// task has come that far.
+priv fn polled_semaphore_empty(cheap: bool, s: myaku.Semaphore) -> bool needs { std.tasks.Tasks } {
+    while !cheap && s.available() != 0 { polled_settle(cheap) }
+    s.available() == 0
+}
+
+// semaphore_batch.rs: poll_acquire_one_unavailable
+test "polled_semaphore: poll_acquire_one_unavailable" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cheap = polled_start()
+        let s = myaku.Semaphore.new(1)
+        semaphore_batch_acquire(s, 1)
+        assert s.available() == 0
+        let two = Atomic.new<u64>(0)
+        scope {
+            let t = fork { polled_semaphore_take(s, 1, two) }
+            assert polled_parked(cheap, 1) && polled_now(two) == POLLED_PENDING
+            assert s.available() == 0
+            s.add(1)
+            // The permit is the task's before the task has run.
+            assert polled_semaphore_empty(cheap, s)
+            assert polled_end(cheap, two) == POLLED_READY
+            assert s.available() == 0
+            t.join_ok()
+        }
+        s.add(1)
+        assert s.available() == 1
+        s.release()
+    }
+}
+
+// semaphore_batch.rs: poll_acquire_many_unavailable
+test "polled_semaphore: poll_acquire_many_unavailable" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cheap = polled_start()
+        let s = myaku.Semaphore.new(5)
+        semaphore_batch_acquire(s, 1)
+        assert s.available() == 4
+        let two = Atomic.new<u64>(0)
+        let three = Atomic.new<u64>(0)
+        scope {
+            let t2 = fork { polled_semaphore_take(s, 5, two) }
+            assert polled_parked(cheap, 1) && polled_now(two) == POLLED_PENDING
+            assert polled_semaphore_empty(cheap, s)
+            let t3 = fork { polled_semaphore_take(s, 3, three) }
+            assert polled_parked(cheap, 2) && polled_now(three) == POLLED_PENDING
+            assert s.available() == 0
+            s.add(1)
+            assert polled_semaphore_empty(cheap, s)
+            assert polled_end(cheap, two) == POLLED_READY
+            assert polled_now(three) == POLLED_PENDING && s.available() == 0
+            s.add(1)
+            assert polled_parked(cheap, 1) && polled_now(three) == POLLED_PENDING
+            assert polled_semaphore_empty(cheap, s)
+            s.add(2)
+            assert polled_end(cheap, three) == POLLED_READY
+            t2.join_ok()
+            t3.join_ok()
+        }
+        assert s.available() == 0
+        s.release()
+    }
+}
+
+// semaphore_batch.rs: poll_acquire_one_zero_permits
+test "polled_semaphore: poll_acquire_one_zero_permits" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cheap = polled_start()
+        let s = myaku.Semaphore.new(0)
+        assert s.available() == 0
+        let end = Atomic.new<u64>(0)
+        scope {
+            let t = fork { polled_semaphore_take(s, 1, end) }
+            assert polled_parked(cheap, 1) && polled_now(end) == POLLED_PENDING
+            s.add(1)
+            assert polled_end(cheap, end) == POLLED_READY
+            t.join_ok()
+        }
+        s.release()
+    }
+}
+
+// semaphore_batch.rs: close_semaphore_notifies_permit1
+test "polled_semaphore: close_semaphore_notifies_permit1" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cheap = polled_start()
+        let s = myaku.Semaphore.new(0)
+        let end = Atomic.new<u64>(0)
+        scope {
+            let t = fork { polled_semaphore_take(s, 1, end) }
+            assert polled_parked(cheap, 1) && polled_now(end) == POLLED_PENDING
+            s.close()
+            assert polled_end(cheap, end) == POLLED_CLOSED
+            t.join_ok()
+        }
+        s.release()
+    }
+}
+
+// semaphore_batch.rs: close_semaphore_notifies_permit2
+test "polled_semaphore: close_semaphore_notifies_permit2" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cheap = polled_start()
+        let s = myaku.Semaphore.new(2)
+        semaphore_batch_acquire(s, 1)
+        semaphore_batch_acquire(s, 1)
+        let three = Atomic.new<u64>(0)
+        let four = Atomic.new<u64>(0)
+        let late = Atomic.new<u64>(0)
+        scope {
+            let t3 = fork { polled_semaphore_take(s, 1, three) }
+            let t4 = fork { polled_semaphore_take(s, 1, four) }
+            assert polled_parked(cheap, 2)
+            assert polled_now(three) == POLLED_PENDING && polled_now(four) == POLLED_PENDING
+            s.close()
+            assert polled_end(cheap, three) == POLLED_CLOSED
+            assert polled_end(cheap, four) == POLLED_CLOSED
+            assert s.available() == 0
+            s.add(1)
+            assert s.available() == 1
+            let t5 = fork { polled_semaphore_take(s, 1, late) }
+            assert polled_end(cheap, late) == POLLED_CLOSED
+            s.add(1)
+            assert s.available() == 2
+            t3.join_ok()
+            t4.join_ok()
+            t5.join_ok()
+        }
+        s.release()
+    }
+}
+
+// semaphore_batch.rs: cancel_acquire_releases_permits
+test "polled_semaphore: cancel_acquire_releases_permits" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cheap = polled_start()
+        let s = myaku.Semaphore.new(10)
+        semaphore_batch_try(s, 4)
+        assert s.available() == 6
+        let end = Atomic.new<u64>(0)
+        scope {
+            let t = fork { polled_semaphore_take(s, 8, end) }
+            assert polled_parked(cheap, 1) && polled_now(end) == POLLED_PENDING
+            assert polled_semaphore_empty(cheap, s)
+            t.cancel()
+            assert polled_end(cheap, end) == POLLED_CANCELLED
+        }
+        assert s.available() == 6
+        semaphore_batch_try(s, 6)
+        s.release()
+    }
+}
+
+// semaphore_batch.rs: update_permits_many_times
+test "polled_semaphore: update_permits_many_times" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cheap = polled_start()
+        let s = myaku.Semaphore.new(5)
+        let end = Atomic.new<u64>(0)
+        scope {
+            let t = fork { polled_semaphore_take(s, 7, end) }
+            assert polled_parked(cheap, 1) && polled_now(end) == POLLED_PENDING
+            assert polled_semaphore_empty(cheap, s)
+            s.add(5)
+            assert polled_end(cheap, end) == POLLED_READY
+            t.join_ok()
+        }
+        assert s.available() == 3
+        assert s.forget(3) == 3
+        assert s.available() == 0
+        s.release()
+    }
+}

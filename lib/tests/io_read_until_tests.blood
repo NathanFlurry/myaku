@@ -1,0 +1,8 @@
+/// Translated from tests/io_read_until.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 4 tests, all dropped. Reading up to the end of a line is in `io_read_line_tests.blood` and `io_lines_tests.blood`.
+///
+/// Dropped:
+/// - read_until, read_until_retries_interrupted, read_until_not_all_ready, read_until_fail: reading up to any byte needs a
+///   buffered reader. That needs a reader trait, and a trait method cannot name the services a stream needs.
+namespace myaku_tokio_tests

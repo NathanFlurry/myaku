@@ -166,9 +166,9 @@ priv fn provide_name_kind(env: Env, mut s: State, e: std.meta.Expr) -> (Vec<bloo
             (ps, is_bundle, Option.None)
         }
         std.meta.ExprNode.Call { callee, has_member, args, .. } => {
-            if has_member { fail missing(at, blood.Construct.Provide) }
+            if has_member { fail reject(at, blood.Code.ServiceWiring, [blood.DiagArg.Word { text: provide_item_text("") }]) }
             let t = target(env, callee, at)?
-            let blood.SigNode.Layer { self_ty, params, .. } = t.sig.node else { fail missing(at, blood.Construct.Provide) }
+            let blood.SigNode.Layer { self_ty, params, .. } = t.sig.node else { fail reject(at, blood.Code.ServiceWiring, [blood.DiagArg.Word { text: provide_item_text(provide_row_name(env, t.path)) }]) }
             layer_state_refused(params, at)?
             if self_ty is Option.Some { fail missing(at, blood.Construct.Layer) }
             if args.len() != params.len() {
@@ -176,7 +176,7 @@ priv fn provide_name_kind(env: Env, mut s: State, e: std.meta.Expr) -> (Vec<bloo
             }
             ([t.path], false, Option.Some(e))
         }
-        _ => fail missing(at, blood.Construct.Provide)
+        _ => fail reject(at, blood.Code.ServiceWiring, [blood.DiagArg.Word { text: provide_item_text("") }])
     }
 }
 

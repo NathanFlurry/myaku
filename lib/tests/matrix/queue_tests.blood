@@ -1,0 +1,91 @@
+/// The rows of the queues: places, items, and the end of the other side.
+namespace myaku_tokio_tests.matrix
+
+pub fn queue_rows() -> Vec<str> {
+    ["myaku.queue.Rx.recv".clone(), "myaku.queue.Tx.closed".clone(), "myaku.queue.Tx.reserve".clone(), "myaku.queue.Tx.reserve_many".clone(), "myaku.queue.Tx.send".clone(), "myaku.queue.Tx.send_or_back".clone()]
+}
+
+priv fn queue_recv(rx: myaku.queue.Rx<u64>, item: u64) -> Got needs { std.sys.Poll } {
+    ready((rx.recv() catch { std.tasks.Cancelled { .. } => return .Cut, myaku.Closed { .. } => return .Closed }) == item)
+}
+priv fn queue_send(name: str, tx: myaku.queue.Tx<u64>, item: u64) -> Got needs { std.sys.Poll } {
+    if name == "myaku.queue.Tx.send" {
+        return match (tx.send(item) catch { _ => return .Cut }) { .Ok(_) => .Ready, .Err(back) => if back == item { .Closed } else { .Wrong } }
+    }
+    if name == "myaku.queue.Tx.send_or_back" {
+        return match tx.send_or_back(item) {
+            .Ok(_) => .Ready,
+            .Err(myaku.queue.Unsent.Closed { item: back }) => if back == item { .Closed } else { .Wrong },
+            .Err(myaku.queue.Unsent.Cancelled { item: back }) => if back == item { .Cut } else { .Wrong },
+        }
+    }
+    if name == "myaku.queue.Tx.reserve" {
+        let s = tx.reserve() catch { std.tasks.Cancelled { .. } => return .Cut, _ => return .Closed }
+        return if s.send(item) is .Ok(_) { .Ready } else { .Wrong }
+    }
+    let many = tx.reserve_many(1) catch { std.tasks.Cancelled { .. } => return .Cut, _ => return .Closed }
+    let sent = match many.next() { .Some(s) => s.send(item) is .Ok(_), .None => false }
+    many.release()
+    ready(sent)
+}
+priv fn queue_try(rx: myaku.queue.Rx<u64>) -> Option<u64> { rx.try_recv() catch { _ => .None } }
+
+priv fn queue_cell(name: str, rule: u64, seed: u64) -> Saw needs { std.tasks.Tasks, std.sys.Poll } {
+    let (tx, rx) = myaku.queue.bounded<u64>(if name == "myaku.queue.Rx.recv" { 4 } else { 1 })
+    let seen = if name == "myaku.queue.Rx.recv" { queue_takes(rule, seed, tx, rx) }
+        else if name == "myaku.queue.Tx.closed" { queue_ended(rule, seed, tx, rx) }
+        else { queue_gives(name, rule, seed, tx, rx) }
+    // Every place is free again once the queue is empty.
+    let _ = queue_try(rx)
+    let places = tx.capacity() == tx.max_capacity() || rx.is_closed()
+    tx.close()
+    let _ = rx.close()
+    if places || !seen.bad.is_empty() { seen } else { saw(false, "a place was lost") }
+}
+priv fn queue_takes(rule: u64, seed: u64, tx: myaku.queue.Tx<u64>, rx: myaku.queue.Rx<u64>) -> Saw needs { std.tasks.Tasks, std.sys.Poll } {
+    if rule == 1 {
+        return keeps_items(seed, { sum => { note(sum, rx.recv() catch { _ => return false }); true } },
+            { i => { let _ = tx.try_send(i) } }, { sum => while queue_try(rx) is .Some(v) { note(sum, v) } })
+    }
+    judge(rule, seed, .Closed, .Cut, { what => match what {
+        .Call => queue_recv(rx, 7),
+        .Feed => { if rx.is_empty() { let _ = tx.try_send(7) }; .Ready },
+        .Last => { rx.close_sending(); .Ready },
+    } }, { mut sel => .Some(rx.arm(mut sel)) })
+}
+priv fn queue_ended(rule: u64, seed: u64, tx: myaku.queue.Tx<u64>, rx: myaku.queue.Rx<u64>) -> Saw needs { std.tasks.Tasks, std.sys.Poll } {
+    // Full, so that the arm shows only the end.
+    let _ = tx.try_send(7)
+    judge(rule, seed, .Ready, .Cut, { what => if what == .Call { tx.closed() catch { _ => return .Cut }; .Ready } else { rx.close_sending(); .Ready } },
+        { mut sel => .Some(tx.arm(mut sel)) })
+}
+/// Three places at once, of which two come free one by one.
+priv fn queue_parts(seed: u64) -> Saw needs { std.tasks.Tasks, std.sys.Poll } {
+    let (tx, rx) = myaku.queue.bounded<u64>(3)
+    let _ = tx.try_send(7)
+    let _ = tx.try_send(7)
+    let seen = keeps_parts(seed, { => {
+        let many = tx.reserve_many(3) catch { std.tasks.Cancelled { .. } => return .Cut, _ => return .Closed }
+        many.release()
+        .Ready
+    } }, { => { let _ = queue_try(rx) } }, { => tx.capacity() })
+    tx.close()
+    let _ = rx.close()
+    seen
+}
+priv fn queue_gives(name: str, rule: u64, seed: u64, tx: myaku.queue.Tx<u64>, rx: myaku.queue.Rx<u64>) -> Saw needs { std.tasks.Tasks, std.sys.Poll } {
+    if rule == 1 {
+        let one = keeps_sends(seed, { i => queue_send(name, tx, i) }, { => queue_try(rx) })
+        return if name == "myaku.queue.Tx.reserve_many" { both(one, queue_parts(seed)) } else { one }
+    }
+    let _ = tx.try_send(7)
+    judge(rule, seed, .Closed, .Cut, { what => match what {
+        .Call => queue_send(name, tx, 7),
+        .Feed => { let _ = queue_try(rx); .Ready },
+        .Last => { rx.close_sending(); .Ready },
+    } }, { mut sel => .Some(tx.arm(mut sel)) })
+}
+
+test "matrix: queues" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert run_rows(queue_rows()) { name, rule, seed => queue_cell(name, rule, seed) } == 0 }
+}

@@ -766,7 +766,9 @@ pub fn push_region_op(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, m
             emit_ir1(mut out, fe, "  %awsite_~n = ptrtoint ptr ~0 to i64\n", b, site)
             let awsite = ir_id("%awsite_", b)
             let start: str = if owned {
-                emit_ir3(mut out, fe, "  %aw_ndi_~n = call fastcc i64 ~0(i64 %aw0_~n, i64 40, i64 8, i1 false, i64 ~1)\n  %aw_nd_~n = inttoptr i64 %aw_ndi_~n to ptr\n  %aw_at_~n = load i64, ptr ~2, align 8\n", n, sym, awsite, wm)
+                emit_ir2(mut out, fe, "  %aw_ndi_~n = call fastcc i64 ~0(i64 %aw0_~n, i64 40, i64 8, i1 false, i64 ~1)\n  %aw_nd_~n = inttoptr i64 %aw_ndi_~n to ptr\n", n, sym, awsite)
+                let wm_now = tls_local(mut out, mut fe, "__blood_arena_wm")
+                emit_ir1(mut out, fe, "  %aw_at_~n = load i64, ptr ~0, align 8\n", n, wm_now)
                 ir_id("%aw_at_", n)
             } else { ir_id("%aw0_", n) }
             let align = if sa.align < 8 { 8 } else { sa.align }

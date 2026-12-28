@@ -50,10 +50,10 @@
 /// pending deliveries without allocating a descriptor or racing `EAGAIN` -> `SIG_UNBLOCK`) and
 /// then restores the exact prior `sigaction`.
 ///
-/// POSIX Linux thread-masking contract: `sigprocmask` updates the calling thread's signal mask,
-/// which newly spawned threads inherit. On Linux, open your signal watcher before spawning worker
-/// threads (or block the watched signals on the main thread at startup) so kernel deliveries are
-/// routed to `signalfd` rather than hitting an unmasked worker thread with the default action.
+/// fork:fiber A mask belongs to one thread, so it cannot keep a signal from the others. From the first watcher of a
+/// signal to the last a handler also catches it on whatever thread the kernel picks
+/// (`std/sys/signals/linux_catch.blood`), so a watcher may be opened after threads started. A task of the cheap task
+/// layer may be closed on another thread than it was opened on: a watcher opened there changes no mask at all.
 ///
 /// Covers [[std.sys.Signal]], [[std.sys.WATCHED_SIGNALS]], [[std.sys.SignalWatcher]],
 /// [[std.sys.WatchedSpawn]], [[std.sys.Signals]], [[std.sys.Signals.Live]],
@@ -157,7 +157,9 @@ priv const SIG_TBL_WIN_CONSOLE_LOCK: u64 = SIG_TBL_WIN_CONSOLE + 0u64;
 priv const SIG_TBL_WIN_CONSOLE_SPILL: u64 = SIG_TBL_WIN_CONSOLE + 4u64;
 priv const SIG_TBL_WIN_CONSOLE_HANDLE: u64 = SIG_TBL_WIN_CONSOLE + 8u64;
 priv const SIG_TBL_WIN_CONSOLE_BYTES: u64 = 16u64;
-priv const SIG_TBL_BYTES: u64 = SIG_TBL_WIN_CONSOLE + SIG_TBL_WIN_CONSOLE_BYTES;
+// fork:fiber The Linux handler's block, laid out in `signals/linux_catch.blood`.
+priv const SIG_TBL_CATCH: u64 = SIG_TBL_WIN_CONSOLE + SIG_TBL_WIN_CONSOLE_BYTES;
+priv const SIG_TBL_BYTES: u64 = SIG_TBL_CATCH + CATCH_BYTES;
 priv const SIG_TBL_WORDS: u64 = SIG_TBL_BYTES / 8u64;
 priv const SIG_TBL_ALIGN: u64 = 8u64;
 priv const SIG_TBL_LOCK: u64 = 0u64;
@@ -419,10 +421,10 @@ priv fn signal_number_at(i: u64) -> i32 {
 }
 
 /// One owned signal watcher. `fd` owns the kernel descriptor (`Some(Fd)` for a Darwin `kqueue`
-/// or Linux `signalfd`, `None` for a tape watcher), `mask` holds the watched signals as
+/// or the Linux epoll set (fork:fiber), `None` for a tape watcher), `mask` holds the watched signals as
 /// [[std.sys.Signal.mask_bit]] bits, `mock_id` is `0` for an OS watcher and `1` or more for
 /// one [[std.sys.Signals.Test]] made, and `owner_tid` is the Linux thread that opened it, the
-/// only thread whose `sigprocmask` state its close may put back. Every op borrows it and `close`
+/// only thread whose `sigprocmask` state its close may put back, or `0` for a cheap task's (fork:fiber). Every op borrows it and `close`
 /// spends it, so one watcher has one owner and a handle used after its close is refused by the
 /// checker.
 pub linear struct std.sys.SignalWatcher {
@@ -432,6 +434,8 @@ pub linear struct std.sys.SignalWatcher {
     priv owner_tid: u64,
     /// Heap-pinned 48-byte `[u64; 6]` per-signal sequence cursor on Windows (`0` on POSIX/mock).
     priv win_cursor: u64,
+    /// The `signalfd` inside the epoll set that `fd` is on Linux, else `-1`. (fork:fiber)
+    priv sig_fd: i32 = -1i32,
 }
 
 /// Private tape-only constructor (`id >= 1`, `fd = None`), sealed to this file so external code
@@ -445,9 +449,10 @@ priv fn mock_signal_watcher(id: u64, mask: u8) -> std.sys.SignalWatcher requires
 /// (`Signals.Test` holds no `Process` capability and fails `Invalid` on a mislayered OS watcher).
 priv fn consume_mock_signal_watcher(move w: std.sys.SignalWatcher) -> (u64, bool) {
     match w {
-        std.sys.SignalWatcher { fd, mask, mock_id, owner_tid, win_cursor } => {
+        std.sys.SignalWatcher { fd, mask, mock_id, owner_tid, win_cursor, sig_fd } => { // fork:fiber
             let _ = mask;
             let _ = owner_tid;
+            let _ = sig_fd; // fork:fiber
             let had_os_fd: bool = match fd {
                 std.Option.Some { value: f } => {
                     let _ = std.os.into_raw(move f);
@@ -473,8 +478,8 @@ priv fn consume_mock_signal_watcher(move w: std.sys.SignalWatcher) -> (u64, bool
 ///   `open`, and `kqueue()` has a brief non-atomic window before `fcntl(FD_CLOEXEC)` (matching
 ///   `std.sys.Poll`).
 /// - Linux blocks the watched signals via `sigprocmask(SIG_BLOCK)` and reads them from a
-///   non-blocking `signalfd`; open watchers before spawning worker threads so the threads
-///   inherit the blocked mask. If an early-closing thread never re-enters `Signals` or spawns a
+///   non-blocking `signalfd`. Threads that do not block them, and every thread for a watcher that a
+///   cheap task opened, run a handler that hands the signal to a watcher (fork:fiber). If an early-closing thread never re-enters `Signals` or spawns a
 ///   child after the last watcher closes, POSIX/Linux per-thread `sigprocmask` cannot clear its
 ///   mask asynchronously from another thread.
 /// - A child process `std.sys` spawns while a watcher is open (or while the spawning thread still
@@ -493,6 +498,7 @@ pub service std.sys.Signals default std.sys.Signals.Live {
     fn try_recv(w: std.sys.SignalWatcher) -> std.Option<std.sys.Signal> fails { std.sys.IoError };
     /// Suspends until one watched signal arrives or `timeout_ns` passes (`None` waits until one
     /// does), and answers it, or `None` when the timeout passed or a signal ended the wait early.
+    /// Fails [[std.sys.IoError.is_cancelled]] once the task scope around the caller is cancelled. (fork:fiber)
     fn wait(w: std.sys.SignalWatcher, timeout_ns: std.Option<u64>) -> std.Option<std.sys.Signal> fails { std.sys.IoError };
     /// Spends the handle: closes the kernel descriptor and restores dispositions/masks on the
     /// process-wide `1 -> 0` watcher refcount transition (on Linux, earlier closes defer their
@@ -525,6 +531,8 @@ pub linear struct std.sys.WatchedSpawn {
     priv tbl: u64,
     sigdef: u64,
     unblock: u64,
+    /// The watched signals that are ignored again until the release. (fork:fiber)
+    priv ignored: u8 = 0u8,
 }
 
 /// Locks the signal table and answers what a child spawned before [[std.sys.WatchedSpawn.release]]
@@ -564,13 +572,15 @@ pub fn std.sys.WatchedSpawn.hold() -> std.sys.WatchedSpawn {
     {
         sigdef = sigdef | (1u64 << (std.sys.SIGPIPE - 1).to_u64())
     };
-    std.sys.WatchedSpawn { tbl, sigdef, unblock }
+    let ignored: u8 = if std.os.linux() { provide { std.sys.ProcSys } { catch_spawn(tbl) } } else { 0u8 }; // fork:fiber
+    std.sys.WatchedSpawn { tbl, sigdef, unblock, ignored } // fork:fiber
 }
 
 /// Spends `held` and unlocks the signal table [[std.sys.WatchedSpawn.hold]] locked.
 pub fn std.sys.WatchedSpawn.release(move held: std.sys.WatchedSpawn) {
     match held {
-        std.sys.WatchedSpawn { tbl, sigdef, unblock } => {
+        std.sys.WatchedSpawn { tbl, sigdef, unblock, ignored } => { // fork:fiber
+            if std.os.linux() { provide { std.sys.ProcSys } { catch_unspawn(ignored) } }; // fork:fiber
             let _ = sigdef;
             let _ = unblock;
             sig_table_unlock(tbl)
@@ -597,7 +607,27 @@ pub fn std.sys.SigpipeGuard.owned(g: std.sys.SigpipeGuard) -> bool {
     g.is_owned
 }
 
-/// The machine's signal watcher: `kqueue`'s `EVFILT_SIGNAL` on Darwin, `signalfd` on Linux,
+// fork:fiber
+/// Whether the caller waits for a signal as a task: a cheap one, whose thread must not block, or one in a
+/// scope, whose cancel must end the wait.
+priv fn signal_wait_in_task() -> bool {
+    std.rt.fiber_sched_here() != 0u64 || std.rt.cancel_scope_state() != std.rt.CANCEL_SCOPE_NONE
+}
+
+/// One pending Linux signal, waiting at most `timeout_ns` for one as a socket read waits: a cheap task
+/// parks, a cancelled scope fails the wait `ECANCELED`.
+priv fn signal_wait_task(fd: i32, timeout_ns: std.Option<u64>) -> std.Option<std.sys.Signal> needs { std.os.EpollSys, std.os.Libc } fails { std.sys.IoError } {
+    let end: u64 = std.rt.monotonic_ns().saturating_add(timeout_ns ?? 0u64);
+    let tok: std.rt.BlockToken = if timeout_ns is .Some(0u64) { std.rt.block_token_none() } else { std.rt.enter_blocking(.Syscall) };
+    defer std.rt.exit_blocking(tok);
+    loop {
+        // Another waiter on this watcher may have taken the signal that made it ready.
+        if linux_try_recv(fd)? is .Some(sig) { break std.Option.Some { value: sig } };
+        if !wait_readable(fd, end, timeout_ns is .Some)? { break std.Option.None }
+    }
+}
+
+/// The machine's signal watcher: `kqueue`'s `EVFILT_SIGNAL` on Darwin, `signalfd` and a handler on Linux, (fork:fiber)
 /// and `ENOSYS` on any other host. `needs { std.sys.Process }` is the capability its
 /// process-global signal calls carry while the granular `Cap` set has no `Signals` variant.
 /// See [[std.sys.Signals]].
@@ -657,7 +687,9 @@ pub layer std.sys.Signals.Live: std.sys.Signals needs { std.sys.Process } {
             std.Option.None {} => fail std.sys.io(std.sys.IoKind.Invalid, "signal watcher"),
         };
         if std.os.linux() {
-            provide { std.os.EpollSys, std.os.Libc } { signal_linux_wait(raw, timeout_ns)? }
+            provide { std.os.EpollSys, std.os.Libc } {
+                if signal_wait_in_task() { signal_wait_task(raw, timeout_ns)? } else { signal_linux_wait(raw, timeout_ns)? } // fork:fiber
+            }
         } else if std.os.target() is .MacOs {
             provide { std.os.KqueueSys } { signal_darwin_wait(raw, timeout_ns)? }
         } else {
@@ -666,7 +698,7 @@ pub layer std.sys.Signals.Live: std.sys.Signals needs { std.sys.Process } {
     }
     fn close(move w: std.sys.SignalWatcher) fails { std.sys.IoError } {
         match w {
-            std.sys.SignalWatcher { fd, mask, mock_id, owner_tid, win_cursor } => {
+            std.sys.SignalWatcher { fd, mask, mock_id, owner_tid, win_cursor, sig_fd } => { // fork:fiber
                 if mock_id != 0u64 {
                     match fd {
                         std.Option.Some { value: f } => { let _ = std.os.into_raw(move f); },
@@ -676,7 +708,7 @@ pub layer std.sys.Signals.Live: std.sys.Signals needs { std.sys.Process } {
                 };
                 if std.os.linux() {
                     provide { std.os.Libc, std.sys.ProcSys } {
-                        linux_close(move fd, mask, owner_tid)
+                        linux_close(move fd, mask, owner_tid, sig_fd) // fork:fiber
                     }
                 } else if std.os.target() is .MacOs {
                     provide { std.os.Libc, std.sys.ProcSys } {

@@ -1,0 +1,85 @@
+/// Translated from tests/tcp_connect.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 9 tests: 8 translated, 1 dropped. std connects to an address given as a value, so the tests that name it in
+/// other ways make that value first. `connect` to a name with several addresses tries them in turn.
+///
+/// Dropped:
+/// - poll_hup: Tokio has it in a comment, it is not compiled there.
+namespace myaku_tokio_tests
+
+/// Connects to a listener on `at`, and holds what both ends say of each other against each other.
+priv fn connect_both_ways(at: std.sys.SocketAddr) -> bool needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
+    let srv = net_listen(at)?
+    defer std.sys.Net.close_quiet(move srv)
+    let addr = at.with_port(std.sys.Net.local_port(srv)?)
+    // The kernel completes a connection before it is accepted, so the caller need not wait for the task.
+    let mine = std.sys.Net.connect(addr, .None)?
+    defer std.sys.Net.close_quiet(move mine)
+    scope {
+        let theirs = fork { accept_caller(srv) }
+        let from = at.with_port(net_port(mine))
+        let to = net_peer(mine)
+        let caller = theirs.join_ok()
+        to is .Some(t) && t == addr && caller is .Some(c) && c == from
+    }
+}
+@derive(Copy) priv enum ConnectBy { IpText, IpTextSlice, HostText, IpAndPort, IpTextAndPort, HostAndPort }
+
+/// The addresses that `by` makes of the port of a listener on 127.0.0.1.
+priv fn connect_addrs(by: ConnectBy, port: u16) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } fails { std.Malformed } {
+    match by {
+        .IpText => [std.sys.SocketAddr.parse("127.0.0.1:$port")?],
+        .IpTextSlice => {
+            let line = "to 127.0.0.1:$port"
+            [std.sys.SocketAddr.parse(line[3..])?]
+        },
+        .HostText => {
+            let text = "localhost:$port"
+            let colon = text.find(":") catch { NotFound { .. } => 0 }
+            net_lookup(text[..colon], std.sys.SocketAddr.parse("0.0.0.0${text[colon..]}")?.port())
+        },
+        .IpAndPort => [std.sys.SocketAddr.from_ip(std.sys.SocketAddr.localhost(port).ip(), port)],
+        .IpTextAndPort => [std.sys.SocketAddr.parse_ip("127.0.0.1", port)?],
+        .HostAndPort => net_lookup("localhost", port),
+    }
+}
+/// Accepts and connects at the same time, to the address named by `by`.
+priv fn connect_by(by: ConnectBy) -> bool needs { std.sys.Net, std.sys.Dns, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+    let srv = net_listen(std.sys.SocketAddr.localhost(0))?
+    defer std.sys.Net.close_quiet(move srv)
+    let addrs = connect_addrs(by, std.sys.Net.local_port(srv)?)?
+    let (server, client) = all { accept_caller(srv) is .Some(_), net_call(addrs) }
+    server && client
+}
+
+test "tcp_connect: connect_v4" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert connect_both_ways(std.sys.SocketAddr.localhost(0))? }
+}
+
+test "tcp_connect: connect_v6" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert connect_both_ways(std.sys.SocketAddr.localhost_v6(0))? }
+}
+
+test "tcp_connect: connect_addr_ip_string" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert connect_by(.IpText)? }
+}
+
+test "tcp_connect: connect_addr_ip_str_slice" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert connect_by(.IpTextSlice)? }
+}
+
+test "tcp_connect: connect_addr_host_string" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert connect_by(.HostText)? }
+}
+
+test "tcp_connect: connect_addr_ip_port_tuple" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert connect_by(.IpAndPort)? }
+}
+
+test "tcp_connect: connect_addr_ip_str_port_tuple" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert connect_by(.IpTextAndPort)? }
+}
+
+test "tcp_connect: connect_addr_host_str_port_tuple" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert connect_by(.HostAndPort)? }
+}

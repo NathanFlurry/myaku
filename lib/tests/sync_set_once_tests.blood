@@ -1,0 +1,125 @@
+/// Translated from tests/sync_set_once.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 17 tests: 9 translated, 8 dropped. `SetOnce` is [[myaku.Deferred]]: `set` is `complete`, which answers
+/// `false` where the source fails. It has no `get`. `is_done` says whether the value is there, and `wait`
+/// returns it at once if it is.
+///
+/// Dropped:
+/// - drop_cell, drop_cell_new_with, drop_into_inner, drop_into_inner_new_with: they count calls of a
+///   destructor, and there are no destructors.
+/// - into_inner_int_empty_setonce, get_mut_uninit, get_mut_and_mutate, get_mut_from: they take the value
+///   out or change it in place. A deferred is shared by handles, and its answer never changes.
+namespace myaku_tokio_tests
+
+/// `wait().await`. 1000 if a cancel ended the wait.
+priv fn sync_set_once_wait(d: myaku.Deferred<u64>) -> u64 needs { std.sys.Poll } {
+    d.wait() catch { std.tasks.Cancelled { .. } => 1000 }
+}
+
+// sync_set_once.rs: from
+test "sync_set_once: from" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let once = myaku.Deferred.new<u64>()
+        assert once.complete(2)
+        assert once.is_done() && sync_set_once_wait(once) == 2
+        once.release()
+    }
+}
+
+// sync_set_once.rs: set_and_get
+test "sync_set_once: set_and_get" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let once = myaku.Deferred.new<u64>()
+        assert once.complete(5)
+        assert once.is_done() && sync_set_once_wait(once) == 5
+        once.release()
+    }
+}
+
+// sync_set_once.rs: set_and_wait
+test "sync_set_once: set_and_wait" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let once = myaku.Deferred.new<u64>()
+        scope {
+            let t = fork { once.complete(5) }
+            assert sync_set_once_wait(once) == 5
+            assert t.join_ok()
+        }
+        once.release()
+    }
+}
+
+// sync_set_once.rs: set_and_wait_multiple_threads. The source starts threads of its own. On the thread layer
+// each task is one.
+test "sync_set_once: set_and_wait_multiple_threads" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let once = myaku.Deferred.new<u64>()
+        scope {
+            let a = fork { once.complete(4) }
+            let b = fork { once.complete(3) }
+            let first = a.join_ok()
+            let second = b.join_ok()
+            assert first != second
+            assert sync_set_once_wait(once) == (if first { 4u64 } else { 3 })
+        }
+        once.release()
+    }
+}
+
+// sync_set_once.rs: set_and_wait_threads. The setter starts late, so that the wait begins before the answer
+// is there.
+test "sync_set_once: set_and_wait_threads" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let once = myaku.Deferred.new<u64>()
+        scope {
+            let t = fork {
+                let _ = try std.tasks.sleep(std.time.millis(5))
+                once.complete(4)
+            }
+            let value = sync_set_once_wait(once)
+            assert t.join_ok()
+            assert value == 4
+        }
+        once.release()
+    }
+}
+
+// sync_set_once.rs: get_uninit
+test "sync_set_once: get_uninit" {
+    let once = myaku.Deferred.new<u64>()
+    assert !once.is_done()
+    once.release()
+}
+
+// sync_set_once.rs: set_twice
+test "sync_set_once: set_twice" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let once = myaku.Deferred.new<u64>()
+        assert once.complete(5)
+        assert !once.complete(6)
+        assert sync_set_once_wait(once) == 5
+        once.release()
+    }
+}
+
+// sync_set_once.rs: is_none_initializing
+test "sync_set_once: is_none_initializing" {
+    let once = myaku.Deferred.new<u64>()
+    assert !once.is_done()
+    assert once.complete(20)
+    assert !once.complete(10)
+    once.release()
+}
+
+// sync_set_once.rs: is_some_initializing
+test "sync_set_once: is_some_initializing" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let once = myaku.Deferred.new<u64>()
+        scope {
+            let t = fork { once.complete(20) }
+            assert sync_set_once_wait(once) == 20
+            assert t.join_ok()
+        }
+        once.release()
+    }
+}

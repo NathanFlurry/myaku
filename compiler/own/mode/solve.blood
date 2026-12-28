@@ -10,6 +10,13 @@ priv fn mode_ty_slot(types: blood.Types, id: blood.TyId) -> Option<blood.SlotPat
 priv fn mode_fail_slot(g: blood.cfg.Cfg, i: u64) -> Option<blood.SlotPath> {
     if i < g.header.fails.len() { Option.Some(g.header.fails[i].clone()) } else { Option<blood.SlotPath>.None }
 }
+/// The reason word of a refused type: a budget gap names the type whose walk met the limit.
+/// A path of more steps may start at a function the type came out of, so it names nothing.
+priv fn mode_refused_rule(feature: blood.Feature, slot: Option<blood.SlotPath>) -> u32 {
+    if !(feature is blood.Feature.Budget) { return 0u32 }
+    if slot is Option.Some(path) && path.slots.len() == 1 { return blood.budget_limit_rule(blood.BudgetLimit.TypeWalk, path.slots[0].to_u32()) }
+    blood.budget_limit_code(blood.BudgetLimit.TypeWalk)
+}
 /// Refuses an error type the body may raise at block `at`'s exit, or at its first failure exit
 /// when the row is only declared. Callers invoke this only when `own` is refused (`kind_refused`
 /// is `Some`, `has_closure`, `linear`, or `holds_ref`), so the site is found only on a refusal.
@@ -20,7 +27,7 @@ priv fn mode_fail_slot(g: blood.cfg.Cfg, i: u64) -> Option<blood.SlotPath> {
 /// gap: the site joins `linear`.
 priv fn mode_admit_type(g: blood.cfg.Cfg, own: TypeOwn, move slot: Option<blood.SlotPath>, at: Option<blood.cfg.BlockId>, mut linear: Vec<LinearError>) fails { blood.Unsupported } {
     let site = match at { Option.Some(value) => own_point_site(g, blood.cfg.Point.BeforeTerm { block: value }), Option.None => mode_fails_site(g) }
-    if own.kind_refused is Option.Some(feature) { fail blood.Unsupported { site, feature } }
+    if own.kind_refused is Option.Some(feature) { fail blood.Unsupported { site, feature, rule: mode_refused_rule(feature, slot) } }
     if own.has_closure { fail blood.Unsupported { site, feature: blood.Feature.Closure } }
     if own.linear { linear.push(LinearError { site, slot }); return }
     fail blood.Unsupported { site, feature: blood.Feature.Region }
@@ -29,7 +36,7 @@ priv fn mode_admit_temp(g: blood.cfg.Cfg, domains: BodyDomains, temp: blood.cfg.
     let tid = g.temp_ty(temp)
     let own = domains.type_own[blood.Ordinal.index(tid)]
     if own.kind_refused is Option.Some || own.has_closure || own.linear || own.holds_ref {
-        let slot = if own.kind_refused is Option.None && !own.has_closure && own.linear { mode_ty_slot(g.types, tid) } else { Option<blood.SlotPath>.None }
+        let slot = if own.kind_refused is Option.Some || (!own.has_closure && own.linear) { mode_ty_slot(g.types, tid) } else { Option<blood.SlotPath>.None }
         mode_admit_type(g, own, move slot, at, mut linear)?
     }
 }
@@ -53,7 +60,7 @@ priv fn mode_admit_fails(g: blood.cfg.Cfg, env: blood.Sigs, domains: BodyDomains
     for i in 0..owns.len() {
         let own = owns[i]
         if own.kind_refused is Option.Some || own.has_closure || own.linear || own.holds_ref {
-            let slot = if own.kind_refused is Option.None && !own.has_closure && own.linear { mode_fail_slot(g, i) } else { Option<blood.SlotPath>.None }
+            let slot = if own.kind_refused is Option.Some || (!own.has_closure && own.linear) { mode_fail_slot(g, i) } else { Option<blood.SlotPath>.None }
             mode_admit_type(g, own, move slot, Option<blood.cfg.BlockId>.None, mut linear)?
         }
     }

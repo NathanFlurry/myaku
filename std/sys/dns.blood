@@ -361,11 +361,45 @@ priv fn dns_enter_blocking() -> std.rt.BlockToken {
     }
 }
 
+/// `EAI_CANCELED` of glibc's `<netdb.h>`: the code a lookup fails with when its task was cancelled. (fork:fiber)
+pub const std.sys.EAI_CANCELED: i32 = -101i32
+
+/// Whether a lookup ended because the task scope around it was cancelled or its deadline passed. The name may
+/// well exist: such a failure says nothing about it. (fork:fiber)
+pub fn std.sys.DnsError.is_cancelled(e: std.sys.DnsError) -> bool {
+    match e { .Platform { code, .. } => code == std.sys.EAI_CANCELED, _ => false }
+}
+
+/// The lookup on a helper thread. It owns all it uses, so the task that asked may be gone before it ends. Not through
+/// [[std.sys.Dns.Live]]: where no helper thread can be had the task makes the call itself, and would ask for one again. (fork:fiber)
+priv fn dns_lookup_apart(move host: str) -> Result<Vec<str>, std.sys.DnsError> {
+    try { provide { std.sys.DnsHere } { std.sys.Dns.resolve(host)? } }
+}
+
+/// The machine's resolver via `getaddrinfo`, as [[std.sys.DnsHere]] calls it. (fork:fiber)
+///
+/// On cheap tasks a helper thread makes the call, and a cancel or deadline of the caller's scope ends the wait for it at once,
+/// with a failure for which [[std.sys.DnsError.is_cancelled]] holds. The resolver cannot be stopped: its thread goes on until
+/// `getaddrinfo` gives up, 10 s with the usual settings and one silent name server. There are 32 such threads; past that lookups
+/// wait in line, where a cancel ends them too. On threads the caller waits for `getaddrinfo` as before. (fork:fiber)
+pub layer std.sys.Dns.Live: std.sys.Dns { // fork:fiber
+    fn resolve(host: str) -> Vec<str> fails { std.sys.DnsError } { // fork:fiber
+        std.sys.dns_validate_host(host)? // fork:fiber
+        if !std.rt.fiber_block_moves() { return provide { std.sys.DnsHere } { std.sys.Dns.resolve(host)? } } // fork:fiber
+        match std.rt.fiber_blocking_leave(std.rt.BLOCK_NAMES, move host.clone(), dns_lookup_apart) { // fork:fiber
+            .Some(found) => found?, // fork:fiber
+            .None => fail std.sys.DnsError.Platform { host: host.clone(), code: std.sys.EAI_CANCELED }, // fork:fiber
+        } // fork:fiber
+    } // fork:fiber
+} // fork:fiber
+
 /// The machine's resolver via `getaddrinfo`. Calls `std.sys.wsa_ensure()` first on Windows and
 /// frees the `addrinfo` list via `freeaddrinfo` on every exit path once `getaddrinfo` succeeds.
 /// Brackets `getaddrinfo` with `std.rt.enter_blocking` / `std.rt.exit_blocking` on non-Wasm
 /// targets so blocking DNS calls release their `PoolTasks` runnable slot.
-pub layer std.sys.Dns.Live: std.sys.Dns {
+///
+/// The calling thread makes the call, on every layer of tasks: [[std.sys.Dns.Live]] is the one to provide. (fork:fiber)
+priv layer std.sys.DnsHere: std.sys.Dns { // fork:fiber
     fn resolve(host: str) -> Vec<str> fails { std.sys.DnsError } {
         std.sys.dns_validate_host(host)?
         let hints: std.sys.CAddrInfo = std.sys.CAddrInfo {

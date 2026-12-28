@@ -1,0 +1,43 @@
+/// Word-sized values that follow a task: copied from parent to child at a fork, and from the starter
+/// to a [[TaskSet]] member. The block of [[blocking]] has its caller's values too. On `Tasks.Deterministic` in
+/// the VM a forked task starts with none.
+namespace std.tasks
+
+/// Names one of the 64 values every task carries.
+@derive(std.Eq, Copy)
+pub struct LocalKey { priv slot: u64 }
+
+/// Hands out the next key. Call it once per value, at program start: a program has 64, and one more traps. A library
+/// that can do without its value asks [[LocalKey.try_new]].
+pub fn LocalKey.new() -> LocalKey {
+    let key = LocalKey.try_new()
+    all_64_local_keys_are_taken(key.is_some())
+    key.unwrap_or(LocalKey { slot: 0 })
+}
+
+/// [[LocalKey.new]] that answers `.None` once all 64 keys are taken.
+pub fn LocalKey.try_new() -> Option<LocalKey> {
+    let count = std.rt.root_at(std.rt.ROOT_LOCAL_KEYS)
+    loop (n: u32 = std.rt.atomic_load_at<u32>(count, std.sync.Ordering.Relaxed)) {
+        if n.to_u64() >= std.rt.LOCAL_WORDS { break .None }
+        let (now, won) = std.rt.atomic_cas_at<u32>(count, n, n + 1, std.sync.Ordering.Relaxed, std.sync.Ordering.Relaxed)
+        if won { break .Some(LocalKey { slot: n.to_u64() }) }
+        continue(now)
+    }
+}
+
+priv fn all_64_local_keys_are_taken(ok: bool) requires ok {}
+
+/// The calling task's value for `key`, `0` until it or a task it descends from sets one.
+pub fn local_get(key: LocalKey) -> u64 { std.rt.local_word(key.slot) }
+
+/// Sets the calling task's value for `key`. Tasks it has already forked keep theirs.
+pub fn local_set(key: LocalKey, value: u64) { std.rt.local_word_set(key.slot, value) }
+
+/// Runs `f` with `value` under `key`, then restores the value from before, on every exit.
+pub fn with_local<R>(key: LocalKey, value: u64, f: || -> R from { f } fails E) -> R fails E {
+    let before = local_get(key)
+    local_set(key, value)
+    defer local_set(key, before)
+    f()?
+}

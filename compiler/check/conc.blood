@@ -216,7 +216,7 @@ priv fn c_join_raw(env: Env, mut s: State, r: Request, tc: ConcTasks, raw_l: u32
 priv fn c_cancel_tok(env: Env, mut s: State, r: Request, tc: ConcTasks, tok_l: u32, o: std.meta.Expr) fails { blood.Rejected, blood.Unsupported } {
     let tv = v_local_use(mut s, tok_l, [], tc.token_ty, o); let _ = c_call(env, mut s, r, tc, tc.op_cancel, [CArg { value: tv, access: blood.Binder.View }], tc.unit_ty, o)?
 }
-/// One strong claim of a race's winner word: `0` (nobody published yet) becomes `arm + 1`, and the
+/// One strong claim of the winner word of a `race`, or of an `all` that can fail: `0` (nobody published yet) becomes `arm + 1`, and the
 /// answer says whether this arm was the first to publish. A loser never replaces the index, even
 /// when it observes the cancellation the winner asked for and fails.
 priv fn c_claim_winner(env: Env, mut s: State, tc: ConcTasks, winner_l: u32, arm: u64, o: std.meta.Expr) -> u32 fails { blood.Rejected, blood.Unsupported } {
@@ -397,7 +397,9 @@ priv fn c_arm_value(env: Env, mut s: State, r: Request, tc: ConcTasks, slots: Co
     }
 }
 /// Folds one arm's failure landings into its error options (one end per error appended to `ends`),
-/// joining every landing of one error first; `race` claims, `all` cancels, `race_ok` leaves them.
+/// joining every landing of one error first. `race` and `all` claim the winner word, and the arm that
+/// claims it cancels the others: the claim comes first, so a sibling that fails because it was
+/// cancelled never replaces the failure that ended the group. `race_ok` leaves them.
 priv fn c_arm_failure_ends(env: Env, mut s: State, r: Request, tc: ConcTasks, slots: ConcArmSlots, errs: Vec<blood.SlotPath>, h: HandlerFrame, mode: MultiMode, arm: u64, winner_l: Option<u32>, tok_l: u32, at: blood.Site, o: std.meta.Expr, mut ends: Vec<VArmEnd>) fails { blood.Rejected, blood.Unsupported } {
     let lands = s.b.landings(h)?; let idx: Vec<u64> = []
     for a in lands { idx.push(c_err_idx(env, errs, a.error, at)? ?? fail missing(at, blood.Construct.Malformed)) }
@@ -413,12 +415,9 @@ priv fn c_arm_failure_ends(env: Env, mut s: State, r: Request, tc: ConcTasks, sl
         if s.b.is_dead() { continue }
         let esm = c_some(env, mut s, slots.err_ots[m], ev, o)?; c_set(env, mut s, slots.err_ls[m], esm)?
         match mode {
-            MultiMode.Race => {
+            MultiMode.Race | MultiMode.All => {
                 let claimed = c_claim_winner(env, mut s, tc, winner_l ?? fail missing(at, blood.Construct.Malformed), arm, o)?
                 c_cancel_if(env, mut s, r, tc, tok_l, claimed, o)?
-            }
-            MultiMode.All => {
-                c_cancel_tok(env, mut s, r, tc, tok_l, o)?
             }
             MultiMode.RaceOk => ()
         }
@@ -441,7 +440,7 @@ priv fn c_add_arm_drop_targets(env: Env, types: blood.Types, mut targets: Vec<(u
 }
 /// `all { .. }`, `race { .. }`, and `race_ok { .. }`: a scope whose arms each run as a task
 /// writing its value (or its failure) into an option local made ahead of the forks; after every
-/// join, `all` raises what failed and builds the tuple, `race` returns (or re-raises) only the arm
+/// join, `all` raises the failure of the arm that first claimed its winner word or builds the tuple, `race` returns (or re-raises) only the arm
 /// that first published into its winner word, and `race_ok` returns the first `Ok` arm (never
 /// cancelling on failure) or raises the first arm's error in source order when every arm fails.
 priv fn conc_multi(env: Env, mut s: State, r: Request, arms: Vec<std.meta.Expr>, mode: MultiMode) -> u32 fails { blood.Rejected, blood.Unsupported } {
@@ -454,7 +453,9 @@ priv fn conc_multi(env: Env, mut s: State, r: Request, arms: Vec<std.meta.Expr>,
     let frame_l = c_enter(env, mut s, r, tc, Option.None, r.expr)?
     let (depth, tok_l) = c_exit_defer(env, mut s, r, tc, frame_l, r.expr)?
     // The winner word and shared token must exist before opening any arm body.
-    let winner_l: Option<u32> = if is_race { Option.Some { value: new_view_local(mut s, tc.u64_ty) } } else { Option.None }
+    // Whether an arm of `all` can fail is known only once the arms are checked, so its word's local
+    // is made here and its cell below, when one can.
+    let word_l = new_view_local(mut s, tc.u64_ty)
     // Initialize the result slots here once the arm types are known.
     let pre = s.b.pending_gap(tc.unit_ty)?
     let (arm_tys, arm_errs, all_errs): (Vec<blood.TyId>, Vec<Vec<blood.SlotPath>>, Vec<blood.SlotPath>) = ([], [], [])
@@ -473,10 +474,10 @@ priv fn conc_multi(env: Env, mut s: State, r: Request, arms: Vec<std.meta.Expr>,
         let ot = c_opt_ty(mut s, tc, if is_race { win_ty ?? t } else { t }, at)?
         // Made inside the arm's task body, so each is marked its parent's: the task captures it.
         let slots = c_arm_slots(mut s, tc, ot, true, errs, at)?
-        c_arm_value(env, mut s, r, tc, slots, n, mode, i, winner_l, tok_l, at, o)?
+        c_arm_value(env, mut s, r, tc, slots, n, mode, i, Option.Some { value: word_l }, tok_l, at, o)?
         let done = v_unit(mut s, tc.unit_ty, o)?
         let ends: Vec<VArmEnd> = [v_arm_end(mut s, done)]
-        c_arm_failure_ends(env, mut s, r, tc, slots, errs, h, mode, i, winner_l, tok_l, at, o, mut ends)?
+        c_arm_failure_ends(env, mut s, r, tc, slots, errs, h, mode, i, Option.Some { value: word_l }, tok_l, at, o, mut ends)?
         let _ = v_join_ends(env, mut s, ends, tc.unit_ty, o)?
         raw_ls.push(c_fork_task(env, mut s, r, tc, frame_l, id, o)?)
         arm_tys.push(t); arm_errs.push(errs); arm_slots.push(move slots)
@@ -493,7 +494,8 @@ priv fn conc_multi(env: Env, mut s: State, r: Request, arms: Vec<std.meta.Expr>,
         let dt = if is_race { win_ty ?? arm_tys[i] } else { arm_tys[i] }
         c_add_arm_drop_targets(env, s.b.g.types, mut drop_targets, arm_slots[i], Option.Some { value: dt }, at)?
     }
-    let cc = c_cleanup_alloc(mut s, tc, is_race || drop_targets.len() != 0, at)?
+    let winner_l: Option<u32> = if is_race || all_errs.len() != 0 { Option.Some { value: word_l } } else { Option.None }
+    let cc = c_cleanup_alloc(mut s, tc, winner_l is .Some || drop_targets.len() != 0, at)?
     // Ahead of the forks: the winner word, then every option empty.
     let saved = s.b.resume_gap(pre)?
     if winner_l is .Some(wl) { c_init_winner(env, mut s, tc, wl, at, r.expr)? }
@@ -555,7 +557,21 @@ priv fn conc_multi(env: Env, mut s: State, r: Request, arms: Vec<std.meta.Expr>,
         }
         v_join_ends(env, mut s, ends, race_ty, r.expr)?
     } else {
-        for i: u64 in 0..arms.len() { c_raise_arm_errors(env, mut s, arm_slots[i], arm_errs[i], arms[i])? }
+        if winner_l is .Some(wl) {
+            // Only the failure that ended the group is raised. In source order, the `Cancelled` of an
+            // earlier arm that waited would hide it.
+            let win_l = c_take_winner(env, mut s, tc, wl, r.expr)?
+            for i: u64 in 0..arms.len() {
+                if arm_errs[i].len() == 0 { continue }
+                let l = v_local_use(mut s, win_l, [], tc.u64_ty, arms[i]); let lit = c_lit(mut s, i + 1, tc.u64_ty, arms[i])?
+                let eq = c_bin(env, mut s, std.meta.BinOp.Eq, l, lit, tc.bool_ty, arms[i])?
+                let .Some((yes, no)) = v_branch(env, mut s, eq, r.expr)? else { break }
+                s.b.enter(yes)?
+                c_raise_arm_errors(env, mut s, arm_slots[i], arm_errs[i], arms[i])?
+                if !s.b.is_dead() { s.b.end(blood.cfg.Term.Unreachable)? }
+                s.b.enter(no)?
+            }
+        }
         let items: Vec<u32> = []
         for i: u64 in 0..arms.len() { items.push(c_unwrap(env, mut s, arm_slots[i].arm_l ?? fail missing(at, blood.Construct.Malformed), arm_slots[i].arm_ot, arm_tys[i], arms[i])?) }
         let tt = ty(mut s, blood.TyNode.Tuple { items: arm_tys }, at)?

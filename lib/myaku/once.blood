@@ -1,0 +1,710 @@
+/// `Once`, `Loader`, `Deferred` and `Counter`: set once, load once, answer once, count to zero.
+///
+/// ```blood
+/// fn answer_everyone() -> u64 needs { std.sys.Poll } {
+///     let d = myaku.Deferred.new<u64>()
+///     let _ = d.complete(42)
+///     let v = d.wait() catch { std.tasks.Cancelled { .. } => 0 }
+///     d.release()
+///     v
+/// }
+/// ```
+namespace myaku
+
+/// A value set at most once, by the first caller that needs it. Every handle must end in
+/// [[Once.release]].
+///
+/// ```blood
+/// fn limit(o: myaku.Once<u64>) -> u64 needs { std.sys.Poll } {
+///     let r = o.get_or_init<u64, str>({ => .Ok(64) }) catch { std.tasks.Cancelled { .. } => return 0 }
+///     match r { .Ok(v) => v, .Err(_) => 0 }
+/// }
+/// fn set_early() -> Option<u64> {
+///     let o = myaku.Once.new<u64>()
+///     let other = o.share()
+///     // The value that was refused, if there was one before.
+///     let refused = match other.set(8) { .Ok(_) => 0, .Err(myaku.SetError.AlreadySet { item }) => item, .Err(myaku.SetError.Initializing { item }) => item }
+///     let v = if refused == 0 { o.get() } else { .None }
+///     other.release()
+///     o.release()
+///     v
+/// }
+/// ```
+pub struct Once<T> {
+    priv st: Shared<Mutex<OnceState<T>>>,
+    /// Who waits for the caller that runs `init`. It is woken one at a time when `init` fails, so one
+    /// caller tries next and the others sleep on.
+    priv turn: Notify,
+}
+
+/// The value sits in a cell of its own, made when it is set. Rejected: the value in here, one
+/// allocation fewer. The compiler does not let the block that holds a lock return a clone of a part of
+/// what the lock protects while the part's type is unknown; of all of it, it does.
+priv struct OnceState<T> {
+    value: Option<Shared<Mutex<T>>>,
+    /// A caller is running `init`.
+    busy: bool,
+    /// The arms of [[Deferred]] that wait for `value`.
+    arms: OnceArms,
+}
+
+/// Why [[Once.set]] did not set the value. `item` is the value it was given.
+@derive(std.Eq, std.Show) pub enum SetError<T> {
+    /// There is a value already.
+    AlreadySet { item: T },
+    /// A caller is running `init`. If that fails, the cell stays empty and a later `set` can work.
+    Initializing { item: T },
+}
+
+/// What a caller finds.
+@derive(Copy, Eq) priv enum OnceLook {
+    There,
+    /// Nobody runs `init`: this caller does, and is marked as doing so.
+    Mine,
+    Busy,
+}
+
+priv fn once_look<T: std.Clone + std.Portable>(o: Once<T>) -> OnceLook {
+    Shared.with_mutex(o.st) { mut s =>
+        if s.value is .Some(_) { OnceLook.There } else if s.busy { OnceLook.Busy } else {
+            s.busy = true
+            OnceLook.Mine
+        }
+    }
+}
+
+/// A clone of the value, or `None`.
+priv fn once_value<T: std.Clone + std.Portable>(o: Once<T>) -> Option<T> {
+    let held = Shared.with_mutex(o.st) { mut s => if s.value is .Some(cell) { Option<Shared<Mutex<T>>>.Some(cell.share()) } else { Option<Shared<Mutex<T>>>.None } }
+    match move held {
+        .Some(cell) => {
+            // Outside of the first lock, so a slow clone keeps only other clones waiting.
+            let v = cell.with_mutex { mut v => { let c: T = v.clone(); c } }
+            Shared.release_mutex(move cell)
+            .Some(v)
+        },
+        .None => .None,
+    }
+}
+
+/// Waits for the value or for this caller's turn to make it, which is `None`.
+priv fn once_wait_turn<T: std.Clone + std.Portable>(o: Once<T>) -> Option<T> needs { std.sys.Poll } fails { std.tasks.Cancelled } {
+    // Every wait here starts with this: it fails in a cancelled scope, before anything is taken, and gives turns in a
+    // loop over waits that are ready, which never reach a wait of std.
+    std.tasks.checkpoint()?
+    match once_look<T>(o) {
+        .There => return once_value<T>(o),
+        .Mine => return .None,
+        .Busy => {},
+    }
+    // Registered before the next look, so the end of an `init` in between is not missed. Closing it passes
+    // a wake on that this caller did not use, so a cancelled caller does not strand the next one.
+    let w = o.turn.waiter()
+    defer Waiter.close(move w)
+    loop {
+        match once_look<T>(o) {
+            .There => return once_value<T>(o),
+            .Mine => return .None,
+            .Busy => w.wait()?,
+        }
+    }
+}
+
+/// What a setter finds. It marks nothing.
+priv fn once_peek<T: std.Clone + std.Portable>(o: Once<T>) -> OnceLook {
+    Shared.with_mutex(o.st) { mut s => if s.value is .Some(_) { OnceLook.There } else if s.busy { OnceLook.Busy } else { OnceLook.Mine } }
+}
+
+/// Ends the turn of the caller that ran `init`.
+priv fn once_made<T: std.Clone + std.Portable>(o: Once<T>, move v: T) {
+    let cell = Shared.new_mutex<T>(move v)
+    let none = Shared.with_mutex(o.st) { mut s => {
+        s.busy = false
+        once_arms_set(s.arms, true)
+        std.mem.replace(mut s.value, .Some(cell.share()))
+    } }
+    once_drop_cell<T>(move none)
+    Shared.release_mutex(move cell)
+    o.turn.notify_all()
+}
+priv fn once_not_made<T: std.Clone + std.Portable>(o: Once<T>) {
+    Shared.with_mutex(o.st) { mut s => { s.busy = false } }
+    o.turn.notify_one()
+}
+/// [[once_not_made]] for a caller whose `init` trapped.
+priv fn once_lost<T: std.Clone + std.Portable>(move o: Once<T>) {
+    once_not_made<T>(o)
+    Once.release<T>(move o)
+}
+priv fn once_drop_cell<T: std.Clone + std.Portable>(move cell: Option<Shared<Mutex<T>>>) {
+    match move cell { .Some(c) => Shared.release_mutex(move c), .None => {} }
+}
+
+/// An empty cell.
+pub fn Once.new<T: std.Clone + std.Portable>() -> Once<T> {
+    Once { st: Shared.new_mutex<OnceState<T>>(OnceState { value: .None, busy: false, arms: once_arms_new() }), turn: Notify.new() }
+}
+/// Another handle to the same cell.
+pub fn Once.share<T: std.Clone + std.Portable>(o: Once<T>) -> Once<T> { Once { st: o.st.share(), turn: o.turn.share() } }
+/// Gives this handle up.
+pub fn Once.release<T: std.Clone + std.Portable>(move o: Once<T>) {
+    let Once { st, turn } = o
+    turn.release()
+    Shared.release_mutex_with<OnceState<T>>(move st) { move s => {
+        let OnceState { value, busy, arms } = s
+        let _ = busy
+        once_arms_drop(move arms)
+        once_drop_cell<T>(move value)
+    } }
+}
+/// A clone of the value, or `None` if it is not set.
+pub fn Once.get<T: std.Clone + std.Portable>(o: Once<T>) -> Option<T> {
+    once_value<T>(o)
+}
+/// Sets the value. If it was set already, or a caller is running `init` for it, `v` comes back in the
+/// [[SetError]] that says which.
+pub fn Once.set<T: std.Clone + std.Portable>(o: Once<T>, move v: T) -> Result<(), SetError<T>> {
+    // Only saves making a cell for nothing, which every answered [[Loader.get]] would do. The look that
+    // counts is the one below.
+    match once_peek<T>(o) {
+        .There => return .Err(SetError<T>.AlreadySet { item: v }),
+        .Busy => return .Err(SetError<T>.Initializing { item: v }),
+        .Mine => {},
+    }
+    let cell = Shared.new_mutex<T>(move v)
+    // One lock looks and stores, so whoever is refused by another `set` finds its value. Rejected: taking
+    // the turn first and storing the value second. In between, the other setter would be told "set already"
+    // with no value there.
+    let found = Shared.with_mutex(o.st) { mut s =>
+        if s.value is .Some(_) { OnceLook.There } else if s.busy { OnceLook.Busy } else {
+            // Empty, as the line above says; what comes out has to go somewhere.
+            once_drop_cell<T>(std.mem.replace(mut s.value, .Some(cell.share())))
+            once_arms_set(s.arms, true)
+            OnceLook.Mine
+        }
+    }
+    if found is OnceLook.Mine {
+        Shared.release_mutex(move cell)
+        o.turn.notify_all()
+        return .Ok(())
+    }
+    // Nobody else has seen this cell, so the value comes out of it.
+    match Shared.try_unwrap_mutex<T>(move cell) {
+        .Ok(item) => if found is OnceLook.There { .Err(SetError<T>.AlreadySet { item }) } else { .Err(SetError<T>.Initializing { item }) },
+        .Err(back) => { Shared.release_mutex(move back); assert false; .Ok(()) },
+    }
+}
+/// The value, made by `init` if it is not set. The first caller runs `init` and the others wait. If
+/// `init` fails, or its caller is cancelled or ends in a trap that its task set contains, the next caller tries. In a scope that is cancelled already it fails,
+/// also when the value is there, and does not run `init`.
+///
+/// A cancel reaches a running `init` as the failure of a wait inside it, which `init` turns into its own
+/// `Err`. Asking the same cell for its value inside `init` waits forever.
+pub fn Once.get_or_init<T: std.Clone + std.Portable, E>(o: Once<T>, init: () -> Result<T, E>) -> Result<T, E> needs { std.sys.Poll } fails { std.tasks.Cancelled } {
+    if once_wait_turn<T>(o)? is .Some(v) { return .Ok(v) }
+    let turn = std.tasks.trap_guard_of<Once<T>>(once_lost<T>, o.share())
+    defer Once.release<T>(turn.release())
+    match init() {
+        .Ok(v) => { once_made<T>(o, v.clone()); .Ok(v) },
+        .Err(e) => { once_not_made<T>(o); .Err(e) },
+    }
+}
+
+/// Shared loading: callers that miss on the same key at the same time share one load.
+///
+/// The load runs in a task of its own, so a cancelled caller only stops waiting. Nothing is kept
+/// after the load ends: keeping, size and expiry belong to a cache built on top. The failure type is
+/// part of the loader's type because a failure is handed to every caller that waited.
+/// Rejected: the first caller runs the load. Simpler, but cancelling it would waste the load for
+/// everyone else.
+///
+/// ```blood
+/// fn fetch(key: u64) -> Result<str, u64> { if key == 0 { .Err(404) } else { .Ok("value $key") } }
+/// fn load_once() -> str needs { std.tasks.Tasks, std.sys.Poll } {
+///     myaku.Loader.run<u64, str, u64, str>({ move k: u64 => fetch(k) }) { l =>
+///         let r = l.get(7) catch { std.tasks.Cancelled { .. } => Result<str, u64>.Err(0) }
+///         match r { .Ok(v) => v.clone(), .Err(_) => "" }
+///     }
+/// }
+/// ```
+pub struct Loader<K, V, E> {
+    priv st: Shared<Mutex<LoaderTable<K, V, E>>>,
+    priv notes: std.sync.Sink<LoaderNote<K, V, E>>,
+    priv ended: std.sync.Receiver<LoaderEnd<V, E>>,
+}
+
+/// What a caller waits on: `None` if the loader closed before the load could start.
+priv struct LoaderReply<V, E> { d: Deferred<Option<Result<V, E>>> }
+
+/// What the table is told. Whoever sends a note then lets the table read all notes there are.
+///
+/// Rejected: a block under the lock that takes the key from around it. The compiler refuses such a
+/// block when the key's type is unknown and has to be compared or cloned; a queue brings the key in.
+priv enum LoaderNote<K, V, E> {
+    Ask { key: K, reply: LoaderReply<V, E> },
+    /// `None` if the load never started.
+    Ended { key: K, result: Option<Result<V, E>> },
+}
+
+/// One load to run: a queue that holds only its key. Rejected: the key itself. The compiler assumes that a bare
+/// key handed to a function may hold a borrow which the loaded value then keeps, and refuses to pass that
+/// value on. What comes out of a queue owns itself.
+priv struct LoaderJob<K> { keys: std.sync.Channel<LoaderKey<K>> }
+/// A struct, because the compiler does not let a task hand on a queue of a bare type parameter.
+priv struct LoaderKey<K> { key: K }
+
+/// The loads that run now.
+priv struct LoaderTable<K, V, E> {
+    notes: std.sync.Receiver<LoaderNote<K, V, E>>,
+    /// Where in `waiting` the callers of a key are.
+    by_key: Map<K, u64>,
+    waiting: Vec<LoaderWaiting<V, E>>,
+    free: Vec<u64>,
+    /// Loads that ended and whose callers have no answer yet. A queue for the reason given at [[LoaderJob]].
+    ended: std.sync.Sink<LoaderEnd<V, E>>,
+    /// Starts a load. `None` until the owner's task set is open.
+    loads: Option<std.tasks.Spawner<LoaderJob<K>>>,
+}
+
+/// A caller that was cancelled answers its own reply. Such replies are dropped each time the list has
+/// doubled, so a load that hangs does not keep one for every caller that gave up on it.
+priv struct LoaderWaiting<V, E> { list: Vec<LoaderReply<V, E>>, sweep_at: u64 }
+
+priv fn loader_reply<V: std.Clone + std.Portable, E: std.Clone + std.Portable>(move reply: LoaderReply<V, E>, move r: Option<Result<V, E>>) {
+    let LoaderReply { d } = reply
+    let _ = d.complete(move r)
+    d.release()
+}
+
+/// Answers every caller of `end` with a clone of the result.
+priv fn loader_reply_all<V: std.Clone + std.Portable, E: std.Clone + std.Portable>(move end: LoaderEnd<V, E>) {
+    let LoaderEnd { callers, result } = end
+    while (try callers.list.pop_linear()).ok() is .Some(reply) { loader_reply<V, E>(move reply, result.clone()) }
+    loader_drop_waiting<V, E>(move callers)
+}
+
+priv fn loader_ended<V: std.Clone + std.Portable, E: std.Clone + std.Portable>(q: std.sync.Sink<LoaderEnd<V, E>>, move end: LoaderEnd<V, E>) {
+    match q.send(move end) {
+        .Ok(_) => {},
+        .Err(std.sync.SendError.Closed { item }) => loader_reply_all<V, E>(move item),
+        .Err(std.sync.SendError.Full { item }) => loader_reply_all<V, E>(move item),
+    }
+}
+priv fn loader_answer<V: std.Clone + std.Portable, E: std.Clone + std.Portable>(q: std.sync.Receiver<LoaderEnd<V, E>>) {
+    while q.try_recv() is .Ok(end) { loader_reply_all<V, E>(move end) }
+}
+
+priv fn loader_nobody<V: std.Clone + std.Portable, E: std.Clone + std.Portable>() -> LoaderWaiting<V, E> { LoaderWaiting { list: Vec.new_linear<LoaderReply<V, E>>(), sweep_at: 8 } }
+
+priv fn loader_add_waiter<V: std.Clone + std.Portable, E: std.Clone + std.Portable>(mut w: LoaderWaiting<V, E>, move reply: LoaderReply<V, E>) {
+    if w.list.len() >= w.sweep_at {
+        let i: u64 = 0
+        while i < w.list.len() {
+            if !w.list[i].d.is_done() { i += 1; continue }
+            let gone = w.list.swap_remove(i) catch { std.NotFound { .. } => break }
+            loader_reply<V, E>(move gone, .None)
+        }
+        w.sweep_at = std.num.max(8, w.list.len() * 2)
+    }
+    w.list.push_linear(move reply)
+}
+
+/// The callers of a load that ended, and what it gave.
+priv struct LoaderEnd<V, E> { callers: LoaderWaiting<V, E>, result: Option<Result<V, E>> }
+
+/// Reads all notes there are. What ended goes to `ended`, to be answered after the lock is given back: each caller gets a clone
+/// of the result, and a large value for many callers would hold up every other key.
+///
+/// The lock itself is one for all keys, held to look up a key and to start a load. Rejected: a lock per part of the keys,
+/// which needs a queue of notes for each part, for a hold that no longer grows with the values or the callers.
+priv fn loader_read_notes<K: std.Eq + std.Hash + std.Clone + std.Portable, V: std.Clone + std.Portable, E: std.Clone + std.Portable>(mut t: LoaderTable<K, V, E>) {
+    while t.notes.try_recv() is .Ok(note) {
+        match move note {
+            .Ask { key, reply } => loader_ask<K, V, E>(mut t, move key, move reply),
+            .Ended { key, result } => {
+                if t.by_key.remove(key) is .Some(i) {
+                    loader_ended<V, E>(t.ended, LoaderEnd { callers: std.mem.replace(mut t.waiting[i], loader_nobody<V, E>()), result: move result })
+                    t.free.push(i)
+                }
+            },
+        }
+    }
+}
+
+/// Joins the load of `key`, or starts one.
+priv fn loader_ask<K: std.Eq + std.Hash + std.Clone + std.Portable, V: std.Clone + std.Portable, E: std.Clone + std.Portable>(mut t: LoaderTable<K, V, E>, move key: K, move reply: LoaderReply<V, E>) {
+    if t.by_key.lookup(key) is .Some(i) {
+        loader_add_waiter<V, E>(mut t.waiting[i], move reply)
+        return
+    }
+    // Under the lock, so that the end of this load, which takes the key out, comes after the key went in.
+    let job = LoaderJob { keys: std.sync.Channel.new<LoaderKey<K>>(1) }
+    let _ = job.keys.send(LoaderKey { key: key.clone() })
+    if !loader_start<K>(t.loads, move job) {
+        // The owner has left.
+        loader_reply<V, E>(move reply, .None)
+        return
+    }
+    let i = match t.free.try_pop() {
+        .Some(i) => i,
+        .None => {
+            t.waiting.push_linear(loader_nobody<V, E>())
+            t.waiting.len() - 1
+        },
+    }
+    loader_add_waiter<V, E>(mut t.waiting[i], move reply)
+    t.by_key.insert(move key, i)
+}
+
+/// Whether the load was accepted. `false` once the owner has left.
+priv fn loader_start<K: std.Eq + std.Hash + std.Clone + std.Portable>(loads: Option<std.tasks.Spawner<LoaderJob<K>>>, move job: LoaderJob<K>) -> bool {
+    let .Some(p) = loads else { loader_drop_job<K>(move job); return false }
+    match p.start(move job) {
+        .Ok(_) => true,
+        .Err(back) => { loader_drop_job<K>(move back); false },
+    }
+}
+priv fn loader_drop_job<K: std.Eq + std.Hash + std.Clone + std.Portable>(move job: LoaderJob<K>) {
+    let LoaderJob { keys } = job
+    std.sync.Channel.release(move keys)
+}
+
+priv fn loader_tell<K: std.Eq + std.Hash + std.Clone + std.Portable, V: std.Clone + std.Portable, E: std.Clone + std.Portable>(l: Loader<K, V, E>, move note: LoaderNote<K, V, E>) {
+    match l.notes.send(move note) {
+        .Ok(_) => {},
+        .Err(std.sync.SendError.Closed { item }) => loader_drop_note<K, V, E>(move item),
+        .Err(std.sync.SendError.Full { item }) => loader_drop_note<K, V, E>(move item),
+    }
+    Shared.with_mutex(l.st) { mut t => loader_read_notes<K, V, E>(mut t) }
+    loader_answer<V, E>(l.ended)
+}
+
+priv fn loader_drop_note<K: std.Eq + std.Hash + std.Clone + std.Portable, V: std.Clone + std.Portable, E: std.Clone + std.Portable>(move note: LoaderNote<K, V, E>) {
+    match move note {
+        .Ask { key, reply } => { let _ = key; loader_reply<V, E>(move reply, .None) },
+        .Ended { key, result } => { let _ = (key, result) },
+    }
+}
+
+/// The body of a load's task. The set runs it for every load it accepted, also after a cancel, so every key
+/// that is in the table comes out again. A load that was cancelled before it began loads nothing: the owner
+/// has left or was cancelled.
+priv fn loader_load<K: std.Eq + std.Hash + std.Clone + std.Portable, V: std.Clone + std.Portable, E: std.Clone + std.Portable>(l: Loader<K, V, E>, move job: LoaderJob<K>, load: |move K| -> Result<V, E> from {}) {
+    if job.keys.try_recv() is .Ok(k) {
+        let LoaderKey { key } = k
+        if std.tasks.scope_cancelled() { loader_tell<K, V, E>(l, .Ended { key, result: .None }) } else {
+            let result = load(key.clone())
+            loader_tell<K, V, E>(l, .Ended { key, result: .Some(move result) })
+        }
+    }
+    loader_drop_job<K>(move job)
+}
+
+/// Opens a loader around `owner`. `load` is written once, here, and runs once per key that is asked
+/// for. Leaving `owner` cancels the loads still running and waits for them. A cancel of the caller's scope
+/// does the same at once, even while `owner` still works. `owner` runs in the calling task.
+pub fn Loader.run<K: std.Eq + std.Hash + std.Clone + std.Portable, V: std.Clone + std.Portable, E: std.Clone + std.Portable, O>(load: |move K| -> Result<V, E> from {}, owner: |Loader<K, V, E>| -> O from {}) -> O needs { std.tasks.Tasks } {
+    let notes = std.sync.Channel.unbounded<LoaderNote<K, V, E>>()
+    let ended = std.sync.Channel.unbounded<LoaderEnd<V, E>>()
+    let l = Loader<K, V, E> {
+        st: Shared.new_mutex<LoaderTable<K, V, E>>(LoaderTable {
+            notes: notes.with_receiver() { rx => rx.share() }, by_key: Map.new<K, u64>(), waiting: Vec.new_linear<LoaderWaiting<V, E>>(),
+            free: [], ended: ended.sink(), loads: .None,
+        }),
+        notes: notes.sink(),
+        ended: ended.with_receiver() { rx => rx.share() },
+    }
+    // An ended load frees its place in the set at once, so nothing grows with the number of loads. A result goes
+    // to the callers through the table, not through the set, which would hand it out only once.
+    let opts = std.tasks.SetOpts { keep_results: false }
+    let out = std.tasks.TaskSet.run<LoaderJob<K>, (), O>(opts, { move job => loader_load<K, V, E>(l, move job, load) }) { set =>
+        loader_open<K, V, E>(l, set.spawner())
+        owner(l)
+    }
+    l.release()
+    std.sync.Channel.close_drain<LoaderNote<K, V, E>>(move notes) { move n => loader_drop_note<K, V, E>(move n) }
+    std.sync.Channel.close_drain<LoaderEnd<V, E>>(move ended) { move e => loader_reply_all<V, E>(move e) }
+    out
+}
+priv fn loader_open<K: std.Eq + std.Hash + std.Clone + std.Portable, V: std.Clone + std.Portable, E: std.Clone + std.Portable>(l: Loader<K, V, E>, move loads: std.tasks.Spawner<LoaderJob<K>>) {
+    let none = Shared.with_mutex(l.st) { mut t => std.mem.replace(mut t.loads, .Some(loads.share())) }
+    if move none is .Some(p) { p.release() }
+    loads.release()
+}
+/// The value for `key`: joins the load that is running, or starts one. Fails `std.tasks.Cancelled` if the
+/// caller's scope is cancelled, or if the loader has closed and no load for `key` is running. A loader
+/// closes when its owner leaves or the scope around [[Loader.run]] is cancelled. A call in a scope that is
+/// cancelled already starts no load.
+pub fn Loader.get<K: std.Eq + std.Hash + std.Clone + std.Portable, V: std.Clone + std.Portable, E: std.Clone + std.Portable>(l: Loader<K, V, E>, key: K) -> Result<V, E> needs { std.sys.Poll } fails { std.tasks.Cancelled } {
+    // Before the table is told, or a caller that is gone already would start a load.
+    std.tasks.checkpoint()?
+    let d = Deferred.new<Option<Result<V, E>>>()
+    loader_tell<K, V, E>(l, .Ask { key: key.clone(), reply: LoaderReply { d: d.share() } })
+    let end = d.wait() catch { std.tasks.Cancelled { .. } => .None }
+    // Tells the table that nobody waits here any more, if there was no answer yet.
+    let _ = d.complete(.None)
+    d.release()
+    match move end { .Some(r) => r, .None => fail std.tasks.Cancelled {} }
+}
+/// Another handle to the same loader, for another task.
+pub fn Loader.share<K: std.Eq + std.Hash + std.Clone + std.Portable, V: std.Clone + std.Portable, E: std.Clone + std.Portable>(l: Loader<K, V, E>) -> Loader<K, V, E> { Loader { st: l.st.share(), notes: l.notes.share(), ended: l.ended.share() } }
+/// Gives a shared handle up.
+pub fn Loader.release<K: std.Eq + std.Hash + std.Clone + std.Portable, V: std.Clone + std.Portable, E: std.Clone + std.Portable>(move l: Loader<K, V, E>) {
+    let Loader { st, notes, ended } = l
+    std.sync.Sink.release(move notes)
+    std.sync.Receiver.release(move ended)
+    Shared.release_mutex_with<LoaderTable<K, V, E>>(move st) { move t => loader_drop_table<K, V, E>(move t) }
+}
+priv fn loader_drop_table<K: std.Eq + std.Hash + std.Clone + std.Portable, V: std.Clone + std.Portable, E: std.Clone + std.Portable>(move t: LoaderTable<K, V, E>) {
+    let LoaderTable { notes, by_key, waiting, free, ended, loads } = t
+    let _ = (by_key, free)
+    std.sync.Receiver.release(move notes)
+    if move loads is .Some(p) { p.release() }
+    waiting.drain_with { move w => loader_drop_waiting<V, E>(move w) }
+    std.sync.Sink.release(move ended)
+}
+priv fn loader_drop_waiting<V: std.Clone + std.Portable, E: std.Clone + std.Portable>(move w: LoaderWaiting<V, E>) {
+    let LoaderWaiting { list, sweep_at } = w
+    let _ = sweep_at
+    list.drain_with { move reply => loader_reply<V, E>(move reply, .None) }
+}
+
+/// One answer for many waiters. It is set once and stays set. It is a [[Once]] that nobody can fill by
+/// asking. Every handle must end in [[Deferred.release]].
+///
+/// ```blood
+/// fn ready_or_wait(d: myaku.Deferred<str>, mut sel: myaku.Select) -> bool {
+///     let mine = d.share()
+///     let first = sel.signal()
+///     mine.attach(sel, first)
+///     let _ = mine.arm(mut sel)
+///     let done = mine.is_done()
+///     mine.release()
+///     done
+/// }
+/// ```
+///
+/// `id` tells the handles of one deferred apart, for the arms that end with theirs.
+pub struct Deferred<T> { priv cell: Once<T>, priv id: u64 }
+
+/// A deferred with no answer yet.
+pub fn Deferred.new<T: std.Clone + std.Portable>() -> Deferred<T> { Deferred { cell: Once.new<T>(), id: 0 } }
+/// Another handle to the same deferred.
+pub fn Deferred.share<T: std.Clone + std.Portable>(d: Deferred<T>) -> Deferred<T> {
+    let id = Shared.with_mutex(d.cell.st) { mut s => once_arms_id(mut s.arms) }
+    Deferred { cell: d.cell.share(), id }
+}
+/// Gives this handle up.
+pub fn Deferred.release<T: std.Clone + std.Portable>(move d: Deferred<T>) {
+    let Deferred { cell, id } = d
+    Shared.with_mutex(cell.st) { mut s => once_arms_leave(mut s.arms, id) }
+    cell.release()
+}
+/// Sets the answer and wakes every waiter. `false`, and `v` is dropped, if there was one already.
+pub fn Deferred.complete<T: std.Clone + std.Portable>(d: Deferred<T>, move v: T) -> bool {
+    d.cell.set(move v) is .Ok(_)
+}
+/// Whether there is an answer.
+pub fn Deferred.is_done<T: std.Clone + std.Portable>(d: Deferred<T>) -> bool { Shared.with_mutex(d.cell.st) { mut s => s.value is .Some(_) } }
+/// Waits for the answer and returns a clone of it. In a scope that is cancelled already it fails, also when the
+/// answer is there.
+pub fn Deferred.wait<T: std.Clone + std.Portable>(d: Deferred<T>) -> T needs { std.sys.Poll } fails { std.tasks.Cancelled } {
+    std.tasks.checkpoint()?
+    if d.cell.get() is .Some(v) { return v }
+    let w = d.cell.turn.waiter()
+    defer Waiter.close(move w)
+    loop {
+        if d.cell.get() is .Some(v) { return v }
+        w.wait()?
+    }
+}
+/// Binds the deferred to a signal arm made earlier. The arm is ready on every wait once the answer is there. Keep this
+/// handle for as long as you wait on its arm: once it is released the arm shows an answer that comes later at most once.
+pub fn Deferred.attach<T: std.Clone + std.Portable>(d: Deferred<T>, sel: Select, a: Arm) {
+    let there = Shared.new_atomic<u32>(0)
+    sel.add_state(a, there)
+    once_arm<T>(d, move there)
+    // The select reads the word after this, so an answer that has come already needs no signal.
+    d.cell.turn.attach(sel, a)
+}
+/// Makes an arm that is ready on every wait once the answer is there, and binds it. A loop that goes on after
+/// that turns it off with [[Select.enable]]. Keep this handle for as long as you wait on its arm: once it is released
+/// the arm is quiet, also if the answer comes through another handle.
+pub fn Deferred.arm<T: std.Clone + std.Portable>(d: Deferred<T>, mut sel: Select) -> Arm {
+    let there = Shared.new_atomic<u32>(0)
+    let a = sel.state_by(there, d.cell.turn)
+    once_arm<T>(d, move there)
+    a
+}
+
+/// Has the deferred keep `word` up to date.
+priv fn once_arm<T: std.Clone + std.Portable>(d: Deferred<T>, move word: Shared<Atomic<u32>>) {
+    Shared.with_mutex(d.cell.st) { mut s => { let on = s.value is .Some(_); once_arms_add(mut s.arms, d.id, on, word) } }
+    Shared.release_atomic<u32>(move word)
+}
+/// The arms for one state, each made from the handle `id`. An arm ends with that handle: it is quiet from then on, or a
+/// loop that kept it on after it gave the handle up would never sleep again. Rejected: one word for the arms of all
+/// handles, which would go on until the last handle is gone.
+priv struct OnceArms { list: Vec<OnceArm>, next_id: u64, sweep_at: u64 }
+/// `word` says whether the state holds. The select reads it.
+priv struct OnceArm { id: u64, word: Shared<Atomic<u32>> }
+priv fn once_arms_new() -> OnceArms { OnceArms { list: Vec.new_linear<OnceArm>(), next_id: 1, sweep_at: 8 } }
+/// The `id` for one handle more. The first handle has 0.
+priv fn once_arms_id(mut l: OnceArms) -> u64 { l.next_id += 1; l.next_id - 1 }
+priv fn once_arms_add(mut l: OnceArms, id: u64, on: bool, word: Shared<Atomic<u32>>) {
+    if l.list.len() >= l.sweep_at {
+        // A word nobody else holds belonged to a select that is closed.
+        let i: u64 = 0
+        while i < l.list.len() { if Shared.strong_count(l.list[i].word) == 1 { once_arm_out(mut l, i) } else { i += 1 } }
+        l.sweep_at = l.list.len() * 2 + 8
+    }
+    once_word_set(word, on)
+    l.list.push_linear(OnceArm { id, word: word.share() })
+}
+/// To be called after each change of the state and before the signals that tell of it, or a select that wakes would
+/// read the old word and sleep again.
+priv fn once_arms_set(l: OnceArms, on: bool) { for i in 0..l.list.len() { once_word_set(l.list[i].word, on) } }
+priv fn once_word_set(word: Shared<Atomic<u32>>, on: bool) { Shared.with(word) { v => v.store(if on { 1 } else { 0 }, std.sync.Ordering.SeqCst) } }
+/// Ends the arms of the handle `id`, which is given up.
+priv fn once_arms_leave(mut l: OnceArms, id: u64) {
+    let i: u64 = 0
+    while i < l.list.len() { if l.list[i].id == id { once_arm_out(mut l, i) } else { i += 1 } }
+}
+priv fn once_arm_out(mut l: OnceArms, i: u64) {
+    match (try l.list.swap_remove(i)) { .Ok(a) => once_arm_drop(move a), .Err(_) => () }
+}
+priv fn once_arm_drop(move a: OnceArm) {
+    let OnceArm { id, word } = a
+    let _ = id
+    once_word_set(word, false)
+    Shared.release_atomic<u32>(move word)
+}
+priv fn once_arms_drop(move l: OnceArms) {
+    let OnceArms { list, next_id, sweep_at } = l
+    let _ = (next_id, sweep_at)
+    list.drain_with { move a => once_arm_drop(move a) }
+}
+
+/// A count tasks can wait on until it is zero: work in flight, open connections. Every handle must
+/// end in [[Counter.release]].
+///
+/// ```blood
+/// fn drain(open: myaku.Counter) needs { std.sys.Poll } fails { std.tasks.Cancelled } { open.wait_zero()? }
+/// fn one_job(mut sel: myaku.Select) -> u64 {
+///     let open = myaku.Counter.new()
+///     let job = open.share()
+///     job.add(1)
+///     let first = sel.signal()
+///     open.attach(sel, first)
+///     let _ = open.arm(mut sel)
+///     let during = open.get()
+///     job.sub(1)
+///     job.release()
+///     open.release()
+///     during
+/// }
+/// ```
+pub struct Counter {
+    priv st: Shared<CounterState>,
+    priv zero: Notify,
+    /// Tells the handles of one counter apart, for the arms that end with theirs.
+    priv id: u64,
+}
+priv struct CounterState {
+    n: Atomic<u64>,
+    /// How many arms are in `arms`, so that a counter without any never takes the lock.
+    armed: Atomic<u64>,
+    arms: Mutex<OnceArms>,
+}
+
+/// A counter at zero.
+pub fn Counter.new() -> Counter {
+    let st = Shared.new<CounterState>(CounterState { n: Atomic.new<u64>(0), armed: Atomic.new<u64>(0), arms: Mutex.new<OnceArms>(once_arms_new()) })
+    Counter { st, zero: Notify.new(), id: 0 }
+}
+/// Another handle to the same counter.
+pub fn Counter.share(c: Counter) -> Counter {
+    let id = c.st.with { s => counter_id(s) }
+    Counter { st: c.st.share(), zero: c.zero.share(), id }
+}
+/// Gives this handle up, and with it the arms made from it: they are quiet from then on. The count does not change.
+pub fn Counter.release(move c: Counter) {
+    let Counter { st, zero, id } = c
+    zero.release()
+    st.with { s => counter_leave(s, id) }
+    st.release_with { move s => {
+        let CounterState { n, armed, arms } = s
+        let _ = (n.into_inner(), armed.into_inner())
+        once_arms_drop(Mutex.into_inner<OnceArms>(move arms))
+    } }
+}
+/// Adds `n`.
+pub fn Counter.add(c: Counter, n: u64) {
+    let before = c.st.with { s => s.n.fetch_add(n, std.sync.Ordering.SeqCst) }
+    if n > 0 && before == 0 { c.st.with { s => counter_tell(s) } }
+}
+/// Subtracts `n` and, at zero, wakes everyone waiting. Traps below zero.
+pub fn Counter.sub(c: Counter, n: u64) {
+    let before = c.st.with { s => s.n.fetch_sub(n, std.sync.Ordering.SeqCst) }
+    assert before >= n
+    // The count changes first and the waiters are woken second. A waiter registers first and reads the
+    // count second, so one of the two always sees the other. The arms' words go before the wake.
+    if n > 0 && before == n {
+        c.st.with { s => counter_tell(s) }
+        c.zero.notify_all()
+    }
+}
+/// Brings the arms in line with the count after the count reached zero or left it.
+///
+/// The count is read under the lock, never before it. Two calls can come to the lock in the wrong order, and the last
+/// one has to write what is true then. An arm is counted in `armed` before it reads the count, and the count
+/// changes before `armed` is read here, so one of the two sees the other.
+priv fn counter_tell(s: CounterState) {
+    if s.armed.load(std.sync.Ordering.SeqCst) == 0 { return }
+    s.arms.with { mut l => once_arms_set(l, s.n.load(std.sync.Ordering.SeqCst) == 0) }
+}
+priv fn counter_id(s: CounterState) -> u64 { s.arms.with { mut l => once_arms_id(mut l) } }
+priv fn counter_leave(s: CounterState, id: u64) {
+    if s.armed.load(std.sync.Ordering.SeqCst) == 0 { return }
+    s.arms.with { mut l => { once_arms_leave(mut l, id); s.armed.store(l.list.len(), std.sync.Ordering.SeqCst) } }
+}
+/// The count now.
+pub fn Counter.get(c: Counter) -> u64 { c.st.with { s => s.n.load(std.sync.Ordering.SeqCst) } }
+/// Returns once the count is seen at zero. A count that reaches zero and rises again before this task
+/// runs is not seen. In a scope that is cancelled already it fails, also when the count is zero.
+pub fn Counter.wait_zero(c: Counter) needs { std.sys.Poll } fails { std.tasks.Cancelled } {
+    std.tasks.checkpoint()?
+    if c.get() == 0 { return }
+    let w = c.zero.waiter()
+    defer Waiter.close(move w)
+    while c.get() != 0 { w.wait()? }
+}
+/// Binds "the count is zero" to a signal arm made earlier. The arm is ready on every wait while it is. One bound
+/// in this way may fire once more after the count has risen, so look at [[Counter.get]]. Keep this handle for as long as
+/// you wait on its arm: once it is released the arm shows each later zero at most once.
+pub fn Counter.attach(c: Counter, sel: Select, a: Arm) {
+    let idle = Shared.new_atomic<u32>(0)
+    sel.add_state(a, idle)
+    c.st.with { s => counter_arm(s, c.id, idle) }
+    Shared.release_atomic<u32>(move idle)
+    c.zero.attach(sel, a)
+}
+/// Makes an arm that is ready on every wait while the count is zero, and binds it. A new counter is at zero, so
+/// add the first work before the wait, or turn the arm off until then ([[Select.enable]]).
+///
+/// Keep this handle for as long as you wait on its arm. Once it is released the arm is quiet, and a zero that the
+/// others reach later is not seen: a waiter that gives its handle to the last worker waits for ever.
+pub fn Counter.arm(c: Counter, mut sel: Select) -> Arm {
+    let idle = Shared.new_atomic<u32>(0)
+    let a = sel.state_by(idle, c.zero)
+    c.st.with { s => counter_arm(s, c.id, idle) }
+    Shared.release_atomic<u32>(move idle)
+    a
+}
+/// Has the counter keep `word` up to date.
+priv fn counter_arm(s: CounterState, id: u64, word: Shared<Atomic<u32>>) {
+    s.arms.with { mut l => {
+        s.armed.store(l.list.len() + 1, std.sync.Ordering.SeqCst)
+        once_arms_add(mut l, id, s.n.load(std.sync.Ordering.SeqCst) == 0, word)
+    } }
+}

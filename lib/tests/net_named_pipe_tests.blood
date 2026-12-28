@@ -1,0 +1,9 @@
+/// Translated from tests/net_named_pipe.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 8 tests, all dropped. Named pipes of Unix are in `net_unix_pipe_tests.blood`.
+///
+/// Dropped:
+/// - test_named_pipe_client_drop, test_named_pipe_single_client, test_named_pipe_multi_client,
+///   test_named_pipe_multi_client_ready, test_named_pipe_mode_message, test_named_pipe_access,
+///   test_named_pipe_try_io_vectored, test_named_pipe_write_buf_vectored: named pipes of Windows, compiled only there.
+namespace myaku_tokio_tests

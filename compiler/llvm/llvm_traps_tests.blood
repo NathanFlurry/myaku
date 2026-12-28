@@ -13,7 +13,10 @@ test "library trap handlers zero the quiet depth before they unwind into a C cal
 }
 
 test "program trap handlers print and exit without touching the quiet depth" {
-    let ir = unit_rt_ir(RtInput { target: "x86_64-unknown-linux-gnu", arena_capacity_bytes: 65536, unchecked_bounds: false })?
+    // On x86-64 Linux a program has catch points for tasks, and its handlers look for one. // fork:fiber
+    let caught = unit_rt_ir(RtInput { target: "x86_64-unknown-linux-gnu", arena_capacity_bytes: 65536, unchecked_bounds: false })?
+    assert caught.contains("call void @_longjmp(ptr %jp, i32 1)") && caught.contains("define hidden i64 @blood_rt_task_catch(")
+    let ir = unit_rt_ir(RtInput { target: "aarch64-unknown-linux-gnu", arena_capacity_bytes: 65536, unchecked_bounds: false })?
     assert !ir.contains("%qtr = call ptr @llvm.threadlocal.address.p0(ptr @__blood_fail)")
     assert !ir.contains("call void @_longjmp")
 }
@@ -112,8 +115,9 @@ test "TRAP_FLAG_FATAL strips bit 7 in __blood_rt_trap and skips @__blood_export_
 
         let prog_ir = unit_rt_ir(RtInput { target: triple.clone(), arena_capacity_bytes: 65536, unchecked_bounds: false })?
         let prog_fn = traps_extract_fn(prog_ir, "define hidden void @__blood_rt_trap(")
-        assert prog_fn.contains("%code = and i8 %kind, 127") && !prog_fn.contains("%is_fatal")
-        assert prog_fn.contains("call void @__blood_trap_use_after_free(ptr %p)")
+        let catches = triple == "x86_64-unknown-linux-gnu" // fork:fiber
+        assert prog_fn.contains("%code = and i8 %kind, 127") && prog_fn.contains("%is_fatal") == catches
+        assert prog_fn.contains(if catches { "call void @__blood_trap_use_after_free_impl(ptr %p, i1 %is_fatal)" } else { "call void @__blood_trap_use_after_free(ptr %p)" })
     }
 
     let host_ir = unit_rt_ir(RtInput { target: "x86_64-unknown-linux-gnu", arena_capacity_bytes: 65536, unchecked_bounds: false, mode: RtMode.HostExport })?
@@ -186,8 +190,8 @@ test "push_trap_handler_for emits shared trap helper once per mode across repeat
 
     assert trap_names().len() == 21
     let rt_prog = unit_rt_ir(test_rt_input())?
-    assert std.text.count(rt_prog, "define private void @__blood_trap_common(") == 1
-    assert std.text.count(rt_prog, "call void @__blood_trap_common(") == 21
+    assert std.text.count(rt_prog, "define private void @__blood_trap_common_lib(") == 1 // fork:fiber
+    assert std.text.count(rt_prog, "call void @__blood_trap_common_lib(") == 21 // fork:fiber
     assert std.text.count(rt_prog, "call void @__blood_unwind_write(i32 0, i64 0, i64 0,") == 3
 }
 

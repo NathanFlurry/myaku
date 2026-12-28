@@ -1,0 +1,54 @@
+/// Translated from tests/sync_mutex.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// The 2 tests of that file that poll a future by hand, both translated. The whole file is also in
+/// sync_mutex_tests.blood, where the test itself takes the lock. Here every future is a task, so that a lock
+/// future that is ready at once and one that is pending can be told apart. The `polled_*` helpers are in
+/// polled_notify_tests.blood.
+namespace myaku_tokio_tests
+
+/// `lock().await`, a look at the value, and a new one in its place.
+priv fn polled_mutex_swap(l: myaku.Lock<u64>, want: u64, next: u64, end: Atomic<u64>) needs { std.sys.Poll } {
+    let h = l.acquire() catch { std.tasks.Cancelled { .. } => { polled_set(end, POLLED_CANCELLED); return } }
+    let seen = l.get(h) { mut v => std.mem.replace(mut v, next) }
+    l.unlock(move h)
+    assert seen == want
+    polled_set(end, POLLED_READY)
+}
+
+// sync_mutex.rs: straight_execution
+test "polled_mutex: straight_execution" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cheap = polled_start()
+        let l = myaku.Lock.new<u64>(100)
+        for v in [100u64, 99, 98] {
+            let end = Atomic.new<u64>(0)
+            scope {
+                let t = fork { polled_mutex_swap(l, v, v - 1, end) }
+                assert polled_end(cheap, end) == POLLED_READY
+                assert polled_parked(cheap, 0)
+                t.join_ok()
+            }
+        }
+        l.release()
+    }
+}
+
+// sync_mutex.rs: readiness
+test "polled_mutex: readiness" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cheap = polled_start()
+        let l1 = myaku.Lock.new<u64>(100)
+        let l2 = l1.share()
+        let end = Atomic.new<u64>(0)
+        scope {
+            let g = sync_mutex_lock(l1)
+            let t2 = fork { polled_mutex_swap(l2, 100, 100, end) }
+            assert polled_parked(cheap, 1) && polled_now(end) == POLLED_PENDING
+            l1.unlock(move g)
+            assert polled_end(cheap, end) == POLLED_READY
+            t2.join_ok()
+        }
+        l2.release()
+        l1.release()
+    }
+}

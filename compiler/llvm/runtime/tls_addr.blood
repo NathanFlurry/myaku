@@ -1,0 +1,65 @@
+/// Reading a thread-local's address so that LLVM can never keep it across a call.
+///
+/// A task of `std.tasks.FiberTasks` may go on running on another OS thread after any call that can wait. An
+/// address of a thread-local taken before that call then names the old thread's variable, and a
+/// write through it corrupts memory that another task is using.
+///
+/// `@llvm.threadlocal.address` cannot express this. LLVM gives every declaration of it the flags of
+/// its own table, `memory(none)` among them, whatever our text says, so two reads with a call
+/// between them become one. Dropping `readnone` from the declaration changes nothing.
+///
+/// The fresh form is two instructions of assembly that LLVM cannot see into, marked as a read of
+/// memory. LLVM may then share one result between two calls, and must read again after every call
+/// that may write, which a call that switches stacks always does as far as LLVM knows.
+///
+/// - **The variable is an operand** (`s`), never a name inside the text: link-time optimization does
+///   not look into the text and would drop or rename the variable.
+/// - **Not `i` for that operand:** clang refuses it for a symbol another image may replace, and a
+///   host with exports declares its thread-locals that way (see [[rt_visibility]]).
+/// - **Not a `noinline` function in LLVM text:** full link-time optimization sees that such a function
+///   touches no memory and merges its calls.
+/// - **Not a function in module-level assembly:** it is just as safe, but every read becomes a real
+///   call, and every module needs its declaration and one module its definition.
+namespace compiler;
+
+/// The assembly of [[tls_addr_call]]: the variable's offset from the thread pointer, plus the thread
+/// pointer. A linker turns the first instruction into a constant load when it links a program.
+priv const TLS_ADDR_FRESH_X64: str = "call ptr asm \"movq $${1:c}@GOTTPOFF(%rip), $$0\\0Aaddq %fs:0, $$0\", \"=r,s,~{dirflag},~{fpsr},~{flags}\"(ptr "
+
+/// Whether an image of `mode` for `target` reads thread-local addresses in the fresh form.
+/// Tasks change threads on x86-64 Linux only. An image that is loaded into a running process keeps
+/// the intrinsic: the fresh form needs space in the static thread-local block, which the loader may
+/// not have left (see [[rt_tls_model]]).
+pub fn tls_addr_fresh(mode: RtMode, target: LlvmTarget) -> bool {
+    target is LlvmTarget.X86_64Linux && (mode is RtMode.Program || mode is RtMode.HostExport)
+}
+
+/// The right-hand side of an instruction that yields the address of the thread-local `sym`
+/// (with its `@`) on the thread that runs the instruction. Use the result before the next call.
+pub fn tls_addr_call(mode: RtMode, target: LlvmTarget, sym: str) -> str {
+    if tls_addr_fresh(mode, target) { "$TLS_ADDR_FRESH_X64$sym) nounwind memory(read)" }
+    else { "call ptr @llvm.threadlocal.address.p0(ptr $sym)" }
+}
+
+/// The start of a read of a thread-local's address, as a template writes it. A `declare` of the
+/// intrinsic does not match: it has no `call`.
+priv const TLS_ADDR_READ: str = "call ptr @llvm.threadlocal.address.p0(ptr @"
+
+/// Puts every read of a thread-local's address in finished LLVM text into the form [[tls_addr_call]]
+/// gives. The runtime, a program's entry, `@export` wrappers and callback trampolines are written
+/// from fixed text in many files; one pass over the result cannot miss a template, where a call of
+/// [[tls_addr_call]] in each could.
+///
+/// It changes how an address is read, not where. A template that uses an address after a call
+/// still has to read it again there: `tools/fork/tls-audit.txt` has a line for each.
+pub fn tls_text_fresh(mut text: str, mode: RtMode, target: LlvmTarget) {
+    if !tls_addr_fresh(mode, target) || !text.contains(TLS_ADDR_READ) { return }
+    let parts = text.split(TLS_ADDR_READ)
+    let out: str = str_cap_seed(text.len + parts.len() * 64u64, parts[0])
+    for i in 1..parts.len() {
+        let end: u64 = std.text.find(parts[i], ")") ?? 0u64
+        out.push(tls_addr_call(mode, target, "@${parts[i][0..end]}"))
+        out.push(parts[i][(end + 1u64)..parts[i].len])
+    }
+    text = out
+}

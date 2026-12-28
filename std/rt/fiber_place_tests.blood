@@ -1,0 +1,541 @@
+/// Where a woken task goes: next on the scheduler of the task that woke it, or to the injection queue if a thread that runs
+/// no tasks did. The first tests use pages made here, which no thread runs. The others need several schedulers that take
+/// started tasks from each other, and say nothing without.
+namespace std.rt;
+
+/// How many schedulers there are if started tasks are stolen among them, else `0`.
+priv fn place_among() -> u64 {
+    if !fiber_supported() { return 0u64 }
+    provide { std.tasks.Tasks = std.tasks.FiberTasks } { scope { if fiber_steals() { fiber_workers() } else { 0u64 } } }
+}
+
+/// A scheduler's page with a ring, on which some task seems to run.
+priv fn place_page() -> u64 {
+    let s = fiber_map(FS_BYTES)
+    assert s != 0u64
+    fb_set(s, FS_MANY, 1u64)
+    fb_set(s, FS_RING, fiber_map(FIBER_RING_PLACES * 16u64))
+    fb_set(s, FS_CUR, 1u64)
+    s
+}
+
+/// Blocks of `n` tasks of `s` that are off their stacks.
+priv fn place_blocks(s: u64, n: u64) -> u64 {
+    let at = fiber_map(n * FIBER_BLOCK)
+    assert at != 0u64
+    for i in 0u64..n { fb_set(at + i * FIBER_BLOCK, FB_SCHED, s) }
+    at
+}
+
+test "a woken task runs before those in line, and one that takes its place sends it to the end" {
+    if !fiber_supported() { return }
+    let s = place_page()
+    let a = place_blocks(s, 5u64)
+    fiber_ring_push(s, a)
+    fiber_ring_push(s, a + FIBER_BLOCK)
+    fiber_make_next(s, a + 2u64 * FIBER_BLOCK)
+    assert fiber_queue_depth(s) == 3u64
+    fiber_make_next(s, a + 3u64 * FIBER_BLOCK)
+    assert fiber_ring_len(s) == 3u64 && fiber_queue_depth(s) == 4u64
+    for i in [3u64, 0u64, 1u64, 2u64] { assert fiber_ready_pop(s) == a + i * FIBER_BLOCK }
+    assert fiber_ready_pop(s) == 0u64 && !fiber_ready_any(s)
+    assert fb_get(s, FS_NEXT_HITS) == 1u64
+    // The scheduler itself, in its loop, wakes in line.
+    fb_set(s, FS_IDLE_TASK, 1u64)
+    fiber_make_next(s, a)
+    fiber_make_next(s, a + FIBER_BLOCK)
+    assert fiber_ready_pop(s) == a && fiber_ready_pop(s) == a + FIBER_BLOCK
+    assert fb_get(s, FS_NEXT_HITS) == 1u64
+}
+
+test "a task woken before it has left its stack is only marked, and stays with its scheduler" {
+    if !fiber_supported() { return }
+    let s = place_page()
+    let old = place_page()
+    let f = place_blocks(old, 1u64)
+    std.rt.atomic_store_at<u32>(f + FB_STACK, STACK_BUSY, std.sync.Ordering.SeqCst)
+    fiber_make_next(s, f)
+    assert std.rt.atomic_load_at<u32>(f + FB_STACK, std.sync.Ordering.SeqCst) == STACK_WOKEN
+    assert !fiber_ready_any(s) && !fiber_ready_any(old) && fb_get(f, FB_SCHED) == old
+    // As the old one does when it has left the stack.
+    std.rt.atomic_store_at<u32>(f + FB_STACK, STACK_FREE, std.sync.Ordering.SeqCst)
+    fiber_ready_at(old, f)
+    assert fiber_ready_pop(old) == f && !fiber_ready_any(s)
+}
+
+test "in 1,000,000 hand-offs a third task is never more than 3 turns behind, started or fresh" {
+    if !fiber_supported() { return }
+    for fresh in [false, true] {
+        let s = place_page()
+        let a = place_blocks(s, 3u64)
+        let third = a + 2u64 * FIBER_BLOCK
+        if fresh { fiber_queue_append(s + FS_FRESH_LOCK, third, third, 1u64) } else { fiber_ring_push(s, third) }
+        fiber_make_next(s, a)
+        let behind: u64 = 0u64
+        let handoffs: u64 = 0u64
+        let turns: u64 = 0u64
+        while handoffs < 1_000_000u64 {
+            // As `fiber_next` picks.
+            turns += 1u64
+            fb_set(s, FS_TICK, turns)
+            let f = if (turns & 1u64) == 0u64 { fiber_fresh_own(s) } else { 0u64 }
+            if f == 0u64 { f = fiber_ready_pop(s) }
+            if f == 0u64 { f = fiber_fresh_own(s) }
+            assert f != 0u64
+            if f == third {
+                behind = 0u64
+                fb_set(f, FB_QNEXT, 0u64)
+                if fresh { fiber_queue_append(s + FS_FRESH_LOCK, f, f, 1u64) } else { fiber_ring_push(s, f) }
+            } else {
+                behind += 1u64
+                handoffs += 1u64
+                assert behind <= 3u64
+                fiber_make_next(s, if f == a { a + FIBER_BLOCK } else { a })
+            }
+        }
+    }
+}
+
+test "tasks that wake each other and may not move do not keep the one that runs next waiting" {
+    if !fiber_supported() { return }
+    let s = place_page()
+    let a = place_blocks(s, 3u64)
+    let free = a + 2u64 * FIBER_BLOCK
+    fb_set(a, FB_HELD, HELD_PIN)
+    fb_set(a + FIBER_BLOCK, FB_HELD, HELD_PIN)
+    fiber_make_next(s, free)
+    fiber_ready_push(s, a)
+    let ran = false
+    for i in 0u64..4u64 {
+        if fiber_inbox_waiting(s) { fiber_inbox_drain(s) }
+        let f = fiber_ready_pop(s)
+        if f == free { ran = true; break }
+        assert f != 0u64
+        fiber_ready_push(s, a + ((i + 1u64) & 1u64) * FIBER_BLOCK)
+    }
+    assert ran
+    // And with a held one in line already, the woken one goes behind it.
+    fiber_make_next(s, free)
+    assert fb_get(s, FS_RUN_NEXT) == 0u64 && fiber_queue_depth(s) == 2u64
+}
+
+test "a thread's scheduler gives back a task of another scope that it took by a stale look" {
+    if !fiber_supported() { return }
+    let v = place_page()
+    let s = place_page()
+    fb_set(s, FS_OUTSIDE, 1u64)
+    let f = place_blocks(v, 2u64)
+    fb_set(f, FB_TREE, v)
+    fb_set(f + FIBER_BLOCK, FB_TREE, s)
+    fiber_make_next(v, f)
+    assert fiber_next_take(s, v) == 0u64
+    assert fiber_queue_len(v + FS_WOKEN) == 1u64 && fb_get(v, FS_RUN_NEXT) == 0u64
+    fiber_inbox_drain(v)
+    assert fiber_ready_pop(v) == f
+    fiber_make_next(v, f + FIBER_BLOCK)
+    assert fiber_next_take(s, v) == f + FIBER_BLOCK && fb_get(f + FIBER_BLOCK, FB_SCHED) == s
+}
+
+/// The page all schedulers share, while there are none: one that runs would take the blocks made here and run them.
+priv fn place_shared() -> u64 {
+    let g = fiber_shared()
+    assert rt_atomic_load_u64(g, FG_WORKERS) == 0u64
+    g
+}
+
+/// The last look before a sleep, by the last scheduler that searched. Without it a wake from outside that comes while that one
+/// falls asleep waits until something else wakes a scheduler. Among real ones that is too rare for a test.
+test "the last scheduler that searches does not go to sleep over a task in the injection queue" {
+    if !fiber_supported() { return }
+    let g = place_shared()
+    let s = place_page()
+    let f = place_blocks(s, 1u64)
+    // The task comes after the search has found nothing and before the scheduler counts as asleep: it calls nobody.
+    fb_set(s, FS_SEARCH, 1u64)
+    std.rt.atomic_store_at<u32>(g + FG_SEARCHING, 1u32, std.sync.Ordering.SeqCst)
+    fiber_queue_append(g + FG_INJECT, f, f, 1u64)
+    fiber_idle(s, 1_000_000u64)
+    assert fb_get(s, FS_SLEEPS) == 0u64
+    assert place_load(g + FG_SEARCHING) == 0u32 && place_load(g + FG_ASLEEP) == 0u32
+    let (first, _, n) = fiber_queue_cut(g + FG_INJECT, 1u64, 0u64)
+    assert first == f && n == 1u64
+    // With nothing there it sleeps.
+    fiber_idle(s, 1_000_000u64)
+    assert fb_get(s, FS_SLEEPS) == 1u64
+}
+
+test "injected and fresh tasks take turns, one for one, while there are both" {
+    if !fiber_supported() { return }
+    let g = place_shared()
+    // So many that the share of one scheduler in the queue is a single task.
+    fb_set(g, FG_WORKERS, 64u64)
+    let s = place_page()
+    let each: u64 = 8u64
+    let a = place_blocks(s, 2u64 * each)
+    for i in 0u64..each {
+        let fresh = a + i * FIBER_BLOCK
+        let injected = fresh + each * FIBER_BLOCK
+        fiber_queue_append(s + FS_FRESH_LOCK, fresh, fresh, 1u64)
+        fiber_queue_append(g + FG_INJECT, injected, injected, 1u64)
+    }
+    let fresh_ran: u64 = 0u64
+    let injected_ran: u64 = 0u64
+    // The queues are asked at every other turn.
+    for look in 0u64..2u64 * each {
+        fb_set(s, FS_TICK, look * 2u64)
+        let f = fiber_fresh_pop(s)
+        // Each kind in its own order, and neither ever more than one ahead.
+        if f == a + fresh_ran * FIBER_BLOCK { fresh_ran += 1u64 }
+        else { assert f == a + (each + injected_ran) * FIBER_BLOCK; injected_ran += 1u64 }
+        assert fresh_ran <= injected_ran + 1u64 && injected_ran <= fresh_ran + 1u64
+    }
+    assert fresh_ran == each && injected_ran == each
+    fb_set(g, FG_WORKERS, 0u64)
+}
+
+/// Counts that `f` was taken.
+@overflow(wrap)
+priv fn place_mark(f: u64, left: std.sync.Atomic<u64>) {
+    let _ = atomic_fetch_add_at<u64>(f + FB_CODE, 1u64, std.sync.Ordering.SeqCst)
+    let _ = left.fetch_sub(1u64, std.sync.Ordering.SeqCst)
+}
+
+test "of 200,000 tasks that were to run next, three thieves and the owner take each one once" {
+    if !fiber_supported() { return }
+    let n: u64 = 200_000u64
+    let v = place_page()
+    let blocks = place_blocks(v, n)
+    let left = std.sync.Atomic.new(n)
+    let stolen = std.sync.Atomic.new(0u64)
+    provide { std.tasks.Tasks = OffPoolTasks } {
+        scope {
+            let ts = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for _ in 0u64..3u64 {
+                ts.push_linear(fork {
+                    let s = place_page()
+                    while left.load(std.sync.Ordering.SeqCst) != 0u64 {
+                        let f = fiber_next_take(s, v)
+                        if f != 0u64 { place_mark(f, left); let _ = stolen.fetch_add(1u64, std.sync.Ordering.SeqCst) }
+                        if fiber_ring_grab(s, v, 0u64) { loop { let r = fiber_ring_pop(s); if r == 0u64 { break }; place_mark(r, left) } }
+                    }
+                })
+            }
+            for i in 0u64..n {
+                fiber_make_next(v, blocks + i * FIBER_BLOCK)
+                if fiber_inbox_waiting(v) { fiber_inbox_drain(v) }
+                if i % 3u64 == 0u64 { let f = fiber_ready_pop(v); if f != 0u64 { place_mark(f, left) } }
+            }
+            while left.load(std.sync.Ordering.SeqCst) != 0u64 {
+                if fiber_inbox_waiting(v) { fiber_inbox_drain(v) }
+                let f = fiber_ready_pop(v)
+                if f != 0u64 { place_mark(f, left) }
+            }
+            ts.drain_with { move t => t.join_ok() }
+        }
+    }
+    for i in 0u64..n { assert rt_atomic_load_u64(blocks + i * FIBER_BLOCK, FB_CODE) == 1u64 }
+    assert stolen.load(std.sync.Ordering.SeqCst) != 0u64
+}
+
+// ---- Schedulers --------------------------------------------------------------------------------
+
+/// Has two tasks pass a turn to and fro, `n` times each. `each` runs before every hand-off.
+priv fn place_ping_pong(n: u64, each: std.sync.Atomic<u64>) needs { std.tasks.Tasks } {
+    let turn = std.sync.Atomic.new(0u32)
+    scope {
+        let ts = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for me in 0u32..2u32 {
+            ts.push_linear(fork {
+                for _ in 0u64..n {
+                    while turn.load(std.sync.Ordering.SeqCst) != me { park_u32(atomic_addr<u32>(turn), 1u32 - me) }
+                    let _ = each.fetch_add(1u64, std.sync.Ordering.SeqCst)
+                    turn.store(1u32 - me, std.sync.Ordering.SeqCst)
+                    wake_all_u32(atomic_addr<u32>(turn))
+                }
+            })
+        }
+        ts.drain_with { move t => t.join_ok() }
+    }
+}
+
+test "in ping-pong over 90% of the woken tasks run next" {
+    if place_among() < 2u64 { return }
+    // Then each wait sends the task on, and if its new scheduler sleeps it runs there and not next to its waker.
+    if place_moved() { return }
+    provide { std.tasks.Tasks = std.tasks.FiberTasks } {
+        scope {
+            let hits = fiber_count(FS_NEXT_HITS)
+            let parks = fiber_count(FS_PARKS)
+            place_ping_pong(200_000u64, std.sync.Atomic.new(0u64))
+            hits = fiber_count(FS_NEXT_HITS) - hits
+            parks = fiber_count(FS_PARKS) - parks
+            assert parks > 100_000u64
+            assert hits * 10u64 > parks * 9u64
+            assert std.tasks.runtime_stats().schedulers.len() >= 2u64
+        }
+    }
+}
+
+/// Whether every wait and yield sends the task to another scheduler (`BLOOD_FIBER_MIGRATE=1`).
+priv fn place_moved() -> bool { provide { std.tasks.Tasks = std.tasks.FiberTasks } { scope { fb_get(fiber_sched_here(), FS_MIGRATE) != 0u64 } } }
+
+test "a third task has a turn within 4 hand-offs while all other schedulers compute" {
+    let n = place_among()
+    if n < 2u64 { return }
+    // Then a yield puts the third task behind one that computes to the end.
+    if place_moved() { return }
+    // With more schedulers than a small machine has cores these share theirs with those that compute, and a million takes over 10 s.
+    let total: u64 = if n <= 4u64 { 1_000_000u64 } else { 200_000u64 }
+    provide { std.tasks.Tasks = std.tasks.FiberTasks } {
+        let over = std.sync.Atomic.new(0u32)
+        let busy = std.sync.Atomic.new(0u64)
+        let handoffs = std.sync.Atomic.new(0u64)
+        let worst: u64 = 0u64
+        let fours: u64 = 0u64
+        scope {
+            let ts = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for _ in 1u64..n {
+                ts.push_linear(fork {
+                    let _ = busy.fetch_add(1u64, std.sync.Ordering.SeqCst)
+                    while over.load(std.sync.Ordering.SeqCst) == 0u32 {}
+                })
+            }
+            // Without a wait, so that this one stays free of them.
+            while busy.load(std.sync.Ordering.SeqCst) != n - 1u64 {}
+            let third = fork {
+                let most: u64 = 0u64
+                let fours: u64 = 0u64
+                let seen: u64 = 0u64
+                while handoffs.load(std.sync.Ordering.SeqCst) == 0u64 { std.tasks.fiber_yield() }
+                while seen < total {
+                    seen = handoffs.load(std.sync.Ordering.SeqCst)
+                    std.tasks.fiber_yield()
+                    let now = handoffs.load(std.sync.Ordering.SeqCst)
+                    if now < total { most = std.num.max<u64>(most, now - seen); if now - seen > 3u64 { fours += 1u64 } }
+                }
+                (most, fours)
+            }
+            place_ping_pong(total / 2u64, handoffs)
+            let (most, over_three) = third.join_ok()
+            worst = most
+            fours = over_three
+            over.store(1u32, std.sync.Ordering.SeqCst)
+            ts.drain_with { move t => t.join_ok() }
+        }
+        // Three that run next. One more when they come after a turn from the line: at the start, and when a task that may not
+        // move (the one that trims stacks) has sent the one that runs next there.
+        assert worst >= 1u64 && worst <= 4u64
+        assert fours <= 100u64
+    }
+}
+
+/// The word a task waits on, and how often it ran, for task `i`; each on a line of its own in `at`.
+priv fn place_word(at: u64, i: u64) -> u64 { at + i * 64u64 }
+priv fn place_ran(at: u64, i: u64) -> u64 { at + i * 64u64 + 8u64 }
+priv fn place_load(at: u64) -> u32 { std.rt.atomic_load_at<u32>(at, std.sync.Ordering.SeqCst) }
+
+test "of 1,000,000 wakes from 8 outside threads each has its task run once" {
+    if place_among() < 2u64 { return }
+    let tasks: u64 = 125u64
+    let rounds: u32 = 1_000u32
+    let at = fiber_map(8u64 * tasks * 64u64)
+    let extra = std.sync.Atomic.new(0u64)
+    let injected = std.tasks.runtime_stats().injections
+    provide { std.tasks.Tasks = std.tasks.FiberTasks } {
+        scope {
+            let ts = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for i in 0u64..8u64 * tasks {
+                ts.push_linear(fork {
+                    for r in 0u32..rounds {
+                        while place_load(place_word(at, i)) == r { park_u32(place_word(at, i), r) }
+                        if place_load(place_word(at, i)) != r + 1u32 { let _ = extra.fetch_add(1u64, std.sync.Ordering.SeqCst) }
+                        let _ = std.rt.atomic_fetch_add_at<u32>(place_ran(at, i), 1u32, std.sync.Ordering.SeqCst)
+                    }
+                })
+            }
+            std.tasks.blocking() { place_storm(at, tasks, rounds) }
+            ts.drain_with { move t => t.join_ok() }
+        }
+    }
+    for i in 0u64..8u64 * tasks { assert place_load(place_ran(at, i)) == rounds }
+    assert extra.load(std.sync.Ordering.SeqCst) == 0u64
+    let stats = std.tasks.runtime_stats()
+    assert stats.injected == 0u64
+    assert stats.injections - injected > 100_000u64
+}
+
+/// The 8 threads. Each wakes its tasks one after another, and again once all have run.
+priv fn place_storm(at: u64, tasks: u64, rounds: u32) {
+    provide { std.tasks.Tasks = OffPoolTasks } {
+        scope {
+            let ts = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for k in 0u64..8u64 {
+                ts.push_linear(fork {
+                    for r in 0u32..rounds {
+                        for i in k * tasks..(k + 1u64) * tasks {
+                            std.rt.atomic_store_at<u32>(place_word(at, i), r + 1u32, std.sync.Ordering.SeqCst)
+                            wake_all_u32(place_word(at, i))
+                        }
+                        for i in k * tasks..(k + 1u64) * tasks {
+                            while place_load(place_ran(at, i)) == r { std.rt.park_u32_timeout_raw(place_ran(at, i), r, 20_000u64) }
+                        }
+                    }
+                })
+            }
+            ts.drain_with { move t => t.join_ok() }
+        }
+    }
+}
+
+// ---- One searcher ------------------------------------------------------------------------------
+
+/// Whether all `n` schedulers sleep and none of them is on call, which would soon wake by itself.
+priv fn place_at_rest(n: u64) -> bool {
+    let g = fiber_shared()
+    let asleep: u64 = 0u64
+    for i in 0u64..rt_atomic_load_u64(g, FG_SLOTS_END) {
+        let s = rt_atomic_load_u64(g, FG_SLOTS + i * 8u64)
+        // By the word it writes right before it sleeps and counts that: it says earlier that it is about to.
+        if s != 0u64 && rt_atomic_load_u64(s, FS_SLEEP_AT) != 0u64 && fiber_asleep(s) { asleep += 1u64 }
+    }
+    asleep == n && rt_atomic_load_u64(g, FG_COVER) == 0u64
+}
+
+/// Waits until all `n` schedulers are at rest, from a thread that is none; `false` after a second.
+priv fn place_all_asleep(n: u64) -> bool {
+    let until = monotonic_ns() + 1_000_000_000u64
+    loop {
+        // Twice, some time apart: one that wakes for a moment and sleeps again is seen in between.
+        if place_at_rest(n) { fiber_block_nap(200_000u64); if place_at_rest(n) { break true } }
+        if monotonic_ns() > until { break false }
+        fiber_block_nap(20_000u64)
+    }
+}
+
+/// 200 times: once all schedulers sleep, has a waiting task run `job` by a wake from outside. Answers how often more than one
+/// scheduler had to wake for that, counted by the sleeps that followed.
+priv fn place_wakes(n: u64, job: fn(u64) -> ()) -> u64 {
+    let at = fiber_map(64u64)
+    let more = std.sync.Atomic.new(0u64)
+    provide { std.tasks.Tasks = std.tasks.FiberTasks } {
+        scope {
+            let one = fork {
+                for r in 0u32..200u32 {
+                    while place_load(at) == r { park_u32(at, r) }
+                    job(at)
+                    let _ = std.rt.atomic_fetch_add_at<u32>(place_ran(at, 0u64), 1u32, std.sync.Ordering.SeqCst)
+                }
+            }
+            std.tasks.blocking() {
+                for r in 0u32..200u32 {
+                    assert place_all_asleep(n)
+                    let before = fiber_count(FS_SLEEPS)
+                    std.rt.atomic_store_at<u32>(at, r + 1u32, std.sync.Ordering.SeqCst)
+                    wake_all_u32(at)
+                    while place_load(place_ran(at, 0u64)) == r { fiber_block_nap(10_000u64) }
+                    assert place_all_asleep(n)
+                    if fiber_count(FS_SLEEPS) - before > 1u64 { let _ = more.fetch_add(1u64, std.sync.Ordering.SeqCst) }
+                }
+            }
+            one.join_ok()
+        }
+    }
+    more.load(std.sync.Ordering.SeqCst)
+}
+
+test "a task woken while all schedulers sleep wakes one of them" {
+    let n = place_among()
+    if n < 2u64 { return }
+    // A few times the task that trims stacks wakes too.
+    assert place_wakes(n, |_at: u64| { () }) <= 10u64
+}
+
+/// Forks one task without a wait and computes until it has run. Answers whether more than one sleeper was called.
+priv fn place_new_beside(n: u64) -> bool needs { std.tasks.Tasks } {
+    let ran = std.sync.Atomic.new(0u32)
+    scope {
+        let until = monotonic_ns() + 1_000_000_000u64
+        while place_load(fiber_shared() + FG_ASLEEP).to_u64() != n - 1u64 && monotonic_ns() < until {}
+        let kicks = fiber_count(FS_KICKS)
+        let one = fork { ran.store(1u32, std.sync.Ordering.SeqCst) }
+        while ran.load(std.sync.Ordering.SeqCst) == 0u32 {}
+        let more = fiber_count(FS_KICKS) - kicks > 1u64
+        one.join_ok()
+        more
+    }
+}
+
+test "a new task beside a computing one wakes at most one of the schedulers that sleep" {
+    let n = place_among()
+    if n < 2u64 { return }
+    provide { std.tasks.Tasks = std.tasks.FiberTasks } {
+        let more: u64 = 0u64
+        for _ in 0u64..100u64 { if place_new_beside(n) { more += 1u64 } }
+        assert more <= 5u64
+    }
+}
+
+priv fn place_compute(ms: u64) { let until = monotonic_ns() + ms * 1_000_000u64; while monotonic_ns() < until {} }
+
+/// Rounds of 10 in which, after all schedulers slept, a task that is woken from outside and then computes 200 ms holds up what
+/// it left on its scheduler for over 100 ms: a task it woke, or with `deadline` one it set for itself and looks for.
+priv fn place_left_behind(n: u64, deadline: bool) -> u64 {
+    let at = fiber_map(64u64)
+    let late = std.sync.Atomic.new(0u64)
+    provide { std.tasks.Tasks = std.tasks.FiberTasks } {
+        scope {
+            let other = fork {
+                for r in 0u32..(if deadline { 0u32 } else { 10u32 }) {
+                    while place_load(at + 32u64) == r { park_u32(at + 32u64, r) }
+                    let now = monotonic_ns()
+                    if now - rt_atomic_load_u64(at, 40u64) > 100_000_000u64 { let _ = late.fetch_add(1u64, std.sync.Ordering.SeqCst) }
+                }
+            }
+            let one = fork {
+                for r in 0u32..10u32 {
+                    while place_load(at) == r { park_u32(at, r) }
+                    let from = monotonic_ns()
+                    if deadline { place_deadline(from, late) } else {
+                        std.rt.atomic_store_at<u64>(at + 40u64, from, std.sync.Ordering.SeqCst)
+                        std.rt.atomic_store_at<u32>(at + 32u64, r + 1u32, std.sync.Ordering.SeqCst)
+                        wake_all_u32(at + 32u64)
+                        place_compute(200u64)
+                    }
+                    let _ = std.rt.atomic_fetch_add_at<u32>(place_ran(at, 0u64), 1u32, std.sync.Ordering.SeqCst)
+                }
+            }
+            std.tasks.blocking() {
+                for r in 0u32..10u32 {
+                    assert place_all_asleep(n)
+                    std.rt.atomic_store_at<u32>(at, r + 1u32, std.sync.Ordering.SeqCst)
+                    wake_all_u32(at)
+                    while place_load(place_ran(at, 0u64)) == r { fiber_block_nap(1_000_000u64) }
+                }
+            }
+            one.join_ok()
+            other.join_ok()
+        }
+    }
+    late.load(std.sync.Ordering.SeqCst)
+}
+
+/// Sets itself a deadline of 20 ms and computes until that has come, or for 500 ms.
+priv fn place_deadline(from: u64, late: std.sync.Atomic<u64>) needs { std.tasks.Tasks } {
+    let _ = std.tasks.with_deadline<()>(from + 20_000_000u64) {
+        while !std.tasks.scope_cancelled() && monotonic_ns() - from < 500_000_000u64 {}
+    }
+    if monotonic_ns() - from > 100_000_000u64 { let _ = late.fetch_add(1u64, std.sync.Ordering.SeqCst) }
+}
+
+test "after all slept, a task woken by one that then computes does not wait for it" {
+    let n = place_among()
+    if n < 2u64 { return }
+    // One of 10 may be the fault of a busy machine.
+    assert place_left_behind(n, false) <= 1u64
+}
+
+test "after all slept, a deadline comes to a task that computes and looks for it" {
+    let n = place_among()
+    if n < 2u64 { return }
+    assert place_left_behind(n, true) <= 1u64
+}

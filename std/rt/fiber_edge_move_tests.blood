@@ -1,0 +1,516 @@
+/// What a cheap task takes along when it goes on under another scheduler after a wait: its waits on descriptors, the
+/// wakes of its polls, its stack, and the owner of its [[std.hot]] boxes. With several schedulers each test sends its
+/// tasks to another one at every wait ([[fiber_handoff_test]]).
+///
+/// As in `fiber_handoff_tests.blood` a task has no timer and ends on the scheduler that started it. It asks for its
+/// scheduler in a function that is never inlined, since compiled code may keep a thread-local's address across a wait.
+namespace std.rt
+
+@inline(never)
+priv fn edge_here() -> u64 { fiber_sched_here() }
+
+@inline(never)
+priv fn edge_task() -> u64 { fb_get(fiber_sched_here(), FS_CUR) }
+
+/// Yields, and goes on under `to`, or any other scheduler if that is 0.
+priv fn edge_go(to: u64) { let _ = det_sched_dispatch(FIBER_OP_GO, edge_here(), to, 0, 0) }
+
+priv fn edge_home(home: u64) { if edge_here() != home { edge_go(home) } }
+
+/// Starts a raw task counted in `live`: no code of a scope or a handle runs around `job`.
+priv fn edge_fork(live: std.sync.Atomic<u64>, job: || -> ()) {
+    let (code, env, pay) = fiber_job_parts(job)
+    let _ = fiber_fork_on(0, atomic_addr<u64>(live), code, env, pay)
+}
+
+priv fn edge_join(live: std.sync.Atomic<u64>) {
+    loop {
+        let left = live.load(std.sync.Ordering.SeqCst)
+        if left == 0 { break }
+        park_u32(atomic_addr<u64>(live), left.to_u32())
+    }
+}
+
+priv fn edge_add(a: std.sync.Atomic<u64>, by: u64) { let _ = a.fetch_add(by, std.sync.Ordering.SeqCst) }
+
+priv fn edge_get(a: std.sync.Atomic<u64>) -> u64 { a.load(std.sync.Ordering.SeqCst) }
+
+/// Runs `body` in a scope of cheap tasks under forced moves, and asks for `moves` of them.
+priv fn edge_moving(moves: u64, body: || -> ()) {
+    if !fiber_supported() { return }
+    provide { std.tasks.Tasks = std.tasks.FiberTasks } {
+        scope {
+            let before = fiber_count(FS_MOVES)
+            fiber_handoff_test(true, 0, false)
+            body()
+            fiber_handoff_test(false, 0, false)
+            // Tasks that others take run side by side and often need not wait. What is left are the moves they ask for.
+            if fiber_workers() > 1 { assert fiber_count(FS_MOVES) - before >= (if fiber_steals() { moves / 2 } else { moves }) }
+        }
+    }
+}
+
+// ---- Sleeps ------------------------------------------------------------------------------------
+
+@inline(never)
+priv fn edge_sleep(ns: u64) { let _ = det_sched_dispatch(FIBER_OP_PARK_FOR, edge_here(), 0, 0, ns) }
+
+// The scheduler that fires the timer has nothing else to do and would take the task back. Not every time: a
+// scheduler that is awake when the sleep ends gets no more than its chance at the task.
+test "a sleep under forced moves ends on another scheduler, with stealing on too" {
+    let moved = std.sync.Atomic.new(0u64)
+    edge_moving(0, || -> () {
+        let live = std.sync.Atomic.new(1u64)
+        edge_fork(live, || -> () {
+            let home = edge_here()
+            for _ in 0u64..200u64 {
+                let before = edge_here()
+                edge_sleep(200_000)
+                if edge_here() != before { edge_add(moved, 1) }
+            }
+            edge_home(home)
+        })
+        edge_join(live)
+        if fiber_workers() > 1 { assert edge_get(moved) >= 100 }
+    })
+}
+
+// ---- Descriptors -------------------------------------------------------------------------------
+
+/// One byte from `fd`: 1, or 0 when there is none yet, or 2 for an end or an error.
+@inline(never)
+priv fn edge_read(fd: i32) -> u64 {
+    let b: [u8; 1] = [0u8; 1]
+    provide { std.os.Libc } {
+        let n = std.os.Libc.read(fd, mut b[..]) catch { e => return if e.code == std.os.EAGAIN || e.code == std.os.EINTR { 0u64 } else { 2u64 } }
+        if n == 1 { 1 } else { 2 }
+    }
+}
+
+@inline(never)
+priv fn edge_write(fd: i32) -> bool {
+    let b: [u8; 1] = [7u8; 1]
+    provide { std.os.Libc } { (std.os.Libc.write(fd, b[..]) catch { _ => 0i64 }) == 1 }
+}
+
+/// Reads one byte, and waits the way `kind` says while there is none. `false`: the end, or a wait that failed.
+priv fn edge_take(fd: i32, kind: u64) -> bool {
+    loop {
+        let got = edge_read(fd)
+        if got != 0 { break got == 1 }
+        // A task stays for the wait of a poll, so it moves before that.
+        if kind == 3 { edge_go(0) }
+        let op = if kind == 3 { FIBER_OP_POLL_FD } else { FIBER_OP_WAIT_FD }
+        let how = [FIBER_FD_TRIED, 0u64, FIBER_FD_CANCEL, 0u64][kind]
+        let ready = det_sched_dispatch(op, edge_here(), fd.to_u64(), FD_IN | how, FIBER_FOREVER)
+        if ready >= FIBER_FD_ERRNO { break false }
+    }
+}
+
+priv fn edge_echo(fd: i32, rounds: u64, kind: u64, done: std.sync.Atomic<u64>) {
+    let home = edge_here()
+    let n = loop (n: u64 = 0) {
+        if n == rounds || !edge_take(fd, kind) || !edge_write(fd) { break n }
+        continue(n + 1)
+    }
+    edge_add(done, n)
+    edge_home(home)
+}
+
+priv fn edge_ask(fd: i32, rounds: u64, kind: u64, done: std.sync.Atomic<u64>) {
+    let home = edge_here()
+    let n = loop (n: u64 = 0) {
+        if n == rounds || !edge_write(fd) || !edge_take(fd, kind) { break n }
+        continue(n + 1)
+    }
+    edge_add(done, n)
+    edge_home(home)
+}
+
+/// Whether a task is linked to one of the counts of `fd`.
+priv fn edge_waited_on(fd: i32) -> bool {
+    let e = fiber_fd_entry(fd.to_u64())
+    let found = false
+    for at in [e + FD_ANY, e + FD_READ, e + FD_WRITE] {
+        let b = fiber_shared_bucket(at)
+        fiber_bucket_lock(b)
+        let f = fb_get(b, 0)
+        while f != 0 && fb_get(f, FB_WADDR) != at { f = fb_get(f, FB_WNEXT) }
+        fiber_bucket_unlock(b)
+        if f != 0 { found = true }
+    }
+    found
+}
+
+priv fn edge_fds() -> u64 needs { std.sys.Fs } { (std.sys.Fs.list("/proc/self/fd") catch { _ => return 0 }).len() }
+
+/// 25,000 round trips over 5 connections, whose ends wait the way `kind` says and move at each wait.
+priv fn edge_trips(kind: u64) fails { std.os.Errno } {
+    if !fiber_supported() { return }
+    provide { std.sys.Host } {
+        let fds: Vec<i32> = []
+        // The sets of the schedulers and the first descriptors are there after one round.
+        for round in 0..2u64 {
+            let before = edge_fds()
+            let rounds: u64 = if round == 0 { 10 } else { 5_000 }
+            let done = std.sync.Atomic.new(0u64)
+            let stuck = std.sync.Atomic.new(0u64)
+            fds.clear()
+            for _ in 0..5u64 {
+                let (a, b) = provide { std.os.Libc } { std.os.unix_pair_nonblocking()? }
+                fds.push(std.os.into_raw(move a))
+                fds.push(std.os.into_raw(move b))
+            }
+            let ends = fds.view_of()
+            edge_moving(if round == 0 { 0 } else { 10_000 }, || -> () {
+                let live = std.sync.Atomic.new(10u64)
+                for i in 0..5u64 {
+                    let (a, b) = (ends[i * 2], ends[i * 2 + 1])
+                    edge_fork(live, || -> () { edge_echo(a, rounds, kind, done) })
+                    edge_fork(live, || -> () { edge_ask(b, rounds, kind, done) })
+                }
+                edge_join(live)
+                for fd in ends { if edge_waited_on(fd) { edge_add(stuck, 1) } }
+            })
+            for fd in ends { provide { std.os.Libc } { std.os.close_quiet(move std.os.from_raw(fd)) } }
+            assert edge_get(done) == 10 * rounds
+            assert edge_get(stuck) == 0
+            // A scheduler that took its first such task in this round has opened its epoll set, of two.
+            let sets = if fiber_steals() { 2 * (fiber_workers() + 1) } else { 0 }
+            if round == 1 { assert edge_fds() >= before && edge_fds() <= before + sets }
+        }
+    }
+}
+
+test "a task that moves at each wait for a socket it tried gets every message" { edge_trips(0)? }
+test "a task that moves at each wait for a socket gets every message" { edge_trips(1)? }
+test "a task that moves at each wait for a socket, which a cancel could end, gets every message" { edge_trips(2)? }
+test "a task that moves between polls of a socket gets every message" { edge_trips(3)? }
+
+// ---- Poll wakes --------------------------------------------------------------------------------
+
+/// A task that polls without a descriptor and the one that ends each of its waits.
+priv struct EdgePoll {
+    /// The poller's block; the round it is about to wait in, and the one the waker has told of.
+    task: std.sync.Atomic<u64>,
+    said: std.sync.Atomic<u64>,
+    told: std.sync.Atomic<u64>,
+    /// Wakes that are over.
+    wakes: std.sync.Atomic<u64>,
+}
+
+/// Gives way until `word` is at least `want`.
+priv fn edge_until(word: std.sync.Atomic<u64>, want: u64) {
+    loop (looks: u64 = 0) {
+        if edge_get(word) >= want { break }
+        if looks == 2_000 { edge_go(0); continue(0) }
+        continue(looks + 1)
+    }
+}
+
+priv fn edge_poller(p: EdgePoll, rounds: u64) {
+    let home = edge_here()
+    p.task.store(edge_task(), std.sync.Ordering.SeqCst)
+    fiber_stack_pin()
+    for r in 1..=rounds {
+        p.said.store(r, std.sync.Ordering.SeqCst)
+        // Goes on once told only: a wake that is lost leaves it here for good.
+        while edge_get(p.told) < r { let _ = det_sched_dispatch(FIBER_OP_POLL_FD, edge_here(), 0xFFFF_FFFF, FD_IN, FIBER_FOREVER) }
+        // So that wakes meet moves of every kind, not only that of the wait.
+        if r % 3 == 0 { edge_go(0) }
+    }
+    edge_until(p.wakes, rounds)
+    edge_home(home)
+}
+
+@inline(never)
+priv fn edge_poll_wake(task: u64) { fiber_poll_wake(task) }
+
+priv fn edge_poll_waker(p: EdgePoll, rounds: u64) {
+    let home = edge_here()
+    for r in 1..=rounds {
+        edge_until(p.said, r)
+        for k in 0..(r % 64) * 8 { let _ = std.u64.black_box(k) }
+        p.told.store(r, std.sync.Ordering.SeqCst)
+        edge_poll_wake(edge_get(p.task))
+        edge_add(p.wakes, 1)
+    }
+    edge_home(home)
+}
+
+/// `rounds` wakes for each of two pollers, whose switch is held back `delay` turns of a loop. A lost one ends the test
+/// by its time limit.
+priv fn edge_poll_race(rounds: u64, delay: u64) {
+    edge_moving(rounds, || -> () {
+        fiber_handoff_test(true, delay, false)
+        let pairs = [EdgePoll { task: std.sync.Atomic.new(0u64), said: std.sync.Atomic.new(0u64), told: std.sync.Atomic.new(0u64), wakes: std.sync.Atomic.new(0u64) } for _ in 0..2u64]
+        let live = std.sync.Atomic.new(4u64)
+        for i in 0..2u64 {
+            edge_fork(live, || -> () { edge_poller(pairs[i], rounds) })
+            edge_fork(live, || -> () { edge_poll_waker(pairs[i], rounds) })
+        }
+        edge_join(live)
+        for i in 0..2u64 { assert edge_get(pairs[i].wakes) == rounds }
+    })
+}
+
+test "a wake of a poll finds a task that moves, the first quarter" { edge_poll_race(12_500, 0) }
+test "a wake of a poll finds a task that moves, the second quarter" { edge_poll_race(12_500, 0) }
+test "a wake of a poll finds a task that moves late, the first quarter" { edge_poll_race(12_500, 100) }
+test "a wake of a poll finds a task that moves late, the second quarter" { edge_poll_race(12_500, 100) }
+
+test "a wake that finds its task on the way to another scheduler ends the task's next poll" {
+    if !fiber_supported() { return }
+    provide { std.tasks.Tasks = std.tasks.FiberTasks } {
+        scope {
+            let task = edge_task()
+            let home = fb_get(task, FB_SCHED)
+            // A scheduler that never looks at a list again, as one of a scope that has ended.
+            fb_set(task, FB_SCHED, edge_list())
+            fiber_poll_wake(task)
+            fb_set(task, FB_SCHED, home)
+            let began = monotonic_ns()
+            let _ = det_sched_dispatch(FIBER_OP_POLL_FD, edge_here(), 0xFFFF_FFFF, FD_IN, 3_000_000_000)
+            assert monotonic_ns() - began < 2_000_000_000
+        }
+    }
+}
+
+// ---- Stacks ------------------------------------------------------------------------------------
+
+/// Fills 64 words of the stack, waits for `gate`, moves, and counts in `torn` what changed.
+priv fn edge_canary(own: u64, gate: std.sync.Atomic<u32>, torn: std.sync.Atomic<u64>, sum: std.sync.Atomic<u64>) {
+    let home = edge_here()
+    let marks: [u64; 64] = [0u64; 64]
+    for k in 0..64u64 { marks[k] = std.u64.black_box((own << 8) ^ k) }
+    if gate.load(std.sync.Ordering.SeqCst) == 0 { let _ = det_sched_dispatch(FIBER_OP_PARK_ON, edge_here(), atomic_addr<u32>(gate), 0, 0) }
+    edge_go(0)
+    let bad: u64 = 0
+    for k in 0..64u64 { if marks[k] != ((own << 8) ^ k) { bad += 1 } }
+    if bad != 0 { edge_add(torn, bad) }
+    edge_add(sum, own)
+    edge_home(home)
+}
+
+/// 50,000 tasks, 500 at a time, with a look for idle stacks as often as there can be one.
+priv fn edge_stacks() {
+    fiber_stack_times(1, 1)
+    defer fiber_stack_times(0, 0)
+    edge_moving(50_000, || -> () {
+        let torn = std.sync.Atomic.new(0u64)
+        let sum = std.sync.Atomic.new(0u64)
+        let trims = fiber_count(FS_TRIMS)
+        for round in 0..100u64 {
+            let gate = std.sync.Atomic.new(0u32)
+            let live = std.sync.Atomic.new(500u64)
+            fiber_handoff_test(false, 0, false)
+            for i in 0..500u64 { edge_fork(live, || -> () { edge_canary(round * 500 + i, gate, torn, sum) }) }
+            // Some find the gate open. The others wait on the scheduler they ran on, whose list they are on; every 20th
+            // time long enough to be trimmed there.
+            for _ in 0..round % 8 { edge_go(0) }
+            if round % 20 == 0 { for _ in 0..4u64 { park_u32_timeout(atomic_addr<u32>(gate), 0, 1_000_000) } }
+            fiber_handoff_test(true, 0, false)
+            gate.store(1, std.sync.Ordering.SeqCst)
+            wake_all_u32(atomic_addr<u32>(gate))
+            edge_join(live)
+        }
+        assert edge_get(torn) == 0
+        assert edge_get(sum) == 50_000 * 49_999 / 2
+        assert fiber_count(FS_TRIMS) > trims
+    })
+}
+
+// A million in all, in tests that each keep within the suites' 10 s, also on a busy machine.
+test "stacks stay whole when tasks move and idle stacks are trimmed at once, 1 of 20" { edge_stacks() }
+test "stacks stay whole when tasks move and idle stacks are trimmed at once, 2 of 20" { edge_stacks() }
+test "stacks stay whole when tasks move and idle stacks are trimmed at once, 3 of 20" { edge_stacks() }
+test "stacks stay whole when tasks move and idle stacks are trimmed at once, 4 of 20" { edge_stacks() }
+test "stacks stay whole when tasks move and idle stacks are trimmed at once, 5 of 20" { edge_stacks() }
+test "stacks stay whole when tasks move and idle stacks are trimmed at once, 6 of 20" { edge_stacks() }
+test "stacks stay whole when tasks move and idle stacks are trimmed at once, 7 of 20" { edge_stacks() }
+test "stacks stay whole when tasks move and idle stacks are trimmed at once, 8 of 20" { edge_stacks() }
+test "stacks stay whole when tasks move and idle stacks are trimmed at once, 9 of 20" { edge_stacks() }
+test "stacks stay whole when tasks move and idle stacks are trimmed at once, 10 of 20" { edge_stacks() }
+test "stacks stay whole when tasks move and idle stacks are trimmed at once, 11 of 20" { edge_stacks() }
+test "stacks stay whole when tasks move and idle stacks are trimmed at once, 12 of 20" { edge_stacks() }
+test "stacks stay whole when tasks move and idle stacks are trimmed at once, 13 of 20" { edge_stacks() }
+test "stacks stay whole when tasks move and idle stacks are trimmed at once, 14 of 20" { edge_stacks() }
+test "stacks stay whole when tasks move and idle stacks are trimmed at once, 15 of 20" { edge_stacks() }
+test "stacks stay whole when tasks move and idle stacks are trimmed at once, 16 of 20" { edge_stacks() }
+test "stacks stay whole when tasks move and idle stacks are trimmed at once, 17 of 20" { edge_stacks() }
+test "stacks stay whole when tasks move and idle stacks are trimmed at once, 18 of 20" { edge_stacks() }
+test "stacks stay whole when tasks move and idle stacks are trimmed at once, 19 of 20" { edge_stacks() }
+test "stacks stay whole when tasks move and idle stacks are trimmed at once, 20 of 20" { edge_stacks() }
+
+/// A page that serves as a scheduler's for its list of stacks alone.
+priv fn edge_list() -> u64 {
+    let s = fiber_map(FS_BYTES)
+    // No deadline for the next look.
+    fb_set(s, FS_TEST, 1u64)
+    s
+}
+
+/// A task taken from the list of `from` on another thread than the one that looks at that list: its words hold from the
+/// moment it is off, until it is put back. Goes on after `rounds` until that thread has trimmed often enough to prove
+/// something: with one core for both it hardly gets a turn.
+priv fn edge_taker(from: u64, to: u64, f: u64, rounds: u64) -> u64 {
+    let word = fiber_stack_base(f) + FIBER_PAGE + 512u64
+    loop (r: u64 = 1, torn: u64 = 0) {
+        if r > rounds && fb_get(from, FS_TRIMS) > 1_000 { break torn }
+        fiber_ran_first(to, f)
+        let bad = loop (k: u64 = 0, bad: u64 = 0) {
+            if k == 40 { break bad }
+            atomic_store_at<u64>(word + k * 512, r, std.sync.Ordering.SeqCst)
+            continue(k + 1, if atomic_load_at<u64>(word, std.sync.Ordering.SeqCst) == r { bad } else { bad + 1 })
+        }
+        // Back, and due to be trimmed at the next look.
+        fiber_ran_drop(to, f)
+        fb_set(f, FB_RAN, 0u64)
+        fiber_ran_first(from, f)
+        for k in 0..(r % 64) * 100 { let _ = std.u64.black_box(k) }
+        continue(r + 1, torn + bad)
+    }
+}
+
+test "a stack taken from another scheduler's list is not trimmed any more" {
+    if !fiber_supported() { return }
+    fiber_stack_times(1, 0)
+    defer fiber_stack_times(0, 0)
+    let (from, to) = (edge_list(), edge_list())
+    let f = fiber_map(65_536 + FIBER_PAGE) + 65_536 + FIBER_PAGE - FIBER_BLOCK
+    fb_set(f, FB_SP, f)
+    let looking = std.sync.Atomic.new(0u64)
+    let stop = std.sync.Atomic.new(0u64)
+    let torn = std.sync.Atomic.new(0u64)
+    edge_moving(0, || -> () {
+        // One scheduler: nobody could look meanwhile.
+        if fiber_workers() == 1 { return }
+        let here = edge_here()
+        let live = std.sync.Atomic.new(1u64)
+        edge_fork(live, || -> () {
+            let home = edge_here()
+            while edge_here() == here { edge_go(0) }
+            looking.store(1, std.sync.Ordering.SeqCst)
+            while edge_get(stop) == 0 { let _ = fiber_ran_look(from) }
+            edge_home(home)
+        })
+        while edge_get(looking) == 0 { edge_go(0) }
+        edge_add(torn, edge_taker(from, to, f, 100_000))
+        stop.store(1, std.sync.Ordering.SeqCst)
+        edge_join(live)
+        assert fb_get(from, FS_TRIMS) > 1_000
+    })
+    assert edge_get(torn) == 0
+}
+
+@inline(never)
+priv fn edge_pinned() -> bool {
+    fiber_stack_pin()
+    (atomic_load_at<u32>(fb_get(fiber_sched_here(), FS_CUR) + FB_NAMES, std.sync.Ordering.SeqCst) & NAMED_FOR_GOOD) != 0
+}
+
+test "a task that has moved pins its own stack" {
+    edge_moving(1_000, || -> () {
+        let bad = std.sync.Atomic.new(0u64)
+        let live = std.sync.Atomic.new(100u64)
+        for _ in 0..100u64 {
+            edge_fork(live, || -> () {
+                let home = edge_here()
+                let own = edge_task()
+                for _ in 0..10u64 { edge_go(0) }
+                if edge_task() != own || !edge_pinned() { edge_add(bad, 1) }
+                edge_home(home)
+            })
+        }
+        edge_join(live)
+        assert edge_get(bad) == 0
+    })
+}
+
+// ---- Boxes that belong to who made them --------------------------------------------------------
+
+@inline(never)
+priv fn edge_box_make(v: u64) -> u64 { std.hot.box_new<u64>(v) }
+
+@inline(never)
+priv fn edge_box_next(h: u64) -> bool { std.hot.try_with_box_mut<u64, bool>(h, |mut v: u64| -> bool { v += 1; true }) is .Some(_) }
+
+@inline(never)
+priv fn edge_box_end(h: u64) -> u64 { std.hot.try_box_into_inner<u64>(h) ?? 0u64 }
+
+test "a task may use the box it made after each of its moves" {
+    edge_moving(10_000, || -> () {
+        let refused = std.sync.Atomic.new(0u64)
+        let sum = std.sync.Atomic.new(0u64)
+        let live = std.sync.Atomic.new(10u64)
+        for _ in 0..10u64 {
+            edge_fork(live, || -> () {
+                let home = edge_here()
+                let h = edge_box_make(0)
+                for _ in 0..1_000u64 {
+                    edge_go(0)
+                    if !edge_box_next(h) { edge_add(refused, 1) }
+                }
+                edge_add(sum, edge_box_end(h))
+                edge_home(home)
+            })
+        }
+        edge_join(live)
+        assert edge_get(refused) == 0
+        assert edge_get(sum) == 10_000
+    })
+}
+
+test "a box that is not shared is refused to another task of the same thread" {
+    if !fiber_supported() { return }
+    provide { std.tasks.Tasks = std.tasks.FiberTasks } {
+        // Made outside the scope, by the task that opened it: the thread's own, which may go on using it.
+        let h = edge_box_make(5)
+        let (mine, other) = scope {
+            let mine = edge_box_next(h)
+            let t = fork { edge_box_next(h) }
+            (mine, t.join_ok())
+        }
+        assert mine
+        assert !other
+        assert edge_box_end(h) == 6
+    }
+}
+
+/// Leaves the box `h`, lent out inside the `@export` frame of a trap, the way `@__blood_hot_unwind` does: with its
+/// value out, and to the thread.
+@inline(never)
+priv fn edge_box_unwound(h: u64) {
+    let _ = std.hot.box_take<u64>(h)
+    let base = std.rt.atomic_load_at<u64>(root_at(ROOT_HOT_TBL_BASE), std.sync.Ordering.SeqCst)
+    std.rt.atomic_store_at<u64>(base + ((h & 0xFFFF) << 6) + std.hot.HOT_SLOT_OWNER_OFF, fiber_os_tid(), std.sync.Ordering.SeqCst)
+}
+
+@inline(never)
+priv fn edge_box_put(h: u64, v: u64) -> bool { std.hot.try_box_put<u64>(h, v) is .None }
+
+test "a task puts the value back into a box that a trap left to its thread, and the box is its own again" {
+    edge_moving(100, || -> () {
+        let bad = std.sync.Atomic.new(0u64)
+        let live = std.sync.Atomic.new(100u64)
+        for i in 0..100u64 {
+            edge_fork(live, || -> () {
+                let home = edge_here()
+                let h = edge_box_make(1)
+                edge_box_unwound(h)
+                if edge_box_next(h) { edge_add(bad, 1) }
+                if !edge_box_put(h, i) { edge_add(bad, 1) }
+                edge_go(0)
+                // Not the thread's any more: this one is refused to whoever is not its task.
+                if !edge_box_next(h) { edge_add(bad, 1) }
+                if edge_box_end(h) != i + 1 { edge_add(bad, 1) }
+                let all = std.hot.box_new_shared<u64>(2)
+                edge_box_unwound(all)
+                if !edge_box_put(all, 7) || !edge_box_next(all) || edge_box_end(all) != 8 { edge_add(bad, 1) }
+                edge_home(home)
+            })
+        }
+        edge_join(live)
+        assert edge_get(bad) == 0
+    })
+}

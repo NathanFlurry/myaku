@@ -76,10 +76,11 @@ priv fn run_wal_case(dir: str, opts: Config) needs { std.sys.Fs, std.r#test.Asse
     et_close_res(move db, e1)?
     let orig: Vec<u8> = std.sys.Fs.read(wp)?
     let (f2_start, f3_start) = {
-        let s: [u8] = orig.view_of()
-        let Option.Some(f1) = wal_frame_at(s, WAL_SEG_HEADER_LEN) else { fail Error.Corrupt }
-        let Option.Some(f2) = wal_frame_at(s, f1.end) else { fail Error.Corrupt }
-        (f1.end, f2.end)
+        let s: [u8] = orig.view_of()[WAL_SEG_HEADER_LEN..orig.len()]
+        let work: WalScanWork = WalScanWork { header_probes: 0u64, bytes_hashed: 0u64, tail_steps: 0u64 }
+        let Option.Some(f1) = wal_frame_at_counted(s, 0u64, true, mut work) else { fail Error.Corrupt }
+        let Option.Some(f2) = wal_frame_at_counted(s, f1.end, true, mut work) else { fail Error.Corrupt }
+        (WAL_SEG_HEADER_LEN + f1.end, WAL_SEG_HEADER_LEN + f2.end)
     }
     let holed: Vec<u8> = et_flip_byte(orig.view_of(), f2_start + WAL_HEADER_LEN + 1u64)
     std.sys.Fs.write(wp, holed)?
@@ -999,7 +1000,7 @@ test "zero-byte, missing, or truncated active WAL fails Corrupt and never rewind
         // Truncating to 0 bytes OR replacing with a header-only WAL (missing sequences 11..=21) must fail Corrupt!
         std.sys.Fs.write(wp2, [])?
         assert et_open_corrupt(dir2, opts2)
-        std.sys.Fs.write(wp2, wal_encode_seg_header(wid2, fseq2 + 1u64))?
+        std.sys.Fs.write(wp2, wal_encode_seg_header_kind(wid2, fseq2 + 1u64, WAL_SEG_PLAIN))?
         assert et_open_corrupt(dir2, opts2)
     }
 }

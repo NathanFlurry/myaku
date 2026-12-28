@@ -1,0 +1,815 @@
+// Which tasks a set of named tasks delivers, and what starting a name again does to the task that had
+// it, follow JoinMap in src/task/join_map.rs of tokio-util 0.7.20 (MIT, see NOTICE), with two differences: a
+// key is free as soon as its task has ended, and that end is delivered also if the key was used again since.
+// The code is not Tokio's.
+
+/// `task`: tasks by key, running work as a select arm, and one task per item.
+///
+/// The task set itself is std's. A set's owner writes the task body once, and anyone holding the
+/// set starts a task by moving state in: Blood has no stored closures, so work waits as data.
+///
+/// Coming from tokio-util: `JoinMap` is [[Keyed]]. A `TaskTracker` is a `std.tasks.TaskSet` without results,
+/// and a `myaku.Gate` for whether it is closed: `close` opens the gate, and `wait` is `Gate.pass` and then
+/// `TaskSet.wait_idle`. Three things differ. `TaskSet.close` is final and refuses every later start, where a
+/// closed tracker still takes tasks. `wait_idle` goes on waiting if another task was started before the waiter
+/// ran. And the set ends its tasks when its owner leaves, where a tracker lets them run on.
+///
+/// ```blood
+/// fn serve(move name: str) -> u64 { name.len() }
+/// fn two_sessions() -> u64 needs { std.tasks.Tasks } {
+///     myaku.task.Keyed.run<u64, str, u64, u64>(myaku.task.SetOpts {}, { move name: str => serve(move name) }) { set =>
+///         let _ = set.start(1, "a")
+///         let _ = set.start(2, "b")
+///         let _ = set.cancel(1)
+///         set.len()
+///     }
+/// }
+/// ```
+namespace myaku.task
+
+/// How a set of this module runs its tasks. It is not std's `SetOpts`, so that `keep_results` has the default
+/// that is written here, whatever std's is: a set whose results somebody waits for never drops them unasked.
+///
+/// ```blood
+/// fn deep_stacks() -> myaku.task.SetOpts { .{ stack_kib: 1024 } }
+/// ```
+@derive(Copy) pub struct SetOpts {
+    /// Address space for a task's stack in KiB, as in `std.tasks.SetOpts`; 0 is the default of the process.
+    pub stack_kib: u64 = 0,
+    /// Start a task on the less loaded of two cores and not always on the starter's.
+    pub spread: bool = true,
+    /// Deliver what each task of a [[Keyed]] returned. The queue of ends has no limit, so take them, or turn
+    /// this off. A [[WorkSet]] does not ask: its results go to each [[Work]].
+    pub keep_results: bool = true,
+}
+
+/// The set was opened with `keep_results: false`, so there is no end to wait for. See [[Keyed.wait_idle]].
+@derive(std.Eq, std.Show, Copy) pub struct NoResults {}
+
+/// What std's set is told. It keeps no results: its queue knows neither keys nor work.
+priv fn task_std_opts(o: SetOpts) -> std.tasks.SetOpts { std.tasks.SetOpts { stack_kib: o.stack_kib, spread: o.spread, keep_results: false } }
+
+/// What a handle asks of the owner of its set.
+@derive(Copy) priv enum TaskOrder {
+    Cancel(std.tasks.TaskKey),
+    /// Take no more tasks and cancel all there are.
+    Shut,
+}
+
+/// The set takes tasks.
+priv const TASK_OPEN: u32 = 0
+/// A shutdown was called. Handles refuse a start from here on. A start that was past that check can still be let in.
+priv const TASK_CLOSING: u32 = 1
+/// The set itself refuses, and every task it had let in was cancelled.
+priv const TASK_SHUT: u32 = 2
+
+/// How a handle has its set shut, and hears of it.
+priv struct TaskStop {
+    orders: std.sync.Sink<TaskOrder>,
+    /// How far the end of the set is: [[TASK_OPEN]], [[TASK_CLOSING]] or [[TASK_SHUT]], and never back.
+    phase: Shared<Atomic<u32>>,
+    /// Wakes whoever waits for a task to end or for the set to shut.
+    wakes: myaku.Notify,
+}
+
+priv fn task_stop_new(orders: std.sync.Channel<TaskOrder>) -> TaskStop { TaskStop { orders: orders.sink(), phase: Shared.new_atomic<u32>(TASK_OPEN), wakes: myaku.Notify.new() } }
+priv fn task_stop_share(s: TaskStop) -> TaskStop { TaskStop { orders: s.orders.share(), phase: s.phase.share(), wakes: s.wakes.share() } }
+priv fn task_stop_release(move s: TaskStop) {
+    let TaskStop { orders, phase, wakes } = s
+    std.sync.Sink.release(move orders)
+    Shared.release_atomic<u32>(move phase)
+    wakes.release()
+}
+priv fn task_phase(s: TaskStop) -> u32 { Shared.with(s.phase) { v => v.load(std.sync.Ordering.Acquire) } }
+/// Whether a handle refuses a start.
+priv fn task_refuses(s: TaskStop) -> bool { task_phase(s) != TASK_OPEN }
+priv fn task_is_shut(s: TaskStop) -> bool { task_phase(s) == TASK_SHUT }
+priv fn task_stop_told(s: TaskStop) {
+    Shared.with(s.phase) { v => v.store(TASK_SHUT, std.sync.Ordering.Release) }
+    s.wakes.notify_all()
+}
+
+/// Has the set of `s` shut, and waits until it is and `left` answers 0, or until `limit` is over, which it
+/// answers with `false`. A cancel of the caller's scope does not cut the wait: a shutdown often follows from
+/// one, and the wait has its limit.
+priv fn task_shutdown(s: TaskStop, limit: std.time.Duration, left: || -> u64) -> bool needs { std.sys.Poll } {
+    let done = false
+    let due = myaku.time.Deadline.after(limit)
+    // Registered first, so nothing that happens from here on is missed.
+    let w = s.wakes.waiter()
+    defer myaku.Waiter.close(move w)
+    // Said here and not left to the owner's helper, which may come to the order only after `limit` is over: no
+    // start made after this call may be let in. A set that is shut already stays so.
+    let _ = Shared.with(s.phase) { v => v.compare_exchange(TASK_OPEN, TASK_CLOSING, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire) }
+    // Refused once the owner has left. The set is shut then, or about to be.
+    let _ = s.orders.send(.Shut)
+    let _ = std.tasks.shielded() { std.tasks.with_deadline(due.ns()) {
+        loop {
+            if task_is_shut(s) && left() == 0 {
+                done = true
+                break
+            }
+            w.wait() catch { std.tasks.Cancelled { .. } => break }
+        }
+    } }
+    done
+}
+
+/// Whether a wait of the calling task failed because the task was cancelled. A body that returned without
+/// that has a value that counts, also if a cancel came before it returned.
+///
+/// Each task of a set runs in a scope of its own, so this holds as well when the scope around the whole set is
+/// cancelled and other tasks were cut. Rejected: `CancelToken.noticed`, which gives all of them one answer then.
+priv fn task_was_cut() -> bool { std.tasks.scope_cut() }
+
+/// Tasks named by a key the caller chooses, one per key.
+///
+/// ```blood
+/// fn reap(set: myaku.task.Keyed<u64, str, u64>, mut sel: myaku.Select) -> u64 needs { std.sys.Poll } fails { myaku.Closed, myaku.task.NoResults, std.tasks.Cancelled } {
+///     let mine = set.share()
+///     defer myaku.task.Keyed.release<u64, str, u64>(move mine)
+///     let first = sel.signal()
+///     mine.attach(sel, first)
+///     let _ = mine.arm(mut sel)
+///     if !mine.contains(1) { return 0 }
+///     let (key, end) = mine.next()?
+///     match end { .Finished(n) => key + n, .Cancelled | .Trapped { .. } => key }
+/// }
+/// ```
+pub struct Keyed<K, S, R> {
+    priv book: KeyedBook<K, R>,
+    /// What [[Keyed.next]] hands out.
+    priv ended: std.sync.Receiver<(K, std.tasks.TaskEnd<R>)>,
+    priv spawner: std.tasks.Spawner<KeyedJob<K, S>>,
+    /// Tells the handles of one set apart, for the arms that end with theirs.
+    priv id: u64,
+}
+
+/// What a task is started with.
+priv struct KeyedJob<K, S> { key: K, id: u64, state: S }
+
+/// Which key has which task, and how to change that: send a note, then have the table read its notes.
+///
+/// Rejected: changing the table in the block that holds its lock. The compiler does not let such a block use
+/// a value whose type the caller chooses, which a key is, but the table can take one out of a queue.
+priv struct KeyedBook<K, R> {
+    table: Shared<Mutex<KeyedTable<K, R>>>,
+    notes: std.sync.Sink<KeyedNote<K, R>>,
+    /// Numbers the tasks from 1, to tell those that had the same key apart.
+    ids: Shared<Atomic<u64>>,
+    /// Its `wakes` go to the tasks in [[Keyed.next]] too: a task ended, or none is left.
+    stop: TaskStop,
+    /// Fires the arms: a task ended. Apart from `stop.wakes` because an arm must stay quiet when the set runs
+    /// empty: there would be nothing for the select's owner to take.
+    arms: myaku.Notify,
+    /// Whether ends are delivered.
+    keep: bool,
+}
+
+priv enum KeyedNote<K, R> {
+    /// Task `id` takes `key`, from whichever task has it.
+    Start { key: K, id: u64 },
+    /// Task `id` runs as `task`.
+    Started { key: K, id: u64, task: std.tasks.TaskKey },
+    /// The set was closed, so task `id` never ran.
+    Refused { key: K, id: u64 },
+    /// The body of task `id` returned.
+    Ended { key: K, id: u64, end: std.tasks.TaskEnd<R> },
+    Cancel { key: K, found: Shared<Atomic<u32>> },
+    Find { key: K, found: Shared<Atomic<u32>> },
+    /// Send the key of every task that has not ended.
+    Names { to: std.sync.Sink<K> },
+}
+
+/// The task that has a key now.
+@derive(Copy) priv struct KeyedTask {
+    id: u64,
+    /// `None` for the moment between having the key and running.
+    task: Option<std.tasks.TaskKey>,
+    /// Cancelled by key.
+    cut: bool,
+}
+
+priv struct KeyedTable<K, R> {
+    notes: std.sync.Receiver<KeyedNote<K, R>>,
+    running: Map<K, KeyedTask>,
+    /// Tasks that lost their key to a newer one and have not ended, and the key each had.
+    replaced: Map<u64, K>,
+    ended: std.sync.Sink<(K, std.tasks.TaskEnd<R>)>,
+    orders: std.sync.Sink<TaskOrder>,
+    /// Whether ends are delivered.
+    keep: bool,
+    /// The arms for "there is an end to take". Set and cleared under the lock.
+    ready: TaskArms,
+}
+/// The arms for one state, each made from the handle `id`. An arm ends with that handle: it is quiet from then on, or a
+/// loop that kept it on after it gave the handle up would never sleep again. Rejected: one word for the arms of all
+/// handles, which would go on until the last handle is gone.
+priv struct TaskArms { list: Vec<TaskArm>, next_id: u64, sweep_at: u64 }
+/// `word` says whether the state holds. The select reads it.
+priv struct TaskArm { id: u64, word: Shared<Atomic<u32>> }
+priv fn task_arms_new() -> TaskArms { TaskArms { list: Vec.new_linear<TaskArm>(), next_id: 1, sweep_at: 8 } }
+/// The `id` for one handle more. The first handle has 0.
+priv fn task_arms_id(mut l: TaskArms) -> u64 { l.next_id += 1; l.next_id - 1 }
+priv fn task_arms_add(mut l: TaskArms, id: u64, on: bool, word: Shared<Atomic<u32>>) {
+    if l.list.len() >= l.sweep_at {
+        // A word nobody else holds belonged to a select that is closed.
+        let i: u64 = 0
+        while i < l.list.len() { if Shared.strong_count(l.list[i].word) == 1 { task_arm_out(mut l, i) } else { i += 1 } }
+        l.sweep_at = l.list.len() * 2 + 8
+    }
+    task_word_set(word, on)
+    l.list.push_linear(TaskArm { id, word: word.share() })
+}
+/// To be called after each change of the state and before the signals that tell of it, or a select that wakes would
+/// read the old word and sleep again.
+priv fn task_arms_set(l: TaskArms, on: bool) { for i in 0..l.list.len() { task_word_set(l.list[i].word, on) } }
+priv fn task_word_set(word: Shared<Atomic<u32>>, on: bool) { Shared.with(word) { v => v.store(if on { 1 } else { 0 }, std.sync.Ordering.SeqCst) } }
+/// Ends the arms of the handle `id`, which is given up.
+priv fn task_arms_leave(mut l: TaskArms, id: u64) {
+    let i: u64 = 0
+    while i < l.list.len() { if l.list[i].id == id { task_arm_out(mut l, i) } else { i += 1 } }
+}
+priv fn task_arm_out(mut l: TaskArms, i: u64) {
+    match (try l.list.swap_remove(i)) { .Ok(a) => task_arm_drop(move a), .Err(_) => () }
+}
+priv fn task_arm_drop(move a: TaskArm) {
+    let TaskArm { id, word } = a
+    let _ = id
+    task_word_set(word, false)
+    Shared.release_atomic<u32>(move word)
+}
+priv fn task_arms_drop(move l: TaskArms) {
+    let TaskArms { list, next_id, sweep_at } = l
+    let _ = (next_id, sweep_at)
+    list.drain_with { move a => task_arm_drop(move a) }
+}
+
+/// What reading the notes brought about, for whoever read them to pass on once the lock is free.
+@derive(Copy) priv struct KeyedNews { ended: bool, fewer: bool }
+
+/// Opens a set around `owner`. Every task runs `body` on the state it was started with. Leaving `owner`
+/// cancels the tasks still running and waits for them.
+pub fn Keyed.run<K: std.Eq + std.Hash + std.Clone + std.Portable, S: ?Discard + std.Portable, R: std.Portable, O>(opts: SetOpts, body: |move S| -> R from {}, owner: |Keyed<K, S, R>| -> O from {}) -> O needs { std.tasks.Tasks } {
+    let notes = std.sync.Channel.unbounded<KeyedNote<K, R>>()
+    let ended = std.sync.Channel.unbounded<(K, std.tasks.TaskEnd<R>)>()
+    let orders = std.sync.Channel.unbounded<TaskOrder>()
+    let book: KeyedBook<K, R> = KeyedBook {
+        table: Shared.new_mutex<KeyedTable<K, R>>(KeyedTable {
+            notes: notes.with_receiver() { rx => rx.share() }, running: Map.new<K, KeyedTask>(), replaced: Map.new<u64, K>(),
+            ended: ended.sink(), orders: orders.sink(), keep: opts.keep_results, ready: task_arms_new(),
+        }),
+        notes: notes.sink(), ids: Shared.new_atomic<u64>(0), stop: task_stop_new(orders), arms: myaku.Notify.new(), keep: opts.keep_results,
+    }
+    let out = std.tasks.TaskSet.run<KeyedJob<K, S>, (), O>(task_std_opts(opts), { move job => keyed_member<K, S, R>(book, move job, body) }) { set =>
+        let m: Keyed<K, S, R> = Keyed { book: keyed_book_share<K, R>(book), ended: ended.with_receiver() { rx => rx.share() }, spawner: set.spawner(), id: 0 }
+        let got = scope {
+            let relay = fork { task_orders<KeyedJob<K, S>>(set, orders, book.stop) }
+            let got = owner(m)
+            orders.close()
+            relay.join_ok()
+            got
+        }
+        m.release()
+        got
+    }
+    std.sync.Channel.close_drain<KeyedNote<K, R>>(move notes) { move n => keyed_drop_note<K, R>(move n) }
+    // Every task has ended. A key still here is that of a start by a handle outside, which the set refused and
+    // which can no longer say so. No note comes in from here on, so none is added after this.
+    Shared.with_mutex(book.table) { mut t => keyed_forget<K, R>(mut t) }
+    task_stop_told(book.stop)
+    keyed_book_release<K, R>(move book)
+    std.sync.Channel.release(move ended)
+    std.sync.Channel.release(move orders)
+    out
+}
+
+/// `state` as a value the compiler takes for one that borrows nothing. It lets a body be called with what
+/// comes out of a queue, and refuses it for the argument the state arrived in, whose type it does not know.
+priv fn task_state<S: ?Discard + std.Portable>(move state: S) -> S from {} {
+    let q = std.sync.Channel.new<S>(1)
+    match q.send(move state) { .Ok(_) => {}, .Err(.Closed { item }) => task_never<S>(move item), .Err(.Full { item }) => task_never<S>(move item) }
+    let own = task_own<S>(q)
+    std.sync.Channel.close_drain<S>(move q) { move left => task_never<S>(move left) }
+    own
+}
+/// The first turn finds it: nobody else has this queue.
+priv fn task_own<S: ?Discard + std.Portable>(q: std.sync.Channel<S>) -> S from {} { loop { if q.try_recv() is .Ok(own) { return own } } }
+priv fn task_never<S: ?Discard + std.Portable>(move s: S) {
+    task_one_state(false)
+    task_never<S>(move s)
+}
+/// A call of its own: with the assert in [[task_never]], the compiler sees a path on which `s` is not used.
+priv fn task_one_state(queue_held_one_state: bool) { assert queue_held_one_state }
+
+/// What each task runs.
+priv fn keyed_member<K: std.Eq + std.Hash + std.Clone + std.Portable, S: ?Discard + std.Portable, R: std.Portable>(b: KeyedBook<K, R>, move job: KeyedJob<K, S>, body: |move S| -> R from {}) needs { std.tasks.Tasks } {
+    let KeyedJob { key, id, state } = job
+    let r = body(task_state<S>(move state))
+    let end: std.tasks.TaskEnd<R> = if task_was_cut() { .Cancelled } else { .Finished(move r) }
+    keyed_tell<K, R>(b, .Ended { key, id, end })
+}
+
+/// Does what the handles of `set` ask for, until its owner has left. Rejected: a cancel through the set's
+/// spawner where it is asked for. A spawner's type names the state, which neither [[Work]] nor the table of a
+/// [[Keyed]] knows. Rejected as well: running each task under a cancel source of its own, which costs a second
+/// task for each.
+priv fn task_orders<S: ?Discard + std.Portable>(set: std.tasks.TaskSet<S, ()>, orders: std.sync.Channel<TaskOrder>, stop: TaskStop) {
+    // Shielded, because a shutdown is asked for above all once the scope around the set is cancelled.
+    std.tasks.shielded() {
+        loop {
+            let order = orders.recv() ?? break
+            match order {
+                .Cancel(task) => { let _ = set.cancel(task) },
+                .Shut => {
+                    set.close()
+                    set.cancel_all()
+                    task_stop_told(stop)
+                },
+            }
+        }
+    }
+}
+
+priv fn keyed_drop_note<K: std.Eq + std.Hash + std.Clone + std.Portable, R: std.Portable>(move n: KeyedNote<K, R>) {
+    match move n {
+        .Cancel { key, found } => { let _ = key; Shared.release_atomic<u32>(move found) },
+        .Find { key, found } => { let _ = key; Shared.release_atomic<u32>(move found) },
+        .Start { key, id } => { let _ = (key, id) },
+        .Started { key, id, task } => { let _ = (key, id, task) },
+        .Refused { key, id } => { let _ = (key, id) },
+        .Ended { key, id, end } => { let _ = (key, id, end) },
+        .Names { to } => std.sync.Sink.release(move to),
+    }
+}
+
+priv fn keyed_book_share<K: std.Eq + std.Hash + std.Clone + std.Portable, R: std.Portable>(b: KeyedBook<K, R>) -> KeyedBook<K, R> {
+    KeyedBook { table: b.table.share(), notes: b.notes.share(), ids: b.ids.share(), stop: task_stop_share(b.stop), arms: b.arms.share(), keep: b.keep }
+}
+
+priv fn keyed_book_release<K: std.Eq + std.Hash + std.Clone + std.Portable, R: std.Portable>(move b: KeyedBook<K, R>) {
+    let KeyedBook { table, notes, ids, stop, arms, keep: _ } = b
+    std.sync.Sink.release(move notes)
+    Shared.release_atomic<u64>(move ids)
+    task_stop_release(move stop)
+    arms.release()
+    Shared.release_mutex_with<KeyedTable<K, R>>(move table) { move t => {
+        let KeyedTable { notes: rx, running, replaced, ended, orders, keep, ready } = t
+        task_arms_drop(move ready)
+        let _ = (running, replaced, keep)
+        std.sync.Receiver.release(move rx)
+        std.sync.Sink.release(move ended)
+        std.sync.Sink.release(move orders)
+    } }
+}
+
+/// Has the table act on `n`. It has once this returns, whoever read the note.
+priv fn keyed_tell<K: std.Eq + std.Hash + std.Clone + std.Portable, R: std.Portable>(b: KeyedBook<K, R>, move n: KeyedNote<K, R>) {
+    if b.notes.send(move n) is .Err(e) {
+        match move e { .Closed { item } => keyed_drop_note<K, R>(move item), .Full { item } => keyed_drop_note<K, R>(move item) }
+        return
+    }
+    let news = Shared.with_mutex(b.table) { mut t => keyed_read_notes<K, R>(mut t) }
+    if news.ended { b.arms.notify_all() }
+    if news.ended || news.fewer { b.stop.wakes.notify_all() }
+}
+
+/// [[keyed_tell]] for a note that asks whether a task has a key.
+priv fn keyed_ask<K: std.Eq + std.Hash + std.Clone + std.Portable, R: std.Portable>(b: KeyedBook<K, R>, key: K, cancel: bool) -> bool {
+    let found = Shared.new_atomic<u32>(0)
+    keyed_tell<K, R>(b, if cancel { .Cancel { key: key.clone(), found: found.share() } } else { .Find { key: key.clone(), found: found.share() } })
+    let yes = Shared.with(found) { v => v.load(std.sync.Ordering.Acquire) != 0 }
+    Shared.release_atomic<u32>(move found)
+    yes
+}
+
+/// Neither queue the table sends to has a limit, so nothing waits under the lock.
+priv fn keyed_read_notes<K: std.Eq + std.Hash + std.Clone + std.Portable, R: std.Portable>(mut t: KeyedTable<K, R>) -> KeyedNews {
+    let news = KeyedNews { ended: false, fewer: false }
+    while t.notes.try_recv() is .Ok(note) {
+        match move note {
+            .Start { key, id } => {
+                if t.running.lookup(key) is .Some(old) {
+                    keyed_cut<K, R>(t, old)
+                    t.replaced.insert(old.id, key.clone())
+                }
+                t.running.insert(move key, KeyedTask { id, task: .None, cut: false })
+            },
+            .Started { key, id, task } => match t.running.lookup(key) {
+                .Some(now) => {
+                    // Cancelled, or replaced, before anyone knew what to cancel.
+                    if now.id != id || now.cut { let _ = t.orders.send(.Cancel(task)) }
+                    if now.id == id { t.running.insert(move key, KeyedTask { id, task: .Some(task), cut: now.cut }) }
+                },
+                // Replaced as well, by a task that has ended since. Or this one has ended itself: then the cancel
+                // finds nobody, because std gives a task key out once.
+                .None => { let _ = t.orders.send(.Cancel(task)) },
+            },
+            .Refused { key, id } => {
+                let _ = keyed_take_out<K, R>(mut t, key, id)
+                news.fewer = true
+            },
+            .Ended { key, id, end } => {
+                // One that lost its key to a newer task is not delivered: it would look like the newer one's end.
+                if keyed_take_out<K, R>(mut t, key, id) && t.keep {
+                    news.ended = true
+                    let _ = t.ended.send((move key, move end))
+                    task_arms_set(t.ready, true)
+                }
+                news.fewer = true
+            },
+            .Cancel { key, found } => {
+                if t.running.lookup(key) is .Some(now) {
+                    keyed_cut<K, R>(t, now)
+                    t.running.insert(move key, KeyedTask { id: now.id, task: now.task, cut: true })
+                    keyed_answer_yes(found)
+                }
+                Shared.release_atomic<u32>(move found)
+            },
+            .Find { key, found } => {
+                if t.running.contains(key) { keyed_answer_yes(found) }
+                Shared.release_atomic<u32>(move found)
+            },
+            .Names { to } => {
+                t.running.for_each() { key, _ => { let _ = to.send(key.clone()) } }
+                t.replaced.for_each() { _, key => { let _ = to.send(key.clone()) } }
+                std.sync.Sink.release(move to)
+            },
+        }
+    }
+    news
+}
+
+priv fn keyed_forget<K: std.Eq + std.Hash + std.Clone + std.Portable, R: std.Portable>(mut t: KeyedTable<K, R>) {
+    t.running = Map.new<K, KeyedTask>()
+    t.replaced = Map.new<u64, K>()
+}
+
+priv fn keyed_answer_yes(found: Shared<Atomic<u32>>) { Shared.with(found) { v => v.store(1, std.sync.Ordering.Release) } }
+
+/// Cancels `task`, unless that was done. One that does not run yet is cancelled when its `Started` comes.
+priv fn keyed_cut<K: std.Eq + std.Hash + std.Clone + std.Portable, R: std.Portable>(t: KeyedTable<K, R>, task: KeyedTask) {
+    if task.cut { return }
+    if task.task is .Some(k) { let _ = t.orders.send(.Cancel(k)) }
+}
+
+/// Task `id` is gone: takes `key` from it. `false` if a newer task has the key.
+priv fn keyed_take_out<K: std.Eq + std.Hash + std.Clone + std.Portable, R: std.Portable>(mut t: KeyedTable<K, R>, key: K, id: u64) -> bool {
+    let had = if t.running.lookup(key) is .Some(now) { now.id == id } else { false }
+    let _ = if had { t.running.remove(key) is .Some(_) } else { t.replaced.remove(id) is .Some(_) }
+    had
+}
+
+/// Starts a task under `key`. A task already running under it is cancelled first. `Err(state)` hands the
+/// state back if the set is closed, so it can be one that must be used, such as a socket.
+///
+/// The cancelled task may still be cleaning up while the new one runs, and [[Keyed.next]] does not deliver
+/// it. A task that had already ended is delivered all the same.
+pub fn Keyed.start<K: std.Eq + std.Hash + std.Clone + std.Portable, S: ?Discard + std.Portable, R: std.Portable>(m: Keyed<K, S, R>, key: K, move state: S) -> Result<(), S> {
+    // Kept out of the table once a shutdown was called, or one whose time is up could name it.
+    if task_refuses(m.book.stop) { return .Err(state) }
+    let id = Shared.with(m.book.ids) { v => v.fetch_add(1, std.sync.Ordering.Relaxed) } + 1
+    // Before the start, so that the task's end finds its key.
+    keyed_tell<K, R>(m.book, .Start { key: key.clone(), id })
+    match m.spawner.start(KeyedJob { key: key.clone(), id, state }) {
+        .Ok(task) => {
+            keyed_tell<K, R>(m.book, .Started { key: key.clone(), id, task })
+            .Ok(())
+        },
+        .Err(job) => {
+            let KeyedJob { key: k, id: _, state: back } = job
+            keyed_tell<K, R>(m.book, .Refused { key: k, id })
+            .Err(back)
+        },
+    }
+}
+/// Cancels the task under `key`. `false` if there is none. The task keeps its key until it has ended, and
+/// [[Keyed.next]] then delivers it: as cancelled if the cancel ended a wait in its body, or if the body asked
+/// whether it was cancelled. A body that returned without either was done, and its value is delivered.
+pub fn Keyed.cancel<K: std.Eq + std.Hash + std.Clone + std.Portable, S: ?Discard + std.Portable, R: std.Portable>(m: Keyed<K, S, R>, key: K) -> bool { keyed_ask<K, R>(m.book, key, true) }
+/// Whether a task runs under `key`.
+pub fn Keyed.contains<K: std.Eq + std.Hash + std.Clone + std.Portable, S: ?Discard + std.Portable, R: std.Portable>(m: Keyed<K, S, R>, key: K) -> bool { keyed_ask<K, R>(m.book, key, false) }
+/// How many tasks run. One that lost its key to a newer task does not count.
+pub fn Keyed.len<K: std.Eq + std.Hash + std.Clone + std.Portable, S: ?Discard + std.Portable, R: std.Portable>(m: Keyed<K, S, R>) -> u64 { keyed_running<K, R>(m.book) }
+
+priv fn keyed_running<K: std.Eq + std.Hash + std.Clone + std.Portable, R: std.Portable>(b: KeyedBook<K, R>) -> u64 { Shared.with_mutex(b.table) { mut t => t.running.len() } }
+
+/// The tasks that have not ended, those without their key among them.
+priv fn keyed_alive<K: std.Eq + std.Hash + std.Clone + std.Portable, R: std.Portable>(b: KeyedBook<K, R>) -> u64 {
+    Shared.with_mutex(b.table) { mut t => t.running.len() + t.replaced.len() }
+}
+
+/// Waits for a task to end. Fails [[myaku.Closed]] once the set is empty: no task runs and every end was
+/// taken. Tasks come in the order they ended. In a scope that is cancelled already it fails and leaves the ends
+/// where they are. Fails [[NoResults]] at once in a set with `keep_results: false`;
+/// [[Keyed.wait_idle]] is the wait for that one.
+pub fn Keyed.next<K: std.Eq + std.Hash + std.Clone + std.Portable, S: ?Discard + std.Portable, R: std.Portable>(m: Keyed<K, S, R>) -> (K, std.tasks.TaskEnd<R>) needs { std.sys.Poll } fails { myaku.Closed, NoResults, std.tasks.Cancelled } {
+    // Fails in a cancelled scope, before an end is taken, and gives turns in a loop that finds an end each time.
+    std.tasks.checkpoint()?
+    if !m.book.keep { fail NoResults {} }
+    let w = m.book.stop.wakes.waiter()
+    defer myaku.Waiter.close(move w)
+    loop {
+        // Asked before the queue is looked at: an end is queued under the lock that takes its key out.
+        let running = keyed_running<K, R>(m.book)
+        if m.ended.try_recv() is .Ok(got) {
+            // The arms stay ready until the last end was taken. The tasks in here need no word: each end wakes
+            // them all, and one that finds nothing left looks at `running` again.
+            Shared.with_mutex(m.book.table) { mut t => task_arms_set(t.ready, m.ended.len() > 0) }
+            return got
+        }
+        if running == 0 { fail myaku.Closed {} }
+        w.wait()?
+    }
+}
+/// Waits until no task runs, also none that lost its key to a newer one. Ends that were not taken do not
+/// count. Others may start tasks meanwhile. In a scope that is cancelled already it fails, also when none runs.
+pub fn Keyed.wait_idle<K: std.Eq + std.Hash + std.Clone + std.Portable, S: ?Discard + std.Portable, R: std.Portable>(m: Keyed<K, S, R>) needs { std.sys.Poll } fails { std.tasks.Cancelled } {
+    std.tasks.checkpoint()?
+    let w = m.book.stop.wakes.waiter()
+    defer myaku.Waiter.close(move w)
+    while keyed_alive<K, R>(m.book) != 0 { w.wait()? }
+}
+/// Ends the set within `limit`: refuses every later start, cancels all tasks, waits for them, and returns the
+/// key of each that still runs when the time is up. Empty means that all have ended. Ends can still be taken.
+///
+/// A key is there twice if a task that lost it is stuck as well as the one that took it. A cancel of the
+/// caller's scope does not cut this wait short. A task that computes and never waits can make it late: on one
+/// core nothing else runs until that task gives way.
+///
+/// The tasks it names go on, and leaving the owner's block still waits for them: a task cannot be stopped from
+/// outside, and what it uses lives in that block. A program that must end writes the names down and exits.
+///
+/// ```blood
+/// fn end(set: myaku.task.Keyed<str, u64, ()>) -> str needs { std.sys.Poll } {
+///     let stuck = set.shutdown(std.time.seconds(10))
+///     if stuck.is_empty() { "all ended" } else { "still running: ${std.text.join(stuck, ", ")}" }
+/// }
+/// ```
+pub fn Keyed.shutdown<K: std.Eq + std.Hash + std.Clone + std.Portable, S: ?Discard + std.Portable, R: std.Portable>(m: Keyed<K, S, R>, limit: std.time.Duration) -> Vec<K> needs { std.sys.Poll } {
+    // Rejected: looking at the table in any case. A start that comes now and is about to be refused is in it.
+    let done = task_shutdown(m.book.stop, limit) { keyed_alive<K, R>(m.book) }
+    if done { return [] }
+    let names = std.sync.Channel.unbounded<K>()
+    keyed_tell<K, R>(m.book, .Names { to: names.sink() })
+    let out: Vec<K> = []
+    while names.try_recv() is .Ok(key) { out.push(move key) }
+    std.sync.Channel.release(move names)
+    out
+}
+/// Binds "there is an end to take" to a signal arm made earlier. It is ready on every wait until
+/// [[Keyed.next]] has given out the last one. In a set with `keep_results: false` it never fires. Keep this handle for
+/// as long as you wait on its arm: once it is released the arm shows each later end at most once.
+pub fn Keyed.attach<K: std.Eq + std.Hash + std.Clone + std.Portable, S: ?Discard + std.Portable, R: std.Portable>(m: Keyed<K, S, R>, sel: myaku.Select, a: myaku.Arm) {
+    let ready = Shared.new_atomic<u32>(0)
+    sel.add_state(a, ready)
+    keyed_ready<K, S, R>(m, move ready)
+    // The select reads the word after this, so an end that is there already needs no wake.
+    m.book.arms.attach(sel, a)
+}
+/// Has the set keep `word` up to date.
+priv fn keyed_ready<K: std.Eq + std.Hash + std.Clone + std.Portable, S: ?Discard + std.Portable, R: std.Portable>(m: Keyed<K, S, R>, move word: Shared<Atomic<u32>>) {
+    Shared.with_mutex(m.book.table) { mut t => task_arms_add(mut t.ready, m.id, m.ended.len() > 0, word) }
+    Shared.release_atomic<u32>(move word)
+}
+/// Makes an arm for "there is an end to take" and binds it. When it fires, call [[Keyed.next]].
+///
+/// It fires for every select it was made in. Where several tasks take the ends, one that is late waits in
+/// [[Keyed.next]] for the next end. The arm is quiet once the handle it was made from is released.
+pub fn Keyed.arm<K: std.Eq + std.Hash + std.Clone + std.Portable, S: ?Discard + std.Portable, R: std.Portable>(m: Keyed<K, S, R>, mut sel: myaku.Select) -> myaku.Arm {
+    let ready = Shared.new_atomic<u32>(0)
+    let a = sel.state_by(ready, m.book.arms)
+    keyed_ready<K, S, R>(m, move ready)
+    a
+}
+/// Another handle to the same set, for another task. It may outlive the set, which then starts nothing.
+pub fn Keyed.share<K: std.Eq + std.Hash + std.Clone + std.Portable, S: ?Discard + std.Portable, R: std.Portable>(m: Keyed<K, S, R>) -> Keyed<K, S, R> {
+    let id = Shared.with_mutex(m.book.table) { mut t => task_arms_id(mut t.ready) }
+    Keyed { book: keyed_book_share<K, R>(m.book), ended: m.ended.share(), spawner: m.spawner.share(), id }
+}
+/// Gives a shared handle up.
+pub fn Keyed.release<K: std.Eq + std.Hash + std.Clone + std.Portable, S: ?Discard + std.Portable, R: std.Portable>(move m: Keyed<K, S, R>) {
+    let Keyed { book, ended, spawner, id } = m
+    Shared.with_mutex(book.table) { mut t => task_arms_leave(mut t.ready, id) }
+    spawner.release()
+    std.sync.Receiver.release(move ended)
+    keyed_book_release<K, R>(move book)
+}
+
+/// A set whose tasks can each be an arm of a select. Its owner writes what they do once, as for std's own
+/// set; [[work]] starts one.
+///
+/// ```blood
+/// fn save(move page: str) -> u64 { page.len() }
+/// /// Saves two pages at the same time and answers how much was written.
+/// fn save_both(a: str, b: str) -> u64 needs { std.tasks.Tasks, std.sys.Poll } {
+///     myaku.task.WorkSet.run<str, u64, u64>(myaku.task.SetOpts {}, { move page: str => save(move page) }) { set => both(set, a, b) }
+/// }
+/// fn both(set: myaku.task.WorkSet<str, u64>, a: str, b: str) -> u64 needs { std.sys.Poll } {
+///     let mine = set.share()
+///     defer myaku.task.WorkSet.release<str, u64>(move mine)
+///     let sel = myaku.Select.new()
+///     defer myaku.Select.close(move sel)
+///     saved(mine, a, mut sel) + saved(mine, b, mut sel)
+/// }
+/// fn saved(set: myaku.task.WorkSet<str, u64>, page: str, mut sel: myaku.Select) -> u64 needs { std.sys.Poll } {
+///     match myaku.task.work<str, u64>(set, page.clone(), mut sel) {
+///         .Ok(w) => {
+///             let _ = try sel.wait()
+///             let arm = w.arm()
+///             let end = w.finish()
+///             let _ = sel.remove(arm)
+///             match end { .Finished(n) => n, .Cancelled | .Trapped { .. } => 0 }
+///         },
+///         .Err(_) => 0,
+///     }
+/// }
+/// ```
+pub struct WorkSet<S, R> {
+    priv spawner: std.tasks.Spawner<WorkJob<S, R>>,
+    priv stop: TaskStop,
+    priv list: Shared<Mutex<WorkList>>,
+}
+
+/// The work of a set that has not ended, by number.
+priv struct WorkList { last: u64, running: Set<u64> }
+
+/// `over` is released once the result is sent. [[Work.finish]] waits there and not for the result, because a
+/// wait for that ends early when the caller's scope is cancelled, and the work would be left running.
+priv struct WorkJob<S, R> { state: S, out: myaku.oneshot.Sender<std.tasks.TaskEnd<R>>, over: Shared<std.sync.Latch>, id: u64 }
+
+priv fn work_enter(list: Shared<Mutex<WorkList>>) -> u64 {
+    Shared.with_mutex(list) { mut l => {
+        l.last += 1
+        let _ = l.running.insert(l.last)
+        l.last
+    } }
+}
+priv fn work_leave(list: Shared<Mutex<WorkList>>, stop: TaskStop, id: u64) {
+    let empty = Shared.with_mutex(list) { mut l => {
+        let _ = l.running.remove(id)
+        l.running.is_empty()
+    } }
+    // Only a shutdown waits here, and for nothing less.
+    if empty { stop.wakes.notify_all() }
+}
+
+/// Opens a set around `owner`. All work started in it runs `body` on the state it was started with. Leaving
+/// `owner` cancels what still runs and waits for it. Results go to each [[Work]], whatever
+/// `opts.keep_results` says.
+pub fn WorkSet.run<S: ?Discard + std.Portable, R: std.Portable, O>(opts: SetOpts, body: |move S| -> R from {}, owner: |WorkSet<S, R>| -> O from {}) -> O needs { std.tasks.Tasks } {
+    let orders = std.sync.Channel.unbounded<TaskOrder>()
+    let stop = task_stop_new(orders)
+    let list = Shared.new_mutex<WorkList>(WorkList { last: 0, running: Set.new<u64>() })
+    let out = std.tasks.TaskSet.run<WorkJob<S, R>, (), O>(task_std_opts(opts), { move job => work_run<S, R>(list, stop, move job, body) }) { set =>
+        let w: WorkSet<S, R> = WorkSet { spawner: set.spawner(), stop: task_stop_share(stop), list: list.share() }
+        let got = scope {
+            let relay = fork { task_orders<WorkJob<S, R>>(set, orders, stop) }
+            let got = owner(w)
+            orders.close()
+            relay.join_ok()
+            got
+        }
+        w.release()
+        got
+    }
+    task_stop_told(stop)
+    task_stop_release(move stop)
+    Shared.release_mutex(move list)
+    std.sync.Channel.release(move orders)
+    out
+}
+
+/// What each task runs.
+priv fn work_run<S: ?Discard + std.Portable, R: std.Portable>(list: Shared<Mutex<WorkList>>, stop: TaskStop, move job: WorkJob<S, R>, body: |move S| -> R from {}) needs { std.tasks.Tasks } {
+    let WorkJob { state, out, over, id } = job
+    let r = body(task_state<S>(move state))
+    let _ = out.send(if task_was_cut() { .Cancelled } else { .Finished(move r) })
+    // Off the list first: once [[Work.finish]] has returned, no shutdown may name this work.
+    work_leave(list, stop, id)
+    Shared.with(over) { l => l.count_down() }
+    Shared.release(move over)
+}
+
+/// Another handle to the same set, for another task. It may outlive the set, which then starts nothing.
+pub fn WorkSet.share<S: ?Discard + std.Portable, R: std.Portable>(s: WorkSet<S, R>) -> WorkSet<S, R> { WorkSet { spawner: s.spawner.share(), stop: task_stop_share(s.stop), list: s.list.share() } }
+/// Gives a shared handle up.
+pub fn WorkSet.release<S: ?Discard + std.Portable, R: std.Portable>(move s: WorkSet<S, R>) {
+    let WorkSet { spawner, stop, list } = s
+    spawner.release()
+    task_stop_release(move stop)
+    Shared.release_mutex(move list)
+}
+/// [[Keyed.shutdown]] for work: names each piece that still runs when `limit` is over by its [[Work.id]], in
+/// the order they were started. [[Work.finish]] on one of those goes on waiting.
+pub fn WorkSet.shutdown<S: ?Discard + std.Portable, R: std.Portable>(s: WorkSet<S, R>, limit: std.time.Duration) -> Vec<u64> needs { std.sys.Poll } {
+    let done = task_shutdown(s.stop, limit) { Shared.with_mutex(s.list) { mut l => l.running.len() } }
+    if done { return [] }
+    let out: Vec<u64> = []
+    Shared.with_mutex(s.list) { mut l => { for id in l.running.items_view() { out.push(id) } } }
+    out.sort()
+    out
+}
+
+/// One piece of work that runs while its owner goes on selecting. This is how an arm waits for a call:
+/// Tokio keeps a pinned future across `select!` turns, here the work is a task and its end is an arm.
+/// Linear: it must end in [[Work.finish]], so running work cannot be forgotten.
+///
+/// ```blood
+/// /// Starts a save and keeps handling ticks while it runs.
+/// fn save_beside_ticks(set: myaku.task.WorkSet<str, u64>, mut sel: myaku.Select, tick: myaku.Arm) -> u64 needs { std.sys.Poll } fails { std.tasks.Cancelled } {
+///     let started = myaku.task.work<str, u64>(set, "state", mut sel)
+///     match move started {
+///         .Ok(save) => {
+///             defer { let _ = myaku.task.Work.finish<u64>(move save) }
+///             let ticks: u64 = 0
+///             loop {
+///                 let hit = sel.wait()?
+///                 if hit == save.arm() { break }
+///                 if hit == tick { ticks += 1 }
+///             }
+///             let _ = save.take()
+///             ticks
+///         },
+///         .Err(_) => 0,
+///     }
+/// }
+/// ```
+pub linear struct Work<R> {
+    priv arm: myaku.Arm,
+    priv result: myaku.oneshot.Receiver<std.tasks.TaskEnd<R>>,
+    priv over: Shared<std.sync.Latch>,
+    priv id: u64,
+    priv task: std.tasks.TaskKey,
+    priv orders: std.sync.Sink<TaskOrder>,
+}
+
+/// Starts work in `set` and makes an arm that fires when it ends. `Err(state)` hands the state back, and
+/// makes no arm, if the set is closed.
+///
+/// The arm is ready on every wait from the end of the work until [[Work.finish]]. It stays in the select after
+/// that, and is quiet. In a loop that starts work again and again, take
+/// it out with [[myaku.Select.remove]].
+///
+/// Rejected: starting work in any std task set. Its spawner knows the type of the state and not that of the
+/// result, so the result would have no way back to the arm's owner.
+pub fn work<S: ?Discard + std.Portable, R: std.Portable>(set: WorkSet<S, R>, move state: S, mut sel: myaku.Select) -> Result<Work<R>, S> {
+    // As in [[Keyed.start]].
+    if task_refuses(set.stop) { return .Err(state) }
+    let (out, result) = myaku.oneshot.new<std.tasks.TaskEnd<R>>()
+    let over = Shared.new<std.sync.Latch>(std.sync.Latch.new(1))
+    let id = work_enter(set.list)
+    match set.spawner.start(WorkJob { state, out, over: over.share(), id }) {
+        .Ok(task) => .Ok(Work { arm: result.arm(mut sel), result, over, id, task, orders: set.stop.orders.share() }),
+        .Err(job) => {
+            let WorkJob { state: back, out: unused, over: other, id: _ } = job
+            work_leave(set.list, set.stop, id)
+            unused.abandon()
+            let _ = result.close()
+            Shared.release(move other)
+            Shared.release(move over)
+            .Err(back)
+        },
+    }
+}
+/// The arm that fires when the work ends.
+pub fn Work.arm<R: std.Portable>(w: Work<R>) -> myaku.Arm { w.arm }
+/// The number of this work, counted from 1 in its set. [[WorkSet.shutdown]] names work by it.
+pub fn Work.id<R: std.Portable>(w: Work<R>) -> u64 { w.id }
+/// How the work ended, once. `None` while it runs, or after the result was taken.
+pub fn Work.take<R: std.Portable>(mut w: Work<R>) -> Option<std.tasks.TaskEnd<R>> { w.result.try_recv() catch { myaku.Closed { .. } => .None } }
+/// Ends the work: cancels it if it still runs, waits for it, and returns how it ended. That is its value if
+/// the body returned before the cancel ended a wait in it. If [[Work.take]] took the end already, the answer is
+/// `Cancelled`.
+///
+/// The wait is for the work's own cleanup, and a cancel of the caller's scope does not cut it short.
+pub fn Work.finish<R: std.Portable>(move w: Work<R>) -> std.tasks.TaskEnd<R> needs { std.sys.Poll } {
+    let Work { arm: _, result, over, id: _, task, orders } = w
+    let ended = Shared.with(over) { l => l.try_wait() }
+    if !ended { let _ = orders.send(.Cancel(task)) }
+    Shared.with(over) { l => l.wait() }
+    Shared.release(move over)
+    std.sync.Sink.release(move orders)
+    result.close() ?? .Cancelled
+}
+
+/// Runs `f` on every item, each in its own task, and returns the results in item order. There is no
+/// limit on how many run at once; the language's `all_n` stops at 64.
+///
+/// A cancel of the scope around the call ends the waits inside `f`. Every `f` still runs to its end and gives
+/// its result, so the answer always has one per item.
+///
+/// ```blood
+/// fn lengths(names: Vec<str>) -> Vec<u64> needs { std.tasks.Tasks } { myaku.task.all<str, u64>(names) { n => n.len() } }
+/// ```
+pub fn all<T: std.Portable, R: std.Portable>(items: Vec<T>, f: |T| -> R from {}) -> Vec<R> needs { std.tasks.Tasks } {
+    // Only for the turn, as no item means no task to wait for. The shield keeps it from seeing a cancel.
+    std.tasks.shielded() { std.tasks.checkpoint() catch { std.tasks.Cancelled { .. } => () } }
+    let out: Vec<R> = Vec.with_capacity<R>(items.len())
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<R, std.tasks.NoError>>()
+        for i in 0..items.len() { tasks.push_linear(fork { f(items[i]) }) }
+        for t in move tasks { out.push(t.join_ok()) }
+    }
+    out
+}

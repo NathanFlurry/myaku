@@ -274,13 +274,13 @@ priv fn flow_lends_slot(g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, oracl
     if !is_view {
         if flow_view_link(env, .None, g.types, ty, false) is ViewLink.Refined
             && flow_thin_depth(g, env, .None, ty, [], false) is .None {
-            fail blood.Unsupported { feature: blood.Feature.Budget, site: g.op_site(id) }
+            fail blood.Unsupported { feature: blood.Feature.Budget, site: g.op_site(id), rule: blood.budget_limit_code(blood.BudgetLimit.ValueSteps) }
         }
         return false
     }
     match (flow_formal_depth(g, env, callee, type_args, ai - captures), flow_thin_depth(g, env, .None, ty, [], false)) {
         (.Some(formal), .Some(arg)) => formal == arg + 1
-        _ => fail blood.Unsupported { feature: blood.Feature.Budget, site: g.op_site(id) }
+        _ => fail blood.Unsupported { feature: blood.Feature.Budget, site: g.op_site(id), rule: blood.budget_limit_code(blood.BudgetLimit.ValueSteps) }
     }
 }
 /// The loan on argument `input`'s own slot, where call `id` lends it (`LoanTable.slot_args`).

@@ -57,6 +57,10 @@ priv fn drain_streams(
             std.sys.Poll.register(mut p, raw_of(child.err.read), stream_token(0, true), std.sys.Interest.of(.Readable))?;
             open = open + 1
         };
+        // fork:fiber The child's end is watched beside its streams, not looked for.
+        let ended_fd: i32 = if child.phase is .Spawned { pid } { task_pidfd(pid.value) } else { -1 };
+        defer std.sys.close_raw(ended_fd);
+        if ended_fd >= 0 { std.sys.Poll.register(mut p, ended_fd, stream_token(1, false), std.sys.Interest.of(.Readable))? };
         loop {
             if open == 0 {
                 break
@@ -76,11 +80,12 @@ priv fn drain_streams(
                 },
                 std.Option.None {} => (),
             };
-            let wait_ns: std.Option<u64> = drain_wait_ns(child.budget, program)?;
+            if io_scope_cancelled() { fail child_cancelled(program) }; // fork:fiber a cancel ends each wait below
+            let wait_ns: std.Option<u64> = if ended_fd >= 0 { poll_wait_ns(child.budget, program)? } else { drain_wait_ns(child.budget, program)? }; // fork:fiber
             let ready: u64 = std.sys.Poll.wait(mut p, mut events, wait_ns)?;
             for k: u64 in 0..ready {
                 let ev: std.sys.PollEvent = events[k];
-                if stream_ready(ev) {
+                if stream_ready(ev) && stream_slot(ev.token) == 0 { // fork:fiber
                     let is_err: bool = stream_err(ev.token);
                     if is_err && raw_of(child.err.read) >= 0 {
                         let fd: i32 = raw_of(child.err.read);
@@ -263,6 +268,12 @@ priv fn reap(mut child: std.sys.Child) -> std.sys.Exit needs { std.sys.ProcSys }
 priv fn wait_blocking(pid: std.sys.SpawnPid) -> std.sys.Exit needs { std.sys.ProcSys } {
     if std.os.target() is .Windows { return std.sys.Exit.Unknown };
     if std.os.target() is .Wasm { return std.sys.Exit.Unknown };
+    // fork:fiber
+    while task_wait_here() {
+        let looked: std.Option<std.sys.Exit> = try { poll_exit(pid)? } catch { std.sys.IoError { .. } => return std.sys.Exit.Unknown };
+        if looked is std.Option.Some { value } { return value };
+        task_wait_child(pid.value, -1, -1, .None, false)
+    };
     let st: std.sys.SpawnStatus = std.sys.SpawnStatus { value: 0 };
     let tok: std.rt.BlockToken = std.rt.enter_blocking(.Syscall);
     defer std.rt.exit_blocking(tok);
@@ -306,6 +317,7 @@ priv fn wait_budgeted(budget: std.sys.RunBudget, pid: std.sys.SpawnPid, grouped:
             kill_tree(pid, grouped);
             break wait_blocking(pid)
         };
+        if task_wait_here() { task_wait_child(pid.value, -1, -1, .Some(now + (budget.limit_ns - spent)), false); continue }; // fork:fiber
         if !(std.os.target() is .Windows) {
             if !(std.os.target() is .Wasm) {
                 provide { std.sys.SleepSys } {

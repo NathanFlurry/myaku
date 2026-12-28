@@ -1,0 +1,43 @@
+/// Translated from tests/io_read_to_string.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 6 tests: 3 translated, 3 dropped. Reading to the end is a copy into a buffer, which the caller then turns into text.
+///
+/// Dropped:
+/// - to_string_does_not_truncate_on_utf8_error, to_string_does_not_truncate_on_io_error,
+///   to_string_invalid_utf8_after_multibyte_char: what `read_to_string` of the reader trait leaves in the caller's text
+///   when it fails. A trait method cannot name the services a stream needs, so there is no such call, and no text is
+///   touched before all bytes are there.
+namespace myaku_tokio_tests
+
+test "io_read_to_string: read_to_string" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let rd = myaku.testkit.Script.new()
+        rd.read(b"hello world")
+        let buf = std.bytes.Bytes.new()
+        assert read_to_end_through(mut rd, mut buf) == (11, 0)
+        assert buf.to_str()? == "hello world"
+    }
+}
+
+test "io_read_to_string: read_to_string_retries_interrupted" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let rd = myaku.testkit.Script.new()
+        rd.read(b"hello")
+        rd.fail()
+        rd.read(b" world")
+        let buf = std.bytes.Bytes.new()
+        assert read_to_end_through(mut rd, mut buf) == (11, 1)
+        assert buf.to_str()? == "hello world"
+    }
+}
+
+test "io_read_to_string: to_string_appends" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let rd = myaku.testkit.Script.new()
+        rd.read(b"def")
+        let buf = std.bytes.Bytes.new()
+        buf.push_str("abc")
+        assert read_to_end_through(mut rd, mut buf) == (3, 0)
+        assert buf.to_str()? == "abcdef"
+    }
+}

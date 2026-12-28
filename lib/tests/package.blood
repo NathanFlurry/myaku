@@ -1,0 +1,7 @@
+Package {
+    name: "myaku_tokio_tests"
+    deps: [Dep { name: "myaku" }]
+    // The trap tests run their body in a child process, which std's test helper starts through C. The
+    // socket tests make a pipe. One test limits how many threads there may be.
+    ffi: .Some { value: Ffi { symbols: ["pipe", "write", "read", "close", "setrlimit"] } }
+}

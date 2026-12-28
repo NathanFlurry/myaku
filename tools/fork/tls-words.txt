@@ -1,0 +1,88 @@
+# Every thread-local word and cell of the runtime, and whether a stackful task owns it.
+#   task     saved and loaded at every switch between tasks (fiber_tls_swap, fiber_own_swap)
+#   thread   stays with the thread; a task may read another value after a switch
+#   held     stays with the thread, and a task that waits while it is in use must run on that thread until it is done
+# The place `task_words` is `blood_rt_task_words`, which the compiler emits (compiler/llvm/runtime/task_words.blood) and
+# fiber_own_swap calls.
+# tls-check.sh fails on a word std declares that is not here, and on a `task` word the switch leaves out.
+# name	place	owner	why
+TLS_FLAGS	word 0	thread	what this thread is
+TLS_BUF_HEAD_0	word 1	thread	allocator free list
+TLS_BUF_HEAD_1	word 2	thread	allocator free list
+TLS_BUF_EXT	word 3	thread	allocator free lists and slab owner
+TLS_HOST_CPU	word 4	thread	a cached answer, the same on every thread
+TLS_POOL_RUN_HEAD	word 5	thread	the pool's deque; stackful tasks do not run pool jobs across a switch
+TLS_POOL_ROOT_TAG	word 6	thread	the pool's
+TLS_HELD_MUTEX	word 7	task	locks held, for reentry and unwind
+TLS_EXPORT_DEPTH	word 8	task	open `@export` frames, on the task's stack
+TLS_CANCEL_CELL	word 9	task	the scope a wait asks
+TLS_CANCEL_HUB	word 10	task	the scope a wait asks
+TLS_POOL_SLOT_PAGE	word 11	thread	the pool worker's seat
+TLS_POOL_SLOT_HINT	word 12	thread	the pool worker's seat
+TLS_PROF_FLUSHED_ALLOCS	word 13	thread	profiler counters
+TLS_PROF_FLUSHED_BYTES	word 14	thread	profiler counters
+TLS_PROF_FLUSHED_COPIES	word 15	thread	profiler counters
+TLS_PROF_SITES	word 16	thread	profiler table
+TLS_PROF_STATE	word 17	thread	profiler state
+TLS_CANCEL_WAIT	word 18	task	wait nodes on the task's stack
+TLS_JOB_TRAP_CODE	word 19	task	how the job ended
+TLS_PENDING_BOX	word 20	task	outcome boxes being built
+TLS_PENDING_DROP	word 21	task	outcome boxes being built
+TLS_UNWIND_TRAP_CODE	word 22	task	the unwind in progress
+TLS_UNWIND_BOX_HEAD	word 23	task	unwind records on the task's stack
+TLS_WORKER_CTX	word 24	thread	the pool worker's context
+TLS_UNWIND_CLEANUP_HEAD	word 25	task	cleanups on the task's stack
+TLS_WIN_THREAD_HANDLE	word 26	thread	Windows only; on Linux the task a helper thread makes a blocking call for (`MUTEX_CALLER_WORD`)
+TLS_NATIVE_JOIN_LIVE	word 27	task	the join in progress
+TLS_NATIVE_JOIN_CELL	word 28	task	the join in progress
+TLS_POLL_CANCEL_WAKE	word 29	task	the wake cell of a descriptor wait
+TLS_LOCKDEP	word 30	thread	the lock-order checker's page
+TLS_TEMP_SIGBLOCK	word 31	thread	the thread's signal mask
+TLS_DET_SCHED	word 32	thread	the scheduler of this thread
+TLS_HELD_HOT_LEASE	word 33	task	leases held
+TLS_HOT_LEASE_UNWIND_ABI	word 34	task	leases held
+TLS_MASK_DEPTH	word 35	task	`defer` masks open on the task's stack
+TLS_CONT_STATE	word 36	task	whether the task unwinds
+TLS_JOB_ID	word 37	task	the job's id
+TLS_JOB_ID_CUR	word 38	thread	the range ids are taken from
+TLS_JOB_ID_END	word 39	thread	the range ids are taken from
+TLS_FIBER_CACHE	word 40	thread	the scheduler kept between scopes
+TLS_FIBER_SEED	word 41	thread	the seed of the next outermost fiber scope
+TLS_FIBER_SEEDED	word 42	thread	whether there is one
+TLS_LOCALS	word 43	thread	where the values of `LocalKey` of a thread or a job on one are; a task has its own in its block
+TLS_TRAP_GUARDS	word 44	thread	the newest trap guard of a thread or a job on one; a task has its own in its block
+@__blood_heap_allocs	STATE_HEAP_ALLOCS	task	a running count of the task: budgets end at a reading of it
+@__blood_heap_bytes	cell	thread	a running count that no budget reads; a task reads its thread's
+@__blood_heap_deadline	STATE_HEAP_DEADLINE	task	the budget of the block the task runs
+@__blood_arena_base	STATE_ARENA_BASE	task	the open arena
+@__blood_arena_wm	STATE_ARENA_WM	task	the open arena
+@__blood_fail	cell	thread	always zero: native code writes only a 0 to its quiet field, a failure travels in the result
+@__blood_buffer_copies	STATE_BUFFER_COPIES	task	a running count of the task: budgets end at a reading of it
+@__blood_copy_deadline	STATE_COPY_DEADLINE	task	the budget of the block the task runs
+@__blood_export_err	task_words	task	the text of that trap, moved while `@__blood_in_trap` is set; else the last error of an `@export` call
+@__blood_export_jmp	task_words	task	the innermost `@export` frame, on the task's stack
+@__blood_steps_left	task_words	task	the step budget of the block the task runs
+@__blood_active_scope	STATE_ACTIVE_SCOPE	task	the innermost scope
+@__blood_dead_head	cell	held	the thread's list of drops; its address is in use for as long as it drains
+@__blood_draining	cell	held	whether it drains
+@__blood_arena_drops	STATE_ARENA_DROPS	task	drops of the open arena
+@__blood_trap_code	task_words	task	the trap a task handles, moved while `@__blood_in_trap` is set
+@__blood_ctx_restore_head	task_words	task	callback contexts to put back, on the task's stack
+@__blood_stack_cap_head	task_words	task	captures of the unwinder, on the task's stack
+@__blood_export_frame	task_words	task	the same frame's record
+@__blood_in_trap	task_words	task	the task handles a trap: its unwind joins scopes, and waits
+@__blood_dead_len	cell	held	the same list
+@__blood_dead_cap	cell	held	the same list
+@__blood_dead_inline	cell	held	the same list, its first 2 KiB
+@__blood_clone_head	cell	thread	the list of a nested copy; nothing in a copy waits
+@__blood_clone_len	cell	thread	the list of a nested copy; nothing in a copy waits
+@__blood_clone_cap	cell	thread	the list of a nested copy; nothing in a copy waits
+@__blood_clone_inline	cell	thread	the list of a nested copy; nothing in a copy waits
+@__blood_cloning	cell	thread	whether a nested copy runs; nothing in a copy waits
+@__blood_clone_heap_free	cell	thread	WebAssembly only
+@__blood_wasm_errno	cell	thread	WebAssembly only
+@__blood_altstack_ready	cell	thread	whether this thread has a stack for signals
+@__blood_report_depth	cell	thread	depth of nesting while a program prints its last error
+@__blood_rt_tls	cell	thread	the words listed above, each with its own owner
+@__blood_tls_tid	cell	thread	its address is the thread's id
+@__blood_cbctx_*	cell	thread	what a callback from C is for, one per type of callback; a limit: a callback that waits must not be called again by the same C call once another task made such a call

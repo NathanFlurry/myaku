@@ -182,7 +182,7 @@ test "engine temp files without CURRENT are cleared, while any committed WAL, MA
             && !std.sys.Fs.exists("/temponly/MANIFEST-00000001.tmp")?
         // Even a header-only WAL or an empty MANIFEST without CURRENT is refused untouched, never wiped.
         std.sys.Fs.make_dir_all("/hdrwal")?
-        let hdr_only: Vec<u8> = wal_encode_seg_header(1u32, 1u64)
+        let hdr_only: Vec<u8> = wal_encode_seg_header_kind(1u32, 1u64, WAL_SEG_PLAIN)
         std.sys.Fs.write(wal_file_path("/hdrwal", 1u32), hdr_only)?
         assert da_refused("/hdrwal", opts) is Option.Some { value: Error.Corrupt }
         let got_hdr: Vec<u8> = std.sys.Fs.read(wal_file_path("/hdrwal", 1u32))?
@@ -202,7 +202,7 @@ test "engine temp files without CURRENT are cleared, while any committed WAL, MA
         b.put(b"x", b"y")
         let frame: std.bytes.Bytes = std.bytes.Bytes.new()
         wal_encode_frame_into(b.view_of(), 1u32, 1u64, ChecksumKind.Xxh64, mut frame)
-        let log: Vec<u8> = wal_encode_seg_header(1u32, 1u64)
+        let log: Vec<u8> = wal_encode_seg_header_kind(1u32, 1u64, WAL_SEG_PLAIN)
         log.push_bytes(frame.view_of())
         std.sys.Fs.write(wal_file_path("/withlog", 1u32), log)?
         assert da_refused("/withlog", opts) is Option.Some { value: Error.Corrupt }
@@ -701,7 +701,7 @@ test "a MANIFEST with version 0 never decodes, so repair_current cannot adopt on
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/v0")?
         std.sys.Fs.write(manifest_file_path("/v0", 0u32), bytes)?
-        std.sys.Fs.write(wal_file_path("/v0", 1u32), wal_encode_seg_header(1u32, 1u64))?
+        std.sys.Fs.write(wal_file_path("/v0", 1u32), wal_encode_seg_header_kind(1u32, 1u64, WAL_SEG_PLAIN))?
         assert (try { let _ = repair_current("/v0")?; false } catch { e => e is Error.Corrupt })
         assert !std.sys.Fs.exists(current_file_path("/v0"))?
     }
@@ -1373,7 +1373,7 @@ priv fn da_orphan_sweep_seed(seed: u64) -> bool needs { std.sim.Disk } {
             orphan_st.flushed_seq = 0u64
             orphan_st.next_seq = 1u64
             let wal_path: str = wal_file_path(dir, orphan_st.wal_id)
-            fs_write_durable(wal_path, wal_encode_seg_header(orphan_st.wal_id, orphan_st.next_seq))?
+            fs_write_durable(wal_path, wal_encode_seg_header_kind(orphan_st.wal_id, orphan_st.next_seq, WAL_SEG_PLAIN))?
             let m_bytes: Vec<u8> = encode_manifest(orphan_st)
             fs_write_durable(manifest_file_path(dir, newer), m_bytes.view_of())?
             assert repair_verifies(dir, newer)?
@@ -1519,7 +1519,7 @@ test "failed manifest commit durably unlinks staged manifest or poisons handle s
                     orphan_st.next_file_id = newer + 2u32
                     orphan_st.flushed_seq = 0u64
                     orphan_st.next_seq = 1u64
-                    fs_write_durable(wal_file_path(dir_d, orphan_st.wal_id), wal_encode_seg_header(orphan_st.wal_id, orphan_st.next_seq))?
+                    fs_write_durable(wal_file_path(dir_d, orphan_st.wal_id), wal_encode_seg_header_kind(orphan_st.wal_id, orphan_st.next_seq, WAL_SEG_PLAIN))?
                     let m_bytes: Vec<u8> = encode_manifest(orphan_st)
                     fs_write_durable(manifest_file_path(dir_d, newer), m_bytes.view_of())?
                     assert repair_verifies(dir_d, newer)?
@@ -1758,7 +1758,7 @@ test "manifest cleanup sync_dir, post-effect MANIFEST rename, and orphan-sweep s
             orphan_st.next_file_id = newer + 2u32
             orphan_st.flushed_seq = 0u64
             orphan_st.next_seq = 1u64
-            fs_write_durable(wal_file_path(dir_j, orphan_st.wal_id), wal_encode_seg_header(orphan_st.wal_id, orphan_st.next_seq))?
+            fs_write_durable(wal_file_path(dir_j, orphan_st.wal_id), wal_encode_seg_header_kind(orphan_st.wal_id, orphan_st.next_seq, WAL_SEG_PLAIN))?
             let m_bytes: Vec<u8> = encode_manifest(orphan_st)
             fs_write_durable(manifest_file_path(dir_j, newer), m_bytes.view_of())?
             let orphan_path: str = manifest_file_path(dir_j, newer)

@@ -1,0 +1,7 @@
+/// Translated from tests/signal_realtime.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 1 test: 0 translated, 1 dropped.
+///
+/// Dropped:
+/// - signal_realtime: std watches six signals by name (INT, TERM, HUP, QUIT, USR1, USR2). None of them is a real-time one.
+namespace myaku_tokio_tests

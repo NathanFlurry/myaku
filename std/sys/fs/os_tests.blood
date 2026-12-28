@@ -345,3 +345,62 @@ test "SystemFs Fs.*_os preserves non-UTF-8 paths on byte-preserving POSIX filesy
         assert std.sys.Fs.read_os(fffd_p)? == [0xAAu8, 0xBBu8]
     }
 }
+
+test "Fs.list_lossless_os lists a directory whose name is not UTF-8 on the host, MemFs and SimFs" { // fork:fiber
+    if std.os.target_os() == 2u8 { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("fs_os_list")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        // A name in UTF-8 lists on every filesystem, and as `list_lossless` lists it.
+        std.sys.Fs.write("$dir/b", [1u8])?
+        std.sys.Fs.write("$dir/a", [1u8])?
+        let plain: std.os.DirListing = std.sys.Fs.list_lossless_os(std.path.OsPath.from_str(dir))?
+        assert plain.entries == std.sys.Fs.list_lossless(dir)?.entries
+        assert plain.entries.len() == 2u64 && plain.entries[0].name == "a"
+
+        let raw: std.path.OsPath = raw_os_join(dir, b"d\xff")
+        assert try { let _ = std.sys.Fs.list_lossless_os(raw.clone())?; false } catch {
+            std.sys.IoError { kind, .. } => kind is std.sys.IoKind.NotFound,
+        }
+        // Only macOS may refuse to make such a name.
+        let made: bool = try { std.sys.Fs.create_dir_os(raw.clone())?; true } catch { std.sys.IoError { .. } => false }
+        assert made || !std.os.linux()
+        if !made { return }
+        std.sys.Fs.write_os(raw.join(b"z"), [1u8])?
+        std.sys.Fs.write_os(raw.join(b"y"), [1u8])?
+        std.sys.Fs.create_dir_os(raw.join(b"s"))?
+        std.sys.Fs.write_os(raw.join(b"n\xfe"), [1u8])?
+        let got: std.os.DirListing = std.sys.Fs.list_lossless_os(raw.clone())?
+        assert got.entries.len() == 3u64
+        assert got.entries[0].name == "s" && got.entries[0].kind is std.sys.FileKind.Dir
+        assert got.entries[1].name == "y" && got.entries[1].kind is std.sys.FileKind.File
+        assert got.entries[2].name == "z"
+        assert got.invalid.len() == 1u64 && std.bytes.eq(got.invalid[0].view_of(), b"n\xfe")
+        assert try { let _ = std.sys.Fs.list_lossless_os(raw.join(b"y"))?; false } catch {
+            std.sys.IoError { kind, .. } => kind is std.sys.IoKind.NotDir,
+        }
+    }
+    provide { std.sys.MemFs } { fs_os_list_virtual()? }
+    provide { SeededSymlinkDisk, std.sys.SimFs } { fs_os_list_virtual()? }
+    // A layer without a listing of its own refuses what it cannot name, and never reaches the host.
+    provide { DenyAllFs } {
+        assert try { let _ = std.sys.Fs.list_lossless_os(std.path.OsPath.from_bytes(b"/d\xff"))?; false } catch {
+            std.sys.IoError { kind, .. } => !(kind is std.sys.IoKind.NotFound),
+        }
+        assert try { let _ = std.sys.Fs.list_lossless_os(std.path.OsPath.from_str("/"))?; false } catch {
+            std.sys.IoError { kind, .. } => kind is std.sys.IoKind.Denied,
+        }
+    }
+}
+
+priv fn fs_os_list_virtual() needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw: std.path.OsPath = std.path.OsPath.from_bytes(b"/d\xff")
+    std.sys.Fs.create_dir_os(raw.clone())?
+    std.sys.Fs.write_os(raw.join(b"a"), [1u8])?
+    let got: std.os.DirListing = std.sys.Fs.list_lossless_os(raw)?
+    assert got.entries.len() == 1u64 && got.entries[0].name == "a"
+    assert try { let _ = std.sys.Fs.list_lossless_os(std.path.OsPath.from_bytes(b"/e\xff"))?; false } catch {
+        std.sys.IoError { kind, .. } => kind is std.sys.IoKind.NotFound,
+    }
+}

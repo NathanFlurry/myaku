@@ -3852,3 +3852,77 @@ test "host_cache: excluded BLOOD_OBJ_CACHE thinlto alias overlap keeps k2-std en
         assert std.sys.Fs.exists(lock_path)?
     }
 }
+
+test "cache prune --store: the test memo goes first, then the oldest objects, and no other project's file" {
+    if std.os.target_os() > 1u8 { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let root = hc_test_temp("hc-store-only")?
+        defer { std.os.remove_all(root) ?? () }
+        let db = "$root/app/.blood/store-main"
+        let shared = "$root/xdg/blood/objs/o${HC_HEX_5}.o"
+        let old_obj = "$db/k2-objects/o${HC_HEX_1}.o"
+        let new_obj = "$db/k2-objects/o${HC_HEX_2}.o"
+        for d in ["$db/k2", "$db/k2-cache", "$db/k2-objects", "$db/k2-tests/bundle/cohort", "$root/xdg/blood/objs"] { std.sys.Fs.make_dir_all(d)? }
+        hc_test_write_sized("$db/k2/objects", 300u64, 1u8)?
+        hc_test_write_sized("$db/k2-cache/memo.a", 1000u64, 1u8)?
+        hc_test_write_sized("$db/k2-tests/bundle/cohort/HEAD", 10u64, 1u8)?
+        hc_test_write_sized("$db/k2-tests/bundle/cohort/memo.a", 2000u64, 1u8)?
+        hc_test_write_sized(old_obj, 500u64, 1u8)?
+        hc_test_write_sized(new_obj, 500u64, 1u8)?
+        hc_test_write_sized(shared, 700u64, 1u8)?
+        hc_test_touch(old_obj, "202001010000")?
+        hc_test_touch(shared, "202001010000")?
+        let ctx = hc_ctx_new(HostCacheEnv { home: "$root/absent-home", xdg_cache_home: "$root/xdg" })
+
+        let fits = hc_prune_store(db, 4310u64, false, mut ctx)?
+        assert fits.total_before == 4310u64 && fits.freed_bytes == 0u64 && fits.remaining_bytes == 4310u64
+        let dry = hc_prune_store(db, 1900u64, true, mut ctx)?
+        assert dry.freed_bytes == 2510u64 && dry.remaining_bytes == 1800u64 && dry.removed_entries == 2u64
+        assert std.sys.Fs.exists("$db/k2-tests/bundle/cohort/memo.a")? && std.sys.Fs.exists(old_obj)?
+
+        let memo = hc_prune_store(db, 3000u64, false, mut ctx)?
+        assert memo.freed_bytes == 2010u64 && memo.remaining_bytes == 2300u64 && memo.removed_entries == 1u64
+        assert !std.sys.Fs.exists("$db/k2-tests/bundle/cohort/memo.a")? && std.sys.Fs.exists(old_obj)?
+        let aged = hc_prune_store(db, 1900u64, false, mut ctx)?
+        assert aged.freed_bytes == 500u64 && aged.remaining_bytes == 1800u64
+        assert !std.sys.Fs.exists(old_obj)? && std.sys.Fs.exists(new_obj)?
+        // The source history and the memo of `check` and `build` stay, whatever the limit.
+        let floor = hc_prune_store(db, 0u64, false, mut ctx)?
+        assert floor.remaining_bytes == 1300u64 && !std.sys.Fs.exists(new_obj)?
+        assert std.sys.Fs.exists("$db/k2/objects")? && std.sys.Fs.exists("$db/k2-cache/memo.a")?
+        assert std.sys.Fs.exists(shared)?
+
+        let refused = try { let _ = hc_prune_store("$root/app", 0u64, false, mut ctx)?; false } catch { HostCacheError { .. } => true }
+        assert refused
+    }
+    let ok = parse_args(["cache", "prune", "--store", "--max-gb", "1"], DRIVE_DEFAULT_DB, blood.diag.RenderFormat.Compact)?
+    assert ok.cmd is Command.Cache { req: CacheRequest.Prune { max_gb: Option.Some(1u64), dry_run: false, store: true } }
+    // Without a size the default of the shared cache would apply, which no single store reaches.
+    let bare = try { let _ = parse_args(["cache", "prune", "--store"], DRIVE_DEFAULT_DB, blood.diag.RenderFormat.Compact)?; false } catch { CliError.BadOperand { verb: "cache", .. } => true, _ => false }
+    assert bare
+}
+
+test "cache prune --store: what the last build used stays, even above the limit" {
+    if std.os.target_os() > 1u8 { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let root = hc_test_temp("hc-store-last")?
+        defer { std.os.remove_all(root) ?? () }
+        let db = "$root/app/.blood/store-main"
+        let objs = "$db/k2-objects"
+        let used = "o${HC_HEX_1}.o"
+        let unused = "o${HC_HEX_2}.o"
+        for d in ["$db/k2", objs.clone()] { std.sys.Fs.make_dir_all(d)? }
+        hc_test_write_sized("$db/k2/objects", 300u64, 1u8)?
+        // Both are old, and the unused one was written later: only the mark can tell them apart.
+        hc_test_write_sized("$objs/$used", 500u64, 1u8)?
+        hc_test_write_sized("$objs/$unused", 500u64, 1u8)?
+        hc_test_touch("$objs/$used", "202001010000")?
+        hc_test_touch("$objs/$unused", "202101010000")?
+        blood.store_v2.last_use_stamp(objs)
+        blood.store_v2.last_use_mark(objs, [used.clone()])
+        let ctx = hc_ctx_new(HostCacheEnv { home: "$root/absent-home", xdg_cache_home: "$root/xdg" })
+        let kept = hc_prune_store(db, 0u64, false, mut ctx)?
+        assert kept.freed_bytes == 500u64 && kept.remaining_bytes == 800u64
+        assert std.sys.Fs.exists("$objs/$used")? && !std.sys.Fs.exists("$objs/$unused")?
+    }
+}

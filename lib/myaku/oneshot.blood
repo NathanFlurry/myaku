@@ -1,0 +1,362 @@
+/// `oneshot`: one value, sent once.
+///
+/// The sender must be used: [[Sender.send]] and [[Sender.abandon]] are its only ends, and the compiler
+/// refuses a program that forgets both. That turns the usual oneshot bug, a reply nobody sends, into
+/// a compile error. Rejected: handing out a std channel with one slot, which cannot force the reply.
+///
+/// Both sides are values that must be used, and a `fork { }` cannot take one from its parent. Hand a
+/// side to another task in a message on a channel; borrowing it in a fork works, for
+/// [[Sender.wait_closed]] for example.
+///
+/// ```blood
+/// fn answer(move reply: myaku.oneshot.Sender<u64>) { let _ = reply.send(42) }
+/// fn ask() -> u64 needs { std.sys.Poll } {
+///     let (tx, rx) = myaku.oneshot.new<u64>()
+///     answer(move tx)
+///     rx.recv() catch { myaku.Closed { .. } => 0, std.tasks.Cancelled { .. } => 0 }
+/// }
+/// ```
+namespace myaku.oneshot
+
+/// What each side knows of the other. The answer itself travels in a std channel beside this.
+///
+/// Rejected: the answer in here as an `Option<T>`, one allocation fewer. The compiler does not let the
+/// block passed to `with_mutex` move a value of an unknown `T` out of the lock, since such a value could
+/// hold a borrow of what the lock protects. A channel gives a linear value back on every path.
+///
+/// Each side has a list of wake-ups. Rejected: one place that the latest waiter overwrites, as in
+/// Tokio. A borrowed handle can be waited on from two tasks at once, and the first of them would
+/// then sleep for good. An empty list allocates nothing.
+priv struct Ends {
+    /// The sender has sent or abandoned.
+    done: bool,
+    /// The receiver has left.
+    gone: bool,
+    rx_wake: Vec<std.sync.InboxSignal>,
+    tx_wake: Vec<std.sync.InboxSignal>,
+    /// `done` and `gone` once more, for the arms of each side.
+    rx_word: Option<Shared<Atomic<u32>>>,
+    tx_word: Option<Shared<Atomic<u32>>>,
+}
+
+/// The side that answers.
+///
+/// ```blood
+/// fn stop_if_unwanted(move reply: myaku.oneshot.Sender<u64>) needs { std.sys.Poll } fails { std.tasks.Cancelled } {
+///     if reply.is_closed() { reply.abandon(); return }
+///     let gone = try reply.wait_closed()
+///     reply.abandon()
+///     if gone is .Err(_) { fail std.tasks.Cancelled {} }
+/// }
+/// ```
+pub struct Sender<T> { priv ends: Shared<Mutex<Ends>>, priv q: std.sync.Sink<T> }
+
+/// The side that waits for the answer. It ends in [[Receiver.recv]] or [[Receiver.close]].
+///
+/// ```blood
+/// fn in_a_select(move rx: myaku.oneshot.Receiver<u64>, mut sel: myaku.Select) -> Option<u64> needs { std.sys.Poll } {
+///     let first = sel.signal()
+///     rx.attach(sel, first)
+///     let _ = rx.arm(mut sel)
+///     let _ = try sel.wait()
+///     let got = rx.try_recv() catch { myaku.Closed { .. } => .None }
+///     let late = rx.close()
+///     if got is .Some(v) { .Some(v) } else { late }
+/// }
+/// ```
+pub struct Receiver<T> { priv ends: Shared<Mutex<Ends>>, priv q: std.sync.Channel<T> }
+
+/// A connected pair. `T` may be a value that must be used, such as a permit or another reply handle.
+///
+/// ```blood
+/// /// The answer is itself a reply handle, for a question back.
+/// fn ask_back() -> u64 needs { std.sys.Poll } {
+///     let (tx, rx) = myaku.oneshot.new<myaku.oneshot.Sender<u64>>()
+///     let (back_tx, back_rx) = myaku.oneshot.new<u64>()
+///     match move tx.send(move back_tx) { .Ok(_) => (), .Err(unsent) => unsent.abandon() }
+///     match move rx.close() { .Some(reply) => { let _ = reply.send(7) }, .None => () }
+///     back_rx.recv() catch { myaku.Closed { .. } => 0, std.tasks.Cancelled { .. } => 0 }
+/// }
+/// ```
+pub fn new<T: ?Discard + std.Portable>() -> (Sender<T>, Receiver<T>) {
+    let ends = Shared.new_mutex<Ends>(Ends {
+        done: false,
+        gone: false,
+        rx_wake: Vec.new_linear<std.sync.InboxSignal>(),
+        tx_wake: Vec.new_linear<std.sync.InboxSignal>(),
+        rx_word: .None,
+        tx_word: .None,
+    })
+    // Unbounded, though it never holds more than one: std gives a channel of capacity 1 a ring of
+    // slots as well, which one value has no use for.
+    let q = std.sync.Channel.unbounded<T>()
+    let tx = Sender<T> { ends: ends.share(), q: q.sink() }
+    (move tx, Receiver<T> { ends, q })
+}
+
+/// Sends the answer. `Err(v)` hands it back if the receiver is gone. `Ok` does not mean the answer
+/// was read: the receiver can still leave with [[Receiver.close]], and gets the answer from there.
+pub fn Sender.send<T: ?Discard + std.Portable>(move tx: Sender<T>, move v: T) -> Result<(), T> {
+    let Sender { ends, q } = tx
+    let sent = q.try_send(move v)
+    sender_leave<T>(move ends, move q)
+    match move sent {
+        .Ok(_) => .Ok(()),
+        .Err(std.sync.SendError.Closed { item }) => .Err(move item),
+        // An unbounded channel is never full.
+        .Err(std.sync.SendError.Full { item }) => .Err(move item),
+    }
+}
+
+/// Gives up without an answer: the receiver gets [[myaku.Closed]].
+pub fn Sender.abandon<T: ?Discard + std.Portable>(move tx: Sender<T>) {
+    let Sender { ends, q } = tx
+    sender_leave<T>(move ends, move q)
+}
+
+/// Whether the receiver is gone, so the answer is no longer wanted.
+pub fn Sender.is_closed<T: ?Discard + std.Portable>(tx: Sender<T>) -> bool {
+    Shared.with_mutex(tx.ends) { mut e => e.gone }
+}
+
+/// Returns once the receiver is gone, to stop work nobody waits for. In a scope that is cancelled already it
+/// fails, also when the receiver is gone.
+pub fn Sender.wait_closed<T: ?Discard + std.Portable>(tx: Sender<T>) needs { std.sys.Poll } fails { std.tasks.Cancelled } {
+    // Fails if the scope is cancelled, and gives turns in a loop over waits that are ready.
+    std.tasks.checkpoint()?
+    if tx.is_closed() { return }
+    let slot = std.sync.IoSlot.new()
+    let inbox = slot.inbox()
+    let over = listen(tx.ends, slot.inbox_signal(inbox), false)
+    let fired = over || sleep(mut slot, inbox)
+    close_slot(move slot)
+    if !fired { let _ = std.tasks.scope_cancelled(); fail std.tasks.Cancelled {} }
+}
+
+/// Binds "the receiver is gone" to a signal arm made earlier, so a task that works in a select loop can
+/// stop when nobody wants the answer any more. It is ready on every wait once the receiver has left. Bind
+/// an arm once, not on every turn: each call adds a wake-up, which lasts until the arm is removed or
+/// the sender has sent or abandoned. A used sender fires nothing. Ignored on an arm that is not a signal arm.
+pub fn Sender.attach<T: ?Discard + std.Portable>(tx: Sender<T>, sel: myaku.Select, a: myaku.Arm) {
+    bind_word(tx.ends, sel, a, false)
+    let _ = listen(tx.ends, sel.wake_of(a), false)
+}
+
+/// Makes an arm for "the receiver is gone" and binds it. When it fires, call [[Sender.abandon]]: until then
+/// it is ready on every wait.
+pub fn Sender.arm<T: ?Discard + std.Portable>(tx: Sender<T>, mut sel: myaku.Select) -> myaku.Arm {
+    let a = state_arm(tx.ends, mut sel, false)
+    let _ = listen(tx.ends, sel.wake_of(a), false)
+    a
+}
+
+/// Waits for the answer. A cancelled wait closes the receiver. An answer that is already there is
+/// returned even in a cancelled scope: it may be a value that must be used, and the failure would
+/// lose it, as this call takes the receiver. The next wait reports the cancellation. An answer that is returned was not cut, so
+/// [[myaku.time.deadline]] counts it.
+pub fn Receiver.recv<T: ?Discard + std.Portable>(move rx: Receiver<T>) -> T needs { std.sys.Poll } fails { myaku.Closed, std.tasks.Cancelled } {
+    // Only for the turn it gives a loop whose answers are all there. The shield keeps it from seeing a cancel, which it
+    // would mark as told: a deadline around this call would then drop the answer.
+    std.tasks.shielded() { std.tasks.checkpoint() catch { std.tasks.Cancelled { .. } => () } }
+    let cancelled = false
+    if !rx.is_settled() {
+        let slot = std.sync.IoSlot.new()
+        let inbox = slot.inbox()
+        let over = listen(rx.ends, slot.inbox_signal(inbox), true)
+        cancelled = !over && !sleep(mut slot, inbox)
+        close_slot(move slot)
+    }
+    match move rx.close() {
+        .Some(v) => v,
+        .None => {
+            // Told only now that no answer came: a deadline takes a wait that was told for one it cut.
+            if cancelled { let _ = std.tasks.scope_cancelled(); fail std.tasks.Cancelled {} }
+            fail myaku.Closed {}
+        },
+    }
+}
+
+/// The answer if it is there, `None` if it may still come. Fails [[myaku.Closed]] if it never will, or
+/// was taken already.
+pub fn Receiver.try_recv<T: ?Discard + std.Portable>(rx: Receiver<T>) -> Option<T> fails { myaku.Closed } {
+    match move rx.q.try_recv() {
+        .Ok(v) => .Some(move v),
+        .Err(std.sync.TryRecvError.Empty) => .None,
+        .Err(std.sync.TryRecvError.Closed) => fail myaku.Closed {},
+    }
+}
+
+/// Gives up waiting. Returns an answer that had already arrived, so a value that must be used is not
+/// lost. An arm bound to this receiver is let go without firing, so a loop can bind it to the next one.
+pub fn Receiver.close<T: ?Discard + std.Portable>(move rx: Receiver<T>) -> Option<T> {
+    let Receiver { ends, q } = rx
+    // Closes and empties the channel in one step, so a send at the same moment either lands in
+    // `late` or gets its value back.
+    let late = std.sync.Channel.into_vec<T>(move q)
+    let (wake, own) = Shared.with_mutex(ends) { mut e => {
+        e.gone = true
+        let _ = oneshot_word_set(e.tx_word, true)
+        end_word(mut e.rx_word)
+        (take_wakes(mut e.tx_wake), take_wakes(mut e.rx_wake))
+    } }
+    fire(move wake)
+    // Nobody waits on this side any more. Left in place, these would wake a select for an answer that
+    // no longer concerns it, and would live as long as the sender does.
+    own.drain_with { move sig => std.sync.InboxSignal.release(move sig) }
+    release(move ends)
+    let got = (try late.pop_linear()).ok()
+    late.drain_with { move extra => never<T>(move extra) }
+    got
+}
+
+/// Binds "answered, or abandoned" to a signal arm made earlier. It is ready on every wait once that has
+/// happened, also when the answer was taken since. Bind an arm once, not on every turn: each call adds
+/// a wake-up, which lasts until the arm is removed or the receiver is closed. A closed receiver fires
+/// nothing. Ignored on an arm that is not a signal arm.
+pub fn Receiver.attach<T: ?Discard + std.Portable>(rx: Receiver<T>, sel: myaku.Select, a: myaku.Arm) {
+    bind_word(rx.ends, sel, a, true)
+    let _ = listen(rx.ends, sel.wake_of(a), true)
+}
+
+/// Makes an arm for "answered, or abandoned" and binds it. When it fires, call [[Receiver.try_recv]]. The arm
+/// stays ready after that, so a loop that goes on closes the receiver or turns the arm off
+/// ([[myaku.Select.enable]]).
+pub fn Receiver.arm<T: ?Discard + std.Portable>(rx: Receiver<T>, mut sel: myaku.Select) -> myaku.Arm {
+    let a = state_arm(rx.ends, mut sel, true)
+    let _ = listen(rx.ends, sel.wake_of(a), true)
+    a
+}
+
+/// Whether the sender has finished, so a wait would end at once.
+priv fn Receiver.is_settled<T: ?Discard + std.Portable>(rx: Receiver<T>) -> bool {
+    Shared.with_mutex(rx.ends) { mut e => e.done }
+}
+
+/// The sender's one exit. The channel is closed before the wake-ups fire, so a receiver that wakes
+/// never finds "may still come".
+priv fn sender_leave<T: ?Discard + std.Portable>(move ends: Shared<Mutex<Ends>>, move q: std.sync.Sink<T>) {
+    std.sync.Sink.release<T>(move q)
+    let (wake, own) = Shared.with_mutex(ends) { mut e => {
+        e.done = true
+        let _ = oneshot_word_set(e.rx_word, true)
+        end_word(mut e.tx_word)
+        (take_wakes(mut e.rx_wake), take_wakes(mut e.tx_wake))
+    } }
+    fire(move wake)
+    // As in [[Receiver.close]]: an arm bound to this sender is let go without firing.
+    own.drain_with { move sig => std.sync.InboxSignal.release(move sig) }
+    release(move ends)
+}
+
+/// The word that says whether a side is done, for the arms that read it. Made with the first arm, so a value that no
+/// select waits on pays nothing for it.
+priv fn oneshot_word(mut w: Option<Shared<Atomic<u32>>>, on: bool) -> Shared<Atomic<u32>> {
+    if w is .Some(s) { return s.share() }
+    let own = Shared.new_atomic<u32>(if on { 1 } else { 0 })
+    oneshot_word_drop(std.mem.replace(mut w, .Some(own.share())))
+    own
+}
+/// Sets the word. `true` if the state has begun with this, so that sleeping selects have to be woken: the word
+/// goes first and the signals second, or a select that wakes would read the old word and sleep again.
+priv fn oneshot_word_set(w: Option<Shared<Atomic<u32>>>, on: bool) -> bool {
+    let .Some(s) = w else { return false }
+    let before = Shared.with(s) { v => v.swap(if on { 1 } else { 0 }, std.sync.Ordering.SeqCst) }
+    on && before == 0
+}
+/// Lets go of the word with the object it belongs to. An arm that is still there is quiet from then on, or a loop
+/// that kept it on would never sleep again.
+priv fn oneshot_word_drop(move w: Option<Shared<Atomic<u32>>>) {
+    let _ = oneshot_word_set(w, false)
+    if move w is .Some(s) { Shared.release_atomic<u32>(move s) }
+}
+
+/// A side leaves: its arms are quiet from now on.
+priv fn end_word(mut w: Option<Shared<Atomic<u32>>>) {
+    oneshot_word_drop(std.mem.replace(mut w, .None))
+}
+priv fn side_word(ends: Shared<Mutex<Ends>>, for_receiver: bool) -> Shared<Atomic<u32>> {
+    Shared.with_mutex(ends) { mut e => {
+        let (done, gone) = (e.done, e.gone)
+        if for_receiver { oneshot_word(mut e.rx_word, done) } else { oneshot_word(mut e.tx_word, gone) }
+    } }
+}
+priv fn state_arm(ends: Shared<Mutex<Ends>>, mut sel: myaku.Select, for_receiver: bool) -> myaku.Arm {
+    let w = side_word(ends, for_receiver)
+    let a = sel.state(w)
+    Shared.release_atomic<u32>(move w)
+    a
+}
+priv fn bind_word(ends: Shared<Mutex<Ends>>, sel: myaku.Select, a: myaku.Arm, for_receiver: bool) {
+    let w = side_word(ends, for_receiver)
+    sel.add_state(a, w)
+    Shared.release_atomic<u32>(move w)
+}
+
+/// Adds a wake-up for one side. `true`, and nothing is added, if what it waits for has happened. Both are
+/// decided under the lock, so a wake-up cannot fall between the check and the wait.
+priv fn listen(ends: Shared<Mutex<Ends>>, move sig: Option<std.sync.InboxSignal>, for_receiver: bool) -> bool {
+    let .Some(own) = move sig else { return false }
+    let over = Shared.with_mutex(ends) { mut e => {
+        let over = if for_receiver { e.done } else { e.gone }
+        if !over { if for_receiver { add_wake(mut e.rx_wake, own.share()) } else { add_wake(mut e.tx_wake, own.share()) } }
+        over
+    } }
+    std.sync.InboxSignal.release(move own)
+    over
+}
+
+/// Moves `sig` into `list`. Wake-ups of waits that have ended go out first, so a handle that is waited
+/// on again and again does not collect them.
+priv fn add_wake(mut list: Vec<std.sync.InboxSignal>, move sig: std.sync.InboxSignal) {
+    let kept = take_wakes(mut list)
+    kept.drain_with { move old => if old.is_closed() { std.sync.InboxSignal.release(move old) } else { list.push_linear(move old) } }
+    list.push_linear(move sig)
+}
+
+priv fn take_wakes(mut list: Vec<std.sync.InboxSignal>) -> Vec<std.sync.InboxSignal> {
+    std.mem.replace(mut list, Vec.new_linear<std.sync.InboxSignal>())
+}
+
+/// Fires and spends wake-ups. Called without the lock, so the task that wakes does not run into it.
+priv fn fire(move wake: Vec<std.sync.InboxSignal>) {
+    wake.drain_with { move sig => { let _ = sig.signal(); std.sync.InboxSignal.release(move sig) } }
+}
+
+/// Waits for `inbox`. `false` if the scope was cancelled first; the caller then says so with
+/// `scope_cancelled`, since this wait does not mark the cancel as told. A slot of its own, not a
+/// [[myaku.Select]]: one source needs none of the lists a select keeps.
+priv fn sleep(mut slot: std.sync.IoSlot, inbox: std.sync.WaitSource) -> bool needs { std.sys.Poll } {
+    loop {
+        // Only a socket can raise the I/O failure, and there is none here.
+        let hit = std.sync.wait_any_unmarked(mut slot, [inbox], .None) catch {
+            std.tasks.Cancelled { .. } => return false,
+            std.sys.IoError { .. } => .None,
+        }
+        if hit is .Some(_) { return true }
+    }
+}
+
+priv fn close_slot(move slot: std.sync.IoSlot) needs { std.sys.Poll } {
+    std.sync.IoSlot.close(move slot) catch { std.sys.IoError { .. } => () }
+}
+
+priv fn release(move ends: Shared<Mutex<Ends>>) {
+    Shared.release_mutex_with<Ends>(move ends) { move last => {
+        let Ends { done, gone, rx_wake, tx_wake, rx_word, tx_word } = last
+        let _ = (done, gone)
+        oneshot_word_drop(move rx_word)
+        oneshot_word_drop(move tx_word)
+        fire(move rx_wake)
+        fire(move tx_wake)
+    } }
+}
+
+/// Takes a second answer, which cannot exist: a sender is used up by its one send. The compiler does
+/// not know that, and a linear `T` cannot be thrown away, so this traps instead of losing it.
+priv fn never<T: ?Discard>(move v: T) {
+    check_one_answer(false)
+    never<T>(move v)
+}
+
+/// A call of its own: with the assert in [[never]], the compiler sees a path on which `v` is not used.
+priv fn check_one_answer(only_one_answer_was_sent: bool) { assert only_one_answer_was_sent }

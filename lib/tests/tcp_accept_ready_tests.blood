@@ -1,0 +1,149 @@
+/// Translated from tests/tcp_accept_ready.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 9 tests: 8 translated, 1 dropped. Tokio checks that a socket's first read and write try the call before they wait.
+/// Here every read and write does, so what stays is what a caller sees: data that was sent before the accept is there
+/// at once, and a read that finds nothing waits for what comes later. The first poll of a future is a call on a
+/// socket set to non-blocking.
+///
+/// peek_first_poll_ready: std has no read that leaves the data in place. `std.sys.Net.readable`, which says how much
+/// there is, stands for it.
+///
+/// Dropped:
+/// - later_reads_after_runtime_drop_report_shutdown: there is no runtime object that can go away under a socket.
+namespace myaku_tokio_tests
+
+/// A connection whose caller sent `data` before it was accepted: the accepted end, which does not wait, and the caller.
+priv fn accept_ready_pair(data: str) -> (std.os.Fd, std.os.Fd) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let listener = net_listen(std.sys.SocketAddr.localhost(0))?
+    defer std.sys.Net.close_quiet(move listener)
+    let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), .None)?
+    errdefer std.sys.Net.close_quiet(move client)
+    net_send(client, data)
+    let s = std.sys.Net.accept_nonblocking(listener)?
+    accept_ready_queued(s, data.len())
+    (move s, move client)
+}
+/// Waits until `n` bytes are queued on `s`, so that no test depends on how fast the loopback device is.
+priv fn accept_ready_queued(s: std.os.Fd, n: u64) needs { std.sys.Net } {
+    let end = std.sync.wait_clock_ns() + NET_LONG_NS
+    while net_queued(s) < n { assert std.sync.wait_clock_ns() < end }
+}
+
+test "tcp_accept_ready: accepted_stream_reads_without_waiting_for_an_event" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (stream, client) = accept_ready_pair("hello")?
+        let buf = std.bytes.Bytes.new()
+        let got = net_try_read(stream, mut buf, 16)
+        let wrote = net_try_write(stream, net_bytes("world"))
+        std.sys.Net.close_quiet(move stream)
+        std.sys.Net.close_quiet(move client)
+        assert got == .Some(5) && buf.to_str()? == "hello"
+        assert wrote == .Some(5)
+    }
+}
+
+test "tcp_accept_ready: accepted_stream_with_no_data_still_waits" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (stream, client) = accept_ready_pair("")?
+        let buf = std.bytes.Bytes.new()
+        let nothing = net_try_read(stream, mut buf, 16)
+        let waits = !net_ready(stream.borrow(), .Readable)
+        let wrote = net_try_write(stream, net_bytes("early"))
+        net_send(client, b"later")
+        let came = net_wait(stream.borrow(), .Readable)
+        let got = net_try_read(stream, mut buf, 16)
+        std.sys.Net.close_quiet(move stream)
+        std.sys.Net.close_quiet(move client)
+        assert nothing is .None && waits
+        assert wrote == .Some(5)
+        assert came && got == .Some(5) && buf.to_str()? == "later"
+    }
+}
+
+test "tcp_accept_ready: first_poll_read_and_write_are_ready" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (s, c) = accept_ready_pair("hello")?
+        let buf = std.bytes.Bytes.new()
+        let got = net_try_read(s, mut buf, 16)
+        let wrote = net_try_write(s, net_bytes("x"))
+        std.sys.Net.close_quiet(move s)
+        std.sys.Net.close_quiet(move c)
+        assert got == .Some(5)
+        assert wrote == .Some(1)
+    }
+}
+
+test "tcp_accept_ready: full_first_read_keeps_draining" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (s, c) = accept_ready_pair("helloworld")?
+        let buf = std.bytes.Bytes.new()
+        let one = net_try_read(s, mut buf, 5)
+        let two = net_try_read(s, mut buf, 5)
+        std.sys.Net.close_quiet(move s)
+        std.sys.Net.close_quiet(move c)
+        assert one == .Some(5) && two == .Some(5)
+        assert buf.to_str()? == "helloworld"
+    }
+}
+
+test "tcp_accept_ready: unix_accepted_stream_reads_without_an_event" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = net_dir()?
+        defer net_dir_close(move dir)
+        let (client, s) = net_unix_connection(net_dir_at(dir, "sock"))?
+        net_send(client, b"hello")
+        accept_ready_queued(s, 5)
+        net_set_nonblocking(s, true)
+        let buf = std.bytes.Bytes.new()
+        let got = net_try_read(s, mut buf, 16)
+        std.sys.Net.close_quiet(move s)
+        std.sys.Net.close_quiet(move client)
+        assert got == .Some(5)
+    }
+}
+
+test "tcp_accept_ready: peek_first_poll_ready" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (s, c) = accept_ready_pair("hello")?
+        let there = net_queued(s)
+        std.sys.Net.close_quiet(move s)
+        std.sys.Net.close_quiet(move c)
+        assert there == 5
+    }
+}
+
+test "tcp_accept_ready: write_vectored_first_poll_ready" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (s, c) = accept_ready_pair("")?
+        let wrote = net_unless_blocked(try std.sys.Net.send_vectored2(s, b"ab", b"cd"))
+        let got = bidi_exact(c, 4)
+        std.sys.Net.close_quiet(move s)
+        std.sys.Net.close_quiet(move c)
+        assert wrote == .Some(4) && got == "abcd"
+    }
+}
+
+test "tcp_accept_ready: async_io_wouldblock_falls_back_to_wait" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (s, c) = accept_ready_pair("")?
+        // A plain read on a socket that may wait tries the call, finds nothing and parks.
+        net_set_nonblocking(s, false)
+        let done = Atomic.new<u32>(0)
+        let (early, n) = scope {
+            let t = fork {
+                let b = std.bytes.Bytes.new()
+                let n = std.sys.Net.recv_upto(s, mut b, 8) catch { std.sys.IoError { .. } => 99 }
+                done.store(1, std.sync.Ordering.SeqCst)
+                n
+            }
+            let _ = try std.tasks.sleep(std.time.millis(20))
+            let early = done.load(std.sync.Ordering.SeqCst)
+            net_send(c, b"xyz")
+            (early, t.join_ok())
+        }
+        std.sys.Net.close_quiet(move s)
+        std.sys.Net.close_quiet(move c)
+        assert early == 0
+        assert n == 3
+    }
+}

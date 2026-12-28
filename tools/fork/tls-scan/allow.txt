@@ -1,0 +1,8 @@
+# Functions that may use a thread address after a call that can wait. At most 10; scan.py refuses the eleventh.
+# A line is the function as the scan prints it, how many kept addresses it may have, and the reason, tabs between.
+# The reason says why the task cannot be on another thread by then, not why the code is as it is.
+# function	count	reason
+main	1	the C entry of every program, on the process's first thread below no task: it reads a word of that thread again after the program's own main has ended
+code before __blood_schedule_drop	4	the drain of the drop list, which has no symbol: a task switched away from inside it is marked (COPIES_DROPS) and held on its thread until the drain ends (fiber_drop_open in std/rt/fiber.blood)
+std.rt.pool_worker_init_step	1	called by pool_thread_entry alone, on the pool thread's own stack
+std.rt.pool_worker_unregister	1	a pool thread gives its slot back, on its own stack: called below pool_thread_entry alone

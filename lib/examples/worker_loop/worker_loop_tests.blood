@@ -1,0 +1,34 @@
+namespace worker_loop
+
+test "13-arm loop: priority, guards changed by handlers, a kept signal, timers across turns" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let commands = std.sync.Channel.new<Command>(8)
+        let events = std.sync.Channel.new<Event>(8)
+        let requests = std.sync.Channel.new<Request>(8)
+        let sel = myaku.Select.new()
+        let (arms, inbox) = commands.with_receiver { c => events.with_receiver { e => requests.with_receiver { r => make_arms(mut sel, c, e, r) } } }
+        let w = Worker {}
+        // Ready before the first turn: a request (its arm is off), an event, a command, the "save
+        // done" signal (its arm is off), and a save that is due. The idle timer is 2 ms out.
+        let _ = requests.try_send(Request { id: 1 })
+        let _ = events.try_send(Event { id: 1 })
+        let _ = commands.try_send(Command { stop: false })
+        if sel.signal_of(arms.save_done) is .Some(sig) {
+            let _ = sig.signal()
+            std.sync.InboxSignal.release(move sig)
+        }
+        w.save_at = .Some(std.sync.wait_clock_ns())
+        w.idle_at = .Some(std.sync.wait_clock_ns() + 2_000_000)
+        let exit = try run(mut w, mut sel, arms, inbox)
+        drop_inboxes(mut sel, move inbox)
+        sel.close()
+        std.sync.Channel.release(move commands)
+        std.sync.Channel.release(move events)
+        std.sync.Channel.release(move requests)
+        assert exit is .Ok(e) && e == Exit.Finished
+        // The command beats the event, and both beat the request, which runs only once the command's
+        // handler has turned its guard on. The due save turns the "save done" guard on, so the signal
+        // sent before the first turn arrives then. The idle timer, set once, ends the loop.
+        assert w.log == "cersdi"
+    }
+}

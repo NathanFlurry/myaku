@@ -1,0 +1,242 @@
+/// The words that several files keep in one block, listed once. Each file names its own offsets, so two patches written
+/// side by side can take the same word, and every test of either alone still passes. A patch takes its words from the
+/// range `tools/fork/words.txt` gives it and adds them here.
+namespace std.rt
+
+/// Whether the ranges `(start, bytes)` follow each other without an overlap and end by `end`.
+priv fn layout_apart(ranges: [(u64, u64)], end: u64) -> bool {
+    let at = 0u64
+    for (start, bytes) in ranges {
+        if start < at { return false }
+        at = start + bytes
+    }
+    at <= end
+}
+
+test "no two files keep the same word of the page the schedulers share" {
+    assert layout_apart([
+        (FG_WORKERS, 8), (FG_SLOTS_END, 8), (FG_ASLEEP, 4), (FG_SEARCHING, 4), (FG_SLOTS, FIBER_SLOTS * 8),
+        (FG_BLOCK_STUCK, 8), (FG_BLOCK_READY, 4), (FG_BLOCK_RECORDS, 4), (FG_BLOCK_GIVEN, 8), (FG_BLOCK_REFUSE, 8),
+        (FG_WATCH, 8), (FG_WATCH_LINE, 128),
+        (FG_POOLS, FIBER_CLASSES * FG_POOL_BYTES), (FG_GUARD, 4), (FG_CLASS, 8), (FG_MAPPED, 8), (FG_KEEP_NS, 8),
+        (FG_UNUSED_NS, 8), (FG_FAULT, 4), (FG_FAULT_OLD, 152), (FG_FAULT_NEW, 152),
+        (FG_STACK_ROOM, 8), (FG_MAPS_TEST, 8), (FG_HOT_PLACES, 8),
+        (FG_LINES, 512), // `BLOCK_CLASSES * BLOCK_LINE_BYTES`
+        (FG_IO_MS, 8), (FG_IO_REFUSE, 8), (FG_DOUBTS, 8), (FG_DOUBTS_AT, 8), (FG_IO_MS_WAITS, 8),
+        (FG_STEAL, 8), (FG_COVER, 8),
+        (FG_INJECT, 32), (FG_INJECTED, 8),
+        (FG_TIMES, 8), (FG_DUMP_SEQ, 8), (FG_DUMP_AT, 8), (FG_DUMP_FILLED, 8), (FG_DUMP_SIGNAL, 8), (FG_DUMP_FD, 8),
+        (FG_DUMP_OWED, 4), (FG_NAMES, 8), (FG_MAPPED_BY, FIBER_CLASSES * 8),
+        (FG_SET, 8), (FG_IO_USED, 8), (FG_FD_CTLS, 8), (FG_WATCH_EVENTS, 8), (FG_WATCH_HERE, 8), (FG_POLLER, 8),
+        (FG_POLLED_AT, 8), (FG_WATCH_NAP, 4), (FG_WATCH_LOOKS, 8), (FG_WATCH_DELAY, 8),
+        (FG_SUPPORTED, 8), (FG_CONFIGURED, 8), (FG_ASKED, 8),
+        (FG_TIMER_DELAY, 8),
+        (FG_TRAPPED, 8),
+        (FG_END_STATE, 4), (FG_END_KEY, 4), (FG_SPARE_LOCK, 4), (FG_SPARE, 8), (FG_SPARE_TAKEN, 8), (FG_FD_CHANGES, 4), (FG_PROCESS, 4), (FG_PLACES, 8), (FG_PLACES_OUT, 8), (FG_END_WAITS, 8),
+        (FG_CANCEL_NUMBERS, 8),
+        (FG_RETIRED, 8),
+        (FG_BOOT_AHEAD, 8),
+        (FG_STREAMS, 2 * FG_STREAM_BYTES), (FG_SIGPIPE, 8), (FG_STREAM_OLD, 8), (FG_STREAM_FALSE, 8),
+        (FG_ROOM, 8), (FG_ROOM_WANT, 8),
+    ], FG_TABLE)
+}
+
+test "no two files keep the same word of a task's block" {
+    assert layout_apart([
+        (FB_SP, 8), (FB_ID, 8), (FB_QNEXT, 8), (FB_WNEXT, 8), (FB_WPREV, 8), (FB_WADDR, 8), (FB_TIMER, 8),
+        (FB_DEADLINE, 8), (FB_LIVE, 8), (FB_CODE, 8), (FB_ENV, 8), (FB_GEN, 8), (FB_SCHED, 8), (FB_BIG_ENV, 8),
+        (FB_NEVER, 8), (FB_DET, 8), (FB_TLS, 200), (FB_TREE, 8), (FB_HOME, 8), (FB_PNEXT, 8), (FB_PQUEUED, 4),
+        (FB_LOCKS, 4), (FB_STARTED, 8), (FB_QUEUED, 8), (FB_RAN, 8), (FB_IO, 8), (FB_SEEN_WRITE, 8), (FB_POLL, 8),
+        (FB_POLL_ENDED, 4), (FB_POLL_NONE, 4), (FB_FIRST, 8), (FB_LNEXT, 8), (FB_LPREV, 8), (FB_NAMES, 4),
+        (FB_CLASS, 4), (FB_OWN, 48), (FB_ALLOCS, 8), (FB_COPIES, 8), (FB_STACK, 4), (FB_HELD, 8), (FB_HELD_AT, 8), (FB_KIN, 8),
+        (FB_HEAP, 8), (FB_TIMED, 8), (FB_RAN_ON, 8),
+        (FB_GUARDS, 8), (FB_TRAPPED, 8),
+        (FB_SINCE, 8), (FB_WOKEN, 8), (FB_LISTED, 8), (FB_CLOCK, 8), (FB_CLOCK_DUE, 8), (FB_FORKS, 8),
+        (FB_LOCALS, 512), // `LOCAL_WORDS * 8`
+    ], FIBER_BLOCK)
+}
+
+test "no two files keep the same word of a scheduler's page" {
+    assert layout_apart([
+        (DET_TLS_HOOK_FP, 8), (DET_TLS_RT_PTR, 8), (DET_TLS_TASK_SLOT, 8), (DET_TLS_TASK_GEN, 8), (DET_TLS_TURN_ADDR, 8),
+        (FS_CUR, 8), (FS_READY_HEAD, 8), (FS_READY_TAIL, 8), (FS_TEST, 8), (FS_TIMERS, 8), (FS_TIMERS_LEN, 8),
+        (FS_TIMERS_CAP, 8), (FS_MANY, 8), (FS_OUTSIDE, 8), (FS_SLOT, 8), (FS_RANDOM, 8), (FS_NEXT, 8),
+        (FS_DEPTH, 8), (FS_MAIN, 8), (FS_TICK, 8), (FS_LIVE, 8), (FS_SWITCHES, 8), (FS_TLS_CHECK, 8), (FS_SPENT, 8),
+        (FS_DUE_TASK, 8), (FS_DUE_HEAD, 8), (FS_DUE_TAIL, 8), (FS_DUE_IDLE, 8), (FS_ENDED, 8), (FS_POSTED, 8),
+        (FS_POLLS, 8), (FS_RETURNED, 8), (FS_IDLE, 4), (FS_SEARCH, 8), (FS_FRESH_LOCK, 8), (FS_FRESH_HEAD, 24),
+        (FS_POSTS, 8), (FS_RECEIVED, 8), (FS_KICKS, 8), (FS_SLEEPS, 8),
+        (FS_STEALS, 8), (FS_STARTS, 8), (FS_EPOLL, 8), (FS_EVENTS, 8), (FS_ACCEPTS, 8), (FS_SPARE_NEXT, 8), (FS_POLL_ENDS, 8),
+        (FS_CODE, 8), (FS_HOT, FIBER_CLASSES * 8), (FS_HOT_LEN, 4), (FS_HOT_MOST, 4), (FS_ASKED, 8), (FS_GIVEN, 8), (FS_RAN, 8), (FS_LOOK, 8),
+        (FS_EPOCH, 8), (FS_KEEPER, 8), (FS_KEEPING, 8), (FS_LOOK_AT, 8), (FS_BACK, 8), (FS_STACKS, 8), (FS_UNMAPS, 8),
+        (FS_SHARED, 8), (FS_UNSHARED, 8), (FS_TRIMS, 8), (FS_UNCUT, FIBER_CLASSES * 16), (FS_DEAF_AT, 8), (FS_DEAF, 8), (FS_TURNS, 256), (FS_DELAYS, 256), (FS_NOW, 8), (FS_DET, 8),
+        (FS_SETTLING, 8), (FS_FORKED, 8),
+        (FS_IDLE_TASK, 8), (FS_YIELD_TO, 8), (FS_DELAY, 8), (FS_MIGRATE, 8), (FS_EARLY, 8), (FS_MOVES, 8), (FS_HOLD, 8),
+        (FS_HELD, 8), (FS_READY_IN, 8), (FS_READY_OUT, 8), (FS_HERE, 8),
+        (FS_TIMERS_LOCK, 4), (FS_TIMERS_NEXT, 8), (FS_BUCKET, 8), (FS_FIRED, 8), (FS_LATE, 8),
+        (FS_RAN_LOCK, 4),
+        (FS_CANCEL_NUMBER, 8),
+        (FS_STALL_TICK, 8), (FS_STALL_SINCE, 8), (FS_STALL_TOLD, 8), (FS_STALLS, 8), (FS_STUCK_AT, 8),
+        (FS_RING_HEAD, 8), (FS_WOKEN, 32), (FS_RING_TAIL, 8), (FS_RING, 8), (FS_TAKEN, 8), (FS_RESCUES, 8),
+        (FS_RUN_NEXT, 8), (FS_NEXT_TREE, 8), (FS_NEXT_ROW, 8), (FS_NEXT_HITS, 8), (FS_STOLEN, 8), (FS_ROUSED, 8), (FS_ON_CALL, 8), (FS_ROOT, FIBER_BLOCK),
+        (FS_FORKS, 8), (FS_ENDS, 8), (FS_PARKS, 8), (FS_READY_LEN, 8), (FS_POLLED, 8), (FS_BORN, 8), (FS_SLEPT, 8), (FS_SLEEP_AT, 8),
+        (FS_TURN_AT, 8), (FS_TURN_MAX, 8), (FS_BUDGET_YIELDS, 8), (FS_RUNS_CODE, 8), (FS_HELD_LEN, 8), (FS_TURN_TICK, 8),
+        (FS_LOOKS, 8), (FS_CLOCK, 8), (FS_SEEN_TICK, 8), (FS_SEEN_AT, 8), (FS_SEEN_MAX, 8),
+    ], FS_BYTES)
+}
+
+test "an id names the block and the count of any task a stack can have" {
+    let word = fiber_map(FIBER_PAGE)
+    assert word != 0u64
+    let f = word + FIBER_PAGE - FIBER_BLOCK
+    assert fiber_block_may_start(f) && !fiber_block_may_start(f + 512u64)
+    for gen in [0u64, 1u64, 0x7F_FFFFu64, 0x80_0000u64, FIBER_GEN_MOST - 1u64] {
+        fb_set(f, FB_GEN, gen)
+        let id = fiber_id(f)
+        // Nothing of it in the two bits `std.tasks` marks a task's kind with.
+        assert (id & TASK_ID_SCHED_MASK) == 0u64
+        assert fiber_id_block(id) == f && (id >> 35u64) == gen
+    }
+    // The highest address a process has.
+    let top = 0x7FFF_FFFF_F000u64 + FIBER_PAGE - FIBER_BLOCK
+    assert fiber_id_block(top >> 12u64) == top
+    let _ = provide { FiberStackSys } { FiberStackSys.munmap(word, FIBER_PAGE) }
+}
+
+/// The id of a task that has ended, and the block of its stack.
+priv fn ended_task(gen: u64) -> (u64, u64) needs { std.tasks.Tasks } {
+    scope {
+        // Its stack is the newest of this scheduler, so the next fork takes it.
+        let first = fork { fb_get(fiber_sched_here(), FS_CUR) }
+        let f = first.join_ok()
+        if gen != 0u64 { std.rt.atomic_store_at<u32>(f + FB_GEN, gen.to_u32(), std.sync.Ordering.SeqCst) }
+        let t = fork { fiber_id(fb_get(fiber_sched_here(), FS_CUR)) }
+        (t.join_ok(), f)
+    }
+}
+
+test "a stack is retired when its last id is used, and a handle that is kept matches no later task" {
+    if !fiber_supported() { return }
+    provide { std.tasks.FiberTasks } {
+        // One scheduler, whose lists are all there are.
+        fiber_seed_next(1u64)
+        let before = rt_atomic_load_u64(fiber_shared(), FG_RETIRED)
+        let (id, f) = ended_task(FIBER_GEN_MOST - 1u64)
+        assert fiber_id_block(id) == f && (id >> 35u64) == FIBER_GEN_MOST - 1u64
+        assert rt_atomic_load_u64(fiber_shared(), FG_RETIRED) == before + 1u64
+        scope {
+            // As many as the lists would hand out again.
+            for _ in 0..500 {
+                let t = fork { fb_get(fiber_sched_here(), FS_CUR) }
+                assert t.join_ok() != f
+            }
+            // A join of the kept id returns at once.
+            let late = fork { let _ = det_sched_dispatch(FIBER_OP_JOIN, det_sched_slot(), id, 0u64, 0u64); true }
+            assert late.join_ok()
+        }
+        assert std.rt.atomic_load_at<u32>(f + FB_GEN, std.sync.Ordering.SeqCst).to_u64() == FIBER_GEN_MOST
+    }
+}
+
+/// Runs the calling task as the last its stack has an id for, and ends it on another scheduler than the one the stack
+/// belongs to. Counted in `away` if it got there.
+@inline(never)
+priv fn last_id_away(away: std.sync.Atomic<u64>) {
+    let start = fiber_sched_here()
+    let f = fb_get(start, FS_CUR)
+    let home = fb_get(f, FB_HOME)
+    std.rt.atomic_store_at<u32>(f + FB_GEN, (FIBER_GEN_MOST - 1u64).to_u32(), std.sync.Ordering.SeqCst)
+    let s = loop (s: u64 = start, tries: u64 = 0) {
+        if s != home || tries == 10_000 { break s }
+        continue(det_sched_dispatch(FIBER_OP_GO, s, fiber_other(s, f), 0u64, 0u64), tries + 1)
+    }
+    if s != home { let _ = away.fetch_add(1u64, std.sync.Ordering.SeqCst) }
+}
+
+// The other end of a stack's life than the test above: a task that moved gives its stack back to where it came from.
+test "a stack whose last id ends on another scheduler than its own is retired too" {
+    if !fiber_supported() { return }
+    std.tasks.configure(std.tasks.RuntimeConfig { schedulers: 4 })?
+    provide { std.tasks.FiberTasks } {
+        scope {
+            let before = rt_atomic_load_u64(fiber_shared(), FG_RETIRED)
+            let away = std.sync.Atomic.new<u64>(0u64)
+            let live = std.sync.Atomic.new<u64>(32u64)
+            for _ in 0..32 {
+                // No handle: the count changes under the task, so nobody could join it.
+                let (code, env, pay) = fiber_job_parts(|| -> () { last_id_away(away) })
+                let _ = fiber_fork_on(0u64, atomic_addr<u64>(live), code, env, pay)
+            }
+            loop {
+                let left = live.load(std.sync.Ordering.SeqCst)
+                if left == 0u64 { break }
+                park_u32(atomic_addr<u64>(live), left.to_u32())
+            }
+            assert away.load(std.sync.Ordering.SeqCst) == 32u64
+            // A task tells its scope first and leaves its stack after.
+            for _ in 0..5_000 {
+                if rt_atomic_load_u64(fiber_shared(), FG_RETIRED) >= before + 32u64 { break }
+                let _ = try std.tasks.sleep(std.time.millis(1))
+            }
+            assert rt_atomic_load_u64(fiber_shared(), FG_RETIRED) == before + 32u64
+        }
+    }
+}
+
+test "a join tells two tasks of a stack apart whose counts differ in one bit, whichever it is" {
+    if !fiber_supported() { return }
+    provide { std.tasks.FiberTasks } {
+        // Its clock stands still, so a join that waits for the wrong task is seen at once.
+        std.tasks.fiber_seed(1u64)
+        std.tasks.clock_pause()
+        let (id, f) = ended_task(5u64)
+        assert (id >> 35u64) == 5u64
+        let over = std.sync.Atomic.new<u64>(0u64)
+        scope {
+            for bit in 0u64..27u64 {
+                std.rt.atomic_store_at<u32>(f + FB_GEN, (5u64 ^ (1u64 << bit)).to_u32(), std.sync.Ordering.SeqCst)
+                let late = fork {
+                    let _ = det_sched_dispatch(FIBER_OP_JOIN, det_sched_slot(), id, 0u64, 0u64)
+                    let _ = over.fetch_add(1u64, std.sync.Ordering.SeqCst)
+                }
+                std.tasks.run_until_idle()
+                assert over.load(std.sync.Ordering.SeqCst) == bit + 1u64
+                late.join_ok()
+            }
+        }
+    }
+}
+
+test "a thread has a block for its values only while one of them is not 0" {
+    locals_count_least(LOCAL_WORDS)
+    let before = locals_read()
+    locals_write(LOCALS_NONE)
+    assert locals_at() == 0u64
+    local_word_set(63u64, 0u64)
+    assert locals_at() == 0u64 && local_word(63u64) == 0u64
+    local_word_set(63u64, 5u64)
+    assert locals_at() != 0u64 && local_word(63u64) == 5u64 && local_word(0u64) == 0u64
+    let kept = locals_read()
+    locals_write(LOCALS_NONE)
+    assert locals_at() == 0u64 && local_word(63u64) == 0u64
+    locals_write(kept)
+    assert local_word(63u64) == 5u64
+    locals_write(before)
+}
+
+test "a helper trims once no job has ended for a second, or every five where they never stop, and only if one ended" {
+    let page = rt_alloc(20_000u64)
+    defer rt_free(page)
+    for at in [BLK_TRIM_DUE_OFF, BLK_TRIM_AT_OFF] { rt_store_u64(page, at, 0u64) }
+    let s: u64 = 1_000_000_000u64
+    // No job has ended yet.
+    assert !blocking_trim_due_locked(page, 10u64 * s, 20u64 * s)
+    pool_st(page + BLK_TRIM_DUE_OFF, 10u64 * s)
+    assert !blocking_trim_due_locked(page, 10u64 * s, 11u64 * s - 1u64)
+    assert blocking_trim_due_locked(page, 10u64 * s, 11u64 * s)
+    assert !blocking_trim_due_locked(page, 10u64 * s, 30u64 * s)
+    // Another helper has just ended a job: not yet, unless the last trim was five seconds ago.
+    pool_st(page + BLK_TRIM_DUE_OFF, 14u64 * s)
+    assert !blocking_trim_due_locked(page, 12u64 * s, 14u64 * s + 1u64)
+    pool_st(page + BLK_TRIM_DUE_OFF, 16u64 * s)
+    assert blocking_trim_due_locked(page, 12u64 * s, 16u64 * s + 1u64)
+}

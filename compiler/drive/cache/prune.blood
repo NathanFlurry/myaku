@@ -770,9 +770,10 @@ priv fn hc_prune_with_project(
     include_overrides: bool,
     non_blocking_lock: bool,
     mut ctx: HcSafeRootCtx,
+    store_only: bool = false,
 ) -> HostCachePruneReport needs { std.os.Libc, std.sys.Fs } fails { HostCacheError } {
     hc_validate_prune_overrides(include_overrides, ctx)?
-    let host_roots = hc_resolve_roots_with_ctx(mut ctx, include_overrides)
+    let host_roots: Vec<HostCacheRoot> = if store_only { [] } else { hc_resolve_roots_with_ctx(mut ctx, include_overrides) }
     let ps = HcProjectStore {}
     defer hc_project_store_close(mut ps)
     let is_store = hc_project_store_open_into(db, mut ps, mut ctx)?
@@ -976,7 +977,46 @@ priv fn hc_render_err(msg: str, fmt: blood.diag.RenderFormat) -> blood.diag.Rend
     blood.diag.Rendered { text: "error: $msg\n", code: 2u8 }
 }
 
-/// Execute `blood cache prune [--max-gb N] [--dry-run]` (`StorePolicy.NoStore`), accounting
+/// `blood cache prune --store`: trims one project store until all of its files together fit in
+/// `max_bytes`, and touches nothing another project uses. Three things go, in this order, and only
+/// while the store is too large: the checked test cohorts, which no build reads, the saved closures
+/// of programs not built lately, then the objects, receipts and text pages used longest ago. What the
+/// last build used stays, so the next one is warm, and so do the source history and what `check` and
+/// `build` remember: a store can end above the limit.
+priv fn hc_prune_store(db: str, max_bytes: u64, dry_run: bool, mut ctx: HcSafeRootCtx) -> HostCachePruneReport needs { std.os.Libc, std.sys.Fs } fails { HostCacheError } {
+    if !blood.store_v2.is_store(db) { fail HostCacheError { path: db.clone(), code: 0i32, why: "no project store here" } }
+    let held = blood.store_v2.store_use(db)
+    let report = HostCachePruneReport { total_before: held.total, remaining_bytes: held.total }
+    if held.total <= max_bytes { return report }
+    if held.test_memo != 0u64 {
+        let dropped = if dry_run { held.test_memo } else { blood.store_v2.drop_test_memo(db) }
+        report.freed_bytes = dropped
+        report.remaining_bytes = held.total - dropped
+        if dropped != 0u64 { report.removed_entries = 1u64 }
+    }
+    if report.remaining_bytes <= max_bytes { return report }
+    let since = blood.store_v2.last_use_since(db)
+    let closed = blood.store_v2.drop_old_closures(db, report.remaining_bytes - max_bytes, since, dry_run)
+    report.freed_bytes += closed
+    report.remaining_bytes -= closed
+    if closed != 0u64 { report.removed_entries += 1u64 }
+    if report.remaining_bytes <= max_bytes { return report }
+    let now = std.rt.wall_ns()
+    // Without a stamp no build of this compiler has run here, and nothing in the store is of use to it.
+    let grace = match since { .Some(at) if at < now => now - at, .Some(_) => 1i64, .None => 0i64 }
+    let aged = hc_prune_with_project(db, std.u64.MAX, 0i64, now, true, false, false, mut ctx, true)?.total_before
+    let fixed = if report.remaining_bytes > aged { report.remaining_bytes - aged } else { 0u64 }
+    let left = if max_bytes > fixed { max_bytes - fixed } else { 0u64 }
+    let old = hc_prune_with_project(db, left, grace, now, dry_run, false, false, mut ctx, true)?
+    report.skipped_busy = old.skipped_busy
+    report.freed_bytes += old.freed_bytes
+    report.remaining_bytes -= if old.freed_bytes < report.remaining_bytes { old.freed_bytes } else { report.remaining_bytes }
+    report.removed_entries += old.removed_entries
+    report.scanned_entries = old.scanned_entries
+    report
+}
+
+/// Execute `blood cache prune [--store] [--max-gb N] [--dry-run]` (`StorePolicy.NoStore`), accounting
 /// for host cache roots and (when `db` is non-empty and an existing real Blood store) the active
 /// project store's rebuildable caches (`k2-objects`, `k2-objects/object_receipt`,
 /// `k2-objects/thinlto`, `k2-cache/presentations-v2`, `k2-cache/build/presentations-v2`). Never
@@ -988,7 +1028,7 @@ priv fn hc_render_err(msg: str, fmt: blood.diag.RenderFormat) -> blood.diag.Rend
 /// An explicit `--max-gb 0` targets 0 bytes (pruning all eligible entries), while
 /// `BLOOD_CACHE_MAX_GB=0|off|none` disables pruning when `--max-gb` is omitted.
 pub fn exec_cache(req: CacheRequest, frozen: bool, fmt: blood.diag.RenderFormat, db: str = "") -> blood.diag.Rendered needs { std.os.Libc } {
-    let CacheRequest.Prune { max_gb, dry_run } = req
+    let CacheRequest.Prune { max_gb, dry_run, store } = req
     if frozen && !dry_run {
         return hc_render_err("`blood cache prune` cannot modify the cache with --frozen (pass --dry-run to inspect)", fmt)
     }
@@ -1015,7 +1055,7 @@ pub fn exec_cache(req: CacheRequest, frozen: bool, fmt: blood.diag.RenderFormat,
         try {
             let env = hc_current_env()
             let ctx = hc_ctx_new(move env)
-            let rep = hc_prune_with_project(db, cap_bytes, 0i64, std.rt.wall_ns(), dry_run, true, false, mut ctx)?
+            let rep = if store { hc_prune_store(db, cap_bytes, dry_run, mut ctx)? } else { hc_prune_with_project(db, cap_bytes, 0i64, std.rt.wall_ns(), dry_run, true, false, mut ctx)? }
             Result<HostCachePruneReport, HostCacheError>.Ok(rep)
         } catch {
             HostCacheError { path, code, why } => Result<HostCachePruneReport, HostCacheError>.Err {

@@ -179,7 +179,7 @@ priv fn catch_alts_walk(env: Env, p: std.meta.Pat, at: blood.Site, trail: PatTra
             if ref_.id < env.d.refs.len() && env.d.refs[ref_.id] is blood.DefRef.Open {
                 fail reject(at, blood.Code.UnsupportedPattern, [blood.DiagArg.Word { text: "a `catch` arm must name its error type (e.g. `Error.Variant { .. }`), not a leading-dot variant" }])
             }
-            if out.len() >= 1024 { fail gap(at, blood.Feature.Budget) }
+            if out.len() >= 1024 { fail over_limit(at, blood.BudgetLimit.CatchPattern) }
             out.push(CatchAlt { pat: p, error: target(env, ref_, at)?.path })
         }
         std.meta.PatNode.Or { alts } => {
@@ -219,7 +219,7 @@ priv fn catch_branch_plan(env: Env, mut s: State, pats: Vec<std.meta.Pat>, t: bl
                 if rows.len() != 0 { catch_check_slots(env, s, rows[0].slots, part_rows[ri].slots, at)? }
                 else { catch_check_slots(env, s, part_rows[0].slots, part_rows[ri].slots, at)? }
             }
-            if n >= 1024 { fail gap(at, blood.Feature.Budget) }
+            if n >= 1024 { fail over_limit(at, blood.BudgetLimit.CatchPattern) }
         }
         rows.append_move(move part_rows)
         shapes.push(part.normalized)

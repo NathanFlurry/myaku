@@ -1,0 +1,615 @@
+// The rules of who is woken, in which order, and what happens to a wake whose waiter leaves follow
+// Tokio 1.55.0, tokio/src/sync/notify.rs. Copyright (c) Tokio Contributors, MIT license, see NOTICE.
+/// `Notify`: wake one waiter, or all of them.
+///
+/// **Where a wake goes.** [[Notify.notify_all]] gives one to everyone who is registered, also to an arm that
+/// is off, which shows it once it is on. [[Notify.notify_one]] gives one wake to one place:
+/// 1. The first in line that can take it: a waiter, or a select's arm that is on and has no wake its select has
+///    yet to see. An arm that is off is not in line. It joins again, at the back, when it is turned on.
+/// 2. With only arms in line that have such a wake, it joins the wake of the first of them.
+/// 3. With nobody in line it is stored, once, for the next to join.
+///
+/// Whoever leaves with a wake from `notify_one` that it has not seen passes it on by the same rules: a waiter that
+/// closes or is cancelled, an arm that is turned off or removed, a select that closes. None of them needs a call of
+/// its own for that.
+///
+/// An arm that something else fires too, or that is bound to a second `Notify`, may show a wake its select has seen
+/// once more after it was turned off and on, or give one that it has seen to somebody else. It never loses one.
+///
+/// ```blood
+/// fn wait_until_idle(n: myaku.Notify, busy: Atomic<u64>) needs { std.sys.Poll } fails { std.tasks.Cancelled } {
+///     // Register first, check second: a wake between the two is not lost.
+///     let w = n.waiter()
+///     defer myaku.Waiter.close(move w)
+///     while busy.load(std.sync.Ordering.SeqCst) != 0 { w.wait()? }
+/// }
+/// ```
+namespace myaku
+
+/// A place to wait and a way to wake whoever waits there. It carries no data. Every handle must end
+/// in [[Notify.release]].
+///
+/// ```blood
+/// fn wake(n: myaku.Notify, everyone: bool) { if everyone { n.notify_all() } else { n.notify_one() } }
+/// /// Waits for a wake on one of two, in a select: `urgent` was made first, so it goes first.
+/// fn either(urgent: myaku.Notify, normal: myaku.Notify, mut sel: myaku.Select) -> bool needs { std.sys.Poll } fails { std.tasks.Cancelled } {
+///     let first = sel.signal()
+///     let _ = normal.arm(mut sel)
+///     urgent.attach(sel, first)
+///     sel.wait()? == first
+/// }
+/// ```
+pub struct Notify { priv st: Shared<Mutex<NotifyList>> }
+
+/// One registered waiter. It is registered from the moment it exists, so make it before you check
+/// your condition. It replaces Tokio's `notified()` followed by `enable()`.
+///
+/// It is in line again as soon as [[Waiter.wait]] returns, so that a wake sent while you check your
+/// condition is not lost. That also means [[Notify.notify_one]] can pick a waiter whose task is busy
+/// with something else. A task that works for long between two waits should close its waiter first, or
+/// use [[Notify.wait]], so that the wake goes to a task that is free.
+///
+/// ```blood
+/// fn hand_over() -> bool needs { std.sys.Poll } {
+///     let n = myaku.Notify.new()
+///     let other = n.share()
+///     other.notify_one()
+///     let woken = try n.wait()
+///     other.release()
+///     n.release()
+///     woken is .Ok(_)
+/// }
+/// ```
+pub linear struct Waiter { priv st: Shared<Mutex<NotifyList>>, priv id: u32 }
+
+/// Where a place in the list stands. An arm never leaves the line while it is bound: for an arm, `One`
+/// and `All` say who sent the last wake it was given, whether its select has seen that wake or not.
+@derive(Copy, Eq) priv enum NotifyMark {
+    /// Nobody has it.
+    Free,
+    /// In line, not woken.
+    Waiting,
+    /// Picked by `notify_one`, and out of the line if it is a waiter. If the waiter leaves now, the wake moves on.
+    One,
+    /// Woken by `notify_all`, and out of the line if it is a waiter. If the waiter leaves now, the wake is spent.
+    All,
+}
+
+/// "No place", as a link.
+priv const NOTIFY_END: u32 = 0xFFFF_FFFF
+
+/// One place: a [[Waiter]], or a select's arm. `prev` and `next` are places too.
+///
+/// An arm that is off keeps its place among the others, for `notify_all`, and `notify_one` goes past it.
+/// Rejected: taking it out, which would need a second line only for `notify_all`.
+@derive(Copy) priv struct NotifyPlace {
+    mark: NotifyMark,
+    arm: bool,
+    off: bool,
+    /// For an arm: how many wakes from here its select has or had to see, one for each time it was fired
+    /// without a wake waiting in it.
+    fired: u64,
+    /// For a waiter: its task parks, or is about to, on the bell of this place, and nobody has rung it for that yet.
+    parked: bool,
+    prev: u32,
+    next: u32,
+}
+
+/// Who waits, oldest first, and the stored wake.
+///
+/// The line is a linked list over places that are used again, so joining and leaving cost the same
+/// however long it is. Rejected: a plain `Vec` in order, where a waiter that leaves early moves all
+/// those behind it. The truth is in `places`; a signal only tells a parked task to look here.
+priv linear struct NotifyList {
+    places: Vec<NotifyPlace>,
+    /// Beside `places`: how to wake whoever is there, a signal for an arm and a bell for a waiter. Kept apart
+    /// because both must be given back by hand, and the places are then plain values.
+    sigs: Vec<Option<std.sync.InboxSignal>>,
+    /// Made by the first waiter that parks in the place, and kept for the next, so a wait makes no allocation. Outside a wait it
+    /// holds no ring: each wait has at most one, and a cancelled wait whose bell was rung throws the bell away.
+    bells: Vec<Option<NotifyBell>>,
+    free: Vec<u32>,
+    head: u32,
+    tail: u32,
+    /// The stored wake. Never set while an arm that is on is in line: nothing tells this list that a
+    /// select waits again, so the arm would park beside it.
+    permit: bool,
+}
+
+/// What a task parks on in [[Notify.wait]] and [[Waiter.wait]]. A ring is one permit.
+///
+/// Rejected: a wait on a signal of a slot made for each wait, which made two allocations; and a slot kept in the
+/// [[Waiter]], because closing a slot needs `std.sys.Poll`, so [[Waiter.close]] would need it too.
+priv struct NotifyBell { on: Shared<std.sync.Semaphore> }
+
+priv fn notify_bell_new() -> NotifyBell { NotifyBell { on: Shared.new<std.sync.Semaphore>(std.sync.Semaphore.new(0)) } }
+priv fn notify_bell_share(b: NotifyBell) -> NotifyBell { NotifyBell { on: b.on.share() } }
+priv fn notify_bell_end(move b: NotifyBell) {
+    let NotifyBell { on } = b
+    Shared.release_with<std.sync.Semaphore>(move on) { move s => { let _ = s } }
+}
+
+/// What a select keeps for each arm that is bound to a `Notify`: the list, the arm's place in it, and how often
+/// the arm had won before. With it the select says when the arm goes off, on or away, without a search.
+///
+/// Rejected: the list finding out by itself that a select is gone. It would find out at the next wake,
+/// while the task that should have had this one sleeps.
+priv linear struct NotifyTie { st: Shared<Mutex<NotifyList>>, place: u32, arm: Arm, won_before: u64 }
+
+/// All that a select keeps for its arms here: the bindings, and which arms something else may fire.
+priv linear struct NotifyTies {
+    list: Vec<NotifyTie>,
+    /// By the arm's place: the arm a handle was given out for. An arm that is removed needs no clearing, because
+    /// the next one in its place is not equal to it.
+    lent: Vec<Option<Arm>>,
+}
+
+priv fn notify_ties_new() -> NotifyTies { NotifyTies { list: Vec.new_linear<NotifyTie>(), lent: [] } }
+
+priv fn notify_give_back(move sig: Option<std.sync.InboxSignal>) {
+    match move sig {
+        .Some(s) => std.sync.InboxSignal.release(move s),
+        .None => {},
+    }
+}
+
+/// Rings a bell taken out of the list. Called after the lock is given back, so that the woken task
+/// does not run straight into it.
+priv fn notify_ring(move bell: Option<NotifyBell>) {
+    if move bell is .Some(b) { Shared.view(b.on).release(1); notify_bell_end(move b) }
+}
+
+priv fn notify_add_place(mut l: NotifyList, arm: bool) -> u32 {
+    let fresh = NotifyPlace { mark: NotifyMark.Waiting, arm, off: false, fired: 0, parked: false, prev: NOTIFY_END, next: NOTIFY_END }
+    match l.free.try_pop() {
+        .Some(i) => { l.places[i.to_u64()] = fresh; i },
+        .None => {
+            l.places.push(fresh)
+            l.sigs.push_linear(.None)
+            l.bells.push_linear(.None)
+            (l.places.len() - 1).to_u32()
+        },
+    }
+}
+
+/// Frees place `i`, which must be out of the line.
+priv fn notify_free_place(mut l: NotifyList, i: u32) {
+    l.places[i.to_u64()].mark = NotifyMark.Free
+    notify_give_back(notify_take_sig(mut l, i))
+    l.free.push(i)
+}
+
+priv fn notify_take_sig(mut l: NotifyList, i: u32) -> Option<std.sync.InboxSignal> { std.mem.replace(mut l.sigs[i.to_u64()], .None) }
+
+/// The bell to ring for the waiter in place `i`, which was just marked. `None` if it is not parked: it looks at its mark
+/// before it parks.
+priv fn notify_take_ring(mut l: NotifyList, i: u32) -> Option<NotifyBell> {
+    let k = i.to_u64()
+    if !l.places[k].parked { return .None }
+    l.places[k].parked = false
+    match l.bells[k] { .Some(b) => .Some(notify_bell_share(b)), .None => .None }
+}
+
+/// Puts place `i` at the end of the line.
+priv fn notify_join_line(mut l: NotifyList, i: u32) {
+    let k = i.to_u64()
+    l.places[k].mark = NotifyMark.Waiting
+    l.places[k].prev = l.tail
+    l.places[k].next = NOTIFY_END
+    if l.tail == NOTIFY_END { l.head = i } else { l.places[l.tail.to_u64()].next = i }
+    l.tail = i
+}
+
+priv fn notify_leave_line(mut l: NotifyList, i: u32) {
+    let p = l.places[i.to_u64()]
+    if p.prev == NOTIFY_END { l.head = p.next } else { l.places[p.prev.to_u64()].next = p.next }
+    if p.next == NOTIFY_END { l.tail = p.prev } else { l.places[p.next.to_u64()].prev = p.prev }
+}
+
+/// A waiter's place takes the stored wake if there is one, and joins the line if not.
+priv fn notify_enter(mut l: NotifyList, i: u32) {
+    if l.permit {
+        l.permit = false
+        l.places[i.to_u64()].mark = NotifyMark.One
+    } else { notify_join_line(mut l, i) }
+}
+
+/// Fires the arm in place `i`. `false` if it already has a wake its select has not seen.
+priv fn notify_fire_arm(mut l: NotifyList, i: u32) -> bool {
+    let k = i.to_u64()
+    let fresh = match l.sigs[k] { .Some(s) => s.signal(), .None => false }
+    if fresh { l.places[k].fired += 1 }
+    fresh
+}
+
+/// Gives one wake to the first in line that has none. If only arms with an unseen wake are in line it
+/// joins the wake of the first of them, and with nobody in line it is stored. An arm that is off is not in
+/// line here. Returns the bell to ring for a parked waiter.
+priv fn notify_pick(mut l: NotifyList) -> Option<NotifyBell> {
+    let at = l.head
+    let unseen = NOTIFY_END
+    while at != NOTIFY_END {
+        let p = l.places[at.to_u64()]
+        if !p.arm {
+            notify_leave_line(mut l, at)
+            l.places[at.to_u64()].mark = NotifyMark.One
+            return notify_take_ring(mut l, at)
+        }
+        if !p.off && notify_fire_arm(mut l, at) {
+            // An arm stays bound, so it goes to the back: the next wake is for somebody else.
+            notify_leave_line(mut l, at)
+            notify_join_line(mut l, at)
+            l.places[at.to_u64()].mark = NotifyMark.One
+            return .None
+        }
+        if !p.off && unseen == NOTIFY_END { unseen = at }
+        at = p.next
+    }
+    // Marked `One` also if `notify_all` sent the wake it joins, so that it moves on if the arm leaves.
+    if unseen == NOTIFY_END { l.permit = true } else { l.places[unseen.to_u64()].mark = NotifyMark.One }
+    .None
+}
+
+/// Wakes everyone in line. Fills `out` with the bells of parked waiters, oldest first.
+/// Arms are fired here, under the lock: they stay in the list, and nothing a select does to take its wake
+/// needs this lock.
+priv fn notify_pick_all(mut l: NotifyList, mut out: Vec<NotifyBell>) {
+    let at = l.head
+    while at != NOTIFY_END {
+        let p = l.places[at.to_u64()]
+        if p.arm {
+            if notify_fire_arm(mut l, at) { l.places[at.to_u64()].mark = NotifyMark.All }
+        } else {
+            notify_leave_line(mut l, at)
+            l.places[at.to_u64()].mark = NotifyMark.All
+            match notify_take_ring(mut l, at) { .Some(b) => out.push_linear(move b), .None => {} }
+        }
+        at = p.next
+    }
+}
+
+/// Has the waiter in place `i` parked, and answers the bell to park on. `None` if it was woken already.
+priv fn notify_park(mut l: NotifyList, i: u32) -> Option<NotifyBell> {
+    let k = i.to_u64()
+    if l.places[k].mark != NotifyMark.Waiting { return .None }
+    l.places[k].parked = true
+    if l.bells[k] is .Some(b) { return .Some(notify_bell_share(b)) }
+    let b = notify_bell_new()
+    let none = std.mem.replace(mut l.bells[k], .Some(notify_bell_share(b)))
+    if move none is .Some(old) { notify_bell_end(move old) }
+    .Some(b)
+}
+
+/// The wait of place `i` was cancelled. A bell that is rung meanwhile is not used again.
+priv fn notify_unpark(mut l: NotifyList, i: u32) {
+    let k = i.to_u64()
+    if l.places[k].parked { l.places[k].parked = false; return }
+    let rung = std.mem.replace(mut l.bells[k], .None)
+    if move rung is .Some(b) { notify_bell_end(move b) }
+}
+
+/// Takes the wake of the waiter in place `i`, if it has one. The waiter is then in line again, or its
+/// place is freed if it does not `stay`.
+priv fn notify_take_wake(mut l: NotifyList, i: u32, stay: bool) -> bool {
+    if l.places[i.to_u64()].mark == NotifyMark.Waiting { return false }
+    if stay { notify_enter(mut l, i) } else { notify_free_place(mut l, i) }
+    true
+}
+
+/// Takes a waiter off. A wake from `notify_one` that it never saw goes to the next in line.
+priv fn notify_leave(mut l: NotifyList, i: u32) -> Option<NotifyBell> {
+    let mark = l.places[i.to_u64()].mark
+    if mark == NotifyMark.Waiting { notify_leave_line(mut l, i) }
+    notify_free_place(mut l, i)
+    if mark == NotifyMark.One { notify_pick(mut l) } else { .None }
+}
+
+/// Parks until the waiter in place `i` is woken. If the scope is cancelled the waiter keeps its place,
+/// and its wake if it has one.
+priv fn notify_wait_in(st: Shared<Mutex<NotifyList>>, i: u32, stay: bool) needs { std.sys.Poll } fails { std.tasks.Cancelled } {
+    loop {
+        let bell = Shared.with_mutex(st) { mut l => notify_park(mut l, i) }
+        if move bell is .Some(b) {
+            let rung = try Shared.view(b.on).acquire_cancel(1)
+            notify_bell_end(move b)
+            // The bell may have rung after the cancel, and then the wake is not for this wait: whoever leaves passes it on.
+            // A wake that came before the cancel is passed on too, as the bell does not say which of the two was first.
+            if rung is .Err(_) || std.tasks.scope_cancelled() {
+                Shared.with_mutex(st) { mut l => notify_unpark(mut l, i) }
+                fail std.tasks.Cancelled {}
+            }
+        } else {
+            // So that a wait whose wake is there gives way too, and hears of a scope that is cancelled. After the look at the
+            // place: before it, a cancel and then a wake that both came between the two would let the wait through.
+            std.tasks.checkpoint()?
+        }
+        let woken = Shared.with_mutex(st) { mut l => notify_take_wake(mut l, i, stay) }
+        if woken { return }
+    }
+}
+
+priv fn notify_drop_list(move l: NotifyList) {
+    let NotifyList { places, sigs, bells, free, head, tail, permit } = l
+    let _ = (places, free, head, tail, permit)
+    sigs.drain_with { move s => notify_give_back(move s) }
+    bells.drain_with { move b => if move b is .Some(x) { notify_bell_end(move x) } }
+}
+
+/// A new `Notify` with no waiters and no stored wake.
+pub fn Notify.new() -> Notify {
+    Notify { st: Shared.new_mutex<NotifyList>(NotifyList {
+        places: [], sigs: Vec.new_linear<Option<std.sync.InboxSignal>>(), bells: Vec.new_linear<Option<NotifyBell>>(), free: [], head: NOTIFY_END, tail: NOTIFY_END,
+        permit: false,
+    }) }
+}
+
+/// Another handle to the same `Notify`.
+pub fn Notify.share(n: Notify) -> Notify { Notify { st: n.st.share() } }
+
+/// Gives this handle up. Waiters keep the `Notify` alive by themselves.
+pub fn Notify.release(move n: Notify) {
+    let Notify { st } = n
+    Shared.release_mutex_with<NotifyList>(move st) { move l => notify_drop_list(move l) }
+}
+
+/// Wakes the longest-waiting waiter. With nobody waiting it is stored, and the next wait returns at
+/// once. At most one is stored.
+///
+/// A select's arm counts as a waiter while it is bound and on, also while its task is busy. A wake it has
+/// not seen when it is turned off, removed or closed goes to the next in line. It goes to the back of the line
+/// when it is picked. An arm that already has a wake its select has not seen is passed over. If nobody else is in
+/// line the two wakes become one, and nothing is stored: so after a wake, a task that waits with an arm
+/// must take all the work there is, not one piece. Tokio would wake it a second time.
+pub fn Notify.notify_one(n: Notify) {
+    let bell = Shared.with_mutex(n.st) { mut l => notify_pick(mut l) }
+    notify_ring(move bell)
+}
+
+/// Wakes everyone registered now. Nothing is stored for later waiters, and a wake that
+/// [[Notify.notify_one]] stored earlier stays stored.
+///
+/// Waiters are woken at one moment: a task that sees one of them woken finds the others woken too. Arms fire
+/// one after another, so a task that polls two selects can see the arm of one before the arm of the other
+/// has fired. No arm is left out. Rejected: a select that looks at its arms under the lock of this
+/// `Notify`, which would cost a lock on every wake.
+pub fn Notify.notify_all(n: Notify) {
+    // Everyone is marked under one lock, so no waiter that joins later can be mistaken for one of
+    // them. Tokio wakes in groups of 32 to stay off the heap; here one list holds all the bells,
+    // because giving the lock back between groups is what makes that code need its guard node.
+    let out = Vec.new_linear<NotifyBell>()
+    Shared.with_mutex(n.st) { mut l => notify_pick_all(mut l, mut out) }
+    out.drain_with { move b => notify_ring(.Some(move b)) }
+}
+
+/// Registers a waiter. If a wake is stored the waiter takes it, and its first wait returns at once.
+pub fn Notify.waiter(n: Notify) -> Waiter {
+    let id = notify_register(n.st)
+    Waiter { st: n.st.share(), id }
+}
+
+priv fn notify_register(st: Shared<Mutex<NotifyList>>) -> u32 {
+    Shared.with_mutex(st) { mut l => {
+        let i = notify_add_place(mut l, false)
+        notify_enter(mut l, i)
+        i
+    } }
+}
+
+/// Waits for a wake sent since this waiter was registered, or since its last wait returned. If the
+/// scope is cancelled first, the waiter keeps its place in line. If a wake ends the sleep and the scope is cancelled
+/// before the waiting task runs again, the wait fails too and the waiter keeps the wake: its next wait in a live scope
+/// takes it, and [[Waiter.close]] passes it on.
+pub fn Waiter.wait(mut w: Waiter) needs { std.sys.Poll } fails { std.tasks.Cancelled } { notify_wait_in(w.st, w.id, true)? }
+
+/// Takes the waiter off the list. If `notify_one` had picked it and it never waited, the wake goes to
+/// the next waiter.
+pub fn Waiter.close(move w: Waiter) {
+    let Waiter { st, id } = w
+    let next = Shared.with_mutex(st) { mut l => notify_leave(mut l, id) }
+    notify_ring(move next)
+    Notify.release(Notify { st })
+}
+
+/// Registers and waits, for when there is no condition to check. If the scope is cancelled before the waiting task runs
+/// again it fails, also if a wake came first. A wake from [[Notify.notify_one]] then goes to the next in line, or is stored.
+pub fn Notify.wait(n: Notify) needs { std.sys.Poll } fails { std.tasks.Cancelled } {
+    let i = notify_register(n.st)
+    notify_wait_in(n.st, i, false) catch {
+        std.tasks.Cancelled { .. } => {
+            let next = Shared.with_mutex(n.st) { mut l => notify_leave(mut l, i) }
+            notify_ring(move next)
+            fail std.tasks.Cancelled {}
+        },
+    }
+}
+
+/// Binds this `Notify` to a signal arm made earlier, so the arm keeps the priority it was made with.
+/// If a wake is stored and the arm is on, the arm takes it and fires at once.
+///
+/// It stays bound until the arm is removed or its select is closed. Binding the same arm again changes
+/// nothing. Wakes that come before the select looks count as one, a stored one included, so look at
+/// everything the arm stands for when it fires.
+/// Ignored if `a` is not a signal arm or was removed.
+pub fn Notify.attach(n: Notify, sel: Select, a: Arm) {
+    select_hear(sel, a)
+    notify_attach_quiet(n, sel, a)
+}
+
+/// The same for a `Notify` that only tells that the state of the arm may have changed.
+priv fn notify_attach_quiet(n: Notify, sel: Select, a: Arm) {
+    let .Some((on, won)) = select_guard(sel, a) else { return }
+    sel.b[0].ties.with() { mut ties => notify_tie(n, sel, a, on, won, mut ties) }
+}
+
+priv fn notify_tie(n: Notify, sel: Select, a: Arm, on: bool, won: u64, mut ties: NotifyTies) {
+    for i in 0..ties.list.len_linear() { if ties.list[i].arm == a && notify_same_list(ties.list[i], n) { return } }
+    let place = Shared.with_mutex(n.st) { mut l => notify_bind(mut l, notify_own_signal(sel, a), on) }
+    if place is .Some(p) { ties.list.push_linear(NotifyTie { st: n.st.share(), place: p, arm: a, won_before: won }) }
+}
+
+/// What [[Select.signal_of]] gives, for this module alone: a handle that is not given out.
+priv fn notify_own_signal(sel: Select, a: Arm) -> Option<std.sync.InboxSignal> {
+    let .Some(i) = place_of(sel, a) else { return .None }
+    sel.b[0].slot.inbox_signal(sel.b[0].arms[i].src)
+}
+
+/// Whether `t` stands in the list of `n`. Std has no way to compare two `Shared`, so this takes the lock of
+/// one and asks the other whether this task holds it.
+priv fn notify_same_list(t: NotifyTie, n: Notify) -> bool {
+    Shared.with_mutex(t.st) { _l => Shared.view(n.st).is_held_by_current_task() }
+}
+
+/// Gives the arm a place, or gives `None` if it has no signal.
+priv fn notify_bind(mut l: NotifyList, move sig: Option<std.sync.InboxSignal>, on: bool) -> Option<u32> {
+    if sig is .None {
+        notify_give_back(move sig)
+        return .None
+    }
+    let i = notify_add_place(mut l, true)
+    notify_give_back(std.mem.replace(mut l.sigs[i.to_u64()], move sig))
+    notify_join_line(mut l, i)
+    if on { notify_arm_on(mut l, i) } else { l.places[i.to_u64()].off = true }
+    .Some(i)
+}
+
+/// Lets the arm in place `i`, at the end of the line, take part, and gives it the stored wake if there is one.
+priv fn notify_arm_on(mut l: NotifyList, i: u32) {
+    l.places[i.to_u64()].off = false
+    if !l.permit { return }
+    l.permit = false
+    // The answer does not matter. `false` means the arm has an unseen wake from somewhere else, and
+    // the stored one joins it. Rejected: leaving it stored then, where this arm would park beside it.
+    let _ = notify_fire_arm(mut l, i)
+    l.places[i.to_u64()].mark = NotifyMark.One
+}
+
+/// Takes the arm in place `i` out of the line of `notify_one`. A wake it has not seen goes to the next.
+///
+/// `won` is how often the arm has won since it was bound. Each win takes one wake, so fewer wins than wakes means
+/// that one is unseen. The wake cannot be taken back out of the arm, so its select sees it too once
+/// the arm is on: one look too many, never one too few.
+///
+/// As many wins as wakes means that all were seen, unless some of the wins came from elsewhere. So if `others` can
+/// fire the arm, it is fired to ask, as [[notify_arm_end]] does. If all were seen that leaves a wake in it which
+/// nobody sent. Rejected: asking always, which costs every loop that sets its guards one empty turn for each
+/// wake; and passing the wake on without asking, which goes around for ever when this arm is the only one in line.
+priv fn notify_arm_off(mut l: NotifyList, i: u32, won: u64, others: bool) -> Option<NotifyBell> {
+    let k = i.to_u64()
+    l.places[k].off = true
+    if l.places[k].mark != NotifyMark.One { return .None }
+    let unseen = l.places[k].fired > won || (others && !notify_fire_arm(mut l, i))
+    // Seen or handed on, the wake is settled. What is left in the arm belongs to nobody else.
+    l.places[k].mark = NotifyMark.Waiting
+    if unseen { notify_pick(mut l) } else { .None }
+}
+
+/// Frees the place of an arm that goes away. A wake it has not seen goes to the next.
+priv fn notify_arm_end(mut l: NotifyList, i: u32) -> Option<NotifyBell> {
+    // Firing an arm that is about to go is the way to ask: `false` means a wake was still there.
+    // Its task is here, so no wait can take it meanwhile.
+    let unseen = !notify_fire_arm(mut l, i)
+    let from_one = l.places[i.to_u64()].mark == NotifyMark.One
+    notify_leave_line(mut l, i)
+    notify_free_place(mut l, i)
+    if from_one && unseen { notify_pick(mut l) } else { .None }
+}
+
+/// Called by a select when it gives out a handle that fires `a`. It may have been made before `a` is bound here.
+priv fn notify_ties_lend(mut ties: NotifyTies, a: Arm) {
+    let i = a.i.to_u64()
+    while ties.lent.len() <= i { ties.lent.push(.None) }
+    ties.lent[i] = .Some(a)
+}
+
+/// Whether anything but one `Notify` can fire arm `a`: a second one, or whoever has a handle.
+priv fn notify_tied_others(ties: NotifyTies, a: Arm) -> bool {
+    let i = a.i.to_u64()
+    if i < ties.lent.len() && ties.lent[i] is .Some(b) && b == a { return true }
+    let n: u64 = 0
+    for k in 0..ties.list.len_linear() { if ties.list[k].arm == a { n += 1 } }
+    n > 1
+}
+
+/// Called by a select when the guard of `a` changes. `won` is how often the arm has won.
+priv fn notify_ties_turn(ties: NotifyTies, a: Arm, on: bool, won: u64) {
+    let others = notify_tied_others(ties, a)
+    for i in 0..ties.list.len_linear() {
+        if ties.list[i].arm == a {
+            let p = ties.list[i].place
+            let since = won - ties.list[i].won_before
+            let next = Shared.with_mutex(ties.list[i].st) { mut l =>
+                if on {
+                    // At the back, as if it had come now: Tokio makes a new future for an arm that is on again.
+                    notify_leave_line(mut l, p)
+                    notify_join_line(mut l, p)
+                    notify_arm_on(mut l, p)
+                    Option.None
+                } else { notify_arm_off(mut l, p, since, others) }
+            }
+            notify_ring(move next)
+        }
+    }
+}
+
+/// Called by a select before `a` goes away.
+priv fn notify_ties_drop(mut ties: NotifyTies, a: Arm) {
+    let i: u64 = 0
+    while i < ties.list.len_linear() {
+        if ties.list[i].arm != a { i += 1; continue }
+        // The last one moves into this place, so look at it again.
+        if (try ties.list.swap_remove(i)).ok() is .Some(t) { notify_tie_end(move t) }
+    }
+}
+
+/// Called by a select that closes, before its signals go away: no wake may stay in it.
+priv fn notify_ties_close(move ties: NotifyTies) {
+    let NotifyTies { list, lent } = ties
+    let _ = lent
+    list.drain_with { move t => notify_tie_end(move t) }
+}
+
+priv fn notify_tie_end(move t: NotifyTie) {
+    let NotifyTie { st, place, arm, won_before } = t
+    let _ = (arm, won_before)
+    let next = Shared.with_mutex(st) { mut l => notify_arm_end(mut l, place) }
+    notify_ring(move next)
+    Notify.release(Notify { st })
+}
+
+/// Removes an arm from its select, like [[Select.remove]]. A wake that [[Notify.notify_one]] gave it and its select
+/// has not seen goes to the next in line, or is stored. It does for an arm what [[Waiter.close]] does for a
+/// waiter; Tokio does it when the future is dropped.
+///
+/// A select that closes does this for each of its arms, so call it only for an arm that goes before its select.
+/// An arm bound to several `Notify` values goes away for all of them. Ignored if `a` is not a signal
+/// arm or was removed.
+///
+/// ```blood
+/// /// Takes all open jobs, until told to stop. If the wake for a new job comes together with the stop, another worker
+/// /// gets it.
+/// fn work(jobs: myaku.Notify, stop: myaku.Notify, open: Atomic<u64>) needs { std.sys.Poll } {
+///     let sel = myaku.Select.new()
+///     let stopped = stop.arm(mut sel)
+///     let job = jobs.arm(mut sel)
+///     loop {
+///         let _ = open.swap(0, std.sync.Ordering.SeqCst)
+///         let hit = sel.wait() catch { std.tasks.Cancelled { .. } => stopped }
+///         if hit == stopped { break }
+///     }
+///     sel.close()
+/// }
+/// ```
+pub fn Notify.detach(n: Notify, mut sel: Select, a: Arm) needs { std.sys.Poll } {
+    let _ = n
+    match notify_own_signal(sel, a) {
+        .Some(s) => { std.sync.InboxSignal.release(move s); let _ = sel.remove(a) },
+        .None => {},
+    }
+}
+
+/// Makes an arm that fires on a wake, and binds it.
+pub fn Notify.arm(n: Notify, mut sel: Select) -> Arm {
+    let a = sel.signal()
+    n.attach(sel, a)
+    a
+}

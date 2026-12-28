@@ -43,9 +43,18 @@ priv const HOT_OWNER_ANY: u64 = 0u64;
 priv const HOT_OWNER_NONE: u64 = 0xFFFF_FFFF_FFFF_FFFFu64;
 
 /// Non-zero unique per-thread ID from `current_tid` (the VM answers the running fiber's id).
-@inline priv fn hot_self_tid() -> u64 = @intrinsic("current_tid");
+@inline priv fn hot_thread_tid() -> u64 = @intrinsic("current_tid"); // fork:fiber
+/// The owner of a cell that is not shared: the running task's own id inside a fiber scheduler, else the thread's, as
+/// [[std.sync.Mutex]] has it. A task may go on under another thread after a wait, and several tasks share one. (fork:fiber)
+@inline priv fn hot_self_tid() -> u64 { std.rt.fiber_self_id(hot_thread_tid()) } // fork:fiber
 
 pub fn hot_current_tid() -> u64 { hot_self_tid() }
+
+/// Whether the running task took the value out of a `TAKEN` cell of `owner`. A trap that unwinds an `@export` frame
+/// leaves the cell to the thread, not to the task, so the thread's id counts too: with it, but only while the value
+/// is out, any task of that thread may put it back. (fork:fiber)
+// RT-fk-move-edges-01: only the task's own id, once every compiler's `@__blood_hot_unwind` stores that one.
+@inline priv fn hot_taken_by_self(owner: u64) -> bool { owner == hot_self_tid() || owner == hot_thread_tid() } // fork:fiber
 
 @inline @overflow(trap)
 priv fn hot_table_ready() -> u64 {
@@ -344,7 +353,7 @@ priv fn hot_claim_entry(raw: u64) -> u64 {
 priv fn hot_claim_owner(entry: u64, expected_state: u64, magic: u64) -> bool {
     if magic != HOT_SLOT_SHARED_MAGIC { return true }
     let owner = std.rt.atomic_load_at<u64>(entry + 40, std.sync.Ordering.Relaxed)
-    owner == (if expected_state == HOT_STATE_IDLE { HOT_OWNER_ANY } else { hot_self_tid() })
+    if expected_state == HOT_STATE_IDLE { owner == HOT_OWNER_ANY } else { hot_taken_by_self(owner) } // fork:fiber
 }
 
 @inline @overflow(wrap)
@@ -376,7 +385,7 @@ priv fn hot_slot_claim_slow(entry: u64, gen: u64, expected_state: u64, off: u64,
         let pre_ok_owner: bool = if expected_state == HOT_STATE_IDLE {
             pre.magic == HOT_SLOT_SHARED_MAGIC || (pre.magic == HOT_SLOT_LIVE_MAGIC && pre.owner == hot_self_tid())
         } else {
-            (pre.magic == HOT_SLOT_LIVE_MAGIC || pre.magic == HOT_SLOT_SHARED_MAGIC) && pre.owner == hot_self_tid()
+            (pre.magic == HOT_SLOT_LIVE_MAGIC || pre.magic == HOT_SLOT_SHARED_MAGIC) && hot_taken_by_self(pre.owner) // fork:fiber
         }
         if tag_state != expected_state {
             // Order pre's relaxed loads before tag2 on ARM64/C11 so a recycled slot
@@ -422,6 +431,8 @@ priv fn hot_slot_claim_slow(entry: u64, gen: u64, expected_state: u64, off: u64,
         }
         return (HOT_CLAIM_INVALID, skip)
     }
+    // A cell that is not shared keeps its owner when the value is back: the task, not the thread. // fork:fiber
+    if expected_state == HOT_STATE_TAKEN { std.rt.atomic_store_at<u64>(entry + 40u64, hot_self_tid(), std.sync.Ordering.Relaxed) } // fork:fiber
     (ptr, tok)
 }
 

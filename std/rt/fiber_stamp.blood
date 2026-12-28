@@ -1,0 +1,83 @@
+/// Whether this program was built under the reload rule: the compiler then reads the address of a thread-local anew
+/// after every call, so a started task may go on under another scheduler. The compiler that keeps the rule writes a
+/// note into the program (`compiler/link/stamp.blood`); any other writes none, and the answer is `0`.
+namespace std.rt;
+
+priv const AUX_PHDR: u64 = 3u64;
+priv const AUX_PHENT: u64 = 4u64;
+priv const AUX_PHNUM: u64 = 5u64;
+priv const ELF_LOAD: u64 = 1u64;
+priv const ELF_NOTE: u64 = 4u64;
+priv const ELF_PHDR: u64 = 6u64;
+/// `Blood` as the first eight bytes of a note's name.
+priv const STAMP_NAME: u64 = 0x646f_6f6c_42u64;
+
+/// The version of the reload rule this program was built under, or `0`. Read once and keep it: it walks the
+/// program's own headers, which the kernel names in the auxiliary vector.
+///
+/// The answer is about the image this code is in. A library that carries its own copy of `std` is asked in a
+/// program that may have a stamp of its own, so code outside the program's mapping answers `0`.
+@cold
+pub fn fiber_reload_stamp() -> u64 {
+    let (table, entry, count, shift) = fiber_stamp_headers()
+    fiber_stamp_in(table, entry, count, shift, provide { FiberSys } { FiberSys.hook() }.raw())
+}
+
+/// This program's headers as the kernel names them: where they are, the bytes of one, how many there are, and how
+/// far the program lies from where it was linked. A program that does not say how far is not read: it has `0`.
+@cold
+@overflow(wrap)
+priv fn fiber_stamp_headers() -> (u64, u64, u64, u64) {
+    if std.os.target_os() != 0u8 { return (0u64, 0u64, 0u64, 0u64) }
+    let table: u64 = provide { RtSecureEnv } { RtSecureEnv.getauxval(AUX_PHDR) }
+    let entry: u64 = provide { RtSecureEnv } { RtSecureEnv.getauxval(AUX_PHENT) }
+    let count: u64 = provide { RtSecureEnv } { RtSecureEnv.getauxval(AUX_PHNUM) }
+    loop (i: u64 = 0u64) {
+        if i >= count { break (table, entry, 0u64, 0u64) }
+        let at = table + i * entry
+        if fiber_stamp_u32(at) == ELF_PHDR { break (table, entry, count, table - rt_load_u64(at, 16u64)) }
+        continue(i + 1u64)
+    }
+}
+
+/// The version in the notes of the program with these headers, if `code` lies in it.
+@cold
+@overflow(wrap)
+priv fn fiber_stamp_in(table: u64, entry: u64, count: u64, shift: u64, code: u64) -> u64 {
+    let here = false
+    let version: u64 = 0u64
+    for i in 0u64..count {
+        let at = table + i * entry
+        let kind = fiber_stamp_u32(at)
+        let start = shift + rt_load_u64(at, 16u64)
+        let bytes = rt_load_u64(at, 40u64)
+        if kind == ELF_LOAD && code - start < bytes { here = true }
+        if kind == ELF_NOTE {
+            let found = fiber_stamp_note(start, bytes)
+            if found != 0u64 { version = found }
+        }
+    }
+    if here { version } else { 0u64 }
+}
+
+/// The version in the first stamp among the notes in `bytes` bytes at `start`.
+@cold
+@overflow(wrap)
+priv fn fiber_stamp_note(start: u64, bytes: u64) -> u64 {
+    loop (off: u64 = 0u64) {
+        if off + 12u64 > bytes { break 0u64 }
+        let at = start + off
+        let name = fiber_stamp_u32(at)
+        let desc = fiber_stamp_u32(at + 4u64)
+        if name == 6u64 && desc == 4u64 && fiber_stamp_u32(at + 8u64) == 1u64 && off + 24u64 <= bytes
+            && rt_load_u64(at, 12u64) == STAMP_NAME { break fiber_stamp_u32(at + 20u64) }
+        continue(off + 12u64 + ((name + 3u64) & ~3u64) + ((desc + 3u64) & ~3u64))
+    }
+}
+
+@inline
+priv fn fiber_stamp_u32(at: u64) -> u64 { std.rt.atomic_load_at<u32>(at, std.sync.Ordering.Relaxed).to_u64() }
+
+/// For tests: the version of the compiler's reload rule this program was built under, or `0` if its compiler
+/// keeps none. Only a program with a version may have its started tasks moved to another scheduler.
+pub fn std.tasks.reload_stamp() -> u64 { fiber_reload_stamp() }

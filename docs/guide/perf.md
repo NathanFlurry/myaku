@@ -15,7 +15,7 @@ Measure first: same machine, one change, old and new runs interleaved.
 | Did it get slower? | `--save TAG`, later `--compare TAG`: exits 2 when instructions, allocations or copies go up |
 | Which of two programs is faster? | `--against CMD` runs them in pairs (`--runs` even, 6 or more). Add `--no-checksum` if their output varies |
 
-Inside a program: the clock `std.perf.now_ns()`, and for the current thread `heap_allocs()`, `heap_bytes()` and `buffer_copies()`. Keep a number or `bool` alive with `x.black_box()`.
+Inside a program: the clock `std.perf.now_ns()`, and for the current thread `heap_allocs()`, `heap_bytes()` and `buffer_copies()`. On cheap tasks the allocations and copies are those of the current task, the bytes still the thread's. Keep a number or `bool` alive with `x.black_box()`.
 
 ## Benchmarks
 
@@ -38,7 +38,7 @@ pub fn bench_sum(mut b: std.perf.Bencher) -> u64 {
 
 ## Budgets and overflow
 
-- `@budget(max_steps: .., max_heap_allocs: .., max_buffer_copies: ..)`: error in `const`, runtime trap (`step_budget_exceeded`, `heap_budget_exceeded`, `buffer_copy_budget_exceeded`) in `fn`. The trap lands on the allocation or copy that broke it. A budget stops inlining, so put it on a private test wrapper.
+- `@budget(max_steps: .., max_heap_allocs: .., max_buffer_copies: ..)`: error in `const`, runtime trap (`step_budget_exceeded`, `heap_budget_exceeded`, `buffer_copy_budget_exceeded`) in `fn`. The trap lands on the allocation or copy that broke it. A budget stops inlining, so put it on a private test wrapper. On cheap tasks a budget counts its own task: a task forked inside it needs its own.
 - `@overflow(wrap)` per function: `+`, `-`, `*`, unary `-` wrap, shifts mask counts; `MIN / -1` and `MIN % -1` still trap. `@overflow(trap)` is the default.
 
 ## Hints, SIMD, layout

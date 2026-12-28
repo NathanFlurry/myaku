@@ -323,6 +323,7 @@ pub shareable extern service std.os.Libc {
 pub fn std.os.close(move fd: std.os.Fd) needs { std.os.Libc } fails { std.os.Errno } {
     match fd {
         std.os.Fd { raw } => {
+            defer std.rt.fiber_fd_forget(raw) // fork:fiber
             if std.os.target() is .Windows {
                 win_fd_close(raw)?
             } else {
@@ -421,9 +422,9 @@ priv struct EnvKeyPtr {
 }
 
 /// Raw process-global `getenv` returning an unvalidated C string pointer so invalid UTF-8 values
-/// never trap at the FFI boundary. Not `shareable`, matching `std.sys.EnvSys`.
+/// never trap at the FFI boundary. `shareable`, matching `std.sys.EnvSys`. (fork:fiber)
 @target(os: "linux", os: "macos", os: "wasm")
-priv extern service EnvRawSys {
+priv shareable extern service EnvRawSys { // fork:fiber
     fn getenv_raw(name: EnvKeyPtr) -> Option<std.ffi.CStr> = "getenv";
 }
 

@@ -1,0 +1,107 @@
+/// Refusals that used to name an internal rule or a bare "unsupported" say what was met and what
+/// to write instead: a `provide` of something that is no layer, and the limits of pattern checks.
+namespace blood.check;
+
+priv fn cm_word(d: blood.Diag) -> str {
+    let words: Vec<str> = [text.clone() for a in d.args if a is blood.DiagArg.Word { text }]
+    std.text.join(words, " / ")
+}
+
+/// What providing slot 0, bound to `sig` under `name`, from `main` is told.
+priv fn cm_provide(sig: blood.Sig, name: str) -> str fails { blood.Rejected, blood.Unsupported } {
+    let env = cs_layer_env(cs_fn_sig([]), sig.clone(), sig, Option.None, [name.clone(), name.clone()])
+    env.home = "app.main"
+    env.path = "app/main.blood"
+    let s = fx_state(env)
+    try {
+        let _ = provide_items(env, mut s, Request { expr: fx_e(0), scope: [], ctx: ordinary(Option.None, blood.Site.Whole), provided: [] }, [cs_provide_wiring()], fx_e(2))?
+        ""
+    } catch { blood.Rejected { diags } => if diags.len() == 1 && diags[0].code is blood.Code.ServiceWiring { cm_word(diags[0]) } else { "other" }, _ => ? }
+}
+
+priv fn cm_limit(text: str, items: u64) -> str fails { blood.Rejected, blood.Unsupported } {
+    try { let _ = c3_body(text, items)?; "" } catch {
+        blood.Unsupported { feature: blood.Feature.Budget, rule, .. } => match blood.budget_rule_limit(rule) {
+            Option.Some(l) => blood.budget_limit_text(l, "")
+            Option.None => "no limit named"
+        }
+        _ => ?
+    }
+}
+
+test "providing a service of the program names the layer form to write" {
+    let service = fx_sig([], blood.SigNode.Service { origin: blood.NominalOrigin { a: 41, b: 42 }, ops: [], foreign: false })
+    let own = cm_provide(service.clone(), "app.Clock")?
+    assert own.starts_with("`app.Clock` is a service, and `provide` takes the layer that serves it")
+    assert own.contains("`provide { app.Clock = MyLayer } { ... }`") && !own.contains("std.Log.Null")
+    let log = cm_provide(service, "std.Log")?
+    assert log.contains("`std.Log` is a service") && log.contains("`provide { std.Log.Null }`")
+}
+
+test "providing a function says it is not a layer and shows the forms a provide takes" {
+    let text = cm_provide(cs_fn_sig([]), "app.open_it")?
+    assert text.starts_with("`app.open_it` is not a layer: ")
+    assert text.contains("`provide { MyLayer }`") && text.contains("`provide { MyService = MyLayer }`")
+}
+
+test "an arm with more alternatives than the limit names the limit" {
+    let alts: Vec<str> = ["$i" for i in 0u64..1100u64]
+    let text = cm_limit("fn f(n: u64) -> u64 { match n { ${std.text.join(alts, " | ")} => 1, _ => 0 } }", 1)?
+    assert text.starts_with("this `match` has more than 1024 alternatives in one arm")
+    let few: Vec<str> = ["$i" for i in 0u64..1000u64]
+    assert cm_limit("fn f(n: u64) -> u64 { match n { ${std.text.join(few, " | ")} => 1, _ => 0 } }", 1)? == ""
+}
+
+/// The limit a whole function `t.f` is refused for, about `t.Named` when the refusal names a type; "" when it is accepted.
+priv fn cm_program_limit(src: str) -> str fails { blood.Rejected, blood.Unsupported } {
+    try { let _ = ct_check_program_at(src, "t.f", "src/main.blood")?; "" } catch {
+        blood.Unsupported { feature: blood.Feature.Budget, rule, .. } => match blood.budget_rule_limit(rule) {
+            Option.Some(l) => blood.budget_limit_text(l, if blood.budget_rule_slot(rule) is Option.Some(_) { "t.Named" } else { "" })
+            Option.None => "no limit named"
+        }
+        blood.Rejected { diags } => blood.code_name(diags[0].code)
+        _ => ?
+    }
+}
+
+/// `n` arms; arm i is `true` in columns 2i and 2i + 1 of 2n and open in all others.
+priv fn cm_pair_arms(n: u64) -> str {
+    let out = ""
+    for i in 0..n {
+        let cols: Vec<str> = [if c / 2 == i { "true" } else { "_" } for c in 0..2 * n]
+        out.push("(${std.text.join(cols, ", ")}) => $i, ")
+    }
+    out
+}
+
+test "a catch arm with more alternatives than the limit names the limit" {
+    let hdr = "namespace t;\nstruct E { code: u64 }\nfn b(k: u64) -> u64 fails { E } { if k > 5u64 { fail E { code: k } }; k }\n"
+    let alts: Vec<str> = ["E { code: $i }" for i in 0u64..1100u64]
+    let text = cm_program_limit("${hdr}fn f() -> u64 { b(9u64) catch { ${std.text.join(alts, " | ")} => 0, E { code } => code } }")?
+    assert text.starts_with("this `catch` has more than 1024 alternatives in one arm")
+}
+
+test "a match that needs more tests than the limit names the limit" {
+    // Arm i wants columns 2i and 2i + 1; whichever test fails, all later arms are still open, so
+    // each arm doubles the tests.
+    let arms = cm_pair_arms(16u64)
+    let params: Vec<str> = ["a$i: bool" for i in 0u64..32u64]
+    let vals: Vec<str> = ["a$i" for i in 0u64..32u64]
+    let text = cm_program_limit("namespace t;\nfn f(${std.text.join(params, ", ")}) -> u64 { match (${std.text.join(vals, ", ")}) { $arms _ => 0 } }")?
+    assert text.starts_with("this `match` needs more tests than the compiler writes")
+}
+
+test "a type nested too deep names the limit of the check that stopped" {
+    let chain = "namespace t;\nstruct S0 { k: u64 }\n"
+    for i in 1u64..80u64 { chain.push("struct S$i { v: S${i - 1} }\n") }
+    let raised = cm_program_limit("${chain}fn f(s: S79) -> u64 fails { S79 } { fail s.clone() }")?
+    assert raised.starts_with("the type `t.Named` is too large to follow: the compiler stops at 64 types inside each other")
+    let hdr = "namespace t;\nstruct V<A> { items: buf<A>, n: u64 }\nfn len<A>(v: V<A>) -> u64 { v.n }\nstruct T<A> { next: V<T<V<A>>>, a: A }\n"
+    let called = cm_program_limit("${hdr}fn f(x: T<u64>) -> u64 { len(x.next) }")?
+    let matched = cm_program_limit("${hdr}fn f(x: T<u64>) -> u64 { match x { T { a, .. } => a } }")?
+    assert called.starts_with("the type `t.Named` holds more than 128") && called.contains("holds itself with other type arguments at every level")
+    assert matched == called
+    // A type that came out of a call is reached through the function, which is not its name.
+    let made = cm_program_limit("${hdr}fn make(n: u64) -> T<u64> { make(n) }\nfn f() -> u64 { len(make(1u64).next) }")?
+    assert made.starts_with("a type used here holds more than 128")
+}

@@ -1,0 +1,39 @@
+/// Translated from tests/process_issue_2174.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 1 test: 1 translated, 0 dropped. The writer has the child, so the test kills it by its process id. The head of
+/// `process_helpers_tests.blood` says what stands for Tokio's calls.
+namespace myaku_tokio_tests
+
+/// Writes to a child that never reads until a write fails: how it failed.
+priv fn proc_write_for_ever(pid: std.sync.Atomic<u32>) -> Option<std.sys.IoKind> needs { std.sys.Process } {
+    let c = std.sys.spawn_io(proc_cmd("sleep", ["30"]), proc_streams(true, false, false)) catch { std.sys.IoError { .. } => return .None }
+    defer std.sys.IoChild.abort(move c)
+    pid.store(c.pid(), .SeqCst)
+    let data: Vec<u8> = Vec.filled<u8>(8192, 0u8)
+    loop {
+        // A pipe takes 64 KiB, so the ninth write has to wait.
+        if proc_write_fails(mut c, data) is .Some(kind) { break .Some(kind) }
+    }
+}
+
+test "process_issue_2174: issue_2174" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let pid = Atomic.new<u32>(0)
+        let ended = Atomic.new<u32>(0)
+        let how = scope {
+            let t = fork {
+                let r = proc_write_for_ever(pid)
+                ended.store(1, .SeqCst)
+                r
+            }
+            // Long enough for the pipe to fill.
+            let _ = try std.tasks.sleep(std.time.millis(1000))
+            assert ended.load(.SeqCst) == 0
+            assert pid.load(.SeqCst) != 0
+            let _ = try std.sys.Process.kill(pid.load(.SeqCst).to_u64(), 9)
+            t.join_ok()
+        }
+        assert how is .Some(std.sys.IoKind.BrokenPipe)
+        assert proc_gone(pid.load(.SeqCst))
+    }
+}

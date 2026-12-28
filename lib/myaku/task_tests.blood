@@ -1,0 +1,1270 @@
+/// What this module promises. Every test runs on the task layer the test command picks; see the README.
+namespace myaku.task
+
+priv fn task_nap(ms: i64) needs { std.tasks.Tasks } { let _ = try std.tasks.sleep(std.time.millis(ms)) }
+priv fn task_ms() -> u64 { std.sync.wait_clock_ns() / 1_000_000 }
+
+/// The body most sets here run: sleeps for `ms` and answers it. A cancel ends the sleep.
+priv fn task_slept(ms: u64) -> u64 needs { std.tasks.Tasks } { task_nap(ms.to_i64()); ms }
+priv const TASK_HOUR: u64 = 3_600_000
+
+/// One end as text: "3=20", "3 cancelled", "closed", or "gave up" if the wait was cancelled.
+priv fn keyed_line(m: Keyed<u64, u64, u64>) -> str needs { std.sys.Poll } {
+    let (key, end) = m.next() catch { myaku.Closed { .. } => return "closed", NoResults { .. } => return "no results", std.tasks.Cancelled { .. } => return "gave up" }
+    match end { .Finished(n) => "$key=$n", .Cancelled => "$key cancelled", .Trapped { code } => "$key trapped with $code" }
+}
+/// Every end until the set is empty.
+priv fn keyed_lines(m: Keyed<u64, u64, u64>) -> str needs { std.sys.Poll } {
+    let all: Vec<str> = []
+    loop {
+        let line = keyed_line(m)
+        if line == "closed" { break }
+        all.push(line)
+        if all.len() > 100 { break }
+    }
+    std.text.join(all, ", ")
+}
+priv fn keyed_start(m: Keyed<u64, u64, u64>, key: u64, ms: u64) -> bool { m.start(key, ms) is .Ok(_) }
+
+// ---- keyed ----
+
+/// The new task ends only after the count is read: a sleep of its own could be over before that on a busy machine.
+priv fn keyed_replaced(m: Keyed<u64, u64, u64>, counted: std.sync.Latch) -> str needs { std.sys.Poll } {
+    let _ = keyed_start(m, 1, TASK_HOUR)
+    let _ = keyed_start(m, 1, 10)
+    let n = m.len()
+    counted.count_down()
+    "$n: ${keyed_lines(m)}"
+}
+test "keyed: starting a key again cancels the old task first" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cut = Atomic.new(0u64)
+        let counted = std.sync.Latch.new(1)
+        let got = Keyed.run<u64, u64, u64, str>(SetOpts {}, { move ms: u64 => {
+            if ms != TASK_HOUR { counted.wait() }
+            let n = task_slept(ms)
+            if std.tasks.scope_cancelled() { let _ = cut.fetch_add(1, std.sync.Ordering.SeqCst) }
+            n
+        } }) { set => keyed_replaced(set, counted) }
+        // The old task is gone, and is not taken for the new one's end.
+        assert got == "1: 1=10"
+        assert cut.load(std.sync.Ordering.SeqCst) == 1
+    }
+}
+
+priv fn keyed_again_after_end(m: Keyed<u64, u64, u64>) -> str needs { std.tasks.Tasks, std.sys.Poll } {
+    let _ = keyed_start(m, 1, 0)
+    while m.contains(1) { task_nap(1) }
+    let _ = keyed_start(m, 1, 5)
+    keyed_lines(m)
+}
+test "keyed: an end that nobody took yet survives a new start of its key" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert Keyed.run<u64, u64, u64, str>(SetOpts {}, { move ms: u64 => task_slept(ms) }) { set => keyed_again_after_end(set) } == "1=0, 1=5"
+    }
+}
+
+/// Each task waits for a gate of its own, so they end in this order on a busy machine too, and none before the count.
+priv fn keyed_three(m: Keyed<u64, u64, u64>, one: std.sync.Latch, two: std.sync.Latch, three: std.sync.Latch) -> str needs { std.sys.Poll } {
+    let empty = keyed_line(m)
+    let _ = keyed_start(m, 1, 10)
+    let _ = keyed_start(m, 2, 20)
+    let _ = keyed_start(m, 3, 30)
+    let n = m.len()
+    two.count_down()
+    let first = keyed_line(m)
+    three.count_down()
+    let second = keyed_line(m)
+    one.count_down()
+    "$empty, $n, $first, $second, ${keyed_lines(m)}, ${m.len()}, ${keyed_line(m)}"
+}
+test "keyed: next returns ended tasks with their key" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let one = std.sync.Latch.new(1)
+        let two = std.sync.Latch.new(1)
+        let three = std.sync.Latch.new(1)
+        let got = Keyed.run<u64, u64, u64, str>(SetOpts {}, { move ms: u64 => {
+            if ms == 10 { one.wait() } else if ms == 20 { two.wait() } else { three.wait() }
+            task_slept(ms)
+        } }) { set => keyed_three(set, one, two, three) }
+        assert got == "closed, 3, 2=20, 3=30, 1=10, 0, closed"
+    }
+}
+
+priv fn keyed_cancel_one(m: Keyed<u64, u64, u64>) -> str needs { std.sys.Poll } {
+    for k in 1..4u64 { let _ = keyed_start(m, k, if k == 2 { TASK_HOUR } else { k * 200 }) }
+    let hit = m.cancel(2)
+    let miss = m.cancel(9)
+    let lines = keyed_lines(m)
+    "$hit $miss $lines ${m.contains(2)} ${m.cancel(2)}"
+}
+test "keyed: cancel ends one task and leaves the others" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let got = Keyed.run<u64, u64, u64, str>(SetOpts {}, { move ms: u64 => task_slept(ms) }) { set => keyed_cancel_one(set) }
+        assert got == "true false 2 cancelled, 1=200, 3=600 false false"
+    }
+}
+
+/// The task cleans up until `gate` opens, so no answer here depends on how fast the machine is.
+/// Its sleep is long: a cancel is carried out by a helper of the set, which may come late.
+priv fn keyed_stubborn(m: Keyed<u64, u64, u64>, began: std.sync.Latch, gate: std.sync.Latch) -> str needs { std.sys.Poll } {
+    let _ = keyed_start(m, 1, TASK_HOUR)
+    began.wait()
+    let first = m.cancel(1)
+    let second = m.cancel(1)
+    let during = m.contains(1)
+    gate.count_down()
+    "$first $second $during ${keyed_line(m)} ${m.contains(1)}"
+}
+test "keyed: a cancelled task keeps its key until its cleanup is over" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let began = std.sync.Latch.new(1)
+        let gate = std.sync.Latch.new(1)
+        let got = Keyed.run<u64, u64, u64, str>(SetOpts {}, { move ms: u64 => {
+            began.count_down()
+            std.tasks.shielded() { gate.wait() }
+            task_slept(ms)
+        } }) { set => keyed_stubborn(set, began, gate) }
+        assert got == "true true true 1 cancelled false"
+    }
+}
+
+test "keyed: leaving the owner cancels and joins the rest" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let ended = Atomic.new(0u64)
+        let t0 = task_ms()
+        let got = Keyed.run<u64, u64, u64, u64>(SetOpts {}, { move ms: u64 => {
+            let n = task_slept(ms)
+            let _ = ended.fetch_add(1, std.sync.Ordering.SeqCst)
+            n
+        } }) { set => {
+            for k in 0..20u64 { let _ = keyed_start(set, k, TASK_HOUR) }
+            set.len()
+        } }
+        assert got == 20 && ended.load(std.sync.Ordering.SeqCst) == 20
+        assert task_ms() - t0 < 5_000
+    }
+}
+
+priv fn keyed_leak(m: Keyed<u64, str, u64>, out: std.sync.Sink<Keyed<u64, str, u64>>) {
+    match out.send(m.share()) { .Ok(_) => {}, .Err(.Closed { item }) => item.release(), .Err(.Full { item }) => item.release() }
+}
+priv fn keyed_is_closed(m: Keyed<u64, str, u64>) -> bool needs { std.sys.Poll } {
+    let _ = m.next() catch { myaku.Closed { .. } => return true, NoResults { .. } => return false, std.tasks.Cancelled { .. } => return false }
+    false
+}
+test "keyed: a handle that outlives its set gives the state back" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let kept = std.sync.Channel.unbounded<Keyed<u64, str, u64>>()
+        let out = kept.sink()
+        Keyed.run<u64, str, u64, ()>(SetOpts {}, { move s: str => s.len() }) { set => keyed_leak(set, out) }
+        std.sync.Sink.release(move out)
+        let got = 0u64
+        if kept.try_recv() is .Ok(m) {
+            if m.start(7, "a state that is not inline") is .Err(back) { got = back.len() }
+            assert !m.contains(7) && m.len() == 0 && !m.cancel(7)
+            assert keyed_is_closed(m)
+            m.release()
+        }
+        std.sync.Channel.close_drain<Keyed<u64, str, u64>>(move kept) { move m => m.release() }
+        assert got == 26
+    }
+}
+
+/// Starts keys `from..from + n`, whose tasks sleep an hour if odd, and cancels those.
+priv fn keyed_fill(m: Keyed<u64, u64, u64>, from: u64, n: u64) {
+    for k in from..from + n { let _ = keyed_start(m, k, if k % 2 == 1 { TASK_HOUR } else { 0 }) }
+    for k in from..from + n { if k % 2 == 1 { let _ = m.cancel(k) } }
+}
+/// Takes `n` ends: how many finished, how many were cancelled, and the sum of their keys.
+priv fn keyed_count(m: Keyed<u64, u64, u64>, n: u64) -> (u64, u64, u64) needs { std.sys.Poll } {
+    let done: u64 = 0
+    let cut: u64 = 0
+    let sum: u64 = 0
+    for _ in 0..n {
+        let (key, end) = m.next() catch { myaku.Closed { .. } => break, NoResults { .. } => break, std.tasks.Cancelled { .. } => break }
+        if end is .Cancelled { cut += 1 } else { done += 1 }
+        sum += key
+    }
+    (done, cut, sum)
+}
+test "keyed: 10,000 keys, half of them cancelled" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let got = Keyed.run<u64, u64, u64, (u64, u64, u64)>(SetOpts {}, { move ms: u64 => if ms == 0 { 0 } else { task_slept(ms) } }) { set => {
+            keyed_fill(set, 0, 10_000)
+            keyed_count(set, 10_000)
+        } }
+        assert got == (5_000, 5_000, 49_995_000)
+    }
+}
+
+priv fn keyed_from_tasks(m: Keyed<u64, u64, u64>) -> (u64, u64, u64) needs { std.tasks.Tasks, std.sys.Poll } {
+    scope {
+        let a = fork { keyed_fill(m, 0, 200) }
+        let b = fork { keyed_fill(m, 200, 200) }
+        let c = fork { keyed_fill(m, 400, 200) }
+        // The set is empty between two starts now and then, and says so.
+        let got = (0u64, 0u64, 0u64)
+        while got.0 + got.1 < 600 {
+            let more = keyed_count(m, 600)
+            got = (got.0 + more.0, got.1 + more.1, got.2 + more.2)
+            task_nap(1)
+        }
+        a.join_ok()
+        b.join_ok()
+        c.join_ok()
+        got
+    }
+}
+test "keyed: several tasks start and cancel in one set" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for _ in 0..5 {
+            let got = Keyed.run<u64, u64, u64, (u64, u64, u64)>(SetOpts {}, { move ms: u64 => if ms == 0 { 0 } else { task_slept(ms) } }) { set => keyed_from_tasks(set) }
+            assert got == (300, 300, 179_700)
+        }
+    }
+}
+
+/// Starts key 1 over and over. Only the last task may finish.
+priv fn keyed_churn(m: Keyed<u64, u64, u64>, turns: u64) needs { std.tasks.Tasks } {
+    for i in 0..turns {
+        let _ = keyed_start(m, 1, TASK_HOUR)
+        if i % 3 == 0 { std.tasks.fiber_yield() }
+    }
+}
+priv fn keyed_churned(m: Keyed<u64, u64, u64>, live: Atomic<u64>) -> str needs { std.tasks.Tasks, std.sys.Poll } {
+    scope {
+        let a = fork { keyed_churn(m, 100) }
+        let b = fork { keyed_churn(m, 100) }
+        a.join_ok()
+        b.join_ok()
+    }
+    // The tasks that lost the key end by themselves, while the set stays open.
+    for _ in 0..2_000 { if live.load(std.sync.Ordering.SeqCst) == 1 { break }; task_nap(1) }
+    let left = live.load(std.sync.Ordering.SeqCst)
+    let n = m.len()
+    let _ = m.cancel(1)
+    "$left $n ${keyed_lines(m)}"
+}
+test "keyed: two tasks fight over one key and one task is left" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let live = Atomic.new(0u64)
+        for _ in 0..5 {
+            let got = Keyed.run<u64, u64, u64, str>(SetOpts {}, { move ms: u64 => {
+                let _ = live.fetch_add(1, std.sync.Ordering.SeqCst)
+                let n = task_slept(ms)
+                let _ = live.fetch_sub(1, std.sync.Ordering.SeqCst)
+                n
+            } }) { set => keyed_churned(set, live) }
+            assert got == "1 1 1 cancelled"
+            assert live.load(std.sync.Ordering.SeqCst) == 0
+        }
+    }
+}
+
+/// The body of the tests that count what runs. An `ms` of 0 returns at once.
+priv fn keyed_counted(ms: u64, live: Atomic<u64>) -> u64 needs { std.tasks.Tasks } {
+    let _ = live.fetch_add(1, std.sync.Ordering.SeqCst)
+    let n = if ms == 0 { 0 } else { task_slept(ms) }
+    let _ = live.fetch_sub(1, std.sync.Ordering.SeqCst)
+    n
+}
+/// Waits up to three seconds for no task to run, and answers how many do.
+priv fn keyed_left(live: Atomic<u64>) -> u64 needs { std.tasks.Tasks } {
+    for _ in 0..3_000 { if live.load(std.sync.Ordering.SeqCst) == 0 { break }; task_nap(1) }
+    live.load(std.sync.Ordering.SeqCst)
+}
+/// A start that stands still between taking the key and starting its task, while another start takes the key
+/// over and that task ends. Answers how many of the two bodies returned within three seconds.
+priv fn keyed_overtaken(m: Keyed<u64, u64, u64>, ended: Atomic<u64>) -> str needs { std.tasks.Tasks, std.sys.Poll } {
+    let id = 1_000_000u64
+    keyed_tell<u64, u64>(m.book, .Start { key: 1, id })
+    let _ = keyed_start(m, 1, 0)
+    while m.contains(1) { task_nap(1) }
+    let started = false
+    if m.spawner.start(KeyedJob { key: 1u64, id, state: TASK_HOUR }) is .Ok(task) {
+        started = true
+        keyed_tell<u64, u64>(m.book, .Started { key: 1, id, task })
+    }
+    for _ in 0..3_000 { if ended.load(std.sync.Ordering.SeqCst) == 2 { break }; task_nap(1) }
+    "$started ${ended.load(std.sync.Ordering.SeqCst)} ${m.len()} ${keyed_lines(m)}"
+}
+test "keyed: a task that was replaced before it ran is cancelled, also when the newer one has ended" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let ended = Atomic.new(0u64)
+        let got = Keyed.run<u64, u64, u64, str>(SetOpts {}, { move ms: u64 => {
+            let n = task_slept(ms)
+            let _ = ended.fetch_add(1, std.sync.Ordering.SeqCst)
+            n
+        } }) { set => keyed_overtaken(set, ended) }
+        assert got == "true 2 0 1=0"
+    }
+}
+
+/// Rounds of a long start against a short one. Answers the round after which a task ran that no key leads to,
+/// counted from 1.
+priv fn keyed_long_and_short(m: Keyed<u64, u64, u64>, live: Atomic<u64>, rounds: u64) -> u64 needs { std.tasks.Tasks } {
+    for k in 0..rounds {
+        scope {
+            let a = fork { let _ = keyed_start(m, k, TASK_HOUR) }
+            let b = fork { let _ = keyed_start(m, k, 0) }
+            a.join_ok()
+            b.join_ok()
+        }
+        let _ = m.cancel(k)
+        while m.contains(k) { std.tasks.fiber_yield() }
+        if keyed_left(live) != 0 { return k + 1 }
+    }
+    0
+}
+test "keyed: a long and a short start of one key leave no task that nobody can reach" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let live = Atomic.new(0u64)
+        let got = Keyed.run<u64, u64, u64, u64>(SetOpts {}, { move ms: u64 => keyed_counted(ms, live) }) { set => keyed_long_and_short(set, live, 2_000) }
+        assert got == 0
+    }
+}
+
+/// Hands a second handle out of the set.
+priv fn keyed_give(m: Keyed<u64, u64, u64>, out: std.sync.Channel<Keyed<u64, u64, u64>>) {
+    match out.send(m.share()) { .Ok(_) => {}, .Err(.Closed { item }) => item.release(), .Err(.Full { item }) => item.release() }
+}
+priv fn keyed_drained(m: Keyed<u64, u64, u64>) -> bool needs { std.sys.Poll } {
+    loop { let _ = m.next() catch { myaku.Closed { .. } => return true, NoResults { .. } => return false, std.tasks.Cancelled { .. } => return false } }
+}
+/// What a handle says once its set is gone: how many tasks run, and whether `next` comes to an end.
+priv fn keyed_after(m: Keyed<u64, u64, u64>) -> str needs { std.tasks.Tasks, std.sys.Poll } {
+    let n = m.len()
+    let closed = try { with_timeout(std.time.millis(2_000)) { keyed_drained(m) } } catch { std.tasks.Timeout { .. } => false }
+    "$n $closed"
+}
+priv fn keyed_half_start(m: Keyed<u64, u64, u64>, out: std.sync.Channel<Keyed<u64, u64, u64>>) {
+    keyed_give(m, out)
+    keyed_tell<u64, u64>(m.book, .Start { key: 7, id: 500 })
+}
+test "keyed: next ends on a handle whose start the closing set cut in two" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let kept = std.sync.Channel.unbounded<Keyed<u64, u64, u64>>()
+        Keyed.run<u64, u64, u64, ()>(SetOpts {}, { move ms: u64 => ms }) { set => keyed_half_start(set, kept) }
+        let got = "none"
+        if kept.try_recv() is .Ok(m) {
+            if m.spawner.start(KeyedJob { key: 7u64, id: 500, state: 0u64 }) is .Err(_) { keyed_tell<u64, u64>(m.book, .Refused { key: 7, id: 500 }) }
+            got = keyed_after(m)
+            m.release()
+        }
+        std.sync.Channel.close_drain<Keyed<u64, u64, u64>>(move kept) { move m => m.release() }
+        assert got == "0 true"
+    }
+}
+
+/// Starts tasks until the set refuses one, then waits for the set to be gone.
+priv fn keyed_from_outside(kept: std.sync.Channel<Keyed<u64, u64, u64>>, gone: std.sync.Latch) -> str needs { std.tasks.Tasks, std.sys.Poll } {
+    match (try kept.recv()).ok() {
+        .Some(m) => {
+            for k in 0..100_000u64 { if !keyed_start(m, k, 0) { break }; if k % 8 == 7 { std.tasks.fiber_yield() } }
+            gone.wait()
+            let got = keyed_after(m)
+            m.release()
+            got
+        },
+        .None => "none",
+    }
+}
+test "keyed: next ends on a handle that starts tasks while the set closes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for i in 0..300u64 {
+            let kept = std.sync.Channel.unbounded<Keyed<u64, u64, u64>>()
+            let gone = std.sync.Latch.new(1)
+            let got = scope {
+                let t = fork { keyed_from_outside(kept, gone) }
+                Keyed.run<u64, u64, u64, ()>(SetOpts {}, { move ms: u64 => ms }) { set => { keyed_give(set, kept); if i % 3 == 0 { task_nap(1) } } }
+                gone.count_down()
+                t.join_ok()
+            }
+            std.sync.Channel.close_drain<Keyed<u64, u64, u64>>(move kept) { move m => m.release() }
+            assert got == "0 true"
+        }
+    }
+}
+
+/// The end of a task as the table sees it, with a cancel that came just before and has not reached the task.
+priv fn keyed_cut_late(m: Keyed<u64, u64, u64>) -> str needs { std.sys.Poll } {
+    keyed_tell<u64, u64>(m.book, .Start { key: 5, id: 77 })
+    let hit = m.cancel(5)
+    keyed_tell<u64, u64>(m.book, .Ended { key: 5, id: 77, end: .Finished(1) })
+    "$hit ${keyed_line(m)}"
+}
+test "keyed: a task that returned before its cancel reached it ends with its value" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert Keyed.run<u64, u64, u64, str>(SetOpts {}, { move ms: u64 => task_slept(ms) }) { set => keyed_cut_late(set) } == "true 5=1"
+    }
+}
+
+/// The task that took the key has ended, so none counts any more. The one that lost it waits until `gate` opens.
+priv fn keyed_idle_replaced(m: Keyed<u64, u64, u64>, gate: std.sync.Latch, ended: Atomic<u64>) -> str needs { std.tasks.Tasks, std.sys.Poll } {
+    let _ = keyed_start(m, 7, 0)
+    let _ = keyed_start(m, 7, 1)
+    while m.len() != 0 { task_nap(1) }
+    let before = ended.load(std.sync.Ordering.SeqCst)
+    scope {
+        let opener = fork { task_nap(50); gate.count_down() }
+        let idle = (try m.wait_idle()) is .Ok(_)
+        let after = ended.load(std.sync.Ordering.SeqCst)
+        opener.join_ok()
+        "$before $idle $after"
+    }
+}
+test "keyed: wait_idle also waits for a task that lost its key to a newer one" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let gate = std.sync.Latch.new(1)
+        let ended = Atomic.new(0u64)
+        let got = Keyed.run<u64, u64, u64, str>(SetOpts {}, { move ms: u64 => { let n = task_stuck(gate, ms); let _ = ended.fetch_add(1, std.sync.Ordering.SeqCst); n } }) { set => keyed_idle_replaced(set, gate, ended) }
+        assert got == "1 true 2"
+    }
+}
+
+priv fn keyed_no_results(m: Keyed<u64, u64, u64>) -> str needs { std.sys.Poll } {
+    let _ = keyed_start(m, 1, 300)
+    let _ = keyed_start(m, 2, 400)
+    let next = keyed_line(m)
+    let running = m.len()
+    let idle = (try m.wait_idle()) is .Ok(_)
+    "$next $running $idle ${m.len()} ${keyed_line(m)}"
+}
+test "keyed: without results next fails at once, and wait_idle waits until no task runs" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert Keyed.run<u64, u64, u64, str>(SetOpts { keep_results: false }, { move ms: u64 => task_slept(ms) }) { set => keyed_no_results(set) } == "no results 2 true 0 no results"
+    }
+}
+
+/// Two tasks wait in `next` and one end comes: one gets it and the other learns that the set is empty.
+priv fn keyed_two_wait(m: Keyed<u64, u64, u64>) -> str needs { std.tasks.Tasks, std.sys.Poll } {
+    let _ = keyed_start(m, 1, 50)
+    let (a, b) = scope {
+        let a = fork { keyed_line(m) }
+        let b = fork { keyed_line(m) }
+        (a.join_ok(), b.join_ok())
+    }
+    if a == "closed" { "$b $a" } else { "$a $b" }
+}
+test "keyed: a task that waits in next hears that another took the last end" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert Keyed.run<u64, u64, u64, str>(SetOpts {}, { move ms: u64 => task_slept(ms) }) { set => keyed_two_wait(set) } == "1=50 closed"
+    }
+}
+
+priv fn keyed_wait_cut(m: Keyed<u64, u64, u64>) -> str needs { std.tasks.Tasks, std.sys.Poll } {
+    let _ = keyed_start(m, 1, TASK_HOUR)
+    scope {
+        let tok = std.tasks.scope_token()
+        let t = fork { keyed_line(m) }
+        task_nap(20)
+        tok.cancel()
+        t.join_ok()
+    }
+}
+test "keyed: cancelling the scope of next ends the wait and not the task" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert Keyed.run<u64, u64, u64, str>(SetOpts {}, { move ms: u64 => task_slept(ms) }) { set => {
+            let line = keyed_wait_cut(set)
+            "$line ${set.contains(1)}"
+        } } == "gave up true"
+    }
+}
+
+/// A loop over three arms: ends by key, a tick every 20 ms, and a stop signal that `next` has no part in.
+priv fn keyed_loop(m: Keyed<u64, u64, u64>) -> str needs { std.tasks.Tasks, std.sys.Poll } {
+    let sel = myaku.Select.new()
+    defer myaku.Select.close(move sel)
+    let stop = sel.signal()
+    let ended = m.arm(mut sel)
+    let tick = sel.timer()
+    // Two ends that are both there before the first wait fire the arm once.
+    let _ = keyed_start(m, 1, 0)
+    let _ = keyed_start(m, 2, 0)
+    while m.len() > 0 { task_nap(1) }
+    let _ = keyed_start(m, 3, 90)
+    let _ = keyed_start(m, 4, TASK_HOUR)
+    sel.set_timer(tick, std.sync.wait_clock_ns() + 20_000_000)
+    let ticks: u64 = 0
+    let sum: u64 = 0
+    loop {
+        let hit = sel.wait() catch { std.tasks.Cancelled { .. } => break }
+        if hit == stop { break }
+        if hit == ended {
+            let (key, end) = m.next() catch { _ => break }
+            sum += key
+            if end is .Cancelled {
+                if sel.signal_of(stop) is .Some(h) { let _ = h.signal(); std.sync.InboxSignal.release(move h) }
+            }
+        } else {
+            ticks += 1
+            if ticks == 7 { let _ = m.cancel(4) }
+            sel.set_timer(tick, std.sync.wait_clock_ns() + 20_000_000)
+        }
+    }
+    "$sum ${ticks >= 7}"
+}
+test "keyed: an arm for ends beside a timer and a stop signal" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert Keyed.run<u64, u64, u64, str>(SetOpts {}, { move ms: u64 => if ms == 0 { 0 } else { task_slept(ms) } }) { set => keyed_loop(set) } == "10 true"
+    }
+}
+
+/// An arm made after the end, and one that must stay quiet once everything was taken.
+priv fn keyed_late_arm(m: Keyed<u64, u64, u64>) -> str needs { std.tasks.Tasks, std.sys.Poll } {
+    let _ = keyed_start(m, 1, 0)
+    while m.contains(1) { task_nap(1) }
+    let sel = myaku.Select.new()
+    defer myaku.Select.close(move sel)
+    let ended = m.arm(mut sel)
+    let first = sel.wait_until(.Some(0)) catch { std.tasks.Cancelled { .. } => .None }
+    let line = keyed_line(m)
+    let second = sel.wait_until(.Some(std.sync.wait_clock_ns() + 20_000_000)) catch { std.tasks.Cancelled { .. } => .None }
+    "${first is .Some(_)} $line ${second is .Some(_)} ${ended.index()}"
+}
+test "keyed: an arm made after an end fires at once, and is quiet in an empty set" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert Keyed.run<u64, u64, u64, str>(SetOpts {}, { move ms: u64 => task_slept(ms) }) { set => keyed_late_arm(set) } == "true 1=0 false 0"
+    }
+}
+
+priv fn keyed_set_cut() -> str needs { std.tasks.Tasks, std.sys.Poll } {
+    Keyed.run<u64, u64, u64, str>(SetOpts {}, { move ms: u64 => task_slept(ms) }) { set => {
+        let _ = keyed_start(set, 1, TASK_HOUR)
+        while set.contains(1) { std.tasks.shielded() { task_nap(1) } }
+        std.tasks.shielded() { keyed_line(set) }
+    } }
+}
+test "keyed: cancelling the scope around the set ends its tasks as cancelled" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let got = scope {
+            let tok = std.tasks.scope_token()
+            let t = fork { keyed_set_cut() }
+            task_nap(20)
+            tok.cancel()
+            t.join_ok()
+        }
+        assert got == "1 cancelled"
+    }
+}
+
+/// Task 1 sleeps and is cut by the cancel. Task 2 waits at a latch, which no cancel ends, and answers when task 1 has
+/// ended, so its value is younger than the cancel.
+priv fn task_apart_body(n: u64, gate: std.sync.Latch) -> u64 needs { std.tasks.Tasks } {
+    if n == 1 { task_nap(3_600_000) } else { gate.wait() }
+    n
+}
+priv fn keyed_apart(began: std.sync.Latch) -> str needs { std.tasks.Tasks, std.sys.Poll } {
+    let gate = std.sync.Latch.new(1)
+    Keyed.run<u64, u64, u64, str>(SetOpts {}, { move n: u64 => task_apart_body(n, gate) }) { set => {
+        let _ = keyed_start(set, 1, 1)
+        let _ = keyed_start(set, 2, 2)
+        began.count_down()
+        std.tasks.shielded() {
+            let first = keyed_line(set)
+            gate.count_down()
+            "$first, ${keyed_line(set)}"
+        }
+    } }
+}
+test "keyed: a task that was not cut keeps its value when the scope around the set is cancelled" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for _ in 0..50u64 {
+            let began = std.sync.Latch.new(1)
+            let got = scope {
+                let tok = std.tasks.scope_token()
+                let t = fork { keyed_apart(began) }
+                began.wait()
+                tok.cancel()
+                t.join_ok()
+            }
+            assert got == "1 cancelled, 2=2"
+        }
+    }
+}
+
+// ---- work ----
+
+/// How `end` reads: "31" or "cancelled".
+priv fn work_text(end: std.tasks.TaskEnd<u64>) -> str { match end { .Finished(n) => "$n", .Cancelled => "cancelled", .Trapped { code } => "trapped with $code" } }
+
+priv fn work_taken(set: WorkSet<u64, u64>) -> str needs { std.sys.Poll } {
+    let sel = myaku.Select.new()
+    defer myaku.Select.close(move sel)
+    let stop = sel.signal()
+    match work<u64, u64>(set, 30, mut sel) {
+        .Ok(w) => {
+            let early = w.take() is .None
+            let hit = sel.wait() catch { std.tasks.Cancelled { .. } => stop }
+            let fired = hit == w.arm()
+            let got = match w.take() { .Some(end) => work_text(end), .None => "nothing" }
+            let again = w.take() is .None
+            "$early $fired $got $again ${work_text(w.finish())}"
+        },
+        .Err(_) => "closed",
+    }
+}
+test "work: its arm fires when it ends and take returns the result" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert WorkSet.run<u64, u64, str>(SetOpts {}, { move ms: u64 => task_slept(ms) }) { set => work_taken(set) } == "true true 30 true cancelled"
+    }
+}
+
+/// Waits `ms` with work of `len` ms beside it, then finishes the work.
+priv fn work_finished(set: WorkSet<u64, u64>, len: u64, ms: u64) -> str needs { std.sys.Poll } {
+    let sel = myaku.Select.new()
+    defer myaku.Select.close(move sel)
+    let late = sel.timer()
+    sel.set_timer(late, std.sync.wait_clock_ns() + ms * 1_000_000)
+    match work<u64, u64>(set, len, mut sel) {
+        .Ok(w) => {
+            sel.enable(w.arm(), false)
+            let _ = try sel.wait()
+            work_text(w.finish())
+        },
+        .Err(_) => "closed",
+    }
+}
+test "work: finish cancels work that still runs" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let ended = Atomic.new(0u64)
+        let t0 = task_ms()
+        let got = WorkSet.run<u64, u64, str>(SetOpts {}, { move ms: u64 => {
+            let n = task_slept(ms)
+            let _ = ended.fetch_add(1, std.sync.Ordering.SeqCst)
+            n
+        } }) { set => {
+            let end = work_finished(set, TASK_HOUR, 10)
+            "$end ${ended.load(std.sync.Ordering.SeqCst)}"
+        } }
+        // It returns after the body did.
+        assert got == "cancelled 1"
+        assert task_ms() - t0 < 5_000
+    }
+}
+test "work: finish returns the result of work that ended and was not taken" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert WorkSet.run<u64, u64, str>(SetOpts {}, { move ms: u64 => task_slept(ms) }) { set => work_finished(set, 5, 80) } == "5"
+    }
+}
+
+/// The caller's scope is cancelled while the work cleans up, which it does until `gate` opens. `finish` still
+/// waits for it: `ended` is read as soon as `finish` returns.
+priv fn work_cut_caller(set: WorkSet<u64, u64>, began: std.sync.Latch, gate: std.sync.Latch, ended: Atomic<u64>) -> str needs { std.tasks.Tasks, std.sys.Poll } {
+    scope {
+        let tok = std.tasks.scope_token()
+        let t = fork {
+            let end = work_finished(set, 50, TASK_HOUR)
+            "$end ${ended.load(std.sync.Ordering.SeqCst)}"
+        }
+        began.wait()
+        tok.cancel()
+        // Time for a `finish` that does not wait to return too early.
+        std.tasks.shielded() { task_nap(20) }
+        gate.count_down()
+        t.join_ok()
+    }
+}
+test "work: finish waits for the cleanup also when its own scope is cancelled" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let ended = Atomic.new(0u64)
+        let began = std.sync.Latch.new(1)
+        let gate = std.sync.Latch.new(1)
+        let got = WorkSet.run<u64, u64, str>(SetOpts {}, { move ms: u64 => {
+            began.count_down()
+            std.tasks.shielded() { gate.wait() }
+            let _ = ended.fetch_add(1, std.sync.Ordering.SeqCst)
+            ms
+        } }) { set => work_cut_caller(set, began, gate, ended) }
+        // No wait of the body was cut, so its value counts.
+        assert got == "50 1"
+    }
+}
+
+/// Two pieces of work beside a timer and a stop signal: the short one ends, a timer goes off, and the stop
+/// ends the loop with the long one still running.
+priv fn work_loop(set: WorkSet<u64, u64>, short: Work<u64>, long: Work<u64>, mut sel: myaku.Select, stop: myaku.Arm, tick: myaku.Arm) -> str needs { std.sys.Poll } {
+    let seen = ""
+    loop {
+        let hit = sel.wait() catch { std.tasks.Cancelled { .. } => break }
+        if hit == stop { seen.push("stop"); break }
+        if hit == short.arm() {
+            seen.push("short ")
+            // The end lasts until `finish`, so the arm has done its part.
+            sel.enable(hit, false)
+            sel.set_timer(tick, std.sync.wait_clock_ns() + 10_000_000)
+        } else if hit == long.arm() { seen.push("long ") } else {
+            seen.push("tick ")
+            sel.clear_timer(tick)
+            if sel.signal_of(stop) is .Some(h) { let _ = h.signal(); std.sync.InboxSignal.release(move h) }
+        }
+    }
+    let _ = set
+    seen
+}
+priv fn work_beside(set: WorkSet<u64, u64>) -> str needs { std.sys.Poll } {
+    let sel = myaku.Select.new()
+    defer myaku.Select.close(move sel)
+    let stop = sel.signal()
+    let tick = sel.timer()
+    match work<u64, u64>(set, 20, mut sel) {
+        .Ok(short) => match work<u64, u64>(set, TASK_HOUR, mut sel) {
+            .Ok(long) => {
+                let seen = work_loop(set, short, long, mut sel, stop, tick)
+                "$seen: ${work_text(short.finish())} ${work_text(long.finish())}"
+            },
+            .Err(_) => { let _ = short.finish(); "closed" },
+        },
+        .Err(_) => "closed",
+    }
+}
+test "work: two pieces of work beside a timer and a stop signal" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert WorkSet.run<u64, u64, str>(SetOpts {}, { move ms: u64 => task_slept(ms) }) { set => work_beside(set) } == "short tick stop: 20 cancelled"
+    }
+}
+
+/// Starts, waits for and finishes 2,000 pieces of work in one select. Answers the highest arm number.
+priv fn work_many(set: WorkSet<u64, u64>) -> u64 needs { std.sys.Poll } {
+    let sel = myaku.Select.new()
+    defer myaku.Select.close(move sel)
+    let top: u32 = 0
+    for i in 0..2_000u64 {
+        match work<u64, u64>(set, i, mut sel) {
+            .Ok(w) => {
+                let arm = w.arm()
+                if arm.index() > top { top = arm.index() }
+                // Every third one is cancelled at once, wherever its task is by then.
+                if i % 3 != 0 { let _ = try sel.wait() }
+                let end = w.finish()
+                let _ = sel.remove(arm)
+                if i % 3 != 0 { match end { .Finished(n) => if n != i { return 1_000 }, .Cancelled | .Trapped { .. } => return 2_000 } }
+            },
+            .Err(_) => return 3_000,
+        }
+    }
+    top.to_u64()
+}
+test "work: 2,000 pieces of work one after another use one place in the select" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert WorkSet.run<u64, u64, u64>(SetOpts {}, { move n: u64 => n }) { set => work_many(set) } == 0
+    }
+}
+
+priv fn work_leak(s: WorkSet<str, u64>, out: std.sync.Sink<WorkSet<str, u64>>) {
+    match out.send(s.share()) { .Ok(_) => {}, .Err(.Closed { item }) => item.release(), .Err(.Full { item }) => item.release() }
+}
+priv fn work_refused(s: WorkSet<str, u64>) -> u64 needs { std.sys.Poll } {
+    let sel = myaku.Select.new()
+    defer myaku.Select.close(move sel)
+    let got = match work<str, u64>(s, "a state that is not inline", mut sel) { .Ok(w) => { let _ = w.finish(); 0u64 }, .Err(back) => back.len() }
+    // No arm was made for it.
+    got + sel.timer().index().to_u64()
+}
+test "work: a closed set gives the state back and makes no arm" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let kept = std.sync.Channel.unbounded<WorkSet<str, u64>>()
+        let out = kept.sink()
+        WorkSet.run<str, u64, ()>(SetOpts {}, { move s: str => s.len() }) { set => work_leak(set, out) }
+        std.sync.Sink.release(move out)
+        let got = 0u64
+        if kept.try_recv() is .Ok(s) { got = work_refused(s); s.release() }
+        std.sync.Channel.close_drain<WorkSet<str, u64>>(move kept) { move s => s.release() }
+        assert got == 26
+    }
+}
+
+// ---- a finished value wins ----
+
+/// Gives the other tasks 0 to 3 turns, so that the cancel after it comes at different points of the body.
+priv fn task_race_wait(n: u64) { for _ in 0..n % 4 { std.tasks.fiber_yield() } }
+/// How the bodies of a race ended by their own account.
+/// `rx` stays open for the whole race: the queue closes when its last receiver goes.
+priv struct TaskRace { go: std.sync.Channel<u64>, rx: std.sync.Receiver<u64>, whole: Atomic<u64>, cut: Atomic<u64> }
+priv fn task_race_new() -> TaskRace {
+    let go = std.sync.Channel.unbounded<u64>()
+    let rx = go.with_receiver() { rx => rx.share() }
+    TaskRace { go, rx, whole: Atomic.new(0u64), cut: Atomic.new(0u64) }
+}
+/// Every third body never waits. The others wait for an item that is sent while the cancel is under way. One
+/// whose wait was cut answers 0.
+priv fn task_race_body(r: TaskRace, n: u64) -> u64 needs { std.sys.Poll } {
+    if n % 3 != 0 {
+        let item: Option<u64> = try myaku.queue.recv<u64>(r.rx)
+        if item is .None {
+            let _ = r.cut.fetch_add(1, std.sync.Ordering.SeqCst)
+            return 0
+        }
+    }
+    // Room for a cancel that comes too late.
+    std.tasks.fiber_yield()
+    let _ = r.whole.fetch_add(1, std.sync.Ordering.SeqCst)
+    n
+}
+/// Whether the ends agree with what the bodies did: `(ends with a value, ends that were cancelled)`.
+priv fn task_race_agrees(r: TaskRace, ends: (u64, u64)) -> bool {
+    ends.0 == r.whole.load(std.sync.Ordering.SeqCst) && ends.1 == r.cut.load(std.sync.Ordering.SeqCst)
+}
+/// What `end` adds to the two counts. A value that is not the body's counts as neither.
+priv fn task_race_count(end: std.tasks.TaskEnd<u64>, n: u64) -> (u64, u64) {
+    match end { .Finished(v) => if v == n { (1, 0) } else { (0, 0) }, .Cancelled => (0, 1), .Trapped { .. } => (0, 0) }
+}
+priv fn task_race_drain(r: TaskRace) { while r.rx.try_recv() is .Ok(_) {} }
+
+priv fn keyed_race(m: Keyed<u64, u64, u64>, r: TaskRace, rounds: u64) -> (u64, u64) needs { std.tasks.Tasks, std.sys.Poll } {
+    let (whole, cut) = (0u64, 0u64)
+    for n in 1..=rounds {
+        let _ = keyed_start(m, n, n)
+        scope {
+            let send = fork { let _ = r.go.send(n) }
+            task_race_wait(n)
+            let _ = m.cancel(n)
+            send.join_ok()
+        }
+        let (_, end) = m.next() catch { _ => break }
+        let (a, b) = task_race_count(end, n)
+        whole += a
+        cut += b
+        task_race_drain(r)
+    }
+    (whole, cut)
+}
+priv fn keyed_raced(rounds: u64) -> bool needs { std.tasks.Tasks, std.sys.Poll } {
+    let r = task_race_new()
+    let ends = Keyed.run<u64, u64, u64, (u64, u64)>(SetOpts {}, { move n: u64 => task_race_body(r, n) }) { set => keyed_race(set, r, rounds) }
+    task_race_end(move r, ends, rounds)
+}
+priv fn task_race_end(move r: TaskRace, ends: (u64, u64), rounds: u64) -> bool {
+    let ok = task_race_agrees(r, ends) && ends.0 + ends.1 == rounds && ends.0 >= rounds / 3
+    let TaskRace { go, rx, whole: _, cut: _ } = r
+    std.sync.Receiver.release(move rx)
+    std.sync.Channel.release(move go)
+    ok
+}
+test "keyed: 1,000 races of a finish against a cancel, and every body that was not cut keeps its value" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert keyed_raced(1_000) }
+}
+test "keyed: a finish against a cancel in 200 task orders" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert myaku.testkit.sweep(200) { _ => keyed_raced(9) } is .None }
+}
+
+priv fn work_race(set: WorkSet<u64, u64>, r: TaskRace, rounds: u64) -> (u64, u64) needs { std.tasks.Tasks, std.sys.Poll } {
+    let sel = myaku.Select.new()
+    defer myaku.Select.close(move sel)
+    let (whole, cut) = (0u64, 0u64)
+    for n in 1..=rounds {
+        match work<u64, u64>(set, n, mut sel) {
+            .Ok(w) => {
+                let arm = w.arm()
+                let end = scope {
+                    let send = fork { let _ = r.go.send(n) }
+                    task_race_wait(n)
+                    let end = w.finish()
+                    send.join_ok()
+                    end
+                }
+                let _ = sel.remove(arm)
+                let (a, b) = task_race_count(end, n)
+                whole += a
+                cut += b
+                task_race_drain(r)
+            },
+            .Err(_) => break,
+        }
+    }
+    (whole, cut)
+}
+priv fn work_raced(rounds: u64) -> bool needs { std.tasks.Tasks, std.sys.Poll } {
+    let r = task_race_new()
+    let ends = WorkSet.run<u64, u64, (u64, u64)>(SetOpts {}, { move n: u64 => task_race_body(r, n) }) { set => work_race(set, r, rounds) }
+    task_race_end(move r, ends, rounds)
+}
+test "work: 1,000 races of a finish against a cancel, and every body that was not cut keeps its value" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert work_raced(1_000) }
+}
+test "work: a finish against a cancel in 200 task orders" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert myaku.testkit.sweep(200) { _ => work_raced(9) } is .None }
+}
+
+// ---- results by default ----
+
+/// Starts `n` tasks that answer their key, and counts the ends that carry it.
+priv fn keyed_all_ends(m: Keyed<u64, u64, u64>, n: u64) -> u64 needs { std.sys.Poll } {
+    for k in 0..n { let _ = keyed_start(m, k, k) }
+    let good: u64 = 0
+    loop {
+        let (key, end) = m.next() catch { _ => break }
+        match end { .Finished(v) => if v == key { good += 1 }, .Cancelled | .Trapped { .. } => {} }
+    }
+    good
+}
+test "keyed: a set with default options delivers all of 10,000 results" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert Keyed.run<u64, u64, u64, u64>(.{}, { move n: u64 => n }) { set => keyed_all_ends(set, 10_000) } == 10_000
+    }
+}
+/// `n` pieces of work, a hundred at a time. Counts the results that are right.
+priv fn work_all_ends(set: WorkSet<u64, u64>, n: u64) -> u64 needs { std.sys.Poll } {
+    let sel = myaku.Select.new()
+    defer myaku.Select.close(move sel)
+    let good: u64 = 0
+    let from: u64 = 0
+    while from < n {
+        let batch = Vec.new_linear<Work<u64>>()
+        for i in from..from + 100 {
+            match work<u64, u64>(set, i, mut sel) { .Ok(w) => batch.push_linear(move w), .Err(_) => {} }
+        }
+        let want = from
+        for w in move batch {
+            let (arm, got) = (w.arm(), work_result(mut w, mut sel))
+            let _ = w.finish()
+            let _ = sel.remove(arm)
+            if got == want { good += 1 }
+            want += 1
+        }
+        from += 100
+    }
+    good
+}
+/// Waits for the result of `w`. Its arm may have fired while another one was waited for, so it looks first.
+priv fn work_result(mut w: Work<u64>, mut sel: myaku.Select) -> u64 needs { std.sys.Poll } {
+    loop {
+        if w.take() is .Some(end) { return match end { .Finished(v) => v, .Cancelled | .Trapped { .. } => std.u64.MAX } }
+        let _ = sel.wait() catch { std.tasks.Cancelled { .. } => return std.u64.MAX }
+    }
+}
+test "work: a set with default options delivers all of 10,000 results" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert WorkSet.run<u64, u64, u64>(.{}, { move n: u64 => n }) { set => work_all_ends(set, 10_000) } == 10_000
+    }
+}
+
+// ---- shutdown with a limit ----
+
+/// A task that no cancel ends, if `ms` is 0: it waits for `gate`. Any other sleeps.
+priv fn task_stuck(gate: std.sync.Latch, ms: u64) -> u64 needs { std.tasks.Tasks } {
+    if ms == 0 { gate.wait() } else { task_nap(ms.to_i64()) }
+    ms
+}
+/// The limit of the shutdowns below, in ms. A cancelled task has to get a processor in that time, or it is named as
+/// stuck too: 100 ms were too short for that on a very busy machine.
+priv const TASK_LIMIT: u64 = 1_000
+/// Whether a shutdown that began at `t0` with that limit ended when it should. On a stopped clock it
+/// is exact. On threads the machine may be busy.
+priv fn task_on_time(exact: bool, t0: u64) -> bool {
+    let took = task_ms() - t0
+    if exact { took == TASK_LIMIT } else { took >= TASK_LIMIT - 1 && took < 10_000 }
+}
+priv fn task_keys(keys: Vec<u64>) -> str {
+    let out = ""
+    for k in keys { out.push("$k ") }
+    out
+}
+
+priv fn keyed_shut(m: Keyed<u64, u64, u64>, exact: bool, gate: std.sync.Latch) -> str needs { std.sys.Poll } {
+    for k in 1..=5u64 { let _ = keyed_start(m, k, if k == 3 { 0 } else { TASK_HOUR }) }
+    let t0 = task_ms()
+    let stuck = m.shutdown(std.time.millis(TASK_LIMIT.to_i64()))
+    let on_time = task_on_time(exact, t0)
+    let refused = !keyed_start(m, 9, 1)
+    gate.count_down()
+    let left = m.shutdown(std.time.seconds(60))
+    let ends: u64 = 0
+    loop {
+        let _ = m.next() catch { _ => break }
+        ends += 1
+    }
+    "${task_keys(stuck)}$on_time $refused ${left.len()} $ends"
+}
+test "keyed: a shutdown with a limit returns in time and names the task that is stuck" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let exact = myaku.testkit.test_mode()
+        let gate = std.sync.Latch.new(1)
+        assert Keyed.run<u64, u64, u64, str>(SetOpts {}, { move ms: u64 => task_stuck(gate, ms) }) { set => keyed_shut(set, exact, gate) } == "3 true true 0 5"
+    }
+}
+
+/// The scope around the set is cancelled before the shutdown, as it is when a program is told to stop.
+priv fn keyed_shut_cut(exact: bool, gate: std.sync.Latch, began: std.sync.Latch) -> str needs { std.tasks.Tasks, std.sys.Poll } {
+    Keyed.run<u64, u64, u64, str>(SetOpts {}, { move ms: u64 => task_stuck(gate, ms) }) { set => {
+        for k in 1..=5u64 { let _ = keyed_start(set, k, if k == 3 { 0 } else { TASK_HOUR }) }
+        began.count_down()
+        task_nap(TASK_HOUR.to_i64())
+        let t0 = task_ms()
+        let stuck = set.shutdown(std.time.millis(TASK_LIMIT.to_i64()))
+        let on_time = task_on_time(exact, t0)
+        let refused = !keyed_start(set, 9, 1)
+        gate.count_down()
+        "${task_keys(stuck)}$on_time $refused"
+    } }
+}
+test "keyed: a shutdown in a cancelled scope still gives the tasks their time" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let exact = myaku.testkit.test_mode()
+        let gate = std.sync.Latch.new(1)
+        let began = std.sync.Latch.new(1)
+        let got = scope {
+            let tok = std.tasks.scope_token()
+            let t = fork { keyed_shut_cut(exact, gate, began) }
+            began.wait()
+            tok.cancel()
+            t.join_ok()
+        }
+        assert got == "3 true true"
+    }
+}
+
+/// Both the task that lost its key and the one that took it are stuck. The third key has ended.
+priv fn keyed_shut_replaced(m: Keyed<u64, u64, u64>, gate: std.sync.Latch) -> str needs { std.sys.Poll } {
+    let _ = keyed_start(m, 7, 0)
+    let _ = keyed_start(m, 7, 0)
+    let _ = keyed_start(m, 8, TASK_HOUR)
+    let n = m.len()
+    let stuck = m.shutdown(std.time.millis(TASK_LIMIT.to_i64()))
+    gate.count_down()
+    let idle = (try m.wait_idle()) is .Ok(_)
+    "$n ${task_keys(stuck)}$idle ${m.shutdown(std.time.millis(0)).len()}"
+}
+test "keyed: a shutdown also names a task that lost its key to a newer one" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let _ = myaku.testkit.test_mode()
+        let gate = std.sync.Latch.new(1)
+        assert Keyed.run<u64, u64, u64, str>(SetOpts {}, { move ms: u64 => task_stuck(gate, ms) }) { set => keyed_shut_replaced(set, gate) } == "2 7 7 true 0"
+    }
+}
+
+test "keyed: a shutdown of an empty set and of one that is gone return at once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let kept = std.sync.Channel.unbounded<Keyed<u64, u64, u64>>()
+        let t0 = task_ms()
+        let left = Keyed.run<u64, u64, u64, u64>(SetOpts {}, { move ms: u64 => ms }) { set => { keyed_give(set, kept); set.shutdown(std.time.seconds(600)).len() } }
+        if kept.try_recv() is .Ok(m) {
+            left += m.shutdown(std.time.seconds(600)).len()
+            m.release()
+        } else { left = 9 }
+        std.sync.Channel.close_drain<Keyed<u64, u64, u64>>(move kept) { move m => m.release() }
+        assert left == 0 && task_ms() - t0 < 60_000
+    }
+}
+
+/// A start that stands still between taking the key and starting its task, while the set is shut down.
+priv fn keyed_shut_half(m: Keyed<u64, u64, u64>) -> str needs { std.sys.Poll } {
+    keyed_tell<u64, u64>(m.book, .Start { key: 7, id: 500 })
+    let named = m.shutdown(std.time.millis(20))
+    let refused = m.spawner.start(KeyedJob { key: 7u64, id: 500, state: TASK_HOUR }) is .Err(_)
+    if refused { keyed_tell<u64, u64>(m.book, .Refused { key: 7, id: 500 }) }
+    "${task_keys(named)}$refused ${m.shutdown(std.time.seconds(5)).len()}"
+}
+test "keyed: a shutdown refuses a start that is under way" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert Keyed.run<u64, u64, u64, str>(SetOpts {}, { move ms: u64 => task_slept(ms) }) { set => keyed_shut_half(set) } == "7 true 0"
+    }
+}
+
+/// Starts keys from several tasks while the set is shut down. Whatever was let in has ended, and nothing is let
+/// in afterwards.
+priv fn keyed_shut_race(m: Keyed<u64, u64, u64>, live: Atomic<u64>) -> bool needs { std.tasks.Tasks, std.sys.Poll } {
+    scope {
+        let starts = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for t in 0..4u64 { starts.push_linear(fork { for i in 0..5u64 { let _ = keyed_start(m, t * 3 + i, TASK_HOUR); std.tasks.fiber_yield() } }) }
+        let left = m.shutdown(std.time.seconds(60))
+        let ok = left.is_empty() && !keyed_start(m, 99, 0) && live.load(std.sync.Ordering.SeqCst) == 0
+        for t in move starts { t.join_ok() }
+        ok && live.load(std.sync.Ordering.SeqCst) == 0
+    }
+}
+test "keyed: a shutdown against starts of other tasks in 200 task orders" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let bad = myaku.testkit.sweep(200) { _ =>
+            let live = Atomic.new(0u64)
+            Keyed.run<u64, u64, u64, bool>(SetOpts {}, { move ms: u64 => keyed_counted(ms, live) }) { set => keyed_shut_race(set, live) }
+        }
+        assert bad is .None
+    }
+}
+
+priv fn work_shut(set: WorkSet<u64, u64>, exact: bool, gate: std.sync.Latch) -> str needs { std.sys.Poll } {
+    let sel = myaku.Select.new()
+    defer myaku.Select.close(move sel)
+    let all = Vec.new_linear<Work<u64>>()
+    let stuck_id: u64 = 0
+    for k in 1..=5u64 {
+        match work<u64, u64>(set, if k == 3 { 0 } else { TASK_HOUR }, mut sel) {
+            .Ok(w) => {
+                if k == 3 { stuck_id = w.id() }
+                all.push_linear(move w)
+            },
+            .Err(_) => {},
+        }
+    }
+    let t0 = task_ms()
+    let stuck = set.shutdown(std.time.millis(TASK_LIMIT.to_i64()))
+    let on_time = task_on_time(exact, t0)
+    let refused = match work<u64, u64>(set, 1, mut sel) { .Ok(w) => { let _ = w.finish(); false }, .Err(_) => true }
+    gate.count_down()
+    let left = set.shutdown(std.time.seconds(60)).len()
+    let ends = ""
+    for w in move all { ends.push(" ${work_text(w.finish())}") }
+    "${stuck.len() == 1 && stuck[0] == stuck_id} $on_time $refused $left:$ends"
+}
+test "work: a shutdown with a limit returns in time and names the work that is stuck" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let exact = myaku.testkit.test_mode()
+        let gate = std.sync.Latch.new(1)
+        let got = WorkSet.run<u64, u64, str>(SetOpts {}, { move ms: u64 => task_stuck(gate, ms) }) { set => work_shut(set, exact, gate) }
+        assert got == "true true true 0: cancelled cancelled 0 cancelled cancelled"
+    }
+}
+
+/// Shuts a set down with no time to spare, so before its owner's helper can have closed it, and starts one more.
+priv fn keyed_shut_then_start(m: Keyed<u64, u64, u64>) -> bool needs { std.sys.Poll } {
+    let _ = keyed_start(m, 1, TASK_HOUR)
+    let _ = m.shutdown(std.time.millis(0))
+    keyed_start(m, 9, TASK_HOUR)
+}
+test "keyed: a start after a shutdown without any time is refused, 1,000 times" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let let_in: u64 = 0
+        for _ in 0..1_000u64 {
+            let ok = Keyed.run<u64, u64, u64, bool>(SetOpts {}, { move ms: u64 => task_slept(ms) }) { set => keyed_shut_then_start(set) }
+            if ok { let_in += 1 }
+        }
+        assert let_in == 0
+    }
+}
+priv fn work_shut_then_start(set: WorkSet<u64, u64>) -> bool needs { std.sys.Poll } {
+    let sel = myaku.Select.new()
+    defer myaku.Select.close(move sel)
+    let _ = set.shutdown(std.time.millis(0))
+    match work<u64, u64>(set, TASK_HOUR, mut sel) { .Ok(w) => { let _ = w.finish(); true }, .Err(_) => false }
+}
+test "work: a start after a shutdown without any time is refused, 2,000 times" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let let_in: u64 = 0
+        for _ in 0..2_000u64 {
+            let ok = WorkSet.run<u64, u64, bool>(SetOpts {}, { move ms: u64 => task_slept(ms) }) { set => work_shut_then_start(set) }
+            if ok { let_in += 1 }
+        }
+        assert let_in == 0
+    }
+}
+
+/// How many pieces a shutdown names after the only one was finished.
+priv fn work_finished_named(set: WorkSet<u64, u64>) -> u64 needs { std.sys.Poll } {
+    let sel = myaku.Select.new()
+    defer myaku.Select.close(move sel)
+    match work<u64, u64>(set, 1, mut sel) { .Ok(w) => { let _ = w.finish() }, .Err(_) => return 100 }
+    set.shutdown(std.time.millis(0)).len()
+}
+test "work: a shutdown does not name work that was finished, 3,000 times" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let named: u64 = 0
+        for _ in 0..3_000u64 { named += WorkSet.run<u64, u64, u64>(SetOpts {}, { move ms: u64 => ms }) { set => work_finished_named(set) } }
+        assert named == 0
+    }
+}
+
+// ---- states that must be used ----
+
+/// Stands for a socket: the compiler refuses a program that forgets one.
+priv linear struct TaskTicket { n: u64 }
+priv fn task_redeem(move t: TaskTicket) -> u64 { let TaskTicket { n } = t; n }
+/// Zero if the set took the state, and the number on the state it handed back otherwise.
+priv fn task_refused(move r: Result<(), TaskTicket>) -> u64 { match move r { .Ok(_) => 0, .Err(t) => task_redeem(move t) } }
+
+priv fn keyed_ticket(m: Keyed<u64, TaskTicket, u64>, out: std.sync.Channel<Keyed<u64, TaskTicket, u64>>) -> str needs { std.sys.Poll } {
+    match out.send(m.share()) { .Ok(_) => {}, .Err(.Closed { item }) => item.release(), .Err(.Full { item }) => item.release() }
+    let refused = task_refused(m.start(1, TaskTicket { n: 40 }))
+    let (key, end) = m.next() catch { _ => return "gave up" }
+    "$refused $key=${work_text(end)}"
+}
+test "keyed: a state that must be used reaches its task, and comes back from a closed set" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let kept = std.sync.Channel.unbounded<Keyed<u64, TaskTicket, u64>>()
+        let ran = Keyed.run<u64, TaskTicket, u64, str>(SetOpts {}, { move t: TaskTicket => task_redeem(move t) + 1 }) { set => keyed_ticket(set, kept) }
+        assert ran == "0 1=41"
+        let back = 0u64
+        if kept.try_recv() is .Ok(m) { back = task_refused(m.start(2, TaskTicket { n: 7 })); m.release() }
+        std.sync.Channel.close_drain<Keyed<u64, TaskTicket, u64>>(move kept) { move m => m.release() }
+        assert back == 7
+    }
+}
+
+priv fn work_ticket(s: WorkSet<TaskTicket, u64>, n: u64) -> str needs { std.sys.Poll } {
+    let sel = myaku.Select.new()
+    defer myaku.Select.close(move sel)
+    let started = work<TaskTicket, u64>(s, TaskTicket { n }, mut sel)
+    match move started {
+        .Ok(w) => { let _ = try sel.wait(); work_text(w.finish()) },
+        .Err(t) => "back ${task_redeem(move t)}",
+    }
+}
+priv fn work_ticket_leak(s: WorkSet<TaskTicket, u64>, out: std.sync.Channel<WorkSet<TaskTicket, u64>>) -> str needs { std.sys.Poll } {
+    match out.send(s.share()) { .Ok(_) => {}, .Err(.Closed { item }) => item.release(), .Err(.Full { item }) => item.release() }
+    work_ticket(s, 40)
+}
+test "work: a state that must be used reaches its task, and comes back from a closed set" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let kept = std.sync.Channel.unbounded<WorkSet<TaskTicket, u64>>()
+        let ran = WorkSet.run<TaskTicket, u64, str>(SetOpts {}, { move t: TaskTicket => task_redeem(move t) + 1 }) { set => work_ticket_leak(set, kept) }
+        assert ran == "41"
+        let back = "none"
+        if kept.try_recv() is .Ok(s) { back = work_ticket(s, 7); s.release() }
+        std.sync.Channel.close_drain<WorkSet<TaskTicket, u64>>(move kept) { move s => s.release() }
+        assert back == "back 7"
+    }
+}
+
+// ---- all ----
+
+test "all: 200 tasks that wait for each other finish, in item order" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let items: Vec<u64> = []
+        for i in 0..200u64 { items.push(i) }
+        let b = std.sync.Barrier.new(200)
+        let got = all<u64, u64>(items) { i => { let _ = b.wait(); i * 2 } }
+        assert got.len() == 200
+        for i in 0..200u64 { assert got[i] == i * 2 }
+    }
+}
+test "all: 200 waits of a second take one wait, not four" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let items: Vec<u64> = []
+        for _ in 0..200u64 { items.push(1000) }
+        let t0 = task_ms()
+        let got = all<u64, u64>(items) { ms => task_slept(ms) }
+        let took = task_ms() - t0
+        // 64 at a time, as in the language's own form, would take 4 s. A busy machine may start the tasks late.
+        assert got.len() == 200 && took >= 999 && took < 3_000
+    }
+}
+test "all: no items, and items that own memory" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let none: Vec<str> = []
+        assert all<str, u64>(none) { s => s.len() }.is_empty()
+        let some: Vec<str> = ["a", "a text too long to be kept inline", ""]
+        let got = all<str, str>(some) { s => "<$s>" }
+        assert got[0] == "<a>" && got[1] == "<a text too long to be kept inline>" && got[2] == "<>"
+    }
+}
+priv fn all_slept(n: u64) -> u64 needs { std.tasks.Tasks } {
+    let items: Vec<u64> = []
+    for i in 0..n { items.push(TASK_HOUR + i) }
+    let got = all<u64, u64>(items) { ms => task_slept(ms) }
+    let right: u64 = 0
+    for i in 0..got.len() { if got[i] == TASK_HOUR + i { right += 1 } }
+    right
+}
+test "all: a cancel reaches every task, and each still gives its result" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let got = scope {
+            let tok = std.tasks.scope_token()
+            let t = fork { all_slept(50) }
+            task_nap(20)
+            tok.cancel()
+            t.join_ok()
+        }
+        assert got == 50
+    }
+}

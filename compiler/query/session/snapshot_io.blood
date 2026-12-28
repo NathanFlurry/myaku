@@ -209,6 +209,8 @@ priv fn close_try_delta_snapshot_with_prior(mut owner: blood.store_v2.Session, m
         saw_corrupt = true
         return .None
     }
+    // The trim of a store keeps the snapshots used last, and tells them by the time of the manifest.
+    let _ = try std.sys.Fs.set_times_nofollow(mpath, .Now, .Now)
     if manifest.target_digest != target_digest || manifest.std_meta_seen != std_seen ||
         !close_link_req_eq(manifest.request, inputs.request) {
         return .None

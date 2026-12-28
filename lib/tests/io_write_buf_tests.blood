@@ -1,0 +1,27 @@
+/// Translated from tests/io_write_buf.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 2 tests: 1 translated, 1 dropped.
+///
+/// write_all: Tokio's writer takes four bytes and must not be called twice. A pipe with room for four stands for it: one
+/// `write_some` fills it, and a second would wait. The place in the buffer is the number it returns.
+///
+/// Dropped:
+/// - write_buf_vectored: a writer that takes several slices at once is a second method of the writer trait. A block has one
+///   form, and takes one slice.
+namespace myaku_tokio_tests
+
+test "io_write_buf: write_all" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (a, b) = myaku.io.pipe(4)
+        let at = io_pipe_write(a, b"hello world")
+        assert at == 4
+        let more = try a.try_write(b"hello world"[at..11])
+        assert more is .Ok(0)
+        assert mem_text(b, 64) == "hell"
+        // It goes on from there.
+        assert io_pipe_write(a, b"hello world"[at..11]) == 4
+        assert mem_text(b, 64) == "o wo"
+        a.close()
+        b.close()
+    }
+}

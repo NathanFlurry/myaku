@@ -150,14 +150,15 @@ priv fn lock_file_with(path: str, mode: std.os.FlockMode) -> std.os.Fd needs { s
             if kind is std.sys.FileKind.Dir { std.os.EISDIR } else { std.os.EINVAL }
         } else {
             try {
-                let blocks: bool = !(std.os.target() is .Wasm) && fs_flock_blocks(mode)
+                let waits: bool = fs_flock_blocks(mode) && std.rt.fiber_block_moves() // fork:fiber The lock's holder may be a task of this scheduler.
+                let blocks: bool = !(std.os.target() is .Wasm) && fs_flock_blocks(mode) && !waits // fork:fiber
                 let tok: std.rt.BlockToken = if blocks {
                     std.rt.enter_blocking(std.rt.BlockKind.Syscall)
                 } else {
                     std.rt.block_token_none()
                 }
                 defer std.rt.exit_blocking(tok)
-                std.os.flock(fd, mode)?
+                if waits { fs_flock_task(fd, mode)? } else { std.os.flock(fd, mode)? } // fork:fiber
                 0
             } catch {
                 std.os.Errno { code } => code,

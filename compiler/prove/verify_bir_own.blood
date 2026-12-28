@@ -261,11 +261,12 @@ priv fn own_push_inst_places(inst: compiler.BirInst, caps: VbCapMap, made: Vec<b
         compiler.BirOp.StrSlice => { op_tag = OwnOpTag.StrSlice }
     }
     if caps.all.len() > 0 {
-        let mask = vb_call_cap_mask(caps, inst.op)
-        if mask != 0 {
-            let all = (mask & CAP_UNK) != 0
-            for ci: u64 in 0..caps.all.len() {
-                if (all || (ci < 63 && (mask & (1u64 << ci)) != 0)) && ci < made.len() && made[ci] {
+        for w: u64 in 0..caps.more.len() + 1 {
+            let mask = vb_call_cap_mask(caps, inst.op, w)
+            if mask == 0 { continue }
+            let all = (mask & CAP_UNK) != 0; let base = w * CAP_WINDOW
+            for ci: u64 in base..std.num.min(base + CAP_WINDOW, caps.all.len()) {
+                if (all || (mask & (1u64 << (ci - base))) != 0) && ci < made.len() && made[ci] {
                     out.push(OwnPlaceUse { place: caps.all[ci].place.clone(), kind: if caps.all[ci].mutates { OwnPlaceKind.Mutate } else { OwnPlaceKind.Read }, run: true })
                 }
             }

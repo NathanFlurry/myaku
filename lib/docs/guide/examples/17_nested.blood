@@ -1,0 +1,58 @@
+/// A parser that calls itself for every bracket, on stacks that are large enough and under a limit.
+namespace guide17
+
+@derive(std.Eq, Copy) pub struct TooDeep {}
+
+/// How deep the brackets at the front of `text` are nested. It calls itself once for each, and refuses more than `limit`.
+fn depth(text: [u8], at: u64, limit: u64) -> u64 fails { TooDeep } {
+    if at >= text.len() || text[at] != '[' { return 0 }
+    if at >= limit { fail TooDeep {} }
+    1 + depth(text, at + 1, limit)?
+}
+
+/// As many opening brackets as `n` says.
+fn brackets(n: u64) -> Vec<u8> {
+    let text: Vec<u8> = []
+    for _ in 0..n { text.push('[') }
+    text
+}
+
+/// One call on a large stack. The task waits for it and goes on with its own.
+fn depth_on_large_stack(text: Vec<u8>) -> str {
+    let got = std.tasks.on_stack(8192) { try depth(text, 0, 40_000) }
+    match got { .Ok(n) => "$n deep", .Err(_) => "refused" }
+}
+
+/// A set whose tasks all have large stacks. A task pays for the part it touches.
+fn depths(sizes: Vec<u64>) -> str needs { std.tasks.Tasks, std.sys.Poll } {
+    let total = std.sync.Atomic.new<u64>(0)
+    let opts = std.tasks.SetOpts { stack_kib: 1024 }
+    let refused = std.tasks.TaskSet.run<u64, (), u64>(opts, { move n => { let _ = total.fetch_add(depth(brackets(n), 0, 20_000) catch { TooDeep { .. } => 0 }, std.sync.Ordering.SeqCst) } }) { set =>
+        let start = set.spawner()
+        let refused: u64 = 0
+        // `start` hands the value back when there is no room for one more stack.
+        for n in sizes { if start.start(n) is .Err(_) { refused += 1 } }
+        start.release()
+        set.close()
+        let _ = try set.wait_idle()
+        refused
+    }
+    "${total.load(std.sync.Ordering.SeqCst)} deep in all, refused: $refused"
+}
+
+fn say(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$line\n") }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.FiberTasks } {
+        // In a task, because the first thread of a program has a large stack of its own.
+        let (fits, too_deep) = scope {
+            let parser = fork { (depth_on_large_stack(brackets(40_000)), depth_on_large_stack(brackets(40_001))) }
+            parser.join_ok()
+        }
+        say(fits)
+        say(too_deep)
+        say(depths([1000, 2000, 18_000]))
+        say("room for more than 1,000 tasks: ${std.tasks.room() > 1000}")
+        0
+    }
+}

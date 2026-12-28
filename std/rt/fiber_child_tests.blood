@@ -1,0 +1,286 @@
+/// Children of cheap tasks: a wait for one's exit or for its output parks the task that waits and no other.
+/// The same answers on both task layers; `BLOOD_TASKS` picks the layer.
+namespace std.rt.fiber_child_tests
+
+priv const MS: u64 = 1_000_000
+/// How long an event may take to be seen; most of it is for a busy machine.
+priv const PROMPT_NS: u64 = 150_000_000
+
+priv fn sh(script: str) -> std.sys.Command {
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, script)
+    cmd
+}
+
+/// Runs `script` and answers whether it exited with `code`, and when that was seen.
+priv fn run_seen(script: str, code: u8) -> (bool, u64) needs { std.sys.Process } {
+    let ok = try { std.sys.Process.run_status(sh(script))?.status == std.sys.Exit.Code { code } } catch { _ => false }
+    (ok, std.rt.monotonic_ns())
+}
+
+/// Sleeps 2 ms at a time until `stop` is set; answers the longest pause between two turns.
+priv fn longest_pause(stop: std.sync.Atomic<u64>) -> u64 needs { std.tasks.Tasks } {
+    let last = std.rt.monotonic_ns()
+    let worst: u64 = 0
+    while stop.load(.Acquire) == 0 {
+        let _ = try std.tasks.sleep(std.time.millis(2))
+        let now = std.rt.monotonic_ns()
+        worst = std.num.max<u64>(worst, now - last)
+        last = now
+    }
+    worst
+}
+
+test "a wait for a child's exit does not stop the other tasks" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let stop = std.sync.Atomic.new<u64>(0)
+        defer { let _ = std.sync.Atomic.into_inner(move stop) }
+        let t0 = std.rt.monotonic_ns()
+        let (ok, seen, pause) = scope {
+            let ticker = fork { longest_pause(stop) }
+            // It closes its output long before it ends, so the wait is for the exit alone.
+            let child = fork { run_seen("exec >/dev/null 2>&1; sleep 0.3; exit 7", 7) }
+            let (ok, seen) = child.join_ok()
+            stop.store(1, .Release)
+            (ok, seen, ticker.join_ok())
+        }
+        assert ok
+        assert seen - t0 >= 300 * MS && seen - t0 < 300 * MS + 2 * PROMPT_NS
+        assert pause < 100 * MS
+    }
+}
+
+test "a child's exit is seen while ten thousand tasks wait" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let n: u64 = if std.rt.fiber_gate() { 10_000 } else { 50 }
+        let (ok, late) = scope {
+            let waiting = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for _ in 0..n { waiting.push_linear(fork { let _ = try std.tasks.sleep(std.time.seconds(60)) }) }
+            let t0 = std.rt.monotonic_ns()
+            let child = fork { run_seen("sleep 0.2; exit 3", 3) }
+            let (ok, seen) = child.join_ok()
+            std.tasks.scope_token().cancel()
+            waiting.drain_with { move t => t.join_ok() }
+            (ok, seen - t0)
+        }
+        assert ok
+        assert late < 200 * MS + 4 * PROMPT_NS
+    }
+}
+
+/// Reads all `cmd` prints with `ReadPipeChild.read_some`, then its exit.
+priv fn read_all(cmd: std.sys.RawCommand) -> (u64, bool) needs { std.sys.Process } {
+    try {
+        let c = std.sys.spawn_stdout_raw(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: false })?
+        let b = std.bytes.Bytes.new()
+        while (c.read_some(mut b) catch { _ => 0 }) != 0 {}
+        (b.len(), c.close()? == std.sys.Exit.Code { code: 0 })
+    } catch { _ => (0, false) }
+}
+
+/// Talks to `cat` over its stdin and stdout, then times out on it and stops it: whether all went right.
+priv fn converse() -> bool needs { std.sys.Process } {
+    try {
+        let c = std.sys.spawn_io(sh("cat"), std.sys.SpawnOptions.piped())?
+        let ok = true
+        let b = std.bytes.Bytes.new()
+        try {
+            for i in 0..20u64 {
+                c.write_all(b"ping")?
+                while b.len() < (i + 1) * 4 { let _ = c.read_stdout_some(mut b)? }
+            }
+            let t0 = std.rt.monotonic_ns()
+            let none = try { let _ = c.read_stdout_within(mut b, 50 * MS)?; false } catch { e => e.kind is .TimedOut }
+            let took = std.rt.monotonic_ns() - t0
+            let runs = c.wait_within(20 * MS)? is .None
+            ok = none && runs && took >= 50 * MS && took < 50 * MS + PROMPT_NS
+        } catch { std.sys.IoError { .. } => ok = false }
+        c.close_exit()? == std.sys.Exit.Code { code: 0 } && ok && b.len() == 80
+    } catch { std.sys.IoError { .. } => false }
+}
+
+test "a task that reads a child's output does not stop the other tasks" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let stop = std.sync.Atomic.new<u64>(0)
+        defer { let _ = std.sync.Atomic.into_inner(move stop) }
+        let slow = std.sys.raw_shell_command_for(.Posix, b"printf one; sleep 0.2; printf two; sleep 0.2; printf three")?
+        let (read, good, pause) = scope {
+            let ticker = fork { longest_pause(stop) }
+            let reader = fork { read_all(slow) }
+            let talker = fork { converse() }
+            let (read, good) = (reader.join_ok(), talker.join_ok())
+            stop.store(1, .Release)
+            (read, good, ticker.join_ok())
+        }
+        assert read.0 == 11 && read.1
+        assert good
+        assert pause < 100 * MS
+    }
+}
+
+/// Waits for three quiet children in turn, by a captured run, a timed wait and a read: whether each went right,
+/// and how many times a scheduler went to sleep meanwhile.
+priv fn quiet_waits() -> (bool, bool, bool, u64) needs { std.sys.Process } {
+    let sleeps = std.rt.fiber_count(std.rt.FS_SLEEPS)
+    let ran = try { std.sys.Process.run(sh("sleep 0.3; printf done"))?.stdout == "done" } catch { _ => false }
+    let (waited, read) = try {
+        let c = std.sys.spawn_io(sh("sleep 0.3; printf x; exec >&-; sleep 0.3; exit 4"), std.sys.SpawnOptions.piped())?
+        let b = std.bytes.Bytes.new()
+        let read = (c.read_stdout_some(mut b) catch { std.sys.IoError { .. } => 0 }) == 1
+        let exit = c.wait_within(5_000 * MS) catch { std.sys.IoError { .. } => .None }
+        c.abort()
+        (exit is .Some(e) && e == std.sys.Exit.Code { code: 4 }, read)
+    } catch { std.sys.IoError { .. } => (false, false) }
+    (ran, waited, read, std.rt.fiber_count(std.rt.FS_SLEEPS) - sleeps)
+}
+
+test "a task that waits for a quiet child sleeps until something happens" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (ran, waited, read, sleeps) = scope { let t = fork { quiet_waits() }; t.join_ok() }
+        assert ran && waited && read
+        // 0.9 s of looks 20 ms apart would be 45.
+        // Where started tasks are taken, a scheduler on call looks at the others now and then: 15 to 22 were counted.
+        assert sleeps <= (if std.rt.fiber_steals() { 40 } else { 20 })
+    }
+}
+
+test "a run ends with its child, though a grandchild holds the child's output open" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (out, took) = scope {
+            let t = fork {
+                let t0 = std.rt.monotonic_ns()
+                let out = try { std.sys.Process.run(sh("sleep 3 & sleep 0.1; printf bye"))?.stdout } catch { _ => "failed" }
+                (out, std.rt.monotonic_ns() - t0)
+            }
+            t.join_ok()
+        }
+        assert out == "bye"
+        assert took >= 100 * MS && took < 1_000 * MS
+    }
+}
+
+@derive(Copy)
+priv enum ChildWait { Read, ReadWithin, Exit, Write }
+
+/// Waits for a child that does nothing, in the way `what` says: whether the wait ended by the cancel.
+priv fn wait_for_idle_child(what: ChildWait, ready: std.sync.Atomic<u64>) -> bool needs { std.sys.Process } {
+    try {
+        let c = std.sys.spawn_io(sh("exec sleep 60"), std.sys.SpawnOptions.piped())?
+        let b = std.bytes.Bytes.new()
+        if what is .Write { b.resize(1_000_000, 7u8) }
+        ready.store(1, .Release)
+        let told = try {
+            match what {
+                .Read => { let _ = c.read_stdout_some(mut b)?; false },
+                .ReadWithin => { let _ = c.read_stdout_within(mut b, 30_000 * MS)?; false },
+                .Exit => c.wait_within(30_000 * MS)? is .None,
+                .Write => { c.write_all(b)?; false },
+            }
+        } catch { std.sys.IoError { kind, path } => std.sys.io(kind, path).is_interrupted() }
+        c.abort()
+        told
+    } catch { std.sys.IoError { .. } => false }
+}
+
+test "a cancel ends a wait on a child" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        for what in [ChildWait.Read, ChildWait.ReadWithin, ChildWait.Exit, ChildWait.Write] {
+            let ready = std.sync.Atomic.new<u64>(0)
+            defer { let _ = std.sync.Atomic.into_inner(move ready) }
+            let (told, late) = scope {
+                let t = fork { wait_for_idle_child(what, ready) }
+                while ready.load(.Acquire) == 0 { let _ = try std.tasks.sleep(std.time.millis(1)) }
+                let _ = try std.tasks.sleep(std.time.millis(30))
+                let t0 = std.rt.monotonic_ns()
+                std.tasks.scope_token().cancel()
+                (t.join_ok(), std.rt.monotonic_ns() - t0)
+            }
+            assert told
+            assert late < PROMPT_NS
+        }
+    }
+}
+
+/// Answers each `n` lines read from a client with `re:` and the line; the last request gets no answer.
+priv const ANSWERER: str = "use Socket; socket(S,PF_UNIX,SOCK_STREAM,0) or die; bind(S,sockaddr_un($$ARGV[0])) or die; listen(S,1) or die; print \"up\"; close STDOUT; accept(C,S) or die; while (sysread(C,$$b,64)) { last if $$b eq 'quit'; syswrite(C,\"re:$$b\") if $$b ne 'mute'; }"
+
+/// Asks the child on the socket at `path`; `None` when `within_ns` pass without an answer.
+priv fn ask(fd: std.os.Fd, what: str, within_ns: u64) -> Option<str> needs { std.sys.Net } {
+    let b = std.bytes.Bytes.new()
+    let r = std.tasks.with_deadline(std.sync.wait_clock_ns() + within_ns) {
+        try { std.sys.Net.send(fd, std.bytes.of_str(what))?; std.sys.Net.recv_upto(fd, mut b, 64)? } catch { _ => 0 }
+    }
+    if r is .None { .None } else { .Some(std.text.from_utf8_lossy(b.view_of())) }
+}
+
+/// One that is answered, one that is not, how long that took, and one more on the same connection.
+priv fn three_requests(path: str) -> (Option<str>, Option<str>, u64, Option<str>) needs { std.sys.Net, std.sys.Unix } {
+    try {
+        let fd = std.sys.Unix.connect(path)?
+        defer std.sys.Net.close_quiet(move fd)
+        let first = ask(fd, "a", 2_000 * MS)
+        let t0 = std.rt.monotonic_ns()
+        let none = ask(fd, "mute", 50 * MS)
+        let took = std.rt.monotonic_ns() - t0
+        let again = ask(fd, "b", 2_000 * MS)
+        let _ = try std.sys.Net.send(fd, std.bytes.of_str("quit"))
+        (first, none, took, again)
+    } catch { std.sys.IoError { .. } => (.None, .None, 0, .None) }
+}
+
+test "requests to a child over a Unix socket each have a deadline" {
+    let dir = provide { std.os.Libc } { std.os.temp_dir("/tmp", "b2_child")? }
+    defer { let _ = try { provide { std.os.Libc } { std.os.remove_all(dir)? } } }
+    let path = std.path.join(dir, "s")
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        if std.sys.which("perl", .BinaryOnly) is .None { return }
+        let cmd = std.sys.command("perl")
+        for a in ["-e", ANSWERER, path.clone()] { std.sys.arg(mut cmd, a) }
+        let c = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        let up = std.bytes.Bytes.new()
+        while (c.read_stdout_some(mut up) catch { _ => 0 }) != 0 {}
+        let (first, none, took, again) = scope { let t = fork { three_requests(path) }; t.join_ok() }
+        let exit = c.close_exit()?
+        assert first is .Some(a) && a == "re:a"
+        assert none is .None && took >= 50 * MS && took < 50 * MS + PROMPT_NS
+        assert again is .Some(b) && b == "re:b"
+        assert exit == std.sys.Exit.Code { code: 0 }
+    }
+}
+
+/// Starts a child that asks the kernel to kill it when the thread that started it ends (`PR_SET_PDEATHSIG`),
+/// says so, and then sleeps.
+priv fn start_tied() -> Option<std.sys.IoChild> needs { std.sys.Process } {
+    let cmd = std.sys.command("perl")
+    let nr = if std.os.host_cpu() is .X86_64 { "157" } else { "167" }
+    for a in ["-e", "syscall($$ARGV[0],1,9,0,0,0)==0 or die; $$|=1; print 'up'; sleep 60", nr] { std.sys.arg(mut cmd, a) }
+    try {
+        let c = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        let b = std.bytes.Bytes.new()
+        while b.len() < 2 && (c.read_stdout_some(mut b) catch { _ => 0 }) != 0 {}
+        .Some(move c)
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+// So nothing has to hand the start over to the main thread. Schedulers stay for the life of the process. On
+// threads this holds while the pool keeps the thread: upstream ends one that had no work for five seconds.
+test "a child tied to the thread that started it outlives the scope it was started in" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        if !std.os.linux() || std.sys.which("perl", .BinaryOnly) is .None { return }
+        let started = scope {
+            let ts = Vec.new_linear<std.tasks.Task<Option<std.sys.IoChild>, std.tasks.NoError>>()
+            for _ in 0..8 { ts.push_linear(fork { start_tied() }) }
+            let cs = Vec.new_linear<std.sys.IoChild>()
+            ts.drain_with { move t => match move t.join_ok() { .Some(c) => cs.push_linear(move c), .None => () } }
+            cs
+        }
+        let _ = try std.tasks.sleep(std.time.millis(100))
+        let alive: u64 = 0
+        started.drain_with { move c =>
+            if (c.try_wait() catch { std.sys.IoError { .. } => .Some(std.sys.Exit.Unknown) }) is .None { alive += 1 }
+            c.abort()
+        }
+        assert alive == 8
+    }
+}

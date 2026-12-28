@@ -1,0 +1,228 @@
+/// Tests of `std/rt/slab_reuse.blood`. What touches the process's ring of ownerless slabs runs in a forked
+/// child, so no other test's thread takes a slab away.
+namespace std.rt;
+
+/// A table with empty slab words.
+priv fn slab_reuse_table() -> u64 {
+    let t = rt_alloc(BUF_CACHE_EXT_BYTES)
+    assert t != 0u64
+    for i in 0..(BUF_CACHE_EXT_BYTES / 8u64) { rt_store_u64(t, i << 3u64, 0u64) }
+    t
+}
+
+/// The first slab of chunk `at`, of class `k`, owned by `table` and with every block out. The chunk counts it
+/// and one more slab, so it stays mapped.
+priv fn slab_reuse_full(at: u64, table: u64, k: u64) -> u64 {
+    let s = at + SLAB_BYTES
+    rt_atomic_store_u64(at, 0u64, 2u64)
+    slab_clear(s)
+    slab_set_class(s, k)
+    rt_store_u64(s, SLAB_LIST, SLAB_CUR)
+    rt_atomic_store_u64(s, SLAB_OWNER, table)
+    for _ in 0..slab_capacity(k) { assert slab_pop(s, k, false) != 0u64 }
+    assert slab_pop(s, k, false) == 0u64
+    s
+}
+
+priv fn slab_reuse_block(s: u64, k: u64, i: u64) -> u64 { s + SLAB_HEADER + i * alloc_size(k) }
+
+/// Frees blocks `lo..hi` of slab `s` as a thread that does not own it.
+priv fn slab_reuse_peer_frees(s: u64, k: u64, lo: u64, hi: u64) {
+    let owner = rt_atomic_load_u64(s, SLAB_OWNER)
+    if owner != 0u64 { rt_atomic_store_u64(s, SLAB_OWNER, 8u64) }
+    for i in lo..hi { slab_give(k, slab_reuse_block(s, k, i), false) }
+    if owner != 0u64 { rt_atomic_store_u64(s, SLAB_OWNER, owner) }
+}
+
+/// Gives a thread that has just flushed a new slab of each class, so it takes over none that another thread
+/// gave up, and answers a block of each for the caller to free.
+priv fn slab_reuse_none() -> (u64, u64) {
+    if !rt_nocache_enabled() {
+        let table = cache_ext()
+        let pages = [slab_page(table), slab_page(table)]
+        for i in 0..pages.len() {
+            assert pages[i] != 0u64
+            slab_clear(pages[i])
+            slab_retire(table, pages[i], 0u64, false)
+        }
+    }
+    (buf_alloc_checked(24u64, 8u64, 0u64), buf_alloc_checked(40u64, 8u64, 0u64))
+}
+
+test "a filled slab with one block in use gives its owner the blocks that other threads freed" {
+    if std.os.target_os() >= 2u8 { return }
+    for k in 0..SLAB_CLASSES {
+        let table = slab_reuse_table()
+        let at = slab_chunk_new()
+        assert at != 0u64
+        let s = slab_reuse_full(at, table, k)
+        let all = slab_capacity(k)
+        ring_push(table, k, SLAB_FULL, s)
+        // Block 5 stays in use.
+        slab_reuse_peer_frees(s, k, 0u64, 5u64)
+        slab_reuse_peer_frees(s, k, 6u64, all)
+        assert !slab_empty(s) && rt_atomic_load_u64(s, SLAB_REMOTE) == all - 1u64
+        assert slab_next(table, k, false) == s
+        assert rt_load_u64(s, SLAB_OUT) == 1u64 && rt_atomic_load_u64(s, SLAB_REMOTE) == 0u64
+        for w in 0..SLAB_BITS_WORDS { assert rt_atomic_load_u64(s, SLAB_RFREED + (w << 3u64)) == 0u64 }
+        for i in 0..all { assert slab_listed(s, slab_reuse_block(s, k, i), k) == (i != 5u64) }
+        // Each comes once, in order, and never the one in use.
+        for i in 0..all {
+            if i != 5u64 { assert slab_pop(s, k, false) == slab_reuse_block(s, k, i) }
+        }
+        assert slab_pop(s, k, false) == 0u64 && rt_load_u64(s, SLAB_OUT) == all
+        slab_release(s)
+        slab_chunk_drop(at, 1u64)
+        rt_free(table)
+    }
+}
+
+test "blocks stay where they are while a peer's free is not finished, or while they are too few" {
+    if std.os.target_os() >= 2u8 { return }
+    let k = 0u64
+    let table = slab_reuse_table()
+    let at = slab_chunk_new()
+    assert at != 0u64
+    let s = slab_reuse_full(at, table, k)
+    slab_reuse_peer_frees(s, k, 0u64, slab_worth(k) - 1u64)
+    assert !slab_collect_due(s, k)
+    slab_reuse_peer_frees(s, k, slab_worth(k) - 1u64, slab_worth(k))
+    assert slab_collect_due(s, k)
+    // The next free has marked its block and not counted it.
+    let late = slab_reuse_block(s, k, 400u64)
+    assert !slab_mark_remote(s, late, k)
+    assert !slab_collect(s, k) && rt_load_u64(s, SLAB_FREE) == 0u64 && slab_remote_freed(s, late, k)
+    let _ = rt_atomic_add_i64(s, SLAB_REMOTE, 1)
+    assert slab_collect(s, k) && slab_listed(s, late, k) && !slab_remote_freed(s, late, k)
+    assert rt_load_u64(s, SLAB_OUT) == slab_capacity(k) - slab_worth(k) - 1u64 && !slab_collect(s, k)
+    // A second free of a collected block is still caught, from the owner and from a peer.
+    provide { std.os.Libc, std.test.TrapChild } {
+        std.test.expect_trap_msg("double_free", || { slab_give_own(table, s, k, late, false) })
+        std.test.expect_trap_msg("double_free", || { slab_reuse_peer_frees(s, k, 400u64, 401u64) })
+    }
+    slab_release(s)
+    slab_chunk_drop(at, 1u64)
+    rt_free(table)
+}
+
+priv fn slab_reuse_ring() -> u64 { rt_atomic_load_u64(root_at(ROOT_SLAB_SHARED), 0u64) }
+
+priv fn slab_reuse_adopts() {
+    let _ = st_child_begin(60u32)
+    assert slab_reuse_ring() == 0u64
+    let k = 0u64
+    let all = slab_capacity(k)
+    let first = slab_reuse_table()
+    let second = slab_reuse_table()
+    let at = slab_chunk_new()
+    assert at != 0u64
+    let s = slab_reuse_full(at, first, k)
+    slab_reuse_peer_frees(s, k, 0u64, 10u64)
+    // Too few to give: off the ring until peers have freed a quarter.
+    slab_abandon(s)
+    assert slab_reuse_ring() == 0u64 && slab_adopt(second, k) == 0u64
+    slab_reuse_peer_frees(s, k, 10u64, slab_worth(k) - 1u64)
+    assert slab_reuse_ring() == 0u64
+    slab_reuse_peer_frees(s, k, slab_worth(k) - 1u64, slab_worth(k))
+    assert slab_reuse_ring() == s && rt_load_u64(s, SLAB_LIST) == SLAB_SHARED
+    slab_reuse_peer_frees(s, k, slab_worth(k), all - 1u64)
+    assert slab_reuse_ring() == s && slab_class(s) == k
+    // Another class does not take it. This one does, with its count an owner's again.
+    assert slab_adopt(second, 1u64) == 0u64 && slab_reuse_ring() == s
+    assert slab_adopt(second, k) == s && slab_reuse_ring() == 0u64
+    assert slab_owned(s, second) && rt_load_u64(second, SLAB_OWNED_AT) == 1u64
+    assert rt_load_u64(s, SLAB_OUT) == 1u64 && rt_atomic_load_u64(s, SLAB_REMOTE) == 0u64
+    for i in 0..all - 1u64 { assert slab_pop(s, k, false) == slab_reuse_block(s, k, i) }
+    // Given up again with room at once, it is on the ring; its last block takes it off and hands it back.
+    slab_reuse_peer_frees(s, k, 0u64, 300u64)
+    slab_abandon(s)
+    assert slab_reuse_ring() == s
+    slab_reuse_peer_frees(s, k, 300u64, all - 1u64)
+    assert slab_reuse_ring() == s && rt_atomic_load_u64(at, 0u64) == 2u64
+    slab_reuse_peer_frees(s, k, all - 1u64, all)
+    assert slab_reuse_ring() == 0u64 && slab_class(s) != k && rt_atomic_load_u64(at, 0u64) == 1u64
+    slab_chunk_drop(at, 1u64)
+    rt_free(first)
+    rt_free(second)
+}
+
+test "a slab without an owner goes to the next thread that needs one, and back to the host with its last block" {
+    if !std.os.linux() || std.perf.steps() != 0u64 { return }
+    let _ = rt_sanitize_flags()
+    provide { std.os.Libc, std.r#test.TrapChild } { let (s, m) = std.r#test.child_report(|| { slab_reuse_adopts() })?; st_assert_child("adopt", s, m) }
+}
+
+/// Changes places in the shared array `cells` with whatever another thread put there: each block is freed
+/// by some other thread most of the time, after a life of random length, while its slab is given up, shared
+/// and taken over. A block that two threads hold at once fails its pattern.
+@overflow(wrap)
+priv fn slab_reuse_churn(id: u64, rounds: u64, cells: u64, n_cells: u64) {
+    let rnd: u64 = (id + 1u64) * 0x9E37_79B9_7F4A_7C15u64
+    for r in 0..rounds {
+        for _ in 0..1500u64 {
+            rnd = rnd ^ (rnd << 13u64); rnd = rnd ^ (rnd >> 7u64); rnd = rnd ^ (rnd << 17u64)
+            let big = rnd & 1u64
+            let size = 32u64 << big
+            let p = st_alloc_checked(size, 1u64, false, false)
+            st_fill(p, size, rnd)
+            rt_store_u64(p, 0u64, rnd)
+            let old = slab_reuse_swap(cells + ((rnd >> 20u64) % n_cells << 3u64), p | big)
+            slab_reuse_check_free(old)
+        }
+        if r % 3u64 == 2u64 { buf_flush() } else {
+            // As a helper thread does before it parks.
+            let table = tls_get(TLS_BUF_EXT)
+            for k in 0..BUF_CACHE_CLASSES { buf_flush_class(k, table, rt_scrub_enabled()) }
+            if table >= 8u64 { slab_trim_pool(table, SLAB_KEEP_IDLE) }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn slab_reuse_swap(at: u64, new: u64) -> u64 {
+    loop (old: u64 = rt_atomic_load_u64(at, 0u64)) {
+        let (_, won): (u64, bool) = std.rt.atomic_cas_at<u64>(at, old, new, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+        if won { break old } else { continue(rt_atomic_load_u64(at, 0u64)) }
+    }
+}
+
+@overflow(wrap)
+priv fn slab_reuse_check_free(cell: u64) {
+    if cell == 0u64 { return () }
+    let p = cell & 0xFFFF_FFFF_FFFF_FFFEu64
+    let size = 32u64 << (cell & 1u64)
+    let seed = rt_load_u64(p, 0u64)
+    let i = 8u64
+    while i < size { assert rt_load_u64(p, i) == st_pattern(seed, i); i = i + 8u64 }
+    buf_free_bytes(p, size)
+}
+
+priv fn slab_reuse_torture() needs { std.test.Asserts } {
+    let (san, base) = st_child_begin(120u32)
+    if (san & (CACHE_NOCACHE_ON | CACHE_SAN_ACTIVE)) != 0u64 && (san & CACHE_SCRUB_ON) == 0u64 { return () }
+    let n_cells = 6000u64
+    let cells = st_host_zero(n_cells << 3u64)
+    let args = st_host_zero(8u64 * ST_A_BYTES)
+    for i in 0..8u64 { st_set_arg(args, i, ST_K_REUSE, i, n_cells, 150u64, 0u64, cells, 0u64, 0u64, 0u64, 0u64) }
+    st_spawn_join(args, 8u64)
+    // 6,000 blocks are in use, 288 KB or 18 full slabs.
+    let slabs = Vec.new<u64>()
+    for i in 0..n_cells {
+        let s = slab_of(rt_load_u64(cells, i << 3u64))
+        if s != 0u64 && !slabs.contains(s) { slabs.push(s) }
+    }
+    // 45 to 47 slabs here; 100 to 107 when nobody uses such a slab again.
+    if (san & CACHE_SCRUB_ON) == 0u64 && slabs.len() > 75u64 { std.test.fail_msg("${slabs.len()} slabs hold 6,000 small blocks") }
+    for i in 0..n_cells { slab_reuse_check_free(rt_load_u64(cells, i << 3u64)) }
+    buf_flush()
+    assert slab_reuse_ring() == 0u64
+    if (san & CACHE_SCRUB_ON) == 0u64 { assert st_slab_live() == base }
+    rt_free_host(args)
+    rt_free_host(cells)
+}
+
+test "slab torture: slabs change owners while 8 threads free each other's blocks" {
+    if !std.os.linux() || std.perf.steps() != 0u64 { return }
+    let _ = rt_sanitize_flags()
+    provide { std.os.Libc, std.r#test.TrapChild } { let (s, m) = std.r#test.child_report(|| { slab_reuse_torture() })?; st_assert_child("reuse", s, m) }
+}

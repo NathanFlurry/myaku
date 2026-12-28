@@ -1,0 +1,1235 @@
+/// [[TaskSet]] on both task layers.
+namespace std.tasks
+
+priv fn nap(ms: i64) needs { Tasks } { let _ = try sleep(std.time.millis(ms)) }
+
+/// Starts a member three calls below the owner, in functions that need nothing.
+priv fn start_deep(p: Spawner<u64>, n: u64, depth: u64) -> TaskKey {
+    if depth > 0 { return start_deep(p, n, depth - 1) }
+    match p.start(n) { .Ok(key) => key, .Err(_) => TaskKey { set: 0, seq: 0, row: 0 } }
+}
+
+/// Starts `n` members that sleep an hour or answer at once, cancels the sleepers by key, and answers how
+/// many finished, how many were cancelled, and the sum of what the finished ones answered.
+priv fn half_cancelled(n: u64) -> (u64, u64, u64) needs { Tasks } {
+    TaskSet.run<u64, u64, (u64, u64, u64)>(SetOpts { keep_results: true }, { move i => { if i % 2 == 1 { nap(3_600_000) }; i } }) { set =>
+        let p = set.spawner()
+        let keys: Vec<TaskKey> = []
+        for i in 0..n { keys.push(start_deep(p, i, 3)) }
+        for i in 0..n { if i % 2 == 1 { let _ = set.cancel(keys[i]) } }
+        let ended = set.done()
+        let got = (0u64, 0u64, 0u64)
+        for _ in 0..n {
+            let d = ended.recv() ?? break
+            match d.end {
+                .Finished(v) => { got = (got.0 + 1, got.1, got.2 + v) },
+                .Cancelled => { got = (got.0, got.1 + 1, got.2) },
+                .Trapped { .. } => (),
+            }
+        }
+        std.sync.Receiver.release(move ended)
+        p.release()
+        got
+    }
+}
+
+test "a task set starts members deep in a call tree, cancels half by key and delivers every end, on both layers" {
+    if std.os.target_os() == 3u8 { return }
+    provide { Tasks = FiberTasks } { assert half_cancelled(1_000) == (500, 500, 249_500) }
+    provide { Tasks = PoolTasks } { assert half_cancelled(40) == (20, 20, 380) }
+}
+
+/// `helpers` threads start `each` members apiece into one set while its members run and end. Answers how
+/// many ended and the sum of what they answered.
+priv fn started_from_helpers(helpers: u64, each: u64) -> (u64, u64) needs { Tasks } {
+    TaskSet.run<u64, u64, (u64, u64)>(SetOpts { keep_results: true }, { move i => { if i % 3 == 0 { fiber_yield() }; i } }) { set =>
+        let p = set.spawner()
+        let ended = set.done()
+        let got = (0u64, 0u64)
+        scope {
+            let ts = Vec.new_linear<Task<(), NoError>>()
+            for h in 0..helpers {
+                ts.push_linear(fork { blocking<()>() { for i in 0..each { let _ = p.start(h * each + i) } } })
+            }
+            for _ in 0..helpers * each {
+                let d = ended.recv() ?? break
+                if d.end is .Finished(v) { got = (got.0 + 1, got.1 + v) }
+            }
+            ts.drain_with { move t => t.join_ok() }
+        }
+        std.sync.Receiver.release(move ended)
+        p.release()
+        got
+    }
+}
+
+test "helper threads start members into one set at once, on both layers" {
+    if std.os.target_os() == 3u8 { return }
+    provide { Tasks = FiberTasks } { assert started_from_helpers(8, 500) == (4_000, 7_998_000) }
+    provide { Tasks = PoolTasks } { assert started_from_helpers(4, 50) == (200, 19_900) }
+}
+
+/// Cancels the scope around a set of 20 short members at a point that moves with `k`. Whether every
+/// admitted member began and ended before the set's call returned.
+priv fn cancelled_at(k: u64) -> bool needs { Tasks, std.sys.Poll } {
+    let admitted = Atomic.new(0u64)
+    let begun = Atomic.new(0u64)
+    let ended = Atomic.new(0u64)
+    scope {
+        let tok = scope_token()
+        let t = fork {
+            TaskSet.run<u64, (), ()>(SetOpts { keep_results: false }, { move _i => {
+                let _ = begun.fetch_add(1, std.sync.Ordering.SeqCst)
+                let _ = try sleep(std.time.Duration { ns: 50_000 })
+                fiber_yield()
+                let _ = ended.fetch_add(1, std.sync.Ordering.SeqCst)
+            } }) { set =>
+                let p = set.spawner()
+                for i in 0..20u64 {
+                    if p.start(i) is .Ok { let _ = admitted.fetch_add(1, std.sync.Ordering.SeqCst) }
+                    if i % 4 == 0 { let _ = try checkpoint() }
+                }
+                let _ = try set.wait_idle()
+                p.release()
+            }
+        }
+        for _ in 0..k { fiber_yield() }
+        if k % 2 == 1 { let _ = try sleep(std.time.Duration { ns: (k * 3_000).to_i64() }) }
+        Tasks.cancel(tok)
+        t.join_ok()
+    }
+    let n = admitted.load(std.sync.Ordering.SeqCst)
+    n == 20 && n == begun.load(std.sync.Ordering.SeqCst) && n == ended.load(std.sync.Ordering.SeqCst)
+}
+
+priv fn cancelled_anywhere() -> bool needs { Tasks, std.sys.Poll } {
+    for k in 0..100u64 { if !cancelled_at(k) { return false } }
+    true
+}
+
+test "a set whose scope is cancelled at any point still ends every member it took, on both layers" {
+    if std.os.target_os() == 3u8 { return }
+    provide { std.sys.Host, Tasks = FiberTasks } { assert cancelled_anywhere() }
+    provide { std.sys.Host, Tasks = PoolTasks } { assert cancelled_anywhere() }
+}
+
+/// Of every four members one sleeps for an hour and is cancelled by key. Answers how many ended the way
+/// they should, each found by its key, and how many stacks were mapped for it.
+priv fn nursery(n: u64) -> (u64, u64) needs { Tasks, std.sys.Poll } {
+    let before = std.rt.fiber_count(std.rt.FS_STACKS)
+    let ends = TaskSet.run<u64, u64, u64>(SetOpts { keep_results: true }, { move ms => { nap(ms.to_i64()); ms } }) { set =>
+        let p = set.spawner()
+        let keys: Vec<TaskKey> = []
+        for i in 0..n { keys.push(start_deep(p, if i % 4 == 2 { 3_600_000 } else { 20 }, 2)) }
+        p.release()
+        for i in 0..n { if i % 4 == 2 { let _ = set.cancel(keys[i]) } }
+        set.close()
+        let _ = try set.wait_idle()
+        let ended = set.done()
+        let right = 0u64
+        for _ in 0..n {
+            let d = ended.recv() ?? break
+            let cut = d.end is .Cancelled
+            for i in 0..n { if keys[i] == d.key && cut == (i % 4 == 2) { right += 1 } }
+        }
+        std.sync.Receiver.release(move ended)
+        right
+    }
+    (ends, std.rt.fiber_count(std.rt.FS_STACKS) - before)
+}
+
+test "each member of a set ends its own way, on one stack, on both layers" {
+    if std.os.target_os() == 3u8 { return }
+    provide { std.sys.Host, Tasks = FiberTasks } {
+        let (right, stacks) = nursery(400)
+        assert right == 400
+        // The members, the set's own task, and at most one more on each scheduler.
+        assert stacks <= 401 + std.rt.fiber_workers()
+    }
+    provide { std.sys.Host, Tasks = PoolTasks } { assert nursery(8).0 == 8 }
+}
+
+// A size that leaves the suite's time limit room on a busy machine: alone, a hundred thousand take 1 to 3 s.
+test "twenty thousand keyed members start deep in a call tree and half are cancelled, on stackful tasks" {
+    if std.os.target_os() == 3u8 { return }
+    provide { Tasks = FiberTasks } { assert half_cancelled(20_000) == (10_000, 10_000, 99_990_000) }
+}
+
+test "twenty thousand keyed members start deep in a call tree and half are cancelled, on the thread layer" {
+    if std.os.target_os() == 3u8 { return }
+    provide { Tasks = PoolTasks } { assert half_cancelled(20_000) == (10_000, 10_000, 99_990_000) }
+}
+
+/// Members in one stretch of [[long_lived]], and by how much the process may change its memory over one that
+/// counts as quiet: 42 bytes a member, a fraction of what a member's record alone takes.
+priv const STRETCH: u64 = 25_000u64
+priv const STRETCH_QUIET: u64 = 1_048_576u64
+
+/// Runs short members through one set, a stretch at a time, until the process's memory has stood still over three
+/// stretches, at most 20. Answers how many of those started did not run, how long the set's table grew, and how
+/// many stretches were quiet.
+///
+/// Memory follows the most members that were ever alive at once: each has a stack, or on threads one of the pool's
+/// threads, and those are kept. How many that is depends on when the machine lets each scheduler run, so it may
+/// still rise after any number of members, and the growth from one moment to another has no limit that holds on a
+/// busy machine. But it ends, at 1,000 members, and what is lost with each member grows every stretch.
+priv fn long_lived() -> (u64, u64, u64) needs { Tasks, std.sys.Poll } {
+    let ran = Atomic.new(0u64)
+    let (started, rows, quiet) = TaskSet.run<u64, (), (u64, u64, u64)>(SetOpts {}, { move _i => {
+        let _ = ran.fetch_add(1, std.sync.Ordering.Relaxed)
+    } }) { set =>
+        let p = set.spawner()
+        let started = 0u64
+        let quiet = 0u64
+        let before = 0u64
+        for _ in 0..20u64 {
+            for _ in 0..STRETCH / 1_000 {
+                for i in 0..1_000u64 { let _ = p.start(i) }
+                let _ = try set.wait_idle()
+                started += 1_000
+            }
+            let now = std.perf.rss_bytes() ?? 0
+            // A stretch that gave memory back says nothing about what its members lost.
+            if now != 0 && std.num.max<u64>(now, before) - std.num.min<u64>(now, before) < STRETCH_QUIET { quiet += 1 }
+            before = now
+            if quiet == 3 { break }
+        }
+        p.release()
+        (started, set_rows(set.spawner), quiet)
+    }
+    (started - ran.load(std.sync.Ordering.SeqCst), rows, quiet)
+}
+
+priv fn set_rows(p: Spawner<u64>) -> u64 { Shared.with_mutex(p.state) { mut st => st.slots.len() } }
+
+// Over after 100,000 to 200,000 members on a busy machine; alone, a million take 4 s on stackful tasks and 7 s on threads.
+test "a set that lives through a hundred thousand short members does not grow, on stackful tasks" {
+    if std.os.target_os() == 3u8 { return }
+    provide { std.sys.Host, Tasks = FiberTasks } {
+        let (lost, rows, quiet) = long_lived()
+        assert lost == 0 && rows <= 1_000
+        assert quiet == 3
+    }
+}
+
+test "a set that lives through a hundred thousand short members does not grow, on the thread layer" {
+    if std.os.target_os() == 3u8 { return }
+    provide { std.sys.Host, Tasks = PoolTasks } {
+        let (lost, rows, quiet) = long_lived()
+        assert lost == 0 && rows <= 1_000
+        assert quiet == 3
+    }
+}
+
+/// Whether `n` members and their starter each have a [[job_id]] of their own, the same before and after a
+/// wait.
+priv fn own_job_ids(n: u64) -> bool needs { Tasks } {
+    let mine = job_id()
+    TaskSet.run<u64, u64, bool>(SetOpts { keep_results: true }, { move _i => {
+        let id = job_id()
+        nap(1)
+        if job_id() == id { id } else { 0 }
+    } }) { set =>
+        let p = set.spawner()
+        for i in 0..n { let _ = p.start(i) }
+        p.release()
+        let ended = set.done()
+        let seen: Set<u64> = Set.new<u64>()
+        let _ = seen.insert(mine)
+        for _ in 0..n {
+            let d = ended.recv() ?? break
+            if d.end is .Finished(id) && id != 0 { let _ = seen.insert(id) }
+        }
+        std.sync.Receiver.release(move ended)
+        seen.len() == n + 1 && job_id() == mine
+    }
+}
+
+test "a member has a job id of its own, on both layers" {
+    if std.os.target_os() == 3u8 { return }
+    provide { Tasks = FiberTasks } { assert own_job_ids(500) }
+    provide { Tasks = PoolTasks } { assert own_job_ids(100) }
+}
+
+/// Starts with state that must be given up: a started member gives it up, a refused start hands it back.
+priv fn state_comes_back() -> (bool, bool) needs { Tasks, std.sys.Poll } {
+    TaskSet.run<CancelSource, bool, (bool, bool)>(SetOpts { keep_results: true }, { move src => {
+        let was = src.is_cancelled()
+        CancelSource.close(move src)
+        was
+    } }) { set =>
+        let p = set.spawner()
+        let a = CancelSource.new()
+        a.cancel()
+        match p.start(move a) { .Ok(_) => (), .Err(back) => CancelSource.close(move back) }
+        set.close()
+        let _ = try set.wait_idle()
+        let ended = set.done()
+        let ran = if ended.try_recv() is .Ok(d) { d.end is .Finished(true) } else { false }
+        std.sync.Receiver.release(move ended)
+        let b = CancelSource.new()
+        b.cancel()
+        let refused = match p.start(move b) {
+            .Ok(_) => false,
+            .Err(back) => {
+                let same = back.is_cancelled()
+                CancelSource.close(move back)
+                same
+            },
+        }
+        p.release()
+        (ran, refused)
+    }
+}
+
+test "a closed set hands the state back, on both layers" {
+    if std.os.target_os() == 3u8 { return }
+    provide { std.sys.Host, Tasks = FiberTasks } { assert state_comes_back() == (true, true) }
+    provide { std.sys.Host, Tasks = PoolTasks } { assert state_comes_back() == (true, true) }
+}
+
+priv fn until(ok: || -> bool) -> bool needs { Tasks } {
+    for _ in 0..5_000u64 {
+        if ok() { return true }
+        nap(1)
+    }
+    false
+}
+
+/// A member that sleeps is parked, one that spins is not, one that has ended is not.
+priv fn parked_members() -> bool needs { Tasks, std.sys.Poll } {
+    let stop = Atomic.new(0u64)
+    TaskSet.run<bool, (), bool>(SetOpts {}, { move sleeps => {
+        if sleeps { nap(3_600_000) } else { while stop.load(std.sync.Ordering.SeqCst) == 0 { fiber_yield() } }
+    } }) { set =>
+        let p = set.spawner()
+        let none = TaskKey { set: 0, seq: 0, row: 0 }
+        let sleeper = p.start(true).ok() ?? none
+        let spinner = p.start(false).ok() ?? none
+        p.release()
+        let sleeps = until() { set.is_parked(sleeper) }
+        let spins = !set.is_parked(spinner)
+        stop.store(1, std.sync.Ordering.SeqCst)
+        let hit = set.cancel(sleeper)
+        let _ = try set.wait_idle()
+        sleeps && spins && hit && !set.is_parked(sleeper) && !set.cancel(sleeper) && !set.cancel(none)
+    }
+}
+
+test "a set tells which member waits, and knows no member that has ended, on both layers" {
+    if std.os.target_os() == 3u8 { return }
+    provide { std.sys.Host, Tasks = FiberTasks } { assert parked_members() }
+    provide { std.sys.Host, Tasks = PoolTasks } { assert parked_members() }
+}
+
+/// A member that is a thread and waits only for a cheap task of its own, which sleeps.
+priv fn inner_sleeper_is_parked() -> bool needs { Tasks, std.sys.Poll } {
+    TaskSet.run<bool, (), bool>(SetOpts {}, { move _go => {
+        provide { Tasks = FiberTasks } { scope { let t = fork { nap(3_600_000) }; let _ = t.join() } }
+    } }) { set =>
+        let p = set.spawner()
+        let member = p.start(true).ok() ?? TaskKey { set: 0, seq: 0, row: 0 }
+        p.release()
+        let sleeps = until() { set.is_parked(member) }
+        let hit = set.cancel(member)
+        let _ = try set.wait_idle()
+        sleeps && hit
+    }
+}
+
+test "a member on a thread waits when a cheap task in it does" {
+    if std.os.target_os() == 3u8 || !std.rt.fiber_supported() { return }
+    provide { std.sys.Host, Tasks = std.rt.OffPoolTasks } { assert inner_sleeper_is_parked() }
+}
+
+/// How many schedulers `n` waiting members started by one task run on.
+priv fn schedulers_used(n: u64) -> u64 needs { Tasks } {
+    TaskSet.run<u64, u64, u64>(SetOpts { spread: true, keep_results: true }, { move _i => { nap(5); std.rt.fiber_sched_addr() } }) { set =>
+        let p = set.spawner()
+        for i in 0..n { let _ = p.start(i) }
+        p.release()
+        let ended = set.done()
+        let seen: Set<u64> = Set.new<u64>()
+        for _ in 0..n {
+            let d = ended.recv() ?? break
+            if d.end is .Finished(at) { let _ = seen.insert(at) }
+        }
+        std.sync.Receiver.release(move ended)
+        seen.len()
+    }
+}
+
+test "members started by one task spread over the schedulers" {
+    if std.os.target_os() == 3u8 { return }
+    provide { Tasks = FiberTasks } {
+        // A core the kernel takes away for these few milliseconds has its members taken by the others.
+        let used = loop (tries: u64 = 0) {
+            let used = schedulers_used(2_000)
+            if used == std.rt.fiber_workers() || tries == 20 { break used }
+            continue(tries + 1)
+        }
+        assert used == std.rt.fiber_workers()
+    }
+}
+
+/// Starts members from a cheap task that descends from another thread's outermost scope. That scope ends
+/// while they still run.
+priv fn started_under_another_scope() -> u64 {
+    provide { Tasks = FiberTasks } { TaskSet.run<u64, u64, u64>(SetOpts {}, { move i => { nap(3_600_000); i } }) { set =>
+        let p = set.spawner()
+        scope {
+            let t = fork { blocking<()>() {
+                provide { Tasks = FiberTasks } { scope {
+                    let inner = fork { for i in 0..50u64 { let _ = p.start(i) } }
+                    inner.join_ok()
+                } }
+            } }
+            t.join_ok()
+        }
+        p.release()
+        let left = set.len()
+        set.cancel_all()
+        left
+    } }
+}
+
+test "a member outlives the outermost scope of the thread that started it" {
+    if std.os.target_os() == 3u8 { return }
+    assert started_under_another_scope() == 50
+}
+
+/// Members cancelled through the scope around the set count as cancelled.
+priv fn cut_from_outside(n: u64) -> u64 needs { Tasks } {
+    scope {
+        let tok = scope_token()
+        let t = fork {
+            TaskSet.run<u64, (), u64>(SetOpts { keep_results: true }, { move _i => nap(3_600_000) }) { set =>
+                let p = set.spawner()
+                for i in 0..n { let _ = p.start(i) }
+                p.release()
+                nap(3_600_000)
+                let ended = set.done()
+                let cut = 0u64
+                shielded() { for _ in 0..n { if (try ended.recv()) is .Ok(d) && d.end is .Cancelled { cut += 1 } } }
+                std.sync.Receiver.release(move ended)
+                cut
+            }
+        }
+        nap(2)
+        Tasks.cancel(tok)
+        t.join_ok()
+    }
+}
+
+test "a cancel of the scope around a set ends its members as cancelled, on both layers" {
+    if std.os.target_os() == 3u8 { return }
+    provide { Tasks = FiberTasks } { assert cut_from_outside(100) == 100 }
+    provide { Tasks = PoolTasks } { assert cut_from_outside(20) == 20 }
+}
+
+/// Two members under a scope that is cancelled. The even one sleeps and is told. The odd one waits at a latch, which no
+/// cancel ends, and answers once the other has ended, so the cancel and its mark are both older than its value.
+/// Answers whether each ended its own way. `by_child`: the even one waits in a task and a scope of its own instead.
+priv fn told_apart(by_child: bool) -> bool needs { Tasks } {
+    let gate = std.sync.Latch.new(1)
+    let began = std.sync.Latch.new(1)
+    scope {
+        let tok = scope_token()
+        let t = fork {
+            TaskSet.run<u64, u64, bool>(SetOpts { keep_results: true }, { move i => {
+                if i % 2 == 1 { gate.wait() }
+                else if by_child { scope { let t = fork { nap(3_600_000) }; t.join_ok() } }
+                else { nap(3_600_000) }
+                i
+            } }) { set =>
+                let p = set.spawner()
+                let _ = p.start(2)
+                let _ = p.start(3)
+                p.release()
+                began.count_down()
+                let ended = set.done()
+                let ok = true
+                shielded() {
+                    for i in 0..2u64 {
+                        let d = ended.recv() catch { std.sync.ChannelClosed { .. } => { ok = false; break } }
+                        if i == 0 { if !(d.end is .Cancelled) { ok = false } } else if !(d.end is .Finished(3)) { ok = false }
+                        if i == 0 { gate.count_down() }
+                    }
+                }
+                std.sync.Receiver.release(move ended)
+                ok
+            }
+        }
+        began.wait()
+        Tasks.cancel(tok)
+        t.join_ok()
+    }
+}
+
+priv fn told_apart_often(n: u64) -> bool needs { Tasks } {
+    for i in 0..n { if !told_apart(i % 2 == 1) { return false } }
+    true
+}
+
+test "a member that no cancel cut keeps its value when the scope around the set was cancelled, on both layers" {
+    if std.os.target_os() == 3u8 { return }
+    provide { Tasks = FiberTasks } { assert told_apart_often(200) }
+    provide { Tasks = PoolTasks } { assert told_apart_often(50) }
+}
+
+priv fn lend(spare: std.sync.Channel<Spawner<u64>>, move p: Spawner<u64>) {
+    match spare.send(move p) {
+        .Ok(_) => (),
+        .Err(e) => match e { .Full { item } => item.release(), .Closed { item } => item.release() },
+    }
+}
+
+/// Members that start two more each, `depth` deep: how many ended, counted by the queue and by themselves.
+priv fn started_by_members(depth: u64) -> (u64, u64) needs { Tasks } {
+    let ran = Atomic.new(0u64)
+    let total = (1u64 << (depth + 1)) - 1
+    let spare = std.sync.Channel.unbounded<Spawner<u64>>()
+    let got = TaskSet.run<u64, (), u64>(SetOpts { keep_results: true }, { move d => {
+        if (try spare.recv()) is .Ok(p) {
+            if d > 0 { for _ in 0..2u64 { let _ = p.start(d - 1) } }
+            lend(spare, move p)
+        }
+        let _ = ran.fetch_add(1, std.sync.Ordering.SeqCst)
+    } }) { set =>
+        for _ in 0..4u64 { lend(spare, set.spawner()) }
+        let p = set.spawner()
+        let _ = p.start(depth)
+        p.release()
+        let ended = set.done()
+        let n = 0u64
+        for _ in 0..total { if (try ended.recv()) is .Ok(d) && d.end is .Finished(_) { n += 1 } }
+        std.sync.Receiver.release(move ended)
+        n
+    }
+    std.sync.Channel.into_vec(move spare).drain_with { move p => p.release() }
+    (got, ran.load(std.sync.Ordering.SeqCst))
+}
+
+test "members start members into their own set, on both layers" {
+    if std.os.target_os() == 3u8 { return }
+    provide { Tasks = FiberTasks } { assert started_by_members(12) == (8_191, 8_191) }
+    provide { Tasks = PoolTasks } { assert started_by_members(8) == (511, 511) }
+}
+
+/// Cancels members by key about when they end, `rounds` times, while others start. Whether each row ended
+/// once and the table stayed short.
+priv fn cancel_meets_end(rounds: u64) -> bool needs { Tasks, std.sys.Poll } {
+    TaskSet.run<u64, (), bool>(SetOpts { keep_results: false }, { move i => {
+        if i % 2 == 0 { fiber_yield() } else { let _ = try sleep(std.time.Duration { ns: 20_000 }) }
+    } }) { set =>
+        let p = set.spawner()
+        let ok = true
+        for _ in 0..rounds {
+            let keys: Vec<TaskKey> = []
+            for i in 0..32u64 { if p.start(i) is .Ok(k) { keys.push(k) } }
+            for k in keys { let _ = set.cancel(k) }
+            let _ = try set.wait_idle()
+            for k in keys { if set.cancel(k) { ok = false } }
+        }
+        let rows = set_rows(set.spawner)
+        p.release()
+        ok && set.len() == 0 && rows <= 32
+    }
+}
+
+test "a cancel by key meets the member's own end, on both layers" {
+    if std.os.target_os() == 3u8 { return }
+    provide { std.sys.Host, Tasks = FiberTasks } { assert cancel_meets_end(1_000) }
+    provide { std.sys.Host, Tasks = PoolTasks } { assert cancel_meets_end(300) }
+}
+
+/// The keys of `keys` that a cancel still reached.
+priv fn cancel_each(set: TaskSet<u64, u64>, keys: Vec<TaskKey>) -> Vec<TaskKey> {
+    let hit: Vec<TaskKey> = []
+    for k in keys { if set.cancel(k) { hit.push(k) } }
+    hit
+}
+
+/// Two tasks cancel every member about when it ends. Each body answers its number, and counts when a wait of it was cut.
+/// Answers how many ends were wrong (a value that is not the member's own, or a member ended as cancelled that no cancel
+/// was told it reached), how many values were lost (more members cancelled than bodies cut), and how many were kept
+/// although a cancel had come first.
+priv fn cancels_race_ends(rounds: u64) -> (u64, u64, u64) needs { Tasks, std.sys.Poll } {
+    let cut = Atomic.new(0u64)
+    let (wrong, gone, late) = TaskSet.run<u64, u64, (u64, u64, u64)>(SetOpts { keep_results: true }, { move i => {
+        if i % 2 == 0 { fiber_yield() }
+        else if (try sleep(std.time.Duration { ns: 20_000 })) is .Err(_) { let _ = cut.fetch_add(1, std.sync.Ordering.SeqCst) }
+        i
+    } }) { set =>
+        let p = set.spawner()
+        let ended = set.done()
+        let got = (0u64, 0u64, 0u64)
+        for _ in 0..rounds {
+            let keys: Vec<TaskKey> = []
+            for i in 0..32u64 { if p.start(i) is .Ok(k) { keys.push(k) } }
+            let hit = scope {
+                let other = fork { cancel_each(set, keys) }
+                let mine = cancel_each(set, keys)
+                for k in other.join_ok() { mine.push(k) }
+                mine
+            }
+            for _ in 0..keys.len() {
+                let d = ended.recv() ?? break
+                let reached = hit.contains(d.key)
+                match d.end {
+                    .Finished(v) => { got = (if keys[v] == d.key { got.0 } else { got.0 + 1 }, got.1, if reached { got.2 + 1 } else { got.2 }) },
+                    .Cancelled => { got = (if reached { got.0 } else { got.0 + 1 }, got.1 + 1, got.2) },
+                    .Trapped { .. } => (),
+                }
+            }
+        }
+        std.sync.Receiver.release(move ended)
+        p.release()
+        got
+    }
+    let told = cut.load(std.sync.Ordering.SeqCst)
+    (wrong, if gone > told { gone - told } else { told - gone }, late)
+}
+
+test "a thousand races of a member's end against two cancels by key lose no value, on both layers" {
+    if std.os.target_os() == 3u8 { return }
+    provide { std.sys.Host, Tasks = FiberTasks } {
+        let (wrong, lost, late) = cancels_race_ends(1_000)
+        assert wrong == 0 && lost == 0
+        // Even members never wait, so a cancel that reaches one is always late.
+        assert late > 0
+    }
+    provide { std.sys.Host, Tasks = PoolTasks } {
+        let (wrong, lost, _) = cancels_race_ends(1_000)
+        assert wrong == 0 && lost == 0
+    }
+}
+
+/// A member that waits where no cancel reaches it is cancelled by key, and then returns.
+priv fn kept_after_cancel() -> bool needs { Tasks } {
+    let gate = std.sync.Latch.new(1)
+    let began = std.sync.Latch.new(1)
+    TaskSet.run<u64, u64, bool>(SetOpts { keep_results: true }, { move i => { began.count_down(); gate.wait(); i } }) { set =>
+        let p = set.spawner()
+        let key = p.start(7).ok() ?? TaskKey { set: 0, seq: 0, row: 0 }
+        p.release()
+        began.wait()
+        let told = set.cancel(key)
+        gate.count_down()
+        let ended = set.done()
+        let kept = match (try ended.recv()) { .Ok(d) => d.key == key && d.end is .Finished(7), .Err(_) => false }
+        std.sync.Receiver.release(move ended)
+        told && kept
+    }
+}
+
+test "a member that finished with a value keeps it when a cancel by its key came first, on both layers" {
+    if std.os.target_os() == 3u8 { return }
+    provide { Tasks = FiberTasks } { assert kept_after_cancel() }
+    provide { Tasks = PoolTasks } { assert kept_after_cancel() }
+}
+
+/// Starts `n` members of which `cut` cancels some at once, in a set that gives the state back. Every member adds its
+/// state to one of two sums. Answers how many bodies ran, how many states came back, the two sums together, and how
+/// many ended as cancelled.
+priv fn begun_or_returned(n: u64, cut: |TaskSet<u64, u64>, Vec<TaskKey>| -> () from {}) -> (u64, u64, u64, u64) needs { Tasks, std.sys.Poll } {
+    let ran = Atomic.new(0u64)
+    let back = Atomic.new(0u64)
+    let sum = Atomic.new(0u64)
+    let gone = TaskSet.run_or_return<u64, u64, u64>(SetOpts { keep_results: true }, { move i => {
+        let _ = ran.fetch_add(1, std.sync.Ordering.SeqCst)
+        let _ = sum.fetch_add(i, std.sync.Ordering.SeqCst)
+        i
+    } }, { move i => {
+        let _ = back.fetch_add(1, std.sync.Ordering.SeqCst)
+        let _ = sum.fetch_add(i, std.sync.Ordering.SeqCst)
+    } }) { set =>
+        let p = set.spawner()
+        let keys: Vec<TaskKey> = []
+        for i in 0..n { if p.start(i) is .Ok(k) { keys.push(k) } }
+        cut(set, keys)
+        p.release()
+        let ended = set.done()
+        let gone = 0u64
+        shielded() { for _ in 0..n { if (try ended.recv()) is .Ok(d) && d.end is .Cancelled { gone += 1 } } }
+        std.sync.Receiver.release(move ended)
+        gone
+    }
+    (ran.load(std.sync.Ordering.SeqCst), back.load(std.sync.Ordering.SeqCst), sum.load(std.sync.Ordering.SeqCst), gone)
+}
+
+test "a member cancelled by key before it began does not run its body, and its state comes back" {
+    if std.os.target_os() == 3u8 { return }
+    provide { std.sys.Host, Tasks = FiberTasks } {
+        // On one scheduler, where nothing runs before the starter waits.
+        fiber_seed(1)
+        assert begun_or_returned(100) { set, keys => for k in keys { let _ = set.cancel(k) } } == (0, 100, 4_950, 100)
+        assert begun_or_returned(100) { set, keys => for k in keys { let _ = set.cancel(k); let _ = set.cancel(k) } } == (0, 100, 4_950, 100)
+        assert begun_or_returned(100) { set, _keys => set.cancel_all() } == (0, 100, 4_950, 100)
+        assert begun_or_returned(100) { _set, _keys => () } == (100, 0, 4_950, 0)
+    }
+}
+
+/// A set opened in a scope that is cancelled already.
+priv fn begun_in_a_cancelled_scope() -> (u64, u64, u64, u64) needs { Tasks, std.sys.Poll } {
+    scope {
+        Tasks.cancel(scope_token())
+        begun_or_returned(50) { _set, _keys => () }
+    }
+}
+
+test "a member started in a cancelled scope does not run its body, and its state comes back, on both layers" {
+    if std.os.target_os() == 3u8 { return }
+    provide { std.sys.Host, Tasks = FiberTasks } { assert begun_in_a_cancelled_scope() == (0, 50, 1_225, 50) }
+    provide { std.sys.Host, Tasks = PoolTasks } { assert begun_in_a_cancelled_scope() == (0, 50, 1_225, 50) }
+}
+
+/// Whether each member, cancelled about when it begins, ran or gave its state back, and never both or neither.
+priv fn begins_meet_cancels(rounds: u64) -> bool needs { Tasks, std.sys.Poll } {
+    for _ in 0..rounds {
+        let (ran, back, sum, gone) = begun_or_returned(32) { set, keys => for k in keys { let _ = set.cancel(k) } }
+        if ran + back != 32 || sum != 496 || gone != back { return false }
+    }
+    true
+}
+
+test "a member cancelled about when it begins runs or gives its state back, never both, on both layers" {
+    if std.os.target_os() == 3u8 { return }
+    provide { std.sys.Host, Tasks = FiberTasks } { assert begins_meet_cancels(1_000) }
+    provide { std.sys.Host, Tasks = PoolTasks } { assert begins_meet_cancels(200) }
+}
+
+/// Five members wait and the third is cancelled. Whether it alone ended, the others still wait, and neither the set
+/// nor the scope around it was cancelled.
+priv fn third_of_five() -> bool needs { Tasks, std.sys.Poll } {
+    TaskSet.run<u64, u64, bool>(SetOpts { keep_results: true }, { move i => { nap(3_600_000); i } }) { set =>
+        let p = set.spawner()
+        let keys: Vec<TaskKey> = []
+        for i in 0..5u64 { if p.start(i) is .Ok(k) { keys.push(k) } }
+        let all = until() { loop (i: u64 = 0) { if i == 5 { break true }; if !set.is_parked(keys[i]) { break false }; continue(i + 1) } }
+        let none_over = loop (i: u64 = 0) { if i == 5 { break true }; if set.is_finished(keys[i]) { break false }; continue(i + 1) }
+        let hit = set.cancel(keys[2])
+        let ended = set.done()
+        let third = match (try ended.recv()) { .Ok(d) => d.key == keys[2] && d.end is .Cancelled, .Err(_) => false }
+        let over = set.is_finished(keys[2]) && p.is_finished(keys[2]) && !set.cancel(keys[2])
+        // Long enough for a cancel that went to all of them to show.
+        nap(20)
+        let rest = 0u64
+        for i in 0..5u64 { if i != 2 && set.is_parked(keys[i]) && !set.is_finished(keys[i]) && !p.is_finished(keys[i]) { rest += 1 } }
+        let quiet = ended.try_recv() is .Err
+        std.sync.Receiver.release(move ended)
+        p.release()
+        all && none_over && hit && third && over && rest == 4 && quiet && set.len() == 4 && !scope_cancelled()
+    }
+}
+
+test "cancelling member 3 of 5 leaves the other four running, on both layers" {
+    if std.os.target_os() == 3u8 { return }
+    provide { std.sys.Host, Tasks = FiberTasks } { assert third_of_five() }
+    provide { std.sys.Host, Tasks = PoolTasks } { assert third_of_five() }
+}
+
+/// Whether from the moment its end was received a member counts as finished and a cancel of it answers `false`. Asked at
+/// once, while its row is often still there: a member whose row is gone would answer the same without a look at its state.
+priv fn finished_with_its_end(rounds: u64) -> bool needs { Tasks } {
+    TaskSet.run<u64, (), bool>(SetOpts { keep_results: true }, { move i => if i % 2 == 0 { fiber_yield() } }) { set =>
+        let p = set.spawner()
+        let ended = set.done()
+        let ok = true
+        for i in 0..rounds {
+            let _ = p.start(i)
+            let d = ended.recv() ?? break
+            if !set.is_finished(d.key) || set.cancel(d.key) { ok = false }
+        }
+        std.sync.Receiver.release(move ended)
+        p.release()
+        ok && set.is_finished(TaskKey { set: 0, seq: 1, row: 0 })
+    }
+}
+
+test "a member whose end was received has finished and a cancel of it comes too late, on both layers" {
+    if std.os.target_os() == 3u8 { return }
+    provide { Tasks = FiberTasks } { assert finished_with_its_end(10_000) }
+    provide { Tasks = PoolTasks } { assert finished_with_its_end(2_000) }
+}
+
+/// What [[shut_with_stuck]] saw: whether the right members were named, in order; a start afterwards was refused; a
+/// second call without any time named the same; one after they could end named none; and how long the first took.
+priv struct ShutSeen { named: bool, refused: bool, again: bool, over: bool, took: u64 }
+
+/// Six members, of which the second and the fifth wait where no cancel reaches them, are shut down with a limit of 100 ms.
+priv fn shut_with_stuck() -> ShutSeen needs { Tasks, std.sys.Poll } {
+    let gate = std.sync.Latch.new(1)
+    let began = std.sync.Latch.new(6)
+    TaskSet.run<u64, (), ShutSeen>(SetOpts {}, { move i => { began.count_down(); if i % 3 == 1 { gate.wait() } else { nap(3_600_000) } } }) { set =>
+        let p = set.spawner()
+        let keys: Vec<TaskKey> = []
+        for i in 0..6u64 { if p.start(i) is .Ok(k) { keys.push(k) } }
+        began.wait()
+        let from = std.sync.wait_clock_ns()
+        let left = set.shutdown(std.time.millis(100))
+        let took = std.sync.wait_clock_ns() - from
+        let named = left == [keys[1], keys[4]]
+        let refused = p.start(9) is .Err
+        let again = set.shutdown(std.time.millis(0)) == [keys[1], keys[4]] && !set.is_finished(keys[1]) && set.is_finished(keys[0])
+        gate.count_down()
+        let over = set.shutdown(std.time.seconds(600)).is_empty() && set.len() == 0
+        p.release()
+        ShutSeen { named, refused, again, over, took }
+    }
+}
+
+priv fn shut_in_a_cancelled_scope() -> ShutSeen needs { Tasks, std.sys.Poll } {
+    scope { Tasks.cancel(scope_token()); shut_with_stuck() }
+}
+
+priv fn shut_right(s: ShutSeen, most: u64) -> bool {
+    s.named && s.refused && s.again && s.over && s.took >= 100_000_000 && s.took <= most
+}
+
+test "an exit with a limit returns when it is over and names the members still alive, on both layers" {
+    if std.os.target_os() == 3u8 { return }
+    // A busy machine may take long to give the task its turn. The next test holds it to the limit.
+    provide { std.sys.Host, Tasks = FiberTasks } {
+        assert shut_right(shut_with_stuck(), 5_000_000_000)
+        assert shut_right(shut_in_a_cancelled_scope(), 5_000_000_000)
+    }
+    provide { std.sys.Host, Tasks = PoolTasks } {
+        assert shut_right(shut_with_stuck(), 5_000_000_000)
+        assert shut_right(shut_in_a_cancelled_scope(), 5_000_000_000)
+    }
+}
+
+test "an exit with a limit takes exactly the limit on a stopped clock" {
+    if std.os.target_os() == 3u8 { return }
+    provide { std.sys.Host, Tasks = FiberTasks } {
+        clock_pause()
+        assert shut_right(shut_with_stuck(), 100_000_000)
+        assert shut_right(shut_in_a_cancelled_scope(), 100_000_000)
+    }
+}
+
+test "an exit with a limit whose members all end does not wait for it, on both layers" {
+    if std.os.target_os() == 3u8 { return }
+    provide { std.sys.Host, Tasks = FiberTasks } { assert shut_all_end(500) }
+    provide { std.sys.Host, Tasks = PoolTasks } { assert shut_all_end(40) }
+}
+
+priv fn shut_all_end(n: u64) -> bool needs { Tasks, std.sys.Poll } {
+    TaskSet.run<u64, (), bool>(SetOpts {}, { move _i => nap(3_600_000) }) { set =>
+        let p = set.spawner()
+        for i in 0..n { let _ = p.start(i) }
+        p.release()
+        let from = std.sync.wait_clock_ns()
+        let left = set.shutdown(std.time.seconds(3600))
+        left.is_empty() && set.len() == 0 && std.sync.wait_clock_ns() - from < 60_000_000_000
+    }
+}
+
+/// The first of three members ends and a fourth starts in its row. Whether an exit names that one last, and so by their
+/// start and not by their rows.
+priv fn shut_names_by_start() -> bool needs { Tasks, std.sys.Poll } {
+    let first = std.sync.Latch.new(1)
+    let rest = std.sync.Latch.new(1)
+    TaskSet.run<u64, (), bool>(SetOpts {}, { move i => if i == 0 { first.wait() } else { rest.wait() } }) { set =>
+        let p = set.spawner()
+        let keys: Vec<TaskKey> = []
+        for i in 0..3u64 { if p.start(i) is .Ok(k) { keys.push(k) } }
+        first.count_down()
+        let gone = until() { set.len() == 2 }
+        if p.start(3) is .Ok(k) { keys.push(k) }
+        let named = set.shutdown(std.time.millis(0)) == [keys[1], keys[2], keys[3]]
+        rest.count_down()
+        p.release()
+        gone && keys[3].row == keys[0].row && named
+    }
+}
+
+test "an exit names the members still alive in the order they started, also one in the row of a member that ended, on both layers" {
+    if std.os.target_os() == 3u8 { return }
+    provide { std.sys.Host, Tasks = FiberTasks } { assert shut_names_by_start() }
+    provide { std.sys.Host, Tasks = PoolTasks } { assert shut_names_by_start() }
+}
+
+/// Exits whose three members end about when the exit looks whether any is left. Answers whether each was over before its
+/// limit: one that missed the last end sleeps until then. Two tasks that ask for the count all the time make the exit
+/// wait for the set's lock, which is what lets an end fall between its two looks. With those looks in the wrong order
+/// between 4 and 40 exits of 10,000 sleep, at 4 schedulers and on threads; one scheduler never shows it. The set is
+/// opened again for every exit, since a new set each time costs so much that far fewer meet an end. Stops after 2 s: the
+/// rounds take 0.2 to 0.8 s, and many times that on a machine that has no processor to spare.
+priv fn exits_meet_ends(rounds: u64) -> bool needs { Tasks, std.sys.Poll } {
+    let stop = Atomic.new(false)
+    TaskSet.run<u64, (), bool>(SetOpts {}, { move i => for _ in 0..i { let _ = std.rt.monotonic_ns() } }) { set =>
+        let p = set.spawner()
+        let ok = scope {
+            let askers = Vec.new_linear<Task<(), NoError>>()
+            for _ in 0..2 {
+                askers.push_linear(fork {
+                    loop {
+                        if stop.load(std.sync.Ordering.SeqCst) { break }
+                        for _ in 0..20 { let _ = set.len() }
+                        fiber_yield()
+                    }
+                })
+            }
+            let began = std.rt.monotonic_ns()
+            let ok = loop (r: u64 = 0) {
+                if r == rounds || std.rt.monotonic_ns() - began > 2_000_000_000 { break true }
+                Shared.with_mutex(set.spawner.state) { mut st => { st.closed = false } }
+                for i in 0..3u64 { let _ = p.start((r * 13 + i) % 200) }
+                let from = std.rt.monotonic_ns()
+                let left = set.shutdown(std.time.seconds(5))
+                if !left.is_empty() || std.rt.monotonic_ns() - from >= 5_000_000_000 { break false }
+                continue(r + 1)
+            }
+            stop.store(true, std.sync.Ordering.SeqCst)
+            askers.drain_with { move t => t.join_ok() }
+            ok
+        }
+        p.release()
+        ok
+    }
+}
+
+test "an exit with a limit misses no end of a member, on stackful tasks" {
+    if std.os.target_os() == 3u8 { return }
+    provide { std.sys.Host, Tasks = FiberTasks } { assert exits_meet_ends(4_000) }
+}
+
+test "an exit with a limit misses no end of a member, on the thread layer" {
+    if std.os.target_os() == 3u8 { return }
+    provide { std.sys.Host, Tasks = PoolTasks } { assert exits_meet_ends(4_000) }
+}
+
+priv fn done_unasked() {
+    provide { Tasks = FiberTasks } {
+        TaskSet.run<u64, u64, ()>(SetOpts {}, { move i => i }) { set => std.sync.Receiver.release(move set.done()) }
+    }
+}
+
+test "reading results of a set that keeps none traps and says how to turn them on" {
+    if std.os.target_os() == 3u8 || !std.rt.fiber_supported() { return }
+    provide { std.os.Libc, std.test.TrapChild } {
+        std.test.expect_trap_msg("Open it with SetOpts { keep_results: true }.", done_unasked)
+        std.test.expect_trap_msg("set_was_opened_with_keep_results", done_unasked)
+    }
+}
+
+/// `n` members whose results nobody reads, in a set with default options. Whether nothing was kept for any of them:
+/// neither a result nor a row. It looks into the set and not at the process's memory, which follows the most members that
+/// were alive at once ([[long_lived]]) and differs by more between two machines than the results take.
+priv fn unread_is_dropped(n: u64) -> bool needs { Tasks, std.sys.Poll } {
+    TaskSet.run<u64, (u64, u64), bool>(SetOpts {}, { move i => (i, i) }) { set =>
+        let p = set.spawner()
+        let clean = true
+        for r in 0..n / 1_000 {
+            for i in 0..1_000u64 { let _ = p.start(r * 1_000 + i) }
+            let _ = try set.wait_idle()
+            if set.done.try_recv() is .Ok(_) { clean = false }
+        }
+        p.release()
+        clean && set_rows(set.spawner) <= 1_000
+    }
+}
+
+test "a hundred thousand members whose results nobody reads leave nothing behind, on stackful tasks" {
+    if std.os.target_os() == 3u8 { return }
+    provide { std.sys.Host, Tasks = FiberTasks } { assert unread_is_dropped(100_000) }
+}
+
+// A million pass too, but take 4 to 10 s.
+test "a hundred thousand members whose results nobody reads leave nothing behind, on the thread layer" {
+    if std.os.target_os() == 3u8 { return }
+    provide { std.sys.Host, Tasks = PoolTasks } { assert unread_is_dropped(100_000) }
+}
+
+/// Takes a spawner from `lines` and cancels each member whose key `keys` brings; how many it still reached.
+priv fn cancel_from_outside(lines: std.sync.Channel<Spawner<u64>>, keys: std.sync.Channel<TaskKey>) -> u64 {
+    match (try lines.recv()) {
+        .Ok(p) => {
+            let hit = loop (hit: u64 = 0) {
+                match (try keys.recv()) {
+                    .Ok(k) => continue(if p.cancel(k) { hit + 1 } else { hit }),
+                    .Err(_) => break hit,
+                }
+            }
+            let strange = p.cancel(TaskKey { set: 0, seq: 1, row: 0 })
+            p.release()
+            if strange { 1_000 } else { hit }
+        },
+        .Err(_) => 1_000,
+    }
+}
+
+/// Sets of four members end while tasks outside them cancel those by the spawner: whether no
+/// member saw a cancel that the canceller was not told of, and a key of no set is refused.
+priv fn spawner_cancels(rounds: u64) -> bool needs { Tasks, std.sys.Poll } {
+    let ok = true
+    for r in 0..rounds {
+        let lines = std.sync.Channel.unbounded<Spawner<u64>>()
+        let keys = std.sync.Channel.unbounded<TaskKey>()
+        let seen = Atomic.new(0u64)
+        let hit = scope {
+            let other = fork { cancel_from_outside(lines, keys) }
+            TaskSet.run<u64, (), ()>(SetOpts { keep_results: false }, { move i => {
+                if i % 2 == 0 { fiber_yield() } else { let _ = try sleep(std.time.Duration { ns: 20_000 }) }
+                if scope_cancelled() { let _ = seen.fetch_add(1, std.sync.Ordering.SeqCst) }
+            } }) { set =>
+                let p = set.spawner()
+                match lines.send(p.share()) { .Ok(_) => (), .Err(.Full { item }) => item.release(), .Err(.Closed { item }) => item.release() }
+                for i in 0..4u64 { if p.start(i + r) is .Ok(k) { let _ = keys.send(k) } }
+                p.release()
+                let _ = try set.wait_idle()
+            }
+            keys.close()
+            other.join_ok()
+        }
+        // A cancel may come after the member looked and before it ended.
+        if hit > 4 || seen.load(std.sync.Ordering.SeqCst) > hit { ok = false }
+        std.sync.Channel.close_drain(move lines) { move p => p.release() }
+        std.sync.Channel.release(move keys)
+    }
+    ok
+}
+
+test "a task outside a set cancels members by the spawner while the set ends, on both layers" {
+    if std.os.target_os() == 3u8 { return }
+    provide { std.sys.Host, Tasks = FiberTasks } { assert spawner_cancels(2_000) }
+    provide { std.sys.Host, Tasks = PoolTasks } { assert spawner_cancels(300) }
+}
+
+/// A spawner that outlives its set refuses every start and hands the state back.
+priv fn start_after_the_set() -> bool needs { Tasks } {
+    let p = TaskSet.run<u64, (), Spawner<u64>>(SetOpts {}, { move _i => () }) { set =>
+        let p = set.spawner()
+        let _ = p.start(1)
+        p
+    }
+    let ok = true
+    for i in 0..100u64 { match p.start(i) { .Ok(_) => { ok = false }, .Err(back) => { if back != i { ok = false } } } }
+    p.release()
+    ok
+}
+
+test "a spawner may outlive its set, on both layers" {
+    if std.os.target_os() == 3u8 { return }
+    provide { Tasks = FiberTasks } { assert start_after_the_set() }
+    provide { Tasks = PoolTasks } { assert start_after_the_set() }
+}
+
+/// Whether `inbox` is signalled within `ms`.
+priv fn told(mut slot: std.sync.IoSlot, inbox: std.sync.WaitSource, ms: u64) -> bool needs { Tasks, std.sys.Poll } {
+    let at = std.sync.wait_clock_ns() + ms * 1_000_000
+    let won: Option<Option<u32>> = try std.sync.wait_any(mut slot, [inbox], .Some(at))
+    won is .Some(.Some(_))
+}
+
+/// What the signal of a member says while it runs and once it has ended, and what one whose start was refused says.
+priv fn signals() -> (bool, bool, bool) needs { Tasks, std.sys.Poll } {
+    let slot = std.sync.IoSlot.new()
+    let inbox: std.sync.WaitSource = slot.inbox()
+    let got = TaskSet.run<u64, (), (bool, bool, bool)>(SetOpts { keep_results: false }, { move _i => nap(3_600_000) }) { set =>
+        let p = set.spawner()
+        let got = (true, false, true)
+        if slot.inbox_signal(inbox) is .Some(sig) {
+            if p.start_signal(1, sig) is .Ok(key) {
+                let early = told(mut slot, inbox, 5)
+                let _ = set.cancel(key)
+                got = (early, told(mut slot, inbox, 5_000), true)
+            }
+            set.close()
+            let back = p.start_signal(2, sig) is .Err(2)
+            got = (got.0, got.1, !back || told(mut slot, inbox, 5))
+            std.sync.InboxSignal.release(move sig)
+        }
+        p.release()
+        got
+    }
+    let _ = try std.sync.IoSlot.close(move slot)
+    got
+}
+
+test "a member's signal fires at its end, and not for a start that was refused, on both layers" {
+    if std.os.target_os() == 3u8 { return }
+    provide { std.sys.Host, Tasks = FiberTasks } { assert signals() == (false, true, false) }
+    provide { std.sys.Host, Tasks = PoolTasks } { assert signals() == (false, true, false) }
+}
+
+/// Two sets with one member each, and one more set after them: whether a key works in its own set alone.
+priv fn keys_of_two_sets() -> bool needs { Tasks } {
+    let none = TaskKey { set: 0, seq: 0, row: 0 }
+    let (old, apart) = TaskSet.run<u64, (), (TaskKey, bool)>(SetOpts {}, { move _i => nap(3_600_000) }) { a =>
+        TaskSet.run<u64, (), (TaskKey, bool)>(SetOpts {}, { move _i => nap(3_600_000) }) { b =>
+            let pa = a.spawner()
+            let pb = b.spawner()
+            let ka = pa.start(1).ok() ?? none
+            let kb = pb.start(1).ok() ?? none
+            pa.release()
+            pb.release()
+            let strange = ka == kb || b.cancel(ka) || a.cancel(kb) || b.is_parked(ka)
+            (ka, !strange && a.cancel(ka) && b.cancel(kb))
+        }
+    }
+    apart && TaskSet.run<u64, (), bool>(SetOpts {}, { move _i => nap(3_600_000) }) { c =>
+        let p = c.spawner()
+        let _ = p.start(1)
+        p.release()
+        !c.cancel(old)
+    }
+}
+
+test "a key names no member of another set, on both layers" {
+    if std.os.target_os() == 3u8 { return }
+    provide { Tasks = FiberTasks } { assert keys_of_two_sets() }
+    provide { Tasks = PoolTasks } { assert keys_of_two_sets() }
+}
+
+/// Starts a member as a task whose first and last task-local are `v`. All 64 keys are taken for that.
+priv fn start_with_local(p: Spawner<u64>, v: u64, fork_it: bool) {
+    let first = std.rt.local_word(0)
+    let last = std.rt.local_word(63)
+    std.rt.local_word_set(0, v)
+    std.rt.local_word_set(63, v)
+    if fork_it { let _ = p.start(v) }
+    else {
+        let _ = start_unforked(p, v)
+    }
+    std.rt.local_word_set(0, first)
+    std.rt.local_word_set(63, last)
+}
+
+/// Members whose starters have a task-local equal to the state they start with: how many of the `n` read it back.
+/// The first starter is stopped between letting its member in and forking, so each of the first two runs in the
+/// task the other forked. The rest are started from a plain thread, for which the set's own task may fork.
+priv fn locals_seen(n: u64) -> u64 needs { Tasks } {
+    std.rt.locals_count_least(64)
+    TaskSet.run<u64, bool, u64>(SetOpts { keep_results: true }, { move v => std.rt.local_word(0) == v && std.rt.local_word(63) == v }) { set =>
+        let p = set.spawner()
+        start_with_local(p, 111, false)
+        start_with_local(p, 222, true)
+        if !set_fork_here(p.how) { let _ = p.turns.send(()) }
+        scope {
+            let t = fork { blocking<()>() { for i in 2..n { start_with_local(p, i * 1_000, true) } } }
+            t.join_ok()
+        }
+        p.release()
+        let ended = set.done()
+        let right = 0u64
+        for _ in 0..n { if (try ended.recv()) is .Ok(d) && d.end is .Finished(true) { right += 1 } }
+        std.sync.Receiver.release(move ended)
+        right
+    }
+}
+
+test "a member has the task-locals of the task that started it, whichever task forked it, on both layers" {
+    if std.os.target_os() == 3u8 { return }
+    provide { Tasks = FiberTasks } { assert locals_seen(100) == 100 }
+    provide { Tasks = PoolTasks } { assert locals_seen(100) == 100 }
+}
+
+/// Lets a member in as a starter does that is stopped before it forks.
+priv fn start_unforked(p: Spawner<u64>, state: u64) -> Option<TaskKey> {
+    let rec = set_rec_new(p.how, SetJob { state, signal: .None })
+    Shared.with_mutex(p.state) { mut st => set_admit(mut st, rec) }
+}
+
+/// Two members whose state is a key's number, the first admitted before the key was given out: what each reads under
+/// it, first come first. The second one's starter has 7 there while it forks the task that runs the first.
+priv fn newer_key_seen() -> Vec<u64> needs { Tasks } {
+    let key = std.rt.locals_count()
+    assert key < 64
+    TaskSet.run<u64, u64, Vec<u64>>(SetOpts { keep_results: true }, { move k => std.rt.local_word(k) }) { set =>
+        let p = set.spawner()
+        let first = start_unforked(p, key)
+        std.rt.locals_count_least(key + 1)
+        std.rt.local_word_set(key, 7)
+        let _ = p.start(key)
+        std.rt.local_word_set(key, 0)
+        if !set_fork_here(p.how) { let _ = p.turns.send(()) }
+        p.release()
+        let ended = set.done()
+        let seen: Vec<u64> = [99, 99]
+        for _ in 0..2 {
+            if (try ended.recv()) is .Ok(d) && d.end is .Finished(v) { seen[if first is .Some(k) && k == d.key { 0u64 } else { 1u64 }] = v }
+        }
+        std.sync.Receiver.release(move ended)
+        seen
+    }
+}
+
+test "a member reads 0 under a key given out after its start, whatever the task that forked it has there, on both layers" {
+    if std.os.target_os() == 3u8 { return }
+    provide { Tasks = FiberTasks } { assert newer_key_seen() == [0, 7] }
+    provide { Tasks = PoolTasks } { assert newer_key_seen() == [0, 7] }
+}
+
+test "cancelling one receiver of a channel leaves the others parked" {
+    if !std.rt.fiber_supported() { return }
+    provide { std.sys.Host, Tasks = FiberTasks } {
+        clock_pause()
+        let queue: std.sync.Channel<u64> = std.sync.Channel.new(1)
+        let woken = TaskSet.run<u64, (), u64>(SetOpts {}, { move _i => { let _ = try queue.recv() } }) { set =>
+            let p = set.spawner()
+            let keys: Vec<TaskKey> = []
+            for i in 0..100u64 { if p.start(i) is .Ok(k) { keys.push(k) } }
+            run_until_idle()
+            let before = parked_tasks()
+            let _ = set.cancel(keys[50])
+            let after = parked_tasks()
+            p.release()
+            before - after
+        }
+        std.sync.Channel.release(move queue)
+        assert woken == 1
+    }
+}
+
+/// 60 members take from one channel while 300 items are sent, and 30 of the members are cancelled in between,
+/// from a task or from a plain thread. Answers how many cancelled members ended and what the others took.
+priv fn cancelled_among_receivers(from_thread: bool) -> (u64, u64) needs { Tasks } {
+    let queue: std.sync.Channel<u64> = std.sync.Channel.new(2)
+    let taken = Atomic.new(0u64)
+    let out = TaskSet.run<u64, (), (u64, u64)>(SetOpts { spread: true, keep_results: true }, { move _i => {
+        loop {
+            let got = try queue.recv()
+            match got {
+                .Ok(v) => { let _ = taken.fetch_add(v, std.sync.Ordering.SeqCst) },
+                .Err(_) => break,
+            }
+        }
+    } }) { set =>
+        let p = set.spawner()
+        let keys: Vec<TaskKey> = []
+        for i in 0..60u64 { if p.start(i) is .Ok(k) { keys.push(k) } }
+        nap(2)
+        for i in 0..300u64 {
+            let _ = queue.send(1)
+            if i % 10 == 0 {
+                let key = keys[i / 5]
+                if from_thread { blocking<()>() { let _ = p.cancel(key) } } else { let _ = p.cancel(key) }
+            }
+        }
+        let ended = set.done()
+        for _ in 0..30u64 { let _ = ended.recv() ?? break }
+        // An end is delivered just before the set stops counting the member.
+        let _ = until() { set.len() <= 30 }
+        let left = set.len()
+        queue.close()
+        for _ in 0..30u64 { let _ = ended.recv() ?? break }
+        std.sync.Receiver.release(move ended)
+        p.release()
+        (left, taken.load(std.sync.Ordering.SeqCst))
+    }
+    std.sync.Channel.release(move queue)
+    let _ = Atomic.into_inner(move taken)
+    out
+}
+
+test "receivers cancelled while others are sent to all end, and no item is left behind, on both layers" {
+    if std.os.target_os() == 3u8 { return }
+    provide { std.sys.Host, Tasks = FiberTasks } {
+        for _ in 0..20u64 { let r = cancelled_among_receivers(false); assert r.0 == 30; assert r.1 == 300 }
+        for _ in 0..5u64 { assert cancelled_among_receivers(true) == (30, 300) }
+    }
+    provide { std.sys.Host, Tasks = PoolTasks } { assert cancelled_among_receivers(false) == (30, 300) }
+}

@@ -1,0 +1,198 @@
+/// Translated from tests/fs_file.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 22 tests: 10 translated, 12 dropped. The head of `fs_helpers_tests.blood` says what
+/// stands for Tokio's calls.
+///
+/// - `seek`, `rewind` and `stream_position` are `std.os.Fd.lseek`. `Fs` has no call for them, it reads and writes at a place
+///   that the caller names (`read_at`, `write_at`).
+/// - `set_max_buf_size` is the limit that each `read_some_max` has.
+/// - set_times: `Stat` has no access time, so only the time of the last change is compared.
+/// - coop: there a task that polls the reader sees that it gives way. Here a neighbour has to get a turn.
+///
+/// Dropped:
+/// - write_vectored, write_vectored_and_shutdown: std has no vectored write to a file.
+/// - buf_reader_seek_after_write: std has no buffered reader that also writes and seeks.
+/// - write_to_clone: std cannot make a second descriptor for an open file.
+/// - write_into_std, write_into_std_immediate, read_file_from_std: there is one type for an open file, nothing to convert.
+/// - set_max_buf_size_write: a write has no limit, `write_all` returns when all bytes are written.
+/// - set_max_buf_size_panics_on_zero: a limit of 0 is allowed and reads nothing, which empty_read checks.
+/// - file_debug_fmt: a descriptor has no debug text. The source has this name twice, once for Windows.
+/// - windows_handle: Windows only.
+namespace myaku_tokio_tests
+
+test "fs_file: basic_read" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = files_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("f")?
+        scope {
+            files_put(path, FILES_HELLO)?
+            let fd = std.sys.Fs.open(path, .Read)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let buf = std.bytes.Bytes.new()
+            assert std.sys.Fs.read_some_max(fd, mut buf, 1024)? == FILES_HELLO.len()
+            assert buf.to_str()? == FILES_HELLO
+        }
+    }
+}
+
+test "fs_file: basic_write" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = files_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("f")?
+        scope {
+            let fd = std.sys.Fs.open(path, .ReadWriteCreateTrunc)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, FILES_HELLO)?
+            // There before the file is closed.
+            assert files_hold(path, FILES_HELLO)
+        }
+    }
+}
+
+test "fs_file: basic_write_and_shutdown" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = files_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("f")?
+        scope {
+            let fd = std.sys.Fs.open(path, .Truncate)?
+            let wrote = try std.sys.Fs.write_all(fd, FILES_HELLO)
+            std.sys.Fs.close(move fd)?
+            assert wrote is .Ok(_)
+            assert files_hold(path, FILES_HELLO)
+        }
+    }
+}
+
+test "fs_file: rewind_seek_position" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = files_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("f")?
+        scope {
+            let fd = std.sys.Fs.open(path, .ReadWriteCreateTrunc)?
+            defer std.sys.Fs.close_quiet(move fd)
+            provide { std.os.Libc } {
+                assert fd.lseek(10, std.os.SEEK_CUR)? == 10
+                assert fd.lseek(0, std.os.SEEK_SET)? == 0
+                assert fd.lseek(0, std.os.SEEK_CUR)? == 0
+            }
+        }
+    }
+}
+
+test "fs_file: coop" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = files_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("f")?
+        scope {
+            files_put(path, FILES_HELLO)?
+            let began = Atomic.new<bool>(false)
+            let stop = Atomic.new<bool>(false)
+            let reader = fork {
+                let reads: u64 = 0
+                // Ends by itself after a while, so that a reader that never gives way fails the test and does not hang it.
+                while !stop.load(.SeqCst) && reads < 200_000 {
+                    let good = files_hold(path, FILES_HELLO)
+                    began.store(true, .SeqCst)
+                    // A read that fails or gives something else fails the test too, as the source's `unwrap` does.
+                    if !good { reads = 200_000; break }
+                    reads += 1
+                }
+                reads
+            }
+            let neighbour = fork {
+                // Not before the first read is over, or the reader could end without one.
+                while !began.load(.SeqCst) { let _ = try std.tasks.sleep(std.time.millis(1)) }
+                stop.store(true, .SeqCst)
+            }
+            neighbour.join_ok()
+            assert reader.join_ok() < 200_000
+        }
+    }
+}
+
+test "fs_file: empty_read" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = files_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("f")?
+        scope {
+            files_put(path, FILES_HELLO)?
+            let fd = std.sys.Fs.open(path, .Read)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let none = std.bytes.Bytes.new()
+            assert std.sys.Fs.read_some_max(fd, mut none, 0)? == 0
+            assert none.len() == 0
+            let buf = std.bytes.Bytes.new()
+            assert std.sys.Fs.read_some_max(fd, mut buf, 1024)? == FILES_HELLO.len()
+            assert buf.to_str()? == FILES_HELLO
+        }
+    }
+}
+
+test "fs_file: set_times" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = files_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("f")?
+        scope {
+            let fd = std.sys.Fs.open(path, .ReadWriteCreateTrunc)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let accessed = std.time.Timestamp { ns: 1_600_000_000_000_000_000 }
+            let modified = std.time.Timestamp { ns: 1_500_000_000_000_000_000 }
+            std.sys.Fs.set_times_fd(fd, .At { value: accessed }, .At { value: modified })?
+            assert std.sys.Fs.stat_fd(fd)?.modified.ns == modified.ns
+        }
+    }
+}
+
+test "fs_file: set_max_buf_size_read" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = files_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("f")?
+        scope {
+            files_put(path, FILES_HELLO)?
+            let fd = std.sys.Fs.open(path, .Read)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let buf = std.bytes.Bytes.new()
+            assert std.sys.Fs.read_some_max(fd, mut buf, 1)? == 1
+            assert buf.to_str()? == "h"
+        }
+    }
+}
+
+test "fs_file: unix_fd_is_valid" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = files_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("f")?
+        scope {
+            let fd = std.sys.Fs.open(path, .ReadWriteCreateTrunc)?
+            defer std.sys.Fs.close_quiet(move fd)
+            assert fd.borrow().raw_fd() > 0
+        }
+    }
+}
+
+test "fs_file: read_file_from_unix_fd" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = files_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("f")?
+        scope {
+            files_put(path, FILES_HELLO)?
+            let raw = std.os.into_raw(move std.sys.Fs.open(path, .Read)?)
+            assert raw > 0
+            let fd = std.os.from_raw(raw)
+            defer std.sys.Fs.close_quiet(move fd)
+            let buf = std.bytes.Bytes.new()
+            assert std.sys.Fs.read_some_max(fd, mut buf, 1024)? == FILES_HELLO.len()
+            assert buf.to_str()? == FILES_HELLO
+        }
+    }
+}

@@ -169,7 +169,9 @@ test "export unwind emits stack-cap reclamation strictly after scope unwind and 
             }
         }
         let prog_rt = unit_rt_ir(RtInput { target: triple.clone(), arena_capacity_bytes: 65536, unchecked_bounds: false, mode: RtMode.Program })?
-        assert !prog_rt.contains("@__blood_stack_cap_head") && !prog_rt.contains("@__blood_stack_cap_unwind")
+        // A program on x86-64 Linux unwinds to the catch point of a task. // fork:fiber
+        if triple == "x86_64-unknown-linux-gnu" { assert prog_rt.contains("call void @__blood_stack_cap_unwind(") }
+        else { assert !prog_rt.contains("@__blood_stack_cap_head") && !prog_rt.contains("@__blood_stack_cap_unwind") }
     }
 
     // Native trap-unwinding modes emit registration + O(1) unlink on RetainUntilReturn task packets.
@@ -380,11 +382,11 @@ test "scope unwind suspends @__blood_steps_left to -1 and restores it across @__
             if is_wasi {
                 assert !su.contains("@blood_rt_scope_unwind")
             } else {
-                let p_addr = su.find("call ptr @llvm.threadlocal.address.p0(ptr @${STEPS_LEFT_GLOBAL})")?
+                let p_addr = su.find(tls_addr_call(mode, target_from_triple(triple) ?? LlvmTarget.X86_64Linux, "@${STEPS_LEFT_GLOBAL}"))?
                 let p_load = su.find("%sl_old = load i64, ptr %slp, align 8")?
                 let p_disarm = su.find("store i64 -1, ptr %slp, align 8")?
                 let p_call = su.find("call void @blood_rt_scope_unwind(i64 %stop_i)")?
-                let p_restore = su.find("store i64 %sl_old, ptr %slp, align 8")?
+                let p_restore = su.find("store i64 %sl_old, ptr %slp_b, align 8")? // fork:fiber the wait may end on another thread
                 assert p_addr < p_load && p_load < p_disarm && p_disarm < p_call && p_call < p_restore
                 let uw = ltf_extract_fn(rt_ir, "define ${vis}void @__blood_export_unwind(")
                 let p_su_call = uw.find("call void @__blood_scope_unwind(ptr %stop_p)")?

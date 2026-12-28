@@ -1,0 +1,458 @@
+/// Translated from tests/rt_threaded.rs and tests/rt_unstable_eager_driver_handoff.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// Tests of the scheduler with several workers. How the pieces map is said at the top of `rt_common_tests.blood`;
+/// `block_in_place` is `std.tasks.blocking`. A test that is about one scheduler doing what another cannot says
+/// nothing where there are fewer than two.
+///
+/// From tests/rt_threaded.rs: 33 tests, 20 translated, 13 dropped.
+/// From tests/rt_unstable_eager_driver_handoff.rs: 2 tests, 1 translated, 1 dropped.
+///
+/// Dropped:
+/// - rt_threaded.rs: single_thread, build_returns_error_if_worker_thread_cannot_be_spawned,
+///   max_blocking_threads, max_blocking_threads_set_to_zero, global_queue_interval_set_to_one,
+///   default_runtime_name_should_be_none, different_runtime_names, runtime_id_is_same, runtime_ids_different:
+///   they set up a runtime value: its builder, its handles, its name, its number. There is no such value here.
+///   The layer comes from outside, and the environment says how many schedulers it has.
+/// - rt_threaded.rs: start_stop_callbacks_called: a function that the runtime calls when a thread starts, stops
+///   or sleeps, or around a turn of a task. There are no such functions here; `std.tasks.runtime_stats` counts
+///   these events instead.
+/// - rt_threaded.rs: test_block_in_place1, test_block_in_place3: they want a panic when `block_in_place` is
+///   called on a runtime with one thread. `std.tasks.blocking` works on every layer; the tests with 2 and 4 in
+///   their names show it.
+/// - rt_threaded.rs: test_tuning: it watches how the interval between two looks at the shared queue adjusts to
+///   the load. Tasks from other threads go to the queue of one scheduler here, which is looked at before each
+///   turn, so there is no interval.
+/// - rt_unstable_eager_driver_handoff.rs: deadlocks_consistently: it shows a deadlock that Tokio has unless a
+///   setting is on.
+namespace myaku_tokio_tests
+
+/// Whether a scheduler with nothing to do takes started tasks from a busy one here. It does with two schedulers or more,
+/// unless `BLOOD_FIBER_STEAL=0` says no. No public call tells it, so this reads the variable as the scheduler does. A
+/// compiler whose programs keep started tasks in place needs that variable set, or the tests that ask this fail: that is
+/// better than tests that judge nothing and say so to nobody.
+priv fn rt_steals() -> bool needs { std.tasks.Tasks, std.sys.Env } {
+    std.sys.Env.var("BLOOD_FIBER_STEAL") != .Some("0") && rt_schedulers() >= 2
+}
+/// Computes until `done`, and never gives its thread away. Whether that came within `ms` milliseconds.
+priv fn rt_hog(done: Atomic<bool>, ms: u64) -> bool {
+    let end = time_now() + ms * TIME_MS
+    while !rt_is(done) { if time_now() > end { return false } }
+    true
+}
+
+/// Starts `n` tasks that count. Whether the last one told.
+priv fn rt_all_run(n: u64) -> bool needs { std.tasks.Tasks } {
+    let q = std.sync.Channel.new<bool>(1)
+    let count = Atomic.new<u64>(0)
+    let got = scope {
+        let ts = rt_tasks()
+        for _ in 0..n { ts.push_linear(fork { if rt_add(count) == n { let _ = q.try_send(true) } }) }
+        let got = rt_soon(q)
+        rt_join(move ts)
+        got
+    }
+    q.release()
+    got == .Some(true)
+}
+
+// rt_threaded.rs: many_oneshot_futures
+test "rt_threaded: many_oneshot_futures" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { for _ in 0..5 { assert rt_all_run(1_000) } }
+}
+
+priv fn rt_send_from_child(q: std.sync.Channel<str>) needs { std.tasks.Tasks } {
+    scope { let t = fork { let _ = q.try_send("ZOMG") }; t.join_ok() }
+}
+// rt_threaded.rs: spawn_two
+test "rt_threaded: spawn_two" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let q = std.sync.Channel.new<str>(1)
+        let out = scope { let t = fork { rt_send_from_child(q) }; let out = rt_soon(q); t.join_ok(); out }
+        q.release()
+        assert out == .Some("ZOMG")
+    }
+}
+
+/// `tracks` rings of `chain` tasks that hand a message on. Each message goes round `cycles` times. How many arrived.
+priv fn rt_multishot(tracks: u64, chain: u64, cycles: u64) -> u64 needs { std.tasks.Tasks } {
+    let links = Vec.new_linear<std.sync.Channel<u64>>()
+    for _ in 0..tracks * (chain + 1) { links.push_linear(std.sync.Channel.new<u64>(10)) }
+    let last = std.sync.Channel.unbounded<u64>()
+    let arrived = 0u64
+    scope {
+        let ts = rt_tasks()
+        for t in 0..tracks {
+            let first = t * (chain + 1)
+            for i in 0..chain {
+                ts.push_linear(fork {
+                    let from = first + i
+                    loop {
+                        let v = rt_recv(links[from], 0)
+                        if v == 0 { break }
+                        let _ = links[from + 1].send(v)
+                    }
+                    links[from + 1].close()
+                })
+            }
+            ts.push_linear(fork {
+                for left in 1..=cycles {
+                    let v = rt_recv(links[first + chain], 0)
+                    if left == cycles { let _ = last.try_send(v) } else { let _ = links[first].send(v) }
+                }
+                links[first].close()
+            })
+        }
+        for t in 0..tracks { let _ = links[t * (chain + 1)].send(7) }
+        for _ in 0..tracks { if rt_soon(last) == .Some(7) { arrived += 1 } }
+        rt_join(move ts)
+    }
+    links.drain_with { move q => q.release() }
+    last.release()
+    arrived
+}
+// rt_threaded.rs: many_multishot_futures. On threads a task is a thread, so there are 4 rings of 50 and not 50 of 200.
+test "rt_threaded: many_multishot_futures" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tracks, chain, rounds) = if rt_schedulers() > 0 { (50u64, 200u64, 10u64) } else { (4u64, 50u64, 5u64) }
+        for _ in 0..rounds { assert rt_multishot(tracks, chain, 5) == tracks }
+    }
+}
+
+/// Starts the next task of a chain, if there is a set to start it in.
+priv fn rt_next(slot: Shared<Mutex<Vec<std.tasks.Spawner<u64>>>>, n: u64) {
+    Shared.with_mutex(slot) { mut s => { for i in 0..s.len() { let _ = s[i].start(n) } } }
+}
+priv fn rt_keep(slot: Shared<Mutex<Vec<std.tasks.Spawner<u64>>>>, move p: std.tasks.Spawner<u64>) {
+    Shared.with_mutex(slot) { mut s => s.push_linear(move p) }
+}
+// rt_threaded.rs: lifo_slot_budget. A chain of tasks that each start the next does not starve another task. Task 0
+// is the other one.
+test "rt_threaded: lifo_slot_budget" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let q = std.sync.Channel.new<bool>(1)
+        let done = Atomic.new<bool>(false)
+        let slot = Shared.new_mutex<Vec<std.tasks.Spawner<u64>>>(Vec.new_linear<std.tasks.Spawner<u64>>())
+        let got = std.tasks.TaskSet.run<u64, (), Option<bool>>(.{}, { move n => {
+            if n == 0 { let _ = q.try_send(true) } else if !rt_is(done) { rt_next(slot, n + 1) }
+        } }) { set =>
+            rt_keep(slot, set.spawner())
+            rt_next(slot, 1)
+            rt_pause(5)
+            rt_next(slot, 0)
+            let got = rt_soon(q)
+            rt_set(done)
+            got
+        }
+        Shared.release_mutex_with(move slot) { move s => s.drain_with { move p => p.release() } }
+        q.release()
+        assert got == .Some(true)
+    }
+}
+
+priv fn rt_client_server() -> bool needs { std.tasks.Tasks, std.sys.Net } { rt_block_on_socket(false) catch { _ => false } }
+// rt_threaded.rs: spawn_shutdown
+test "rt_threaded: spawn_shutdown" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let ok = scope {
+            let t = fork { rt_client_server() }
+            let u = fork { std.tasks.blocking() { rt_client_server() } }
+            let one = t.join_ok()
+            u.join_ok() && one
+        }
+        assert ok
+    }
+}
+
+// rt_threaded.rs: drop_threadpool_drops_futures
+test "rt_threaded: drop_threadpool_drops_futures" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let never = std.sync.Channel.new<bool>(1)
+        let ended = Atomic.new<u64>(0)
+        for round in 1..=1_000u64 {
+            let taken = std.tasks.TaskSet.run<u64, (), bool>(.{}, { move _ => { let _ = rt_recv(never, false); let _ = rt_add(ended) } }) { set =>
+                let p = set.spawner()
+                let taken = p.start(0) is .Ok(_)
+                p.release()
+                taken
+            }
+            polled_must(taken && rt_count(ended) == round)
+        }
+        never.release()
+    }
+}
+
+/// `held` tasks sit in a blocking call while 1,000 others run. Whether those ran.
+priv fn rt_run_beside_blocked(held: u64) -> bool needs { std.tasks.Tasks } {
+    let begun = std.sync.Channel.unbounded<bool>()
+    let go = Atomic.new<bool>(false)
+    let ok = scope {
+        let ts = rt_tasks()
+        for _ in 0..held { ts.push_linear(fork { std.tasks.blocking() { let _ = begun.try_send(true); while !rt_is(go) { rt_pause(1) } } }) }
+        for _ in 0..held { let _ = rt_soon(begun) }
+        let ok = rt_all_run(1_000)
+        rt_set(go)
+        rt_join(move ts)
+        ok
+    }
+    begun.release()
+    ok
+}
+// rt_threaded.rs: blocking
+test "rt_threaded: blocking" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { for _ in 0..10 { assert rt_run_beside_blocked(4) } }
+}
+
+/// In a scope of its own, passes on what comes.
+priv fn rt_pass_on(from: std.sync.Channel<bool>, to: std.sync.Channel<bool>) needs { std.tasks.Tasks } {
+    scope { let t = fork { let _ = to.try_send(rt_recv(from, false)) }; t.join_ok() }
+}
+// rt_threaded.rs: multi_threadpool. Two threads, each with a scope of its own.
+test "rt_threaded: multi_threadpool" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let a = std.sync.Channel.new<bool>(1)
+        let b = std.sync.Channel.new<bool>(1)
+        let c = std.sync.Channel.new<bool>(1)
+        let got = scope {
+            let two = fork { std.tasks.blocking() { rt_pass_on(b, c) } }
+            let one = fork { std.tasks.blocking() { rt_pass_on(a, b) } }
+            let _ = a.try_send(true)
+            let got = rt_soon(c)
+            one.join_ok()
+            two.join_ok()
+            got
+        }
+        a.release()
+        b.release()
+        c.release()
+        assert got == .Some(true)
+    }
+}
+
+// rt_threaded.rs: coop_and_block_in_place. The budget counts on after a blocking call.
+test "rt_threaded: coop_and_block_in_place" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if polled_start() {
+            let q = std.sync.Channel.new<bool>(1_024)
+            for _ in 0..1_024 { let _ = q.try_send(true) }
+            let taken = Atomic.new<u64>(0)
+            let seen = scope {
+                let t = fork {
+                    std.tasks.blocking() { () }
+                    let _ = rt_add(taken)
+                    for _ in 0..1_024 { let _ = rt_recv(q, false); let _ = rt_add(taken) }
+                }
+                let u = fork { while rt_count(taken) == 0 { rt_yield() }; rt_count(taken) }
+                let seen = u.join_ok()
+                t.join_ok()
+                seen
+            }
+            q.release()
+            assert seen < 1_025 && rt_count(taken) == 1_025
+        }
+    }
+}
+
+priv fn rt_empty_scope() needs { std.tasks.Tasks } { scope { let t = fork { () }; t.join_ok() } }
+// rt_threaded.rs: yield_after_block_in_place
+test "rt_threaded: yield_after_block_in_place" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let ended = scope { let t = fork { std.tasks.blocking() { rt_empty_scope() }; rt_yield(); true }; t.join_ok() }
+        assert ended
+    }
+}
+
+/// Whether the channel closes within 20 s. A wait that only ran out of its time is no close.
+priv fn rt_closes(q: std.sync.Channel<bool>) -> bool { q.recv_timeout(20_000 * TIME_MS) is .Err(.Closed) }
+// rt_threaded.rs: hang_on_shutdown. A task sits in a blocking call when the scope's block ends. Another ends that later.
+test "rt_threaded: hang_on_shutdown" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let q = std.sync.Channel.new<bool>(1)
+        let ended = scope {
+            let t = fork { std.tasks.blocking() { rt_closes(q) } }
+            let u = fork { rt_pause(200); q.close() }
+            rt_pause(100)
+            u.join_ok()
+            t.join_ok()
+        }
+        q.release()
+        assert ended
+    }
+}
+
+// rt_threaded.rs: wake_during_shutdown
+test "rt_threaded: wake_during_shutdown" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let word = std.sync.Channel.new<bool>(1)
+        let never = std.sync.Channel.new<bool>(1)
+        let ended = Atomic.new<u64>(0)
+        std.tasks.TaskSet.run<bool, (), ()>(.{}, { move waits => {
+            if waits { let _ = rt_recv(word, false) } else { let _ = rt_recv(never, false); let _ = word.try_send(true) }
+            let _ = rt_add(ended)
+        } }) { set =>
+            let p = set.spawner()
+            let _ = p.start(true)
+            let _ = p.start(false)
+            p.release()
+            rt_pause(20)
+        }
+        word.release()
+        never.release()
+        assert rt_count(ended) == 2
+    }
+}
+
+// rt_threaded.rs: test_block_in_place2, test_block_in_place4
+test "rt_threaded: test_block_in_place2 and test_block_in_place4" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let in_task = scope { let t = fork { std.tasks.blocking() { 2u64 } }; t.join_ok() }
+        assert in_task == 2 && std.tasks.blocking() { 4u64 } == 4
+    }
+}
+
+priv fn rt_blocking_in_scope() -> u64 needs { std.tasks.Tasks } { scope { let t = fork { std.tasks.blocking() { 1u64 } }; t.join_ok() } }
+// rt_threaded.rs: test_nested_block_in_place_with_block_on_between
+test "rt_threaded: test_nested_block_in_place_with_block_on_between" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for _ in 0..100 {
+            let n = scope { let t = fork { std.tasks.blocking() { rt_blocking_in_scope() } }; t.join_ok() }
+            assert n == 1
+        }
+    }
+}
+
+// rt_threaded.rs: yield_now_in_block_in_place
+test "rt_threaded: yield_now_in_block_in_place" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let ended = scope { let t = fork { std.tasks.blocking() { rt_yield(); true } }; t.join_ok() }
+        assert ended
+    }
+}
+
+/// Locks `n` times and leaves the number of the turn in the lock. The last one.
+priv fn rt_lock_often(lock: myaku.Lock<u64>, n: u64) -> u64 needs { std.sys.Poll } {
+    for i in 0..n { lock.with() { mut v => { v = i } } }
+    lock.with() { mut v => v }
+}
+// rt_threaded.rs: mutex_in_block_in_place. One time more than the budget.
+test "rt_threaded: mutex_in_block_in_place" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let lock = myaku.Lock.new<u64>(0)
+        let last = scope { let t = fork { std.tasks.blocking() { rt_lock_often(lock, 129) } }; t.join_ok() }
+        lock.release()
+        assert last == 128
+    }
+}
+
+// rt_threaded.rs: wake_deferred_tasks_before_block_in_place. What a task woke last runs while the task blocks.
+test "rt_threaded: wake_deferred_tasks_before_block_in_place" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let word = std.sync.Channel.new<bool>(1)
+        let ran = std.sync.Channel.new<bool>(1)
+        let ok = scope {
+            let woken = fork { let _ = ran.try_send(rt_recv(word, false)) }
+            let t = fork { rt_pause(5); let _ = word.try_send(true); std.tasks.blocking() { rt_soon(ran) } }
+            let ok = t.join_ok()
+            woken.join_ok()
+            ok
+        }
+        word.release()
+        ran.release()
+        assert ok == .Some(true)
+    }
+}
+
+/// While one task keeps a scheduler, another thread starts a task `after` turns of a loop from now, about when the
+/// scheduler that is left goes to sleep. Whether the task ran while the first one still computed.
+priv fn rt_runs_beside_hog(after: u64) -> bool needs { std.tasks.Tasks } {
+    let begun = std.sync.Channel.new<bool>(1)
+    let ran = Atomic.new<bool>(false)
+    let ok = std.tasks.TaskSet.run<bool, (), bool>(.{}, { move hogs => {
+        if hogs { let _ = begun.try_send(true); let _ = rt_hog(ran, 5_000) } else { rt_set(ran) }
+    } }) { set =>
+        let p = set.spawner()
+        let ok = scope { let t = fork { std.tasks.blocking() { rt_start_late(p, begun, ran, after) } }; t.join_ok() }
+        p.release()
+        ok
+    }
+    begun.release()
+    ok
+}
+/// The other thread's part.
+priv fn rt_start_late(p: std.tasks.Spawner<bool>, begun: std.sync.Channel<bool>, ran: Atomic<bool>, after: u64) -> bool {
+    let _ = p.start(true)
+    let _ = rt_soon(begun)
+    let n = 0u64
+    while n < after { n += rt_count_one() }
+    let _ = p.start(false)
+    rt_hog(ran, 5_000)
+}
+/// `1`, read from the clock so that a loop of it takes time.
+priv fn rt_count_one() -> u64 { if time_now() > 0 { 1 } else { 0 } }
+// rt_threaded.rs: parked_worker_checks_injected_queue_after_failed_search. There hooks hold two workers at the
+// one bad moment. Here many rounds, each a little later, go past it. Without stealing the start itself may wait
+// behind the task that computes, so there is nothing to see.
+test "rt_threaded: parked_worker_checks_injected_queue_after_failed_search" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if rt_steals() { for i in 0..400u64 { assert rt_runs_beside_hog(i * 7) } }
+    }
+}
+
+/// Starts a task and computes until that has run.
+priv fn rt_hog_for_child() -> bool needs { std.tasks.Tasks } {
+    let ran = Atomic.new<bool>(false)
+    scope { let t = fork { rt_set(ran) }; let ok = rt_hog(ran, 5_000); t.join_ok(); ok }
+}
+// rt_threaded.rs: test_disable_lifo_slot
+test "rt_threaded: test_disable_lifo_slot" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if rt_schedulers() >= 2 {
+            for _ in 0..50 {
+                let ok = scope { let t = fork { rt_hog_for_child() }; t.join_ok() }
+                assert ok
+            }
+        }
+    }
+}
+
+/// A connected pair of sockets.
+priv fn rt_pair(l: std.os.Fd, port: u16) -> (i32, i32) needs { std.sys.Net } {
+    let a = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch { _ => return (-1, -1) }
+    let b = std.sys.Net.accept(l) catch { _ => { std.sys.Net.close_quiet(move a); return (-1, -1) } }
+    (std.os.into_raw(move a), std.os.into_raw(move b))
+}
+/// Reads one byte from the socket and closes it.
+priv fn rt_read_one(raw: i32) needs { std.sys.Net } {
+    let c = std.os.from_raw(raw)
+    let b = std.bytes.Bytes.new()
+    let _ = try std.sys.Net.recv_upto(c, mut b, 1)
+    std.sys.Net.close_quiet(move c)
+}
+/// Sends one byte to the socket and closes it.
+priv fn rt_write_one(raw: i32) needs { std.sys.Net } {
+    let c = std.os.from_raw(raw)
+    let _ = try std.sys.Net.send(c, [1])
+    std.sys.Net.close_quiet(move c)
+}
+/// A task that a socket has woken computes until a second task has run, which it wakes through another socket.
+priv fn rt_handoff() -> bool needs { std.tasks.Tasks, std.sys.Net } fails { std.sys.IoError } {
+    let (l, port) = rt_listen()?
+    let (w1, r1) = rt_pair(l, port)
+    let (w2, r2) = rt_pair(l, port)
+    std.sys.Net.close_quiet(move l)
+    let ran = Atomic.new<bool>(false)
+    scope {
+        let bad = fork { rt_read_one(r1); rt_write_one(w2); rt_hog(ran, 5_000) }
+        let good = fork { rt_read_one(r2); rt_set(ran) }
+        rt_pause(20)
+        rt_write_one(w1)
+        good.join_ok()
+        bad.join_ok()
+    }
+}
+// rt_unstable_eager_driver_handoff.rs: eager_driver_handoff_fixes_deadlock. On threads it cannot come up. With tasks
+// that are not taken by other schedulers it can, as in Tokio without the setting.
+test "rt_unstable_eager_driver_handoff: eager_driver_handoff_fixes_deadlock" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if rt_steals() { for _ in 0..20 { assert rt_handoff()? } }
+    }
+}

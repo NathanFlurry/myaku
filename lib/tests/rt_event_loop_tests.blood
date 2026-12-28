@@ -1,0 +1,272 @@
+/// Translated from tests/rt_event_loop.rs, tests/rt_emscripten_block_on.rs,
+/// tests/rt_emscripten_event_loop.rs, tests/rt_emscripten_jspi.rs and tests/rt_multi_thread_emscripten.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// There a program drives the runtime from a loop of its own, and a descriptor tells it when to do so. Here nobody
+/// but the schedulers drives the tasks. What stays is what such a descriptor must notice: a scheduler that sleeps
+/// has to wake for a nearer timer, for a wake from another thread and for a socket.
+///
+/// From tests/rt_event_loop.rs: 58 tests, 11 translated, 47 dropped.
+/// From tests/rt_emscripten_block_on.rs: 6 tests, 0 translated, 6 dropped.
+/// From tests/rt_emscripten_event_loop.rs: 8 tests, 0 translated, 8 dropped.
+/// From tests/rt_emscripten_jspi.rs: 12 tests, 0 translated, 12 dropped.
+/// From tests/rt_multi_thread_emscripten.rs: 3 tests, 0 translated, 3 dropped.
+///
+/// Dropped:
+/// - rt_event_loop.rs: idle_is_not_readable, spawn_is_readable_and_queues_until_ticked,
+///   timer_is_a_timeout_not_a_readiness, wake_on_hosts_thread_after_a_tick_is_readable,
+///   every_tick_turns_the_driver_while_tasks_stay_ready, tick_after_a_park_that_woke_tasks_turns_the_driver,
+///   park_and_tick_runs_what_its_wait_woke, park_does_not_wait_with_events_left_to_poll,
+///   io_is_ready_after_an_unpark, edge_triggered_host_is_told_of_events_a_turn_left,
+///   edge_taken_by_the_host_is_answered_by_a_tick, tick_zero_turns_the_driver_with_ready_work,
+///   park_with_ready_work_returns_without_waiting, metrics_include_the_completed_batch,
+///   max_tasks_bounds_the_batch, yields_report_ready_work, work_queued_by_a_tick_that_unwinds_is_reported,
+///   tick_inside_a_runtime_panics, park_returns_on_unpark_from_another_thread,
+///   unpark_is_reported_by_next_sleep, unpark_during_park_is_consumed_once,
+///   unpark_during_a_tick_ends_the_next_park, park_returns_at_once_with_ready_work, park_returns_on_io,
+///   paused_clock_advances_in_a_park, event_loop_ticks_on_another_thread,
+///   tick_with_delivers_work_without_notifying_host, tick_with_panic_leaves_loop_usable, shutdown_methods: they
+///   check the contract with a host that drives the runtime itself, turn by turn: what its descriptor, its next
+///   deadline or its count of turns say between two turns. Here the schedulers run by themselves and there is
+///   no turn to call.
+/// - rt_event_loop.rs: park_hooks_only_run_when_idle, on_work_available_once_per_tick,
+///   on_work_available_not_for_io, on_work_available_without_io_driver, on_work_available_not_after_shutdown,
+///   on_work_available_without_event_loop_panics, on_work_available_without_local_event_loop_panics: a function
+///   that the runtime calls when a thread starts, stops or sleeps, or around a turn of a task. There are no
+///   such functions here; `std.tasks.runtime_stats` counts these events instead.
+/// - rt_event_loop.rs: enter_binds_tokio_spawn, multi_thread_event_loop_panics,
+///   multi_thread_local_event_loop_panics, without_io_driver_event_fd_is_none, without_time_driver,
+///   without_any_driver: they set up a runtime value: its builder, its handles, its name, its number. There is
+///   no such value here. The layer comes from outside, and the environment says how many schedulers it has.
+/// - rt_event_loop.rs: spawn_from_another_thread_via_handle, handle_block_on_from_another_thread,
+///   unhandled_panic_shutdown_panics_tick: the same as a test of `rt_common_tests` or `rt_basic_tests` for a
+///   loop that the host drives: `spawn_from_other_thread_idle`, `wake_from_other_thread_block_on`,
+///   `shutdown_on_panic`.
+/// - rt_event_loop.rs: spawn_local_with_rc: a value that must stay on one thread, given to a task. The compiler
+///   here lets a task have only what may go to any thread.
+/// - rt_event_loop.rs: spawn_blocking_holds_a_paused_clock: a blocking call holds a stopped clock back. On a
+///   stopped clock a blocking call here runs at once on the thread of its task, so none is ever open.
+/// - rt_emscripten_block_on.rs: block_on_returns_immediate_value, block_on_drives_ready_spawned_tasks,
+///   block_on_drives_many_ready_spawned_tasks, timer_wait_completes_without_jspi, timeout_elapses_without_jspi,
+///   wait_without_a_deadline_needs_jspi; rt_emscripten_event_loop.rs: tick_from_host_callback,
+///   tick_from_host_callback_with_io_driver, host_callback_unparks_a_park,
+///   host_callback_unparks_a_park_with_io_driver, io_driver_exposes_event_fd, timers_fire_on_the_real_clock,
+///   park_panics_without_jspi, wake_while_idle_notifies_the_host; rt_emscripten_jspi.rs:
+///   nested_block_on_still_panics, block_on_yield_now_takes_a_host_turn, root_sleep_parks_and_resumes,
+///   root_spawned_tasks_with_timers, sequential_parks_inside_one_root, root_park_resumes_on_timer_driven_wake,
+///   host_activation_wakes_park_without_deadline, host_activation_wakes_timed_park_early,
+///   host_activation_wakes_spawned_task, greedy_task_does_not_starve_host_timer,
+///   farther_timer_survives_nearer_timer_firing, host_activation_spawns_onto_parked_runtime;
+///   rt_multi_thread_emscripten.rs: block_on_multi_thread, spawn_blocking_runs_in_parallel, macro_multi_thread:
+///   the whole file is compiled only for a web page, where the runtime must not block the one thread there is.
+///   There are no cheap tasks on that target.
+namespace myaku_tokio_tests
+
+/// While the schedulers sleep until a timer that is `far` away, or until none if that is `0`, a task on another thread
+/// sets one for 50 ms. Whether that fires within 20 s.
+priv fn rt_nearer_timer(far: i64) -> bool needs { std.tasks.Tasks, std.sys.Poll, std.sys.Clock } {
+    let near = std.sync.Channel.new<bool>(1)
+    let got = std.tasks.TaskSet.run<bool, (), Option<bool>>(.{}, { move is_near => {
+        if is_near { rt_pause(50); let _ = near.try_send(true) } else { rt_pause(far) }
+    } }) { set =>
+        let p = set.spawner()
+        if far > 0 { let _ = p.start(false) }
+        rt_pause(5)
+        let got = scope {
+            let t = fork { std.tasks.blocking() { rt_real_pause(5); let _ = p.start(true) } }
+            let got = rt_soon(near)
+            t.join_ok()
+            got
+        }
+        p.release()
+        got
+    }
+    near.release()
+    got == .Some(true)
+}
+// rt_event_loop.rs: nearer_timer_from_another_thread_is_readable
+test "rt_event_loop: nearer_timer_from_another_thread_is_readable" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert rt_nearer_timer(3_600_000) }
+}
+
+/// Sleeps for 50 s, but ends the sleep as soon as `cancel` is.
+priv fn rt_cut_sleep(cancel: std.tasks.CancelSource) -> bool needs { std.tasks.Tasks } {
+    std.tasks.with_cancel(cancel) { (try std.tasks.sleep(std.time.seconds(50))) is .Ok(_) } != .Some(true)
+}
+// rt_event_loop.rs: nearer_timer_after_a_cancel_is_readable
+test "rt_event_loop: nearer_timer_after_a_cancel_is_readable" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let source = std.tasks.CancelSource.new()
+        let cut = scope { let t = fork { rt_cut_sleep(source) }; rt_pause(5); source.cancel(); t.join_ok() }
+        std.tasks.CancelSource.close(move source)
+        assert cut && rt_nearer_timer(0)
+    }
+}
+
+/// The timers that are set.
+priv fn rt_timers() -> u64 { let n = 0u64; for s in std.tasks.runtime_stats().schedulers { n += s.timers }; n }
+// rt_event_loop.rs: cancelled_timer_disarms. With 100 sleeps, since a scheduler may have a timer of its own.
+test "rt_event_loop: cancelled_timer_disarms" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let own = rt_schedulers()
+        let source = std.tasks.CancelSource.new()
+        let cut = Atomic.new<u64>(0)
+        let there = scope {
+            let ts = rt_tasks()
+            for _ in 0..100 { ts.push_linear(fork { if rt_cut_sleep(source) { let _ = rt_add(cut) } }) }
+            let there = 0u64
+            for _ in 0..2_000 { there = rt_timers(); if own == 0 || there >= 100 { break }; rt_pause(1) }
+            source.cancel()
+            rt_join(move ts)
+            there
+        }
+        std.tasks.CancelSource.close(move source)
+        assert rt_count(cut) == 100
+        if own > 0 { assert there >= 100 && rt_timers() <= own }
+    }
+}
+
+// rt_event_loop.rs: wake_from_another_thread_is_readable
+test "rt_event_loop: wake_from_another_thread_is_readable" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let q = std.sync.Channel.new<u64>(1)
+        let got = scope {
+            let t = fork { rt_recv(q, 0) }
+            rt_pause(5)
+            let u = fork { std.tasks.blocking() { let _ = q.try_send(7) } }
+            let got = t.join_ok()
+            u.join_ok()
+            got
+        }
+        q.release()
+        assert got == 7
+    }
+}
+
+priv fn rt_wait_in_scope(q: std.sync.Channel<u64>) -> u64 needs { std.tasks.Tasks } { scope { let t = fork { rt_recv(q, 0) }; t.join_ok() } }
+priv fn rt_send_in_scope(q: std.sync.Channel<u64>) needs { std.tasks.Tasks } { scope { let t = fork { let _ = q.try_send(5) }; t.join_ok() } }
+// rt_event_loop.rs: cross_loop_wake. The two loops are two threads with a scope each.
+test "rt_event_loop: cross_loop_wake" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let q = std.sync.Channel.new<u64>(1)
+        let got = scope {
+            let a = fork { std.tasks.blocking() { rt_wait_in_scope(q) } }
+            rt_pause(5)
+            let b = fork { std.tasks.blocking() { rt_send_in_scope(q) } }
+            b.join_ok()
+            a.join_ok()
+        }
+        q.release()
+        assert got == 5
+    }
+}
+
+// rt_event_loop.rs: tcp_round_trip
+test "rt_event_loop: tcp_round_trip" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (l, port) = rt_listen()?
+        let n = scope {
+            let t = fork { rt_ping(port, 1) }
+            let e = fork { if (try std.sys.Net.accept(l)) is .Ok(c) { rt_echo(std.os.into_raw(move c)) } }
+            let n = t.join_ok()
+            e.join_ok()
+            n
+        }
+        std.sys.Net.close_quiet(move l)
+        assert n == 1
+    }
+}
+
+// rt_event_loop.rs: io_readiness_is_readable. All tasks wait before each step of the other thread.
+test "rt_event_loop: io_readiness_is_readable" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (l, port) = rt_listen()?
+        let n = scope {
+            let e = fork { if (try std.sys.Net.accept(l)) is .Ok(c) { rt_echo(std.os.into_raw(move c)) } }
+            let t = fork { std.tasks.blocking() { rt_real_pause(10); rt_slow_ping(port) } }
+            let n = t.join_ok()
+            e.join_ok()
+            n
+        }
+        std.sys.Net.close_quiet(move l)
+        assert n == 4
+    }
+}
+/// Connects, and sends four bytes a little later. How many came back.
+priv fn rt_slow_ping(port: u16) -> u64 needs { std.sys.Net, std.sys.Clock } {
+    let c = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch { _ => return 0 }
+    rt_real_pause(10)
+    let _ = try std.sys.Net.send(c, std.bytes.of_str("ping"))
+    let b = std.bytes.Bytes.new()
+    while b.len() < 4 { let n = std.sys.Net.recv_upto(c, mut b, 4 - b.len()) catch { _ => 0 }; if n == 0 { break } }
+    std.sys.Net.close_quiet(move c)
+    b.len()
+}
+
+// rt_event_loop.rs: paused_clock_advances_in_an_idle_tick. The clock moves when no task can run, and not before.
+test "rt_event_loop: paused_clock_advances_in_an_idle_tick" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if time_stop() {
+            let ran = Atomic.new<bool>(false)
+            let t0 = time_now()
+            let (early, end) = scope {
+                let t = fork { rt_pause(20); time_now() }
+                let u = fork { rt_yield(); rt_set(ran); time_now() }
+                let early = u.join_ok()
+                (early, t.join_ok())
+            }
+            assert rt_is(ran) && early == t0 && end == t0 + 20 * TIME_MS
+        }
+    }
+}
+
+// rt_event_loop.rs: paused_timers_fire_at_their_deadlines
+test "rt_event_loop: paused_timers_fire_at_their_deadlines" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if time_stop() {
+            let ms = [30i64, 10, 20, 20, 3_600_000]
+            let q = std.sync.Channel.unbounded<(i64, u64)>()
+            let fired: Vec<(i64, u64)> = []
+            scope {
+                let ts = rt_tasks()
+                for i in 0..ms.len() {
+                    ts.push_linear(fork { let t0 = time_now(); rt_pause(ms[i]); let _ = q.try_send((ms[i], (time_now() - t0) / TIME_MS)) })
+                }
+                rt_join(move ts)
+            }
+            while q.try_recv() is .Ok(x) { fired.push(x) }
+            q.release()
+            assert fired == [(10, 10), (20, 20), (20, 20), (30, 30), (3_600_000, 3_600_000)]
+        }
+    }
+}
+
+// rt_event_loop.rs: timers_fire_on_the_real_clock
+test "rt_event_loop: timers_fire_on_the_real_clock" {
+    provide { std.sys.Host, std.tasks.PoolTasks, PipeSys } {
+        time_run_natively()
+        let early = Atomic.new<u64>(0)
+        let t0 = time_now()
+        scope {
+            let ts = rt_tasks()
+            for i in 1..=10i64 { ts.push_linear(fork { rt_pause(i * 5); if time_now() - t0 < i.to_u64() * 5 * TIME_MS { let _ = rt_add(early) } }) }
+            rt_join(move ts)
+        }
+        assert rt_count(early) == 0 && time_now() - t0 < 10_000 * TIME_MS
+    }
+}
+
+// rt_event_loop.rs: drop_cancels_tasks
+test "rt_event_loop: drop_cancels_tasks" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let ended = Atomic.new<u64>(0)
+        let t0 = std.tasks.TaskSet.run<u64, (), u64>(.{}, { move _ => { rt_pause(3_600_000); let _ = rt_add(ended) } }) { set =>
+            let p = set.spawner()
+            let _ = p.start(0)
+            p.release()
+            rt_pause(20)
+            polled_must(rt_count(ended) == 0)
+            time_now()
+        }
+        assert rt_count(ended) == 1 && time_now() - t0 < 5_000 * TIME_MS
+    }
+}

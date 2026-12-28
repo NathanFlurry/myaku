@@ -201,10 +201,18 @@ test "trampoline_for saves, nulls, and restores @__blood_export_jmp in native Rt
             assert !tracked_meta(memo).tls.contains("@__blood_export_jmp")
         }
 
-        // Program, HostExport, Shared, and WASM Library keep trampolines unguarded; native
+        // A program with catch points for tasks hides them from a callback, as a library does. // fork:fiber
+        let memo_p = emit_memo_for(m, LlvmTarget.X86_64Linux)
+        let traps_p = trap_table()
+        let ir_p = ltf_tramp_ir(m, mut memo_p, mut traps_p, LlvmTarget.X86_64Linux, unit_flags(), 4, ltf_cb_fall(), RtMode.Program)?
+        let hid = ltf_pos(ir_p, "  store ptr null, ptr %cb_jp_ptr, align 8\n")
+        let back = ltf_pos(ir_p, "  store ptr %cb_jp_back_ret, ptr %cb_jp_tp_ret, align 8\n")
+        assert hid < ltf_pos(ir_p, "%cb_was_err") && ltf_pos(ir_p, "%cb_was_err") < back
+        assert back < ltf_pos(ir_p, "  store ptr %cb_jp_back_abort, ptr %cb_jp_tp_abort, align 8\n")
+        // Other programs, HostExport, Shared, and WASM Library keep trampolines unguarded; native // fork:fiber
         // HostExport/Shared read @__blood_export_jmp only to tag their mask-save sentinel.
         for pair in [
-            (RtMode.Program, LlvmTarget.X86_64Linux),
+            (RtMode.Program, LlvmTarget.Aarch64Linux), // fork:fiber
             (RtMode.HostExport, LlvmTarget.X86_64Linux),
             (RtMode.Shared, LlvmTarget.X86_64Linux),
             (RtMode.Library, LlvmTarget.Wasm32Unknown),
@@ -248,7 +256,8 @@ test "emit_fn_unit wires RtMode.Library into callback trampolines without missin
 
     let u_prog = fixture_unit_input(w.clone(), 0, StepCount.Off, false)?
     let ir_prog = emit_fn_unit(u_prog)?
-    assert ir_prog.contains("@__blood_cb_") && !ir_prog.contains("%cb_jp_save")
+    assert ir_prog.contains("@__blood_cb_") && ir_prog.contains("%cb_jp_save") // fork:fiber
+    assert std.text.count(ir_prog, "\n@__blood_export_jmp = external hidden thread_local") == 1 // fork:fiber
 
     let u_lib = fixture_unit_input(w, 0, StepCount.Off, false)?
     u_lib.rt_mode = RtMode.Library
@@ -283,7 +292,8 @@ test "library trap handlers guard recursive traps with @__blood_in_trap, clear o
         assert rt_fn.contains("bad:\n  call void @_exit(i32 101)\n  unreachable\n")
 
         let prog_ir = unit_rt_ir(RtInput { target: triple.clone(), arena_capacity_bytes: 65536, unchecked_bounds: false })?
-        assert !prog_ir.contains("@__blood_in_trap")
+        // A program on x86-64 Linux has catch points for tasks. // fork:fiber
+        assert prog_ir.contains("@__blood_in_trap") == (triple == "x86_64-unknown-linux-gnu")
         let prog_rt_fn = ltf_extract_fn(prog_ir, "define hidden void @__blood_rt_trap(")
         assert prog_rt_fn.contains("bad:\n  call void @_exit(i32 101)\n  unreachable\n")
     }
@@ -560,7 +570,9 @@ test "emit_fn_unit wires RtMode.Library into ObjC block helpers without missing-
             let u_prog = fixture_unit_input(w.clone(), 0, StepCount.Off, false)?
             u_prog.apple_objc = is_darwin
             let ir_prog = emit_fn_unit(u_prog)?
-            assert ir_prog.contains("@__blood_blk_invoke_") && !ir_prog.contains("%cb_jp_save")
+            // An entry that C may call hides the catch point of a task in a program, a block does not. // fork:fiber
+            let hides = exported && triple == "x86_64-unknown-linux-gnu"
+            assert ir_prog.contains("@__blood_blk_invoke_") && ir_prog.contains("%cb_jp_save") == hides
 
             let u_lib = fixture_unit_input(w, 0, StepCount.Off, false)?
             u_lib.rt_mode = RtMode.Library

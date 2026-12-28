@@ -59,3 +59,27 @@ test "K2 cold closes equal the lazy reader when a test lays out a std struct (wi
         }
     }
 }
+
+test "a test's program names the errors that test can raise and no other type of the package" {
+    provide { std.os.Libc, std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let d = kp_generic("==")
+            d.ops.push(.Upsert { unit: blood.ingest.SourceUnit { path: "src/raises.blood", batch: "app", text: "namespace app; enum Broken { Closed, Reset } struct Quiet { v: u64 } fn boom(q: Quiet) -> u64 fails { Broken } { if q.v > 0u64 { fail Broken.Reset } else { q.v } } test \"raises\" { let q = Quiet { v: 7u64 }; let _ = boom(q)? }" } })
+            let _ = kp_accept(d)?
+            let pin = kp_prepare(d)?
+            let roots = k2_roots(mut pin.owner, pin.decls, .Default)?
+            let products = [blood.query.member_product(r.id, .Test) for r in roots if !(r.kind is .Definition)]
+            pin.q.mode = .Cold
+            pin.q.copy_answers = true
+            pin.q.scope = .Roots(products.clone())
+            let cs = k2_check_group(pin.owner, pin.owner.view().fence(), pin.q)?
+            let named: Set<str> = Set.new()
+            for p in products {
+                let program = cs.closed(p)?
+                for nm in program.sigs.names { let _ = named.insert(nm.clone()) }
+            }
+            assert named.contains("app.Broken")
+            assert !named.contains("app.Quiet")
+        }
+    }
+}

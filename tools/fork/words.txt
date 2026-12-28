@@ -1,0 +1,138 @@
+# Who may take which words of the memory that several files of the task runtime share. One line per range:
+#   <place> <lane> <from> <to> <for what>          from and to in bytes, `to` not included; for `op` they are numbers
+# Places:
+#   task     the block of FIBER_BLOCK bytes at the top of a task's stack (constants FB_)
+#   task+    past the end of today's block: its lane enlarges the block by exactly this
+#   sched    a scheduler's page of FS_BYTES (constants FS_)
+#   shared   the page all schedulers share, before the wait table at FG_TABLE (constants FG_)
+#   thread   the thread's own words, TLS_BYTES (constants TLS_)
+#   op       operations of det_sched_dispatch (constants FIBER_OP_)
+# The lane `used` stands for what was taken when the ranges were given out.
+#
+# Rules:
+# - A patch takes words from its own range only and adds each to std/rt/fiber_layout_tests.blood in the same revision.
+#   A patch that needs more asks the owner of the main line, who gives it out of what no line names.
+# - A new stack's block is zero. A reused one keeps what the last task left: clear your word where the task is made.
+# - The root task's block lies inside the scheduler's page at FS_ROOT. Nothing maps or clears it again between two scopes.
+# - A deadline's record is a task block cut off after FIBER_DEADLINE_BYTES (104). It has none of the words here, so do not
+#   read one before you know that the block is a task's (FB_WADDR is FIBER_KEY_DEADLINE for such a record).
+# - A word that fiber_tls_swap moves must also fit FiberCall.words in std/rt/fiber_block.blood: 40 words from FB_TLS on, so
+#   they end at byte 448. What fiber_own_swap moves lies behind them and is not in that array.
+# - A thread word needs a line in tls-words.txt, and fiber_tls_mark_free and fiber_tls_free_intact must leave it out.
+#
+# place	lane	from	to	for
+task	used	0	448	the words of std/rt/fiber_layout_tests.blood; 448 to 511, the values until fk-locals, are free
+task	fk-move-state	512	576	six words of the compiler and two counts, switched by fiber_own_swap
+task	fk-handoff	576	608	off its stack, a wake that came too early, the test hooks
+task	fk-stay	608	640	the held bits and what counts them
+task	fk-move-timers	640	656	the heap its timer is in
+task	fk-move-edges	656	672	stack lists, a poll wake
+task	cc-trap	672	688	guarded
+task	fk-trap	688	720	trap guards, the member's record
+task	fk-observe	720	752	waiting since, woken at
+task	fk-steal-a	768	784	
+task	fk-steal-b	784	800	turns in a row in the run-next place
+task	fk-sched-small	800	816	
+task	fk-blocking	816	832	
+task	fk-block-leave	832	848	
+task	fk-poller	848	864	
+task	fk-poller-tail	864	872	
+task	fk-spare	872	880	
+task	fk-testmode	880	896	
+task	fk-kernel-no	896	904	
+task	fk-stacks	904	920	
+task	fk-wait-any	920	936	
+task	sp-costs	936	952	
+task	fk-scope-ext	952	960	
+task	fk-locals	1024	1536	64 values
+#
+sched	used	0	432	the first four files' words, with the gaps between them
+sched	fk-sched-small	432	464	
+sched	fk-spare	464	480	
+sched	fk-blocking	480	496	
+sched	fk-trap	496	512	
+sched	used	512	560	std/rt/fiber_io.blood
+sched	fk-kernel-no	560	592	
+sched	fk-poller	592	656	
+sched	fk-poller-tail	656	688	
+sched	used	768	936	std/rt/fiber_stack.blood
+sched	fk-stacks	936	1000	
+sched	used	1000	1016	std/rt/fiber_det.blood
+sched	fk-observe	1024	1536	two histograms of 32 counts
+sched	used	1536	1568	std/rt/fiber_det.blood
+sched	fk-handoff	1568	1632	the idle stack, a task to publish after the switch
+sched	fk-stay	1632	1664	the private queue
+sched	fk-move-timers	1664	1728	the heap's lock and the published next deadline, on a line of their own
+sched	fk-move-state	1728	1744	
+sched	fk-move-edges	1744	1760	
+sched	fk-cancel-list	1760	1792	
+sched	used	1792	1824	the stall words
+sched	fk-testmode	1824	1856	
+sched	fk-steal-a	1856	1984	the ends of the ring, a line each, and where it is; the ring itself needs a mapping
+sched	fk-steal-b	1984	2048	run next
+sched	used	2048	3584	the root task's block; its last 512 bytes are unused, as its values are its thread's
+sched	fk-observe	3584	3840	counters
+#
+shared	used	0	4736	the words of std/rt/fiber_layout_tests.blood, with the gaps between them
+shared	fk-handoff	4736	4864	
+shared	fk-stacks	4864	4992	
+shared	fk-blocking	4992	5504	four classes of 128 bytes
+shared	fk-block-leave	5504	5568	
+shared	fk-kernel-no	5568	5632	
+shared	fk-steal-a	5632	5760	
+shared	fk-steal-b	5760	6016	the injection queue, the searchers
+shared	fk-observe	6016	6144	
+shared	fk-poller	6144	6400	
+shared	fk-spare	6400	6464	
+shared	fk-names	6464	6528	
+shared	fk-move-timers	6528	6592	
+shared	cc-stamp	6592	6656	
+shared	fk-trap	6656	6720	trapped tasks, retired stacks
+shared	fk-testmode	6720	6784	
+shared	fk-poller-tail	6784	6848	
+shared	fk-cancel-list	6848	6912	
+shared	fk-locals	6912	6976	retired stacks
+shared	fk-stay	6976	7040	
+shared	fk-sched-small	7040	7104	
+shared	fk-move-edges	7104	7168	
+shared	fk-child	7168	7232	
+shared	fk-stdio	7232	7296	
+shared	used	7296	7360	std/rt/fiber_room.blood
+#
+thread	used	0	344	words 0 to 42 of tls-words.txt
+thread	fk-locals	344	352	where the 64 values are, on threads
+thread	fk-trap	352	360	
+thread	cc-trap	360	368	
+thread	fk-names	368	376	
+thread	fk-testmode	376	384	
+thread	fk-observe	448	456	
+thread	fk-handoff	456	464	
+thread	fk-stay	464	472	
+thread	fk-steal-a	472	480	
+#
+op	used	0	51	
+op	fk-handoff	51	55	
+op	fk-stay	55	59	
+op	fk-move-timers	59	63	
+op	fk-move-edges	63	67	
+op	fk-kernel-no	67	71	
+op	fk-wait-any	71	75	
+op	fk-wake	75	79	
+op	fk-cancel-list	79	83	
+op	fk-blocking	83	87	
+op	fk-block-leave	87	91	
+op	fk-stacks	91	95	
+op	fk-observe	95	103	
+op	fk-trap	103	107	
+op	cc-trap	107	111	
+op	fk-steal-a	111	115	
+op	fk-steal-b	115	119	
+op	fk-poller	119	123	
+op	fk-testmode	123	127	
+op	fk-locals	127	131	
+op	fk-names	131	135	
+op	fk-child	135	139	
+op	fk-stdio	139	143	
+op	used	143	144	FIBER_OP_FORK
+op	used	144	146	FIBER_OP_DUE_ADD, FIBER_OP_DUE_TAKE
+op	fk-poller-tail	146	150	

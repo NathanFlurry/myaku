@@ -529,10 +529,10 @@ priv fn finish_prepend_dispatch(run_ids: Vec<blood.Hash>, mut units: Vec<blood.l
     let by_id = blood.link.hash_rows([lu.id for lu in units]); let sig_rows = blood.link.dispatch_sig_rows(all); let cases: Vec<blood.link.DispatchCase> = []; let target_syms: Vec<compiler.SymbolHash> = []; let all_named = true
     for rid in run_ids {
         let lu = units[(by_id.get_cloned(rid) ?? fail CloseFinishFault.MissingEntry { hash: rid }).to_u64()]
-        cases.push(try { blood.link.dispatch_case_with_rows(lu.unit, lu.refs, all, sig_rows)? } catch { blood.Unsupported { feature, site } => fail CloseFinishFault.Unsupported { item: "dispatch", gap: blood.Unsupported { feature, site } }, std.Malformed { at } => fail CloseFinishFault.Malformed { item: "dispatch", at } })
+        cases.push(try { blood.link.dispatch_case_with_rows(lu.unit, lu.refs, all, sig_rows)? } catch { blood.Unsupported { feature, site, rule } => fail CloseFinishFault.Unsupported { item: "dispatch", gap: blood.Unsupported { feature, site, rule } }, std.Malformed { at } => fail CloseFinishFault.Malformed { item: "dispatch", at } })
         match lu.symbol { Option.Some(sym) => target_syms.push(compiler.symbol_hash(sym)), Option.None => { all_named = false } }
     }
-    let d = try { blood.link.dispatch_solved_unit(run_ids, cases)? } catch { blood.Unsupported { feature, site } => fail CloseFinishFault.Unsupported { item: "dispatch", gap: blood.Unsupported { feature, site } } }
+    let d = try { blood.link.dispatch_solved_unit(run_ids, cases)? } catch { blood.Unsupported { feature, site, rule } => fail CloseFinishFault.Unsupported { item: "dispatch", gap: blood.Unsupported { feature, site, rule } } }
     let d_hash = d.hash
     let drefs = blood.link.dispatch_unit_refs(d_hash, run_ids, cases)
     let dlu = blood.link.LinkUnit { id: d_hash, unit: move d, refs: drefs, symbol: if all_named { Option.Some(compiler.entry_symbol("report", target_syms)) } else { Option.None } }
@@ -589,7 +589,7 @@ priv fn finish_decode_unit(cu: FinalUnit) -> compiler.BirFunction fails { CloseF
     try {
         blood.link.decode_unit_body(cu.unit)?
     } catch {
-        blood.Unsupported { feature, site } => fail CloseFinishFault.Unsupported { item: finish_item(cu.unit.symbol, cu.content), gap: blood.Unsupported { feature, site } }
+        blood.Unsupported { feature, site, rule } => fail CloseFinishFault.Unsupported { item: finish_item(cu.unit.symbol, cu.content), gap: blood.Unsupported { feature, site, rule } }
         std.Malformed { at } => fail CloseFinishFault.Malformed { item: finish_item(cu.unit.symbol, cu.content), at }
     }
 }
@@ -735,7 +735,7 @@ fn finish_closed_program_with_digests(target: str, entry_seed: CloseEntrySeed, m
     // once, instead of a closure comparison through a unit index per probe. Equal ids stay stable.
     if units.len() > 1 { units.sort_by_key(|u: blood.link.LinkUnit| -> (u64, u64, u64, u64) { (u.id.a.swap_bytes(), u.id.b.swap_bytes(), u.id.c.swap_bytes(), u.id.d.swap_bytes()) }) }
     try { blood.link.check_subjects(all)? } catch {
-        blood.Unsupported { feature, site } => fail CloseFinishFault.Unsupported { item: "signatures", gap: blood.Unsupported { feature, site } }
+        blood.Unsupported { feature, site, rule } => fail CloseFinishFault.Unsupported { item: "signatures", gap: blood.Unsupported { feature, site, rule } }
     }
     for i in 0..all.lineages.len() {
         if i < all.sig_count() && { let sig = all.sig_view(i); !(sig.node is blood.SigNode.Const) } { all.defs[i] = blood.DefSubject.id(all.lineages[i]) }
@@ -753,7 +753,7 @@ fn finish_closed_program_with_digests(target: str, entry_seed: CloseEntrySeed, m
         try {
             blood.link.expand_symbol_units(mut units, mut all, mut rt, blood.link.SymbolExpandInput { roots: [blood.link.SymbolRoot { def: h, sym: syms.base.get_cloned(h) } for h in seed_ids], base_syms: syms.base.clone(), twins, slot_syms: if twin_count > 0 { syms.slot_edges.clone() } else { Map.new() } })?
         } catch {
-            blood.Unsupported { feature, site } => fail CloseFinishFault.Unsupported { item: "symbols", gap: blood.Unsupported { feature, site } }
+            blood.Unsupported { feature, site, rule } => fail CloseFinishFault.Unsupported { item: "symbols", gap: blood.Unsupported { feature, site, rule } }
         }
     }
     let has_dispatch = seed is CloseEntrySeed.Tests { .. }
@@ -814,11 +814,11 @@ fn finish_closed_program_with_digests(target: str, entry_seed: CloseEntrySeed, m
     for c in move consts {
         let row = (def_rows.get_cloned(c.def) ?? fail CloseFinishFault.MissingConstSig { def: c.def }).to_u64()
         let cid = match c.symbol { Option.Some(sym) => blood.link.unit_id_symbol(finish_check_sym(mut seen_syms, sym, c.def)?), Option.None => blood.link.unit_id_content(c.def) }
-        let slice = try { blood.link.nominal_field_keys(c.ty.types, c.ty.root, row, all, mut nom_keys, 0)?; blood.link.const_slice_from_baked(cid, c, row, all)? } catch { blood.Unsupported { feature, site } => fail CloseFinishFault.Unsupported { item: finish_item(c.symbol, c.def), gap: blood.Unsupported { feature, site } } }
+        let slice = try { blood.link.nominal_field_keys(c.ty.types, c.ty.root, row, all, mut nom_keys, 0)?; blood.link.const_slice_from_baked(cid, c, row, all)? } catch { blood.Unsupported { feature, site, rule } => fail CloseFinishFault.Unsupported { item: finish_item(c.symbol, c.def), gap: blood.Unsupported { feature, site, rule } } }
         for lh in slice.defs { if root_seen.insert(lh) { nom_roots.push(lh) } }
         const_by_id.insert(cid, final_consts.len()); final_consts.push(FinalConst { id: cid, row, baked: c, slice })
     }
-    let nom_list = try { blood.link.nominal_closure_mut(nom_roots, nom_keys, mut all, mut def_rows, blood.link.LinearPolicy.AllowWithProof)? } catch { blood.Unsupported { feature, site } => fail CloseFinishFault.Unsupported { item: "nominals", gap: blood.Unsupported { feature, site } } }
+    let nom_list = try { blood.link.nominal_closure_mut(nom_roots, nom_keys, mut all, mut def_rows, blood.link.LinearPolicy.AllowWithProof)? } catch { blood.Unsupported { feature, site, rule } => fail CloseFinishFault.Unsupported { item: "nominals", gap: blood.Unsupported { feature, site, rule } } }
     let nominals = Map.with_capacity<blood.link.LayoutId, blood.link.NominalLayout>(nom_list.len()); let nominal_order: Vec<blood.link.LayoutId> = Vec.with_capacity<blood.link.LayoutId>(nom_list.len())
     for n in move nom_list {
         let lh = blood.link.nominal_layout_id(n)

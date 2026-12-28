@@ -16,7 +16,7 @@ priv fn tramp_abort_block(mut out: str, m: BirModule, mut memo: EmitMemo, target
     out.push("cb_abort:\n")
     if m.uses_arena { out.push("  br i1 %cb_arena_owned, label %cb_abort_out, label %cb_abort_ret\ncb_abort_out:\n  call void ${cb_arena_exit_sym()}()\n  br label %cb_abort_ret\ncb_abort_ret:\n") }
     push_cb_sentinel_pop(mut out, embeds_eh, mask_node, pal)
-    if cdylib_firewall(rt_mode, target) { push_cb_jmp_restore(mut out, "abort") }
+    if callback_hides_catch(rt_mode, target) { push_cb_jmp_restore(mut out, "abort") } // fork:fiber
     out.push(export_cont_restore_from_ptr_ir(target, "cba", "%cb_csave", "cba_done"))
     out.push("cba_done:\n")
     out.push(ret_ir)
@@ -24,7 +24,7 @@ priv fn tramp_abort_block(mut out: str, m: BirModule, mut memo: EmitMemo, target
     // initialized, so only the arena ownership flag and firewall state saved in `head` are live.
     out.push("cb_abort_pre:\n")
     if m.uses_arena { out.push("  br i1 %cb_arena_owned, label %cb_abpre_out, label %cb_abpre_ret\ncb_abpre_out:\n  call void ${cb_arena_exit_sym()}()\n  br label %cb_abpre_ret\ncb_abpre_ret:\n") }
-    if cdylib_firewall(rt_mode, target) { push_cb_jmp_restore(mut out, "abpre") }
+    if callback_hides_catch(rt_mode, target) { push_cb_jmp_restore(mut out, "abpre") } // fork:fiber
     out.push(ret_ir)
 }
 
@@ -245,7 +245,7 @@ priv fn tramp_fails_enum_matches(m: BirModule, res: BirEnumDef, nom: BirEnumDef)
 /// `ffi.Ctx` (or TLS fallback), restores the arena watermark, and unwinds `fails` via the stack
 /// `Env` error slot. A slice its closure takes as `view str` is C's bytes becoming Blood's, so
 /// its UTF-8 check needs the bound validator: an unbound one is the gap, never a silently skipped
-/// check. Under [[cdylib_firewall]], saves and nulls `@__blood_export_jmp` before the first trap
+/// check. Under [[callback_hides_catch]], saves and nulls `@__blood_export_jmp` before the first trap
 /// check (including `callback_off_thread`) and restores it on both normal and `cb_abort` returns
 /// after arena cleanup, so a trap inside a callback exits instead of jumping across intervening C
 /// frames.
@@ -298,7 +298,7 @@ pub fn trampoline_for(mut rows: Vec<EmitRow>, m: BirModule, mut memo: EmitMemo, 
     let suffix = memo_cb_tag(m, memo, key)?
     let ctx_mode = cb_ctx_mode(m, f, cb)
     let is_fallible = f.fails is Option.Some
-    let guard_jmp: bool = cdylib_firewall(rt_mode, target)
+    let guard_jmp: bool = callback_hides_catch(rt_mode, target) // fork:fiber
     let embeds_eh: bool = darwin_frame_eh(target, rt_mode, apple_objc)
     let cb_uw_eh: bool = !embeds_eh && target_is_darwin(target) && apple_objc
     let unwind_eh: bool = embeds_eh || cb_uw_eh
@@ -410,6 +410,7 @@ pub fn trampoline_for(mut rows: Vec<EmitRow>, m: BirModule, mut memo: EmitMemo, 
     }
     if m.uses_arena { track_tls(mut memo, ["@__blood_arena_base", "@__blood_arena_wm"]) }
     if eh_tracked_tls.len() > 0u64 { track_tls(mut memo, eh_tracked_tls) }
+    tls_text_fresh(mut out, rt_mode, target)
     rows.push(text_def_row("@__blood_cb_$suffix", out, true))
 }
 

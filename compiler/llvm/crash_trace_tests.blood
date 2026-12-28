@@ -449,6 +449,8 @@ test "bounds trap reports index and len, trims #<12hex> blame, prints file:line 
         assert rs.status is std.sys.Exit.Code { code: 101 }
         assert rs.stderr.contains("blood trap: bounds_check in rt.idx at src/main.blood:4: index 5 out of bounds for len 3\n")
         assert rs.stderr.contains("backtrace:\n  #0 0x") && rs.stderr.contains("  #1 0x")
+        // Without names a line has the offset from the start of the code, on Linux. // fork:fiber
+        if std.os.linux() { assert rs.stderr.contains(" (+0x") }
         assert !rs.stderr.contains("rt.caller") && !rs.stderr.contains("mh_execute_header")
 
         std.os.remove_all(dir)?

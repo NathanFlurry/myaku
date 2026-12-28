@@ -228,6 +228,7 @@ test "a slab's last remote free releases it, and a free after that traps double_
     rt_store_u64(s, SLAB_OUT, 1u64)
     rt_atomic_store_u64(at, 0u64, 2u64)
     assert !slab_foreign(s, b, k) && slab_class(s) == k
+    rt_store_u64(s, SLAB_LIST, SLAB_SHARED + 1u64) // fork:fiber, no other test's thread may take it over
     slab_abandon(s)
     assert rt_atomic_load_u64(s, SLAB_REMOTE) == 0xFFFF_FFFF_FFFF_FFFFu64 && !slab_foreign(s, b, k)
     slab_give(k, b, false)
@@ -251,6 +252,7 @@ test "an abandoned slab's count releases it only at zero, and a peer's free leav
     slab_clear(s)
     slab_set_class(s, k)
     rt_store_u64(s, SLAB_OUT, 2u64)
+    rt_store_u64(s, SLAB_LIST, SLAB_SHARED + 1u64) // fork:fiber, no other test's thread may take it over
     slab_abandon(s)
     let b = s + SLAB_HEADER
     assert rt_atomic_load_u64(s, SLAB_REMOTE) == 0xFFFF_FFFF_FFFF_FFFEu64
@@ -278,6 +280,7 @@ test "a slab abandoned with every block already back releases itself, not one fr
     rt_store_u64(s, SLAB_OUT, 3u64)
     rt_atomic_store_u64(s, SLAB_REMOTE, 3u64)
     rt_atomic_store_u64(at, 0u64, 2u64)
+    rt_store_u64(s, SLAB_LIST, SLAB_SHARED + 1u64) // fork:fiber, no other test's thread may take it over
     slab_abandon(s)
     assert rt_atomic_load_u64(s, SLAB_REMOTE) == 0u64 && slab_class(s) != k
     assert !slab_owned(s, 8u64) && slab_foreign(s, s + SLAB_HEADER, k)
@@ -316,6 +319,7 @@ test "a plain run marks a block a peer freed, so one block freed twice cannot em
     slab_clear(s)
     slab_set_class(s, k)
     rt_store_u64(s, SLAB_OUT, 2u64)
+    rt_store_u64(s, SLAB_LIST, SLAB_SHARED + 1u64) // fork:fiber, no other test's thread may take it over
     slab_abandon(s)
     let b = s + SLAB_HEADER
     assert !slab_remote_freed(s, b, k)
@@ -411,6 +415,7 @@ test "slab_retire, slab_abandon and slab_abandon_all run scrub checks on intact 
     rt_store_u64(table, SLAB_KEPT_N_AT, saved_kept_n)
     rt_store_u64(table, SLAB_OWNED_AT, saved_owned)
     assert slab_class(s1) != k
+    rt_store_u64(s2, SLAB_LIST, SLAB_SHARED + 1u64) // fork:fiber, no other test's thread may take it over
     slab_abandon(s2)
     assert slab_class(s2) != k && rt_atomic_load_u64(at, 0u64) == 2u64
     let scratch = rt_alloc(BUF_CACHE_EXT_BYTES)
@@ -496,6 +501,7 @@ test "slab_retire caps pool workers at SLAB_KEEP_WORKER and slab_trim_pool aband
     slab_clear(s_full_live); slab_set_class(s_full_live, 0u64); rt_atomic_store_u64(s_full_live, SLAB_OWNER, scratch)
     let live_blk = slab_pop(s_full_live, 0u64, false)
     ring_push(scratch, 0u64, SLAB_FULL, s_full_live)
+    rt_store_u64(s_full_live, SLAB_LIST, SLAB_SHARED + 1u64) // fork:fiber, no other test's thread may take it over
     slab_clear(s_k1); slab_set_class(s_k1, 0u64); rt_atomic_store_u64(s_k1, SLAB_OWNER, scratch)
     slab_clear(s_k2); slab_set_class(s_k2, 0u64); rt_atomic_store_u64(s_k2, SLAB_OWNER, scratch)
     rt_store_u64(scratch, SLAB_KEPT_AT, 0u64); rt_store_u64(scratch, SLAB_KEPT_N_AT, 0u64)

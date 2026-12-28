@@ -1,0 +1,231 @@
+/// The part of a Linux signal watcher that belongs to the process: a handler that catches a watched signal on
+/// whatever thread the kernel hands it to.
+///
+/// `signalfd` alone reads a signal only while every thread has it blocked, and a thread can change no mask but its own.
+/// A watcher opened after the program started threads (the workers of cheap tasks, the helpers of blocking calls, a
+/// thread of a C library) was therefore no protection: the kernel handed SIGTERM to one of those and the process
+/// ended. A disposition is one for the process, as in Tokio (`tokio/src/signal/unix.rs`, `signal_enable`) and Go. So
+/// from the first watcher of a signal to the last a handler is installed. It adds one to an `eventfd` that all
+/// watchers of the signal share, and one of them reads it, as one of them reads a `signalfd`.
+///
+/// A watcher's descriptor is an epoll set of these and of a `signalfd`, which still reads the signal where every thread
+/// has it blocked, for example in a program whose parent left SIGTERM blocked.
+///
+/// Rejected: blocking the watched signals in every scheduler thread. It leaves out the main thread, the helpers and the
+/// threads of C libraries, changes the mask that C code on a scheduler sees, and a mask can only be put back by its
+/// own thread, so a watcher closed on another core would leave signals blocked.
+namespace std.sys;
+
+// Words of the block at `SIG_TBL_CATCH`, written under the table's lock and read by the handler without it: for each
+// signal number below 32 its `eventfd` plus one, the mask of signals whose handler is installed, a 1 to write, the
+// disposition each watched signal had, and how many watchers of it are a batch's guard (`batch_guard_claim`).
+priv const CATCH_FDS: u64 = 0u64;
+priv const CATCH_ON: u64 = 128u64;
+priv const CATCH_ONE: u64 = 136u64;
+priv const CATCH_SAVED: u64 = 144u64;
+priv const CATCH_SAVED_BYTES: u64 = 152u64;
+priv const CATCH_GUARDS: u64 = 1056u64;
+priv const CATCH_BYTES: u64 = 1080u64;
+
+/// `SA_RESTART`, so that most system calls go on, and `SA_ONSTACK`: the thread's own signal stack, not a task's.
+priv const CATCH_FLAGS: i32 = 0x1800_0000i32;
+
+/// What an event of a watcher's epoll set names: the watched signal's index, or [[CATCH_BLOCKED]] and the `signalfd`
+/// above bit 8.
+priv const CATCH_BLOCKED: u64 = 0xFFu64;
+
+@target(os: "linux")
+priv shareable extern service SignalCatchSys {
+    fn write(fd: i32, at: u64, n: u64) -> i64 = "write";
+    fn close(fd: i32) -> i32 = "close";
+}
+
+@target(os: "linux")
+priv shareable extern service SignalCatchSym {
+    @c_symbol("blood_sys_signal_catch") fn handler() -> std.ffi.CFn<fn(i32)>;
+}
+
+/// The handler. The write cannot fail and so leaves `errno` alone: an `eventfd` made here is never closed, or a handler
+/// still running on another thread could write into a file that got its number, and its count does not fill up.
+@c_fn("blood_sys_signal_catch", signal_safe: true)
+@overflow(wrap)
+priv fn signal_catch(num: i32) needs { SignalCatchSys } {
+    if std.os.target_os() != 0u8 || num <= 0i32 || num > 31i32 { return }
+    let tbl: u64 = std.rt.atomic_load_at<u64>(std.rt.root_at(std.rt.ROOT_SIGNALS_TABLE), std.sync.Ordering.Acquire);
+    if tbl == 0u64 { return }
+    let fd: u32 = std.rt.atomic_load_at<u32>(tbl + SIG_TBL_CATCH + CATCH_FDS + num.to_u64() * 4u64, std.sync.Ordering.Acquire);
+    if fd != 0u32 { let _ = SignalCatchSys.write((fd - 1u32).to_i32(), tbl + SIG_TBL_CATCH + CATCH_ONE, 8u64) }
+}
+
+priv fn catch_handler() -> u64 {
+    if !std.os.linux() { return 0u64 };
+    provide { SignalCatchSym, SignalCatchSys } {
+        // Keeps the function reachable for its symbol.
+        if false { signal_catch(0i32) };
+        SignalCatchSym.handler().raw()
+    }
+}
+
+/// Closes a descriptor of a watcher.
+priv fn catch_close(fd: i32) {
+    if !std.os.linux() || fd < 0i32 { return () };
+    std.rt.fiber_fd_forget(fd);
+    let _ = provide { SignalCatchSys } { SignalCatchSys.close(fd) };
+}
+
+priv fn catch_on_get(tbl: u64) -> u8 {
+    std.rt.atomic_load_at<u32>(tbl + SIG_TBL_CATCH + CATCH_ON, std.sync.Ordering.Relaxed).to_u8()
+}
+
+priv fn catch_on_set(tbl: u64, mask: u8) {
+    std.rt.atomic_store_at<u32>(tbl + SIG_TBL_CATCH + CATCH_ON, mask.to_u32(), std.sync.Ordering.Relaxed)
+}
+
+priv fn catch_no_action() -> std.os.LinuxSigaction {
+    std.os.LinuxSigaction { handler: 0u64, mask: [0u64; 16], flags: 0i32, pad: 0i32, restorer: 0u64 }
+}
+
+priv fn catch_saved_get(tbl: u64, i: u64) -> std.os.LinuxSigaction {
+    let at: u64 = tbl + SIG_TBL_CATCH + CATCH_SAVED + i * CATCH_SAVED_BYTES;
+    let act: std.os.LinuxSigaction = catch_no_action();
+    act.handler = std.rt.atomic_load_at<u64>(at, std.sync.Ordering.Relaxed);
+    act.flags = std.rt.atomic_load_at<i32>(at + 8u64, std.sync.Ordering.Relaxed);
+    act.restorer = std.rt.atomic_load_at<u64>(at + 16u64, std.sync.Ordering.Relaxed);
+    for w: u64 in 0u64..16u64 { act.mask[w] = std.rt.atomic_load_at<u64>(at + 24u64 + w * 8u64, std.sync.Ordering.Relaxed) };
+    act
+}
+
+priv fn catch_saved_set(tbl: u64, i: u64, act: std.os.LinuxSigaction) {
+    let at: u64 = tbl + SIG_TBL_CATCH + CATCH_SAVED + i * CATCH_SAVED_BYTES;
+    std.rt.atomic_store_at<u64>(at, act.handler, std.sync.Ordering.Relaxed);
+    std.rt.atomic_store_at<i32>(at + 8u64, act.flags, std.sync.Ordering.Relaxed);
+    std.rt.atomic_store_at<u64>(at + 16u64, act.restorer, std.sync.Ordering.Relaxed);
+    for w: u64 in 0u64..16u64 { std.rt.atomic_store_at<u64>(at + 24u64 + w * 8u64, act.mask[w], std.sync.Ordering.Relaxed) }
+}
+
+/// The shared `eventfd` of watched signal `i`, made at its first watcher and kept.
+priv fn catch_fd(tbl: u64, i: u64) -> i32 needs { std.os.EpollSys } fails { std.os.Errno } {
+    if !std.os.linux() { fail std.os.Errno { code: std.os.ENOSYS } };
+    let at: u64 = tbl + SIG_TBL_CATCH + CATCH_FDS + signal_number_at(i).to_u64() * 4u64;
+    let had: u32 = std.rt.atomic_load_at<u32>(at, std.sync.Ordering.Relaxed);
+    if had != 0u32 { return (had - 1u32).to_i32() };
+    let fd: i32 = std.os.EpollSys.eventfd(0u32, std.os.EFD_NONBLOCK_CLOEXEC)?;
+    std.rt.fiber_fd_forget(fd);
+    std.rt.atomic_store_at<u64>(tbl + SIG_TBL_CATCH + CATCH_ONE, 1u64, std.sync.Ordering.Relaxed);
+    std.rt.atomic_store_at<u32>(at, fd.to_u32() + 1u32, std.sync.Ordering.Release);
+    fd
+}
+
+/// Whether the `eventfd` `fd` held a signal, which is taken.
+priv fn catch_take(fd: i32) -> bool needs { std.os.EpollSys } {
+    if !std.os.linux() { return false };
+    let buf: std.os.EventFdBuf = std.os.EventFdBuf { value: 0u64 };
+    loop {
+        let code: i32 = try { let _ = std.os.EpollSys.eventfd_read(fd, mut buf, 8u64)?; 0i32 } catch { std.os.Errno { code } => code };
+        if code != std.os.EINTR { break code == 0i32 }
+    }
+}
+
+/// Adds `fd` to the epoll set `ep`, its events naming `what`.
+priv fn catch_add(ep: i32, fd: i32, what: u64) needs { std.os.EpollSys } fails { std.os.Errno } {
+    if !std.os.linux() { fail std.os.Errno { code: std.os.ENOSYS } };
+    let _ = std.os.EpollSys.epoll_ctl(ep, std.os.EPOLL_CTL_ADD, fd, std.os.ep_entry_for(std.os.host_cpu(), std.os.EPOLLIN, what))?;
+}
+
+/// The epoll set of a watcher of `mask` that reads blocked signals from `sig_fd`. The caller holds the table's lock.
+priv fn catch_open(tbl: u64, mask: u8, sig_fd: i32) -> i32 needs { std.os.EpollSys } fails { std.os.Errno } {
+    if !std.os.linux() { fail std.os.Errno { code: std.os.ENOSYS } };
+    let ep: i32 = std.os.EpollSys.epoll_create1(std.os.EPOLL_CLOEXEC)?;
+    // A foreign `close` may have left the number marked as watched.
+    std.rt.fiber_fd_forget(ep);
+    let code: i32 = try {
+        catch_add(ep, sig_fd, CATCH_BLOCKED | (sig_fd.to_u64() << 8u64))?;
+        for i in 0..WATCHED_BITS {
+            if (mask & (1u64 << i).to_u8()) != 0u8 { catch_add(ep, catch_fd(tbl, i)?, i)? }
+        };
+        0i32
+    } catch {
+        std.os.Errno { code } => code,
+    };
+    if code != 0i32 {
+        catch_close(ep);
+        fail std.os.Errno { code }
+    };
+    ep
+}
+
+/// Installs the handler for every signal in `mask` that has none. The caller holds the table's lock.
+priv fn catch_install(tbl: u64, mask: u8) needs { std.os.EpollSys, std.sys.ProcSys } {
+    if !std.os.linux() { return () };
+    let on: u8 = catch_on_get(tbl);
+    for i in 0..WATCHED_BITS {
+        let bit: u8 = (1u64 << i).to_u8();
+        if (mask & bit) != 0u8 && (on & bit) == 0u8 {
+            // What came for the last watcher before it closed is not for this one.
+            let _ = try { catch_take(catch_fd(tbl, i)?) } catch { std.os.Errno { .. } => false };
+            let old: std.os.LinuxSigaction = catch_no_action();
+            let _ = linux_sigaction_retry(signal_number_at(i), std.Option.Some { value: catch_action() }, mut old);
+            catch_saved_set(tbl, i, old);
+            on = on | bit
+        }
+    };
+    catch_on_set(tbl, on)
+}
+
+priv fn catch_action() -> std.os.LinuxSigaction {
+    let act: std.os.LinuxSigaction = catch_no_action();
+    act.handler = catch_handler();
+    act.flags = CATCH_FLAGS;
+    act
+}
+
+/// Puts the saved disposition of every signal back that no watcher of the process names any more, unless the
+/// program installed another one meanwhile. The caller holds the table's lock.
+priv fn catch_restore(tbl: u64) needs { std.sys.ProcSys } {
+    if !std.os.linux() { return () };
+    let on: u8 = catch_on_get(tbl);
+    for i in 0..WATCHED_BITS {
+        let bit: u8 = (1u64 << i).to_u8();
+        if (on & bit) != 0u8 && linux_sig_count_get(tbl, i) == 0u32 {
+            catch_swap(i, catch_handler(), catch_saved_get(tbl, i));
+            on = on & (~bit)
+        }
+    };
+    catch_on_set(tbl, on)
+}
+
+/// Gives watched signal `i` the disposition `to` if its handler is `from`.
+priv fn catch_swap(i: u64, from: u64, to: std.os.LinuxSigaction) needs { std.sys.ProcSys } {
+    let cur: std.os.LinuxSigaction = catch_no_action();
+    if linux_sigaction_retry(signal_number_at(i), std.Option.None, mut cur) == 0i32 && cur.handler == from {
+        let was: std.os.LinuxSigaction = catch_no_action();
+        let _ = linux_sigaction_retry(signal_number_at(i), std.Option.Some { value: to }, mut was);
+    }
+}
+
+/// While a child is spawned: signals the program ignored before their watcher opened are ignored again, since `exec`
+/// keeps that and turns a handler into the default action, so `nohup` holds for the child. Answers them for
+/// [[catch_unspawn]]. One that comes within the spawn is lost. The caller holds the table's lock.
+priv fn catch_spawn(tbl: u64) -> u8 needs { std.sys.ProcSys } {
+    let on: u8 = catch_on_get(tbl);
+    let ignored: u8 = 0u8;
+    if on == 0u8 { return ignored };
+    for i in 0..WATCHED_BITS {
+        let bit: u8 = (1u64 << i).to_u8();
+        if (on & bit) != 0u8 {
+            let saved: std.os.LinuxSigaction = catch_saved_get(tbl, i);
+            if saved.handler == std.os.SIG_IGN {
+                catch_swap(i, catch_handler(), saved);
+                ignored = ignored | bit
+            }
+        }
+    };
+    ignored
+}
+
+priv fn catch_unspawn(ignored: u8) needs { std.sys.ProcSys } {
+    if ignored == 0u8 { return () };
+    for i in 0..WATCHED_BITS {
+        if (ignored & (1u64 << i).to_u8()) != 0u8 { catch_swap(i, std.os.SIG_IGN, catch_action()) }
+    }
+}

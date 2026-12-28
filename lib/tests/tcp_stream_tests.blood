@@ -1,0 +1,186 @@
+/// Translated from tests/tcp_stream.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 10 tests: 6 translated, 4 dropped. The head of `net_helpers_tests.blood` says what stands for Tokio's calls. Where
+/// Tokio polls a readiness future by hand, a task waits in it.
+///
+/// try_read_write: the vectored write has two parts. std has no vectored read, so both halves of the test read the
+/// same way.
+///
+/// Dropped:
+/// - set_linger: std sets options that are one number, and a linger time is two.
+/// - buffer_not_included_in_future: a task has a stack, there is no future whose size could be measured.
+/// - drop_replaced_poll_read_ready_waker_outside_lock, drop_replaced_readable_waker_outside_lock: a wait has no waker
+///   that a caller can replace.
+namespace myaku_tokio_tests
+
+/// Two ends of a connection that do not wait.
+priv fn stream_pair() -> (std.os.Fd, std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    let (client, server) = bidi_socketpair()?
+    errdefer std.sys.Net.close_quiet(move client)
+    errdefer std.sys.Net.close_quiet(move server)
+    net_set_nonblocking(client, true)
+    net_set_nonblocking(server, true)
+    (move client, move server)
+}
+
+/// 4,000 bytes that tell where they stand.
+priv fn stream_data() -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    for i in 0u64..4000 { b.push_byte((i % 251).to_u8()) }
+    b
+}
+
+/// One write of `data` that does not wait, as one part or as two.
+priv fn stream_put(s: std.os.Fd, data: std.bytes.Bytes, parts: bool) -> Option<u64> needs { std.sys.Net } {
+    if !parts { return net_try_write(s, data) }
+    let v = data.view_of()
+    net_unless_blocked(try std.sys.Net.send_vectored2(s, v[0..1000], v[1000..]))
+}
+
+/// Writes `data` until the socket takes no more, reads all of it at the other end and compares the two.
+priv fn stream_fill_and_drain(client: std.os.Fd, server: std.os.Fd, parts: bool, mut written: std.bytes.Bytes) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let data = stream_data()
+    loop {
+        match stream_put(client, data, parts) {
+            .Some(n) => written.push_bytes(data.view_of()[0..n]),
+            .None => {
+                // Full, unless the kernel has just moved something on to the other end.
+                if !net_ready_in(client.borrow(), .Writable, NET_SHORT_NS) { break }
+            },
+        }
+    }
+    let read = std.bytes.Bytes.new()
+    while read.len() < written.len() {
+        if !net_wait(server.borrow(), .Readable) { return false }
+        let _ = net_try_read(server, mut read, written.len() - read.len())
+    }
+    read.view_of() == written.view_of()
+}
+
+/// Both `try_read_write` and `try_read_buf`: one write wakes a waiting reader, then the socket is filled and drained,
+/// and last the writer goes, which the test does itself.
+priv fn stream_try_calls(client: std.os.Fd, server: std.os.Fd, also_parts: bool) needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+    assert net_try_read(server, mut std.bytes.Bytes.new(), 1) is .None
+    let written = stream_data()
+    let woken = Atomic.new<u32>(0)
+    let (early, wrote, came) = scope {
+        let t = fork {
+            let r = net_wait(server.borrow(), .Readable)
+            woken.store(1, std.sync.Ordering.SeqCst)
+            r
+        }
+        let _ = try std.tasks.sleep(std.time.millis(10))
+        let early = woken.load(std.sync.Ordering.SeqCst)
+        let wrote = net_try_write(client, written)
+        (early, wrote, t.join_ok())
+    }
+    assert early == 0 && wrote == .Some(4000) && came
+    assert stream_fill_and_drain(client, server, false, mut written)
+    if also_parts {
+        assert net_wait(client.borrow(), .Writable)
+        assert stream_fill_and_drain(client, server, true, mut std.bytes.Bytes.new())
+    }
+}
+/// Whether the end of the stream is seen, before a read and by one.
+priv fn stream_sees_the_end(server: std.os.Fd) -> bool needs { std.sys.Net, std.sys.Poll } {
+    net_wait(server.borrow(), .Readable) && net_state(server.borrow(), std.sys.Interest.of(.Readable)) is .Some(e) && e.hangup
+        && net_try_read(server, mut std.bytes.Bytes.new(), 1) == .Some(0)
+}
+
+test "tcp_stream: try_read_write" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (client, server) = stream_pair()?
+        stream_try_calls(client, server, true)
+        std.sys.Net.close_quiet(move client)
+        let ended = stream_sees_the_end(server)
+        std.sys.Net.close_quiet(move server)
+        assert ended
+    }
+}
+
+test "tcp_stream: try_read_buf" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (client, server) = stream_pair()?
+        stream_try_calls(client, server, false)
+        std.sys.Net.close_quiet(move client)
+        let ended = stream_sees_the_end(server)
+        std.sys.Net.close_quiet(move server)
+        assert ended
+    }
+}
+
+/// A reader is ready while bytes are left, and not before or after.
+priv fn stream_read_readiness(client: std.os.Fd, server: std.os.Fd) needs { std.sys.Net, std.sys.Poll } {
+    assert !net_ready(server.borrow(), .Readable)
+    net_send(client, b"ping")
+    assert net_wait(server.borrow(), .Readable)
+    // Two of the four bytes: what is left keeps the socket readable.
+    assert net_try_read(server, mut std.bytes.Bytes.new(), 2) == .Some(2)
+    assert net_ready(server.borrow(), .Readable)
+    assert net_read_all_there(server) == 2
+    assert !net_ready(server.borrow(), .Readable)
+}
+/// A writer is ready until the socket is full.
+priv fn stream_write_readiness(client: std.os.Fd) needs { std.sys.Net, std.sys.Poll } {
+    assert net_ready(client.borrow(), .Writable)
+    assert net_fill_for_good(client) > 0
+    assert !net_ready(client.borrow(), .Writable)
+}
+
+test "tcp_stream: poll_read_ready" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (client, server) = stream_pair()?
+        stream_read_readiness(client, server)
+        std.sys.Net.close_quiet(move client)
+        let ended = net_wait(server.borrow(), .Readable)
+        std.sys.Net.close_quiet(move server)
+        assert ended
+    }
+}
+
+test "tcp_stream: poll_write_ready" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (client, server) = stream_pair()?
+        stream_write_readiness(client)
+        std.sys.Net.close_quiet(move server)
+        let ended = net_wait(client.borrow(), .Writable)
+        std.sys.Net.close_quiet(move client)
+        assert ended
+    }
+}
+
+/// Only that it is not said too early: data that came is no end of the stream.
+test "tcp_stream: read_closed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (client, server) = stream_pair()?
+        assert !net_ready(client.borrow(), .Readable)
+        net_send(server, b"ping")
+        assert net_wait(client.borrow(), .Readable)
+        let state = net_state(client.borrow(), std.sys.Interest.of(.Readable))
+        std.sys.Net.close_quiet(move client)
+        std.sys.Net.close_quiet(move server)
+        assert state is .Some(e) && e.readable && !e.hangup && !e.error
+    }
+}
+
+/// The same for the write side: room that came back is no closed connection.
+test "tcp_stream: write_closed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (client, server) = stream_pair()?
+        let sent = net_fill_for_good(client)
+        let (came, got) = scope {
+            let t = fork { net_wait(client.borrow(), .Writable) }
+            let got: u64 = 0
+            while got < sent {
+                if !net_wait(server.borrow(), .Readable) { break }
+                got += net_read_all_there(server)
+            }
+            (t.join_ok(), got)
+        }
+        let state = net_state(client.borrow(), std.sys.Interest.of(.Writable))
+        std.sys.Net.close_quiet(move client)
+        std.sys.Net.close_quiet(move server)
+        assert came && got == sent
+        assert state is .Some(e) && e.writable && !e.hangup && !e.error
+    }
+}

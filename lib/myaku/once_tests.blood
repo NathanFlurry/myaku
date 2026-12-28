@@ -1,0 +1,1078 @@
+/// What this module promises. Every test runs on the task layer the test command picks; see the README.
+/// The rules of `Once` follow Tokio's `OnceCell`; Tokio's own tests are translated in the `tests` package.
+namespace myaku
+
+priv const ONCE_SEQ: std.sync.Ordering = std.sync.Ordering.SeqCst
+
+priv fn once_pause(ms: i64) needs { std.tasks.Tasks } { let _ = try std.tasks.sleep(std.time.millis(ms)) }
+/// Waits until `n` is at least `want`.
+priv fn once_until(n: Atomic<u64>, want: u64) needs { std.tasks.Tasks } { while n.load(ONCE_SEQ) < want { once_pause(1) } }
+/// The arm that is ready now, as its number, or 9999 for none.
+priv fn once_poll(mut sel: Select) -> u32 needs { std.sys.Poll } {
+    let hit = sel.wait_until(.Some(0)) catch { std.tasks.Cancelled { .. } => .None }
+    if hit is .Some(a) { a.index() } else { 9999 }
+}
+
+priv fn once_count_init(runs: Atomic<u64>) -> Result<u64, str> needs { std.tasks.Tasks } {
+    let n = runs.fetch_add(1, ONCE_SEQ)
+    once_pause(10)
+    .Ok(100 + n)
+}
+/// What a caller of the cell got; 0 for a failure, 1 for a cancel.
+priv fn once_ask(o: Once<u64>, runs: Atomic<u64>) -> u64 needs { std.tasks.Tasks, std.sys.Poll } {
+    let r = o.get_or_init<u64, str>({ => once_count_init(runs) }) catch { std.tasks.Cancelled { .. } => return 1 }
+    match r { .Ok(v) => v, .Err(_) => 0 }
+}
+/// Fails for the first `bad` runs.
+priv fn once_ask_bad(o: Once<u64>, runs: Atomic<u64>, bad: u64) -> u64 needs { std.tasks.Tasks, std.sys.Poll } {
+    let r = o.get_or_init<u64, str>({ => {
+        let n = runs.fetch_add(1, ONCE_SEQ)
+        once_pause(2)
+        if n < bad { .Err("no") } else { .Ok(100 + n) }
+    } }) catch { std.tasks.Cancelled { .. } => return 1 }
+    match r { .Ok(v) => v, .Err(_) => 0 }
+}
+/// Its init waits until the scope is cancelled.
+priv fn once_ask_stuck(o: Once<u64>, started: Atomic<u64>) -> u64 needs { std.tasks.Tasks, std.sys.Poll } {
+    let r = o.get_or_init<u64, str>({ => {
+        let _ = started.fetch_add(1, ONCE_SEQ)
+        if (try std.tasks.sleep(std.time.seconds(60))) is .Ok(_) { .Ok(7) } else { .Err("cut") }
+    } }) catch { std.tasks.Cancelled { .. } => return 1 }
+    match r { .Ok(v) => v, .Err(_) => 0 }
+}
+
+test "once: set works once and get clones" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let o = Once.new<str>()
+        let same = o.share()
+        assert o.get() is .None
+        assert same.set("a value too long to sit inside of the string itself") is .Ok(_)
+        assert o.set("another").err() == .Some(SetError.AlreadySet { item: "another" })
+        let a = o.get() ?? ""
+        let b = same.get() ?? ""
+        assert a == "a value too long to sit inside of the string itself" && a == b
+        same.release()
+        // A handle keeps the value.
+        assert o.get() is .Some(_)
+        o.release()
+    }
+}
+
+test "once: a value that is there is returned without running init" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let o = Once.new<u64>()
+        let runs = Atomic.new<u64>(0)
+        assert o.set(5) is .Ok(_)
+        assert once_ask(o, runs) == 5
+        assert Atomic.into_inner<u64>(move runs) == 0
+        o.release()
+    }
+}
+
+test "once: many callers run init once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for _ in 0..20 {
+            let o = Once.new<u64>()
+            let runs = Atomic.new<u64>(0)
+            let right = Atomic.new<u64>(0)
+            scope {
+                let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+                for _ in 0..8 {
+                    let t = fork { if once_ask(o, runs) == 100 { let _ = right.fetch_add(1, ONCE_SEQ) } }
+                    tasks.push_linear(move t)
+                }
+                for t in move tasks { t.join_ok() }
+            }
+            assert Atomic.into_inner<u64>(move runs) == 1
+            assert Atomic.into_inner<u64>(move right) == 8
+            o.release()
+        }
+    }
+}
+
+test "once: a failed init lets the next caller try" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let o = Once.new<u64>()
+        let runs = Atomic.new<u64>(0)
+        let failed = Atomic.new<u64>(0)
+        let right = Atomic.new<u64>(0)
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for _ in 0..8 {
+                let t = fork {
+                    let v = once_ask_bad(o, runs, 3)
+                    if v == 0 { let _ = failed.fetch_add(1, ONCE_SEQ) }
+                    if v == 103 { let _ = right.fetch_add(1, ONCE_SEQ) }
+                }
+                tasks.push_linear(move t)
+            }
+            for t in move tasks { t.join_ok() }
+        }
+        // Each failure goes to the caller that ran init, and to nobody else.
+        assert Atomic.into_inner<u64>(move runs) == 4
+        assert Atomic.into_inner<u64>(move failed) == 3
+        assert Atomic.into_inner<u64>(move right) == 5
+        o.release()
+    }
+}
+
+test "once: a cancelled init lets the next caller try" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let o = Once.new<u64>()
+        let started = Atomic.new<u64>(0)
+        let runs = Atomic.new<u64>(0)
+        let got = scope {
+            let next = scope {
+                let stuck = fork { let _ = once_ask_stuck(o, started) }
+                once_until(started, 1)
+                stuck.cancel()
+                1u64
+            }
+            next + once_ask(o, runs)
+        }
+        assert got == 101
+        o.release()
+        let _ = (Atomic.into_inner<u64>(move started), Atomic.into_inner<u64>(move runs))
+    }
+}
+
+test "once: a caller cancelled while it waits does not strand the others" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let o = Once.new<u64>()
+        let started = Atomic.new<u64>(0)
+        let runs = Atomic.new<u64>(0)
+        let v = scope {
+            let last = scope {
+                // One runs init and never ends, seven wait for it. All are cancelled together.
+                let stuck = fork { let _ = once_ask_stuck(o, started) }
+                once_until(started, 1)
+                let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+                for _ in 0..7 {
+                    let t = fork { let _ = once_ask_stuck(o, started) }
+                    tasks.push_linear(move t)
+                }
+                once_pause(10)
+                stuck.cancel()
+                for t in move tasks { t.join_ok() }
+                1u64
+            }
+            last + once_ask(o, runs)
+        }
+        assert v == 101
+        assert Atomic.into_inner<u64>(move runs) == 1
+        let _ = Atomic.into_inner<u64>(move started)
+        o.release()
+    }
+}
+
+/// Every other run fails, and nothing waits in between.
+priv fn once_ask_quick(o: Once<u64>, runs: Atomic<u64>) -> u64 needs { std.sys.Poll } {
+    let r = o.get_or_init<u64, str>({ => {
+        let n = runs.fetch_add(1, ONCE_SEQ)
+        std.tasks.fiber_yield()
+        if n < 2 { .Err("no") } else { .Ok(n) }
+    } }) catch { std.tasks.Cancelled { .. } => return 1000 }
+    match r { .Ok(v) => v, .Err(_) => 0 }
+}
+
+test "once: a failure and a new waiter do not miss each other" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for _ in 0..500 {
+            let o = Once.new<u64>()
+            let runs = Atomic.new<u64>(0)
+            let sum = Atomic.new<u64>(0)
+            scope {
+                let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+                for _ in 0..4 {
+                    let t = fork { let _ = sum.fetch_add(once_ask_quick(o, runs), ONCE_SEQ) }
+                    tasks.push_linear(move t)
+                }
+                for t in move tasks { t.join_ok() }
+            }
+            assert Atomic.into_inner<u64>(move runs) == 3
+            assert Atomic.into_inner<u64>(move sum) == 4
+            o.release()
+        }
+    }
+}
+
+test "once: set while init runs is refused and gives the value back" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let o = Once.new<u64>()
+        let runs = Atomic.new<u64>(0)
+        scope {
+            let t = fork { once_ask(o, runs) }
+            once_until(runs, 1)
+            assert o.set(9).err() == .Some(SetError.Initializing { item: 9 })
+            assert t.join_ok() == 100
+        }
+        assert (o.get() ?? 0) == 100
+        let _ = Atomic.into_inner<u64>(move runs)
+        o.release()
+    }
+}
+
+/// Sets the cell at the same moment as the other setter. Counts a refusal that came with no value there,
+/// with another reason than `AlreadySet` (no `init` runs here), or without the value that was refused.
+priv fn once_race_set(o: Once<u64>, gate: Atomic<u64>, bad: Atomic<u64>, wins: Atomic<u64>, v: u64) {
+    let _ = gate.fetch_add(1, ONCE_SEQ)
+    while gate.load(ONCE_SEQ) < 2 { std.tasks.fiber_yield() }
+    let right = match o.set(v) {
+        .Ok(_) => { let _ = wins.fetch_add(1, ONCE_SEQ); true },
+        .Err(SetError.AlreadySet { item }) => item == v && o.get() is .Some(_),
+        .Err(SetError.Initializing { .. }) => false,
+    }
+    if !right { let _ = bad.fetch_add(1, ONCE_SEQ) }
+}
+
+test "once: whoever loses a set finds the value of the winner" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let bad = Atomic.new<u64>(0)
+        let wins = Atomic.new<u64>(0)
+        for _ in 0..5_000 {
+            let o = Once.new<u64>()
+            let gate = Atomic.new<u64>(0)
+            scope {
+                let t = fork { once_race_set(o, gate, bad, wins, 1) }
+                once_race_set(o, gate, bad, wins, 2)
+                t.join_ok()
+            }
+            let _ = Atomic.into_inner<u64>(move gate)
+            o.release()
+        }
+        assert Atomic.into_inner<u64>(move bad) == 0
+        assert Atomic.into_inner<u64>(move wins) == 5_000
+    }
+}
+
+priv fn deferred_got(d: Deferred<u64>) -> u64 needs { std.sys.Poll } { d.wait() catch { std.tasks.Cancelled { .. } => 1 } }
+
+test "deferred: complete wakes every waiter and works once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let d = Deferred.new<u64>()
+        let sum = Atomic.new<u64>(0)
+        assert !d.is_done()
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for _ in 0..50 {
+                let t = fork { let _ = sum.fetch_add(deferred_got(d), ONCE_SEQ) }
+                tasks.push_linear(move t)
+            }
+            once_pause(10)
+            assert sum.load(ONCE_SEQ) == 0
+            assert d.complete(42)
+            assert !d.complete(43)
+            for t in move tasks { t.join_ok() }
+        }
+        assert d.is_done() && deferred_got(d) == 42
+        assert Atomic.into_inner<u64>(move sum) == 2100
+        d.release()
+    }
+}
+
+/// Like [[once_race_set]].
+priv fn deferred_race(d: Deferred<u64>, gate: Atomic<u64>, bad: Atomic<u64>, v: u64) {
+    let _ = gate.fetch_add(1, ONCE_SEQ)
+    while gate.load(ONCE_SEQ) < 2 { std.tasks.fiber_yield() }
+    if !d.complete(v) && !d.is_done() { let _ = bad.fetch_add(1, ONCE_SEQ) }
+}
+
+test "deferred: complete is refused only when there is an answer" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let bad = Atomic.new<u64>(0)
+        for _ in 0..5_000 {
+            let d = Deferred.new<u64>()
+            let gate = Atomic.new<u64>(0)
+            scope {
+                let t = fork { deferred_race(d, gate, bad, 1) }
+                deferred_race(d, gate, bad, 2)
+                t.join_ok()
+            }
+            let _ = Atomic.into_inner<u64>(move gate)
+            d.release()
+        }
+        assert Atomic.into_inner<u64>(move bad) == 0
+    }
+}
+
+test "deferred: an arm fires at once when the answer is there" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let d = Deferred.new<u64>()
+        let sel = Select.new()
+        let before = d.arm(mut sel)
+        assert once_poll(mut sel) == 9999
+        assert d.complete(1)
+        assert once_poll(mut sel) == before.index()
+        // The answer stays, and so does the arm until it is turned off.
+        assert once_poll(mut sel) == before.index()
+        sel.enable(before, false)
+        assert once_poll(mut sel) == 9999
+        let after = d.arm(mut sel)
+        assert once_poll(mut sel) == after.index()
+        sel.close()
+        d.release()
+    }
+}
+
+test "deferred: a cancelled wait fails and leaves the deferred as it was" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let d = Deferred.new<u64>()
+        let got = Atomic.new<u64>(0)
+        scope {
+            let t = fork { let _ = got.fetch_add(deferred_got(d), ONCE_SEQ) }
+            once_pause(5)
+            t.cancel()
+        }
+        assert Atomic.into_inner<u64>(move got) == 1
+        assert !d.is_done()
+        assert d.complete(8) && deferred_got(d) == 8
+        d.release()
+    }
+}
+
+priv fn counter_waited(c: Counter) -> u64 needs { std.sys.Poll } { if (try c.wait_zero()) is .Ok(_) { 1 } else { 0 } }
+
+test "counter: wait_zero returns at once at zero and waits otherwise" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let c = Counter.new()
+        assert counter_waited(c) == 1
+        let job = c.share()
+        job.add(3)
+        assert c.get() == 3
+        let done = Atomic.new<u64>(0)
+        scope {
+            let t = fork { let _ = done.fetch_add(counter_waited(c), ONCE_SEQ) }
+            job.sub(2)
+            once_pause(10)
+            assert done.load(ONCE_SEQ) == 0
+            job.sub(1)
+            t.join_ok()
+        }
+        assert Atomic.into_inner<u64>(move done) == 1
+        job.release()
+        c.release()
+    }
+}
+
+test "counter: an add before the waiter runs keeps it waiting" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let c = Counter.new()
+        c.add(1)
+        let sel = Select.new()
+        let zero = c.arm(mut sel)
+        assert once_poll(mut sel) == 9999
+        // A moment at zero that is over when the select looks does not count.
+        c.sub(1)
+        assert once_poll(mut sel) == zero.index() && c.get() == 0
+        c.add(1)
+        assert once_poll(mut sel) == 9999
+        c.sub(1)
+        c.add(1)
+        assert once_poll(mut sel) == 9999
+        let done = Atomic.new<u64>(0)
+        scope {
+            let t = fork { let _ = done.fetch_add(counter_waited(c), ONCE_SEQ) }
+            once_pause(10)
+            c.sub(1)
+            c.add(1)
+            once_pause(10)
+            // On threads the waiter may have seen the zero in between; then it is done, rightly.
+            c.sub(1)
+            t.join_ok()
+        }
+        assert Atomic.into_inner<u64>(move done) == 1
+        assert once_poll(mut sel) == zero.index()
+        sel.enable(zero, false)
+        let late = c.arm(mut sel)
+        assert once_poll(mut sel) == late.index()
+        sel.close()
+        c.release()
+    }
+}
+
+/// Answers each round: waits for the count to be raised to an odd round, and lowers it.
+priv fn counter_lower(c: Counter, turn: Atomic<u64>, rounds: u64) {
+    for k in 0..rounds {
+        while turn.load(ONCE_SEQ) != k + 1 { std.tasks.fiber_yield() }
+        c.sub(1)
+    }
+}
+
+test "counter: register, check, wait loses no wake" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let c = Counter.new()
+        let turn = Atomic.new<u64>(0)
+        let seen: u64 = 0
+        scope {
+            let t = fork { counter_lower(c, turn, 5_000) }
+            for k in 0u64..5_000 {
+                c.add(1)
+                turn.store(k + 1, ONCE_SEQ)
+                seen += counter_waited(c)
+            }
+            t.join_ok()
+        }
+        assert seen == 5_000 && c.get() == 0
+        let _ = Atomic.into_inner<u64>(move turn)
+        c.release()
+    }
+}
+
+// A test that `sub` below zero traps belongs in `traps_tests.blood` of the `tests` package: catching a trap
+// takes a child process, which only that package may start.
+
+/// Loads slowly, and counts. A key over 100 fails with itself.
+priv fn loader_fetch(runs: Atomic<u64>, key: u64) -> Result<str, u64> needs { std.tasks.Tasks } {
+    let _ = runs.fetch_add(1, ONCE_SEQ)
+    once_pause(20)
+    if key > 100 { .Err(key) } else { .Ok("value $key") }
+}
+/// The length of the value, 1,000 more than the failure, or 1 for a cancel.
+priv fn loader_got(l: Loader<u64, str, u64>, key: u64) -> u64 needs { std.sys.Poll } {
+    let r = l.get(key) catch { std.tasks.Cancelled { .. } => return 1 }
+    match r { .Ok(v) => v.len(), .Err(e) => 1000 + e }
+}
+/// Like [[loader_fetch]], but ends only when `go` is set.
+priv fn loader_held(runs: Atomic<u64>, go: Atomic<u64>, key: u64) -> Result<str, u64> needs { std.tasks.Tasks } {
+    let _ = runs.fetch_add(1, ONCE_SEQ)
+    once_until(go, 1)
+    if key > 100 { .Err(key) } else { .Ok("value $key") }
+}
+/// `n` tasks that ask for `key`; the sum of what they got. Sets `go` when all of them wait. A load that
+/// ends by a timer instead can be over before the last task starts, and that one rightly loads again.
+priv fn loader_crowd(l: Loader<u64, str, u64>, go: Atomic<u64>, key: u64, n: u64) -> u64 needs { std.tasks.Tasks, std.sys.Poll } {
+    let sum = Atomic.new<u64>(0)
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..n {
+            let t = fork { let _ = sum.fetch_add(loader_got(l, key), ONCE_SEQ) }
+            tasks.push_linear(move t)
+        }
+        while loader_kept(l) < n + 1 { once_pause(1) }
+        go.store(1, ONCE_SEQ)
+        for t in move tasks { t.join_ok() }
+    }
+    Atomic.into_inner<u64>(move sum)
+}
+/// Keys and callers in the table now.
+priv fn loader_kept(l: Loader<u64, str, u64>) -> u64 {
+    Shared.with_mutex(l.st) { mut t => {
+        let n = t.by_key.len()
+        for w in t.waiting { n += w.list.len() }
+        n
+    } }
+}
+
+test "loader: callers of one key share one load" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let runs = Atomic.new<u64>(0)
+        let go = Atomic.new<u64>(0)
+        let sum = Loader.run<u64, str, u64, u64>({ move k: u64 => loader_held(runs, go, k) }) { l => loader_crowd(l, go, 7, 100) }
+        let _ = Atomic.into_inner<u64>(move go)
+        assert sum == 700
+        assert Atomic.into_inner<u64>(move runs) == 1
+    }
+}
+
+test "loader: every waiting caller gets the failure" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let runs = Atomic.new<u64>(0)
+        let go = Atomic.new<u64>(0)
+        let sum = Loader.run<u64, str, u64, u64>({ move k: u64 => loader_held(runs, go, k) }) { l => loader_crowd(l, go, 404, 10) }
+        let _ = Atomic.into_inner<u64>(move go)
+        assert sum == 14_040
+        assert Atomic.into_inner<u64>(move runs) == 1
+    }
+}
+
+/// Ends when `go` is set, or with a failure as soon as a cancel reaches it.
+priv fn loader_held_or_cut(runs: Atomic<u64>, go: Atomic<u64>, key: u64) -> Result<str, u64> needs { std.tasks.Tasks } {
+    let _ = runs.fetch_add(1, ONCE_SEQ)
+    while go.load(ONCE_SEQ) == 0 { if (try std.tasks.sleep(std.time.millis(1))) is .Err(_) { return .Err(9) } }
+    .Ok("value $key")
+}
+priv fn loader_first_leaves(l: Loader<u64, str, u64>, runs: Atomic<u64>, go: Atomic<u64>) -> u64 needs { std.tasks.Tasks, std.sys.Poll } {
+    let first = Atomic.new<u64>(0)
+    scope {
+        let t = fork { first.store(loader_got(l, 7), ONCE_SEQ) }
+        once_until(runs, 1)
+        t.cancel()
+    }
+    // The load goes on, so the second caller joins it: the key, the caller that left, and this one.
+    let second = scope {
+        let t = fork { loader_got(l, 7) }
+        while loader_kept(l) < 3 { once_pause(1) }
+        go.store(1, ONCE_SEQ)
+        t.join_ok()
+    }
+    Atomic.into_inner<u64>(move first) * 100 + second
+}
+
+test "loader: a cancelled caller does not stop the load" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let runs = Atomic.new<u64>(0)
+        let go = Atomic.new<u64>(0)
+        let got = Loader.run<u64, str, u64, u64>({ move k: u64 => loader_held_or_cut(runs, go, k) }) { l => loader_first_leaves(l, runs, go) }
+        assert got == 107
+        assert Atomic.into_inner<u64>(move runs) == 1
+        let _ = Atomic.into_inner<u64>(move go)
+    }
+}
+
+test "loader: nothing is kept after the load ends" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let runs = Atomic.new<u64>(0)
+        let kept = Loader.run<u64, str, u64, u64>({ move k: u64 => loader_fetch(runs, k) }) { l => {
+            let a = loader_got(l, 7)
+            let b = loader_kept(l)
+            // Loads again: a loader is not a cache.
+            a * 100 + b * 10 + loader_got(l, 7)
+        } }
+        assert kept == 707
+        assert Atomic.into_inner<u64>(move runs) == 2
+    }
+}
+
+test "loader: keys load at the same time" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let runs = Atomic.new<u64>(0)
+        let t0 = std.sync.wait_clock_ns()
+        let sum = Loader.run<u64, str, u64, u64>({ move k: u64 => {
+            let _ = runs.fetch_add(1, ONCE_SEQ)
+            // Ends only when all ten run.
+            once_until(runs, 10)
+            .Ok("value $k")
+        } }) { l => loader_keys(l, 10) }
+        assert sum == 70
+        assert std.sync.wait_clock_ns() - t0 < 5_000_000_000
+        let _ = Atomic.into_inner<u64>(move runs)
+    }
+}
+/// Asks for the keys below `n`, each in a task of its own.
+priv fn loader_keys(l: Loader<u64, str, u64>, n: u64) -> u64 needs { std.tasks.Tasks, std.sys.Poll } {
+    let sum = Atomic.new<u64>(0)
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for k in 0..n {
+            let t = fork { let _ = sum.fetch_add(loader_got(l, k), ONCE_SEQ) }
+            tasks.push_linear(move t)
+        }
+        for t in move tasks { t.join_ok() }
+    }
+    Atomic.into_inner<u64>(move sum)
+}
+
+test "loader: leaving cancels the loads that run" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let runs = Atomic.new<u64>(0)
+        let cut = Atomic.new<u64>(0)
+        let t0 = std.sync.wait_clock_ns()
+        Loader.run<u64, str, u64, ()>({ move k: u64 => {
+            let _ = (k, runs.fetch_add(1, ONCE_SEQ))
+            if (try std.tasks.sleep(std.time.seconds(60))) is .Err(_) { let _ = cut.fetch_add(1, ONCE_SEQ) }
+            .Err(1)
+        } }) { l => {
+            scope {
+                let t = fork { let _ = loader_got(l, 1) }
+                once_until(runs, 1)
+                t.cancel()
+            }
+        } }
+        assert std.sync.wait_clock_ns() - t0 < 5_000_000_000
+        assert Atomic.into_inner<u64>(move cut) == 1
+        let _ = Atomic.into_inner<u64>(move runs)
+    }
+}
+
+test "loader: a handle that outlives the loader fails Cancelled" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let q = std.sync.Channel.new<Loader<u64, str, u64>>(1)
+        Loader.run<u64, str, u64, ()>({ move k: u64 => .Err(k) }) { l => {
+            match q.send(l.share()) {
+                .Ok(_) => {},
+                .Err(std.sync.SendError.Closed { item }) => item.release(),
+                .Err(std.sync.SendError.Full { item }) => item.release(),
+            }
+        } }
+        let asked = false
+        if q.try_recv() is .Ok(kept) {
+            assert loader_got(kept, 1) == 1
+            assert loader_kept(kept) == 0
+            asked = true
+            kept.release()
+        }
+        assert asked
+        std.sync.Channel.close_drain<Loader<u64, str, u64>>(move q) { move l => l.release() }
+    }
+}
+
+test "loader: a load that hangs does not keep callers that gave up" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let runs = Atomic.new<u64>(0)
+        let most = Loader.run<u64, str, u64, u64>({ move k: u64 => {
+            let _ = runs.fetch_add(1, ONCE_SEQ)
+            let _ = try std.tasks.sleep(std.time.seconds(60))
+            .Err(k)
+        } }) { l => {
+            for _ in 0..50 {
+                scope {
+                    let t = fork { let _ = loader_got(l, 1) }
+                    once_until(runs, 1)
+                    t.cancel()
+                }
+            }
+            loader_kept(l)
+        } }
+        assert most <= 18
+        let _ = Atomic.into_inner<u64>(move runs)
+    }
+}
+
+/// Runs a loader whose load never ends, until the scope is cancelled.
+priv fn loader_stuck(runs: Atomic<u64>, cut: Atomic<u64>) needs { std.tasks.Tasks, std.sys.Poll } {
+    Loader.run<u64, str, u64, ()>({ move k: u64 => {
+        let _ = runs.fetch_add(1, ONCE_SEQ)
+        if (try std.tasks.sleep(std.time.seconds(60))) is .Err(_) { let _ = cut.fetch_add(1, ONCE_SEQ) }
+        .Err(k)
+    } }) { l => {
+        // One caller hears of the cancel, and so does a second ask after it.
+        let first = loader_got(l, 1)
+        let second = loader_got(l, 2)
+        if first == 1 && second == 1 { let _ = cut.fetch_add(10, ONCE_SEQ) }
+    } }
+}
+
+test "loader: a cancel from outside ends the loads and the callers" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let runs = Atomic.new<u64>(0)
+        let cut = Atomic.new<u64>(0)
+        let t0 = std.sync.wait_clock_ns()
+        scope {
+            let t = fork { loader_stuck(runs, cut) }
+            once_until(runs, 1)
+            t.cancel()
+        }
+        assert std.sync.wait_clock_ns() - t0 < 5_000_000_000
+        assert Atomic.into_inner<u64>(move cut) == 11
+        let _ = Atomic.into_inner<u64>(move runs)
+    }
+}
+
+test "loader: many keys one after another use one place" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let got = Loader.run<u64, str, u64, u64>({ move k: u64 => .Err(k) }) { l => {
+            let sum: u64 = 0
+            for k in 0..2_000 { sum += loader_got(l, k) }
+            sum * 10 + Shared.with_mutex(l.st) { mut t => t.waiting.len() }
+        } }
+        assert got == (2_000 * 1_000 + 1_999 * 1_000) * 10 + 1
+    }
+}
+
+test "loader: keys, values and failures that own memory" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let n = Loader.run<str, Vec<str>, str, u64>({ move k: str => {
+            if k.is_empty() { .Err("a failure too long to sit inside of the string itself") } else { .Ok([k.clone(), k]) }
+        } }) { l => {
+            let good = l.get("a key too long to sit inside of the string itself") catch { std.tasks.Cancelled { .. } => .Err("cut") }
+            let bad = l.get("") catch { std.tasks.Cancelled { .. } => .Err("cut") }
+            let a = match good { .Ok(v) => v.len(), .Err(_) => 0 }
+            let b = match bad { .Ok(_) => 0, .Err(e) => e.len() }
+            a * 1000 + b
+        } }
+        assert n == 2053
+    }
+}
+
+/// Asks for five keys in turn, `rounds` times. Counts the answers that are right.
+priv fn loader_busy(l: Loader<u64, str, u64>, right: Atomic<u64>, rounds: u64) needs { std.sys.Poll } {
+    for i in 0..rounds {
+        let k = 200 + i % 5
+        if loader_got(l, k) == 1000 + k { let _ = right.fetch_add(1, ONCE_SEQ) }
+    }
+}
+
+test "loader: short loads and many callers lose no answer" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let right = Atomic.new<u64>(0)
+        Loader.run<u64, str, u64, ()>({ move k: u64 => { std.tasks.fiber_yield(); .Err(k) } }) { l => {
+            scope {
+                let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+                for _ in 0..8 {
+                    let t = fork { loader_busy(l, right, 500) }
+                    tasks.push_linear(move t)
+                }
+                for t in move tasks { t.join_ok() }
+            }
+        } }
+        assert Atomic.into_inner<u64>(move right) == 4_000
+    }
+}
+
+/// Takes a handle from `q` and asks until the loader has closed. The number of answers.
+priv fn loader_asks_on(q: std.sync.Channel<Loader<u64, str, u64>>, asked: Atomic<u64>) -> u64 needs { std.sys.Poll } {
+    let n: u64 = 0
+    if (try q.recv()) is .Ok(l) {
+        while loader_got(l, n % 3) >= 1000 { n += 1; asked.store(n, ONCE_SEQ) }
+        l.release()
+    }
+    n
+}
+priv fn loader_hand_out(q: std.sync.Channel<Loader<u64, str, u64>>, asked: Atomic<u64>) needs { std.tasks.Tasks } {
+    Loader.run<u64, str, u64, ()>({ move k: u64 => .Err(k) }) { l => {
+        match q.send(l.share()) {
+            .Ok(_) => {},
+            .Err(std.sync.SendError.Closed { item }) => item.release(),
+            .Err(std.sync.SendError.Full { item }) => item.release(),
+        }
+        once_until(asked, 3)
+    } }
+}
+
+test "loader: a caller outside is never left waiting when the loader closes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for _ in 0..50 {
+            let q = std.sync.Channel.new<Loader<u64, str, u64>>(1)
+            let asked = Atomic.new<u64>(0)
+            scope {
+                let t = fork { loader_asks_on(q, asked) }
+                loader_hand_out(q, asked)
+                assert t.join_ok() >= 3
+            }
+            let _ = Atomic.into_inner<u64>(move asked)
+            std.sync.Channel.close_drain<Loader<u64, str, u64>>(move q) { move l => l.release() }
+        }
+    }
+}
+
+/// Opens a loader, hands it out, and works until `out` is set, whatever is cancelled. So does the load of
+/// key 1000, and it says in `held` that it runs.
+priv fn loader_works_on(q: std.sync.Channel<Loader<u64, str, u64>>, held: Atomic<u64>, out: Atomic<u64>) needs { std.tasks.Tasks, std.sys.Poll } {
+    Loader.run<u64, str, u64, ()>({ move k: u64 => {
+        if k == 1000 {
+            held.store(1, ONCE_SEQ)
+            while out.load(ONCE_SEQ) == 0 { std.tasks.fiber_yield() }
+        }
+        .Err(k)
+    } }) { l => {
+        match q.send(l.share()) {
+            .Ok(_) => {},
+            .Err(std.sync.SendError.Closed { item }) => item.release(),
+            .Err(std.sync.SendError.Full { item }) => item.release(),
+        }
+        while out.load(ONCE_SEQ) == 0 { std.tasks.fiber_yield() }
+    } }
+}
+/// Cancels the scope around the loader once `stop` is set.
+priv fn loader_cut_off(q: std.sync.Channel<Loader<u64, str, u64>>, held: Atomic<u64>, stop: Atomic<u64>, out: Atomic<u64>) needs { std.tasks.Tasks, std.sys.Poll } {
+    scope {
+        let t = fork { loader_works_on(q, held, out) }
+        while stop.load(ONCE_SEQ) == 0 { std.tasks.fiber_yield() }
+        t.cancel()
+    }
+}
+/// Asks for 50 keys at once and has the loader's scope cancelled right after. Then asks until refused.
+priv fn loader_asks_across_cut(l: Loader<u64, str, u64>, stop: Atomic<u64>) needs { std.tasks.Tasks, std.sys.Poll } {
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for k in 0u64..50 {
+            let t = fork { let _ = loader_got(l, k) }
+            tasks.push_linear(move t)
+        }
+        std.tasks.fiber_yield()
+        stop.store(1, ONCE_SEQ)
+        for t in move tasks { t.join_ok() }
+    }
+    for k in 0u64..50 { while loader_got(l, k) != 1 { std.tasks.fiber_yield() } }
+}
+/// `with_load`: a load that does not heed the cancel runs meanwhile, and has a caller. Returns in how many
+/// of 30 rounds that caller got its answer.
+priv fn loader_cut_rounds(with_load: bool) -> u64 needs { std.tasks.Tasks, std.sys.Poll } {
+    let right: u64 = 0
+    for _ in 0..30 {
+        let q = std.sync.Channel.new<Loader<u64, str, u64>>(1)
+        let held = Atomic.new<u64>(0)
+        let stop = Atomic.new<u64>(0)
+        let out = Atomic.new<u64>(0)
+        scope {
+            let own = fork { loader_cut_off(q, held, stop, out) }
+            if (try q.recv()) is .Ok(l) {
+                scope {
+                    let slow = fork { if with_load { loader_got(l, 1000) } else { 2000 } }
+                    if with_load { once_until(held, 1) }
+                    loader_asks_across_cut(l, stop)
+                    // The owner and the slow load were still at work until here.
+                    out.store(1, ONCE_SEQ)
+                    if slow.join_ok() == 2000 { right += 1 }
+                }
+                l.release()
+            }
+            out.store(1, ONCE_SEQ)
+            own.join_ok()
+        }
+        let _ = (Atomic.into_inner<u64>(move held), Atomic.into_inner<u64>(move stop), Atomic.into_inner<u64>(move out))
+        std.sync.Channel.close_drain<Loader<u64, str, u64>>(move q) { move l => l.release() }
+    }
+    right
+}
+
+test "loader: a cancel answers callers outside while the owner still works" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert loader_cut_rounds(false) == 30 }
+}
+
+test "loader: a cancel answers callers outside while a load still works" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert loader_cut_rounds(true) == 30 }
+}
+
+/// Asks for a key and says when the answer came, in ms from `t0`.
+priv fn loader_got_at(l: Loader<u64, str, u64>, key: u64, t0: u64) -> (u64, u64) needs { std.sys.Poll } {
+    let got = loader_got(l, key)
+    (got, (std.sync.wait_clock_ns() - t0) / 1_000_000)
+}
+/// How many tasks wait, once nothing can run.
+priv fn loader_waiting_tasks() -> u64 { myaku.testkit.run_until_idle(); myaku.testkit.parked() }
+/// A load of key `k` takes `k` seconds and fails with `k`. Returns what each caller got and when, and how many
+/// more tasks waited than before at each step.
+priv fn loader_by_the_clock(l: Loader<u64, str, u64>) -> (Vec<(u64, u64)>, Vec<u64>) needs { std.tasks.Tasks, std.sys.Poll } {
+    let before = loader_waiting_tasks()
+    let t0 = std.sync.wait_clock_ns()
+    let got: Vec<(u64, u64)> = []
+    let more: Vec<u64> = []
+    scope {
+        let a = fork { loader_got_at(l, 10, t0) }
+        let b = fork { loader_got_at(l, 20, t0) }
+        more.push(loader_waiting_tasks() - before)
+        myaku.testkit.advance(std.time.seconds(4))
+        // Joins the load of 10 at 4 s and gives up a second later. The load goes on.
+        let cut = myaku.time.timeout(std.time.seconds(1)) { loader_got(l, 10) }
+        got.push((if cut is .None { 0 } else { 1 }, (std.sync.wait_clock_ns() - t0) / 1_000_000))
+        let c = fork { loader_got_at(l, 10, t0) }
+        got.push(a.join_ok())
+        got.push(c.join_ok())
+        more.push(loader_waiting_tasks() - before)
+        got.push(b.join_ok())
+        more.push(loader_waiting_tasks() - before)
+    }
+    (got, more)
+}
+
+test "loader: stopped clock: each caller is answered the moment its load ends, and an ended load leaves no task" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if !myaku.testkit.test_mode() { return }
+        let runs = Atomic.new<u64>(0)
+        let (got, more) = Loader.run<u64, str, u64, (Vec<(u64, u64)>, Vec<u64>)>({ move k: u64 => {
+            let _ = runs.fetch_add(1, ONCE_SEQ)
+            let _ = try std.tasks.sleep(std.time.seconds(k.to_i64()))
+            .Err(k)
+        } }) { l => loader_by_the_clock(l) }
+        assert got == [(0, 5_000), (1010, 10_000), (1010, 10_000), (1020, 20_000)]
+        // Two callers and two loads, then one of each, then nobody.
+        assert more == [4, 2, 0]
+        assert Atomic.into_inner<u64>(move runs) == 2
+    }
+}
+
+test "loader: stopped clock: leaving ends the loads and their callers without waiting" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if !myaku.testkit.test_mode() { return }
+        let t0 = std.sync.wait_clock_ns()
+        let q = std.sync.Channel.new<Loader<u64, str, u64>>(1)
+        scope {
+            let t = fork { loader_asks_across_leave(q) }
+            Loader.run<u64, str, u64, ()>({ move k: u64 => {
+                let _ = try std.tasks.sleep(std.time.seconds(3600))
+                .Err(k)
+            } }) { l => {
+                match q.send(l.share()) {
+                    .Ok(_) => {},
+                    .Err(std.sync.SendError.Closed { item }) => item.release(),
+                    .Err(std.sync.SendError.Full { item }) => item.release(),
+                }
+                once_pause(1000)
+            } }
+            // The load was cut, so its caller has the failure it answered with. The next ask is refused.
+            assert t.join_ok() == (1001, 1)
+        }
+        assert std.sync.wait_clock_ns() - t0 == 1_000_000_000
+        std.sync.Channel.close_drain<Loader<u64, str, u64>>(move q) { move l => l.release() }
+    }
+}
+priv fn loader_asks_across_leave(q: std.sync.Channel<Loader<u64, str, u64>>) -> (u64, u64) needs { std.sys.Poll } {
+    if (try q.recv()) is .Ok(l) {
+        let first = loader_got(l, 1)
+        let second = loader_got(l, 2)
+        l.release()
+        return (first, second)
+    }
+    (0, 0)
+}
+
+/// Three tasks ask a loader for two keys each while its owner leaves after `rounds` turns. A caller that is
+/// never answered hangs the run, which std then ends with the seed. Whether each answer is one of the two there
+/// can be.
+priv fn loader_race_to_close(rounds: u64) -> bool needs { std.tasks.Tasks, std.sys.Poll } {
+    let q = std.sync.Channel.new<Loader<u64, str, u64>>(3)
+    let right = Atomic.new<u64>(0)
+    scope {
+        let a = fork { loader_asks_two(q, right) }
+        let b = fork { loader_asks_two(q, right) }
+        let c = fork { loader_asks_two(q, right) }
+        Loader.run<u64, str, u64, ()>({ move k: u64 => { std.tasks.fiber_yield(); .Err(k) } }) { l => {
+            for _ in 0..3 {
+                match q.send(l.share()) {
+                    .Ok(_) => {},
+                    .Err(std.sync.SendError.Closed { item }) => item.release(),
+                    .Err(std.sync.SendError.Full { item }) => item.release(),
+                }
+            }
+            for _ in 0..rounds { std.tasks.fiber_yield() }
+        } }
+        a.join_ok()
+        b.join_ok()
+        c.join_ok()
+    }
+    std.sync.Channel.close_drain<Loader<u64, str, u64>>(move q) { move l => l.release() }
+    Atomic.into_inner<u64>(move right) == 6
+}
+priv fn loader_asks_two(q: std.sync.Channel<Loader<u64, str, u64>>, right: Atomic<u64>) needs { std.sys.Poll } {
+    if (try q.recv()) is .Ok(l) {
+        for k in [1u64, 2] {
+            let got = loader_got(l, k)
+            if got == 1 || got == 1000 + k { let _ = right.fetch_add(1, ONCE_SEQ) }
+        }
+        if loader_kept(l) > 6 { right.store(100, ONCE_SEQ) }
+        l.release()
+    }
+}
+
+test "loader: every caller is answered in 400 task orders while the owner leaves" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert myaku.testkit.sweep(400) { seed => loader_race_to_close(seed % 12) } is .None
+    }
+}
+
+/// `init` runs from `runs` going up until `go` is set, and then makes `made`.
+priv fn once_ask_held(o: Once<str>, runs: Atomic<u64>, go: Atomic<u64>) -> bool needs { std.tasks.Tasks, std.sys.Poll } {
+    let r = o.get_or_init<str, u64>({ => {
+        let _ = runs.fetch_add(1, ONCE_SEQ)
+        while go.load(ONCE_SEQ) == 0 { std.tasks.fiber_yield() }
+        .Ok("the value that init made, too long to sit inline")
+    } }) catch { std.tasks.Cancelled { .. } => return false }
+    r is .Ok(_)
+}
+
+/// 1 if a `set` in a running `init` gave its value back, 2 if one that raced the end of `init` did.
+priv fn once_set_round(i: u64) -> (u64, u64) needs { std.tasks.Tasks, std.sys.Poll } {
+    let o = Once.new<str>()
+    let runs = Atomic.new<u64>(0)
+    let go = Atomic.new<u64>(0)
+    let mine = "value $i of the setter, which is too long to sit inline"
+    let during: u64 = 0
+    let across: u64 = 0
+    scope {
+        let t = fork { once_ask_held(o, runs, go) }
+        while runs.load(ONCE_SEQ) == 0 { std.tasks.fiber_yield() }
+        if o.set(mine.clone()) is .Err(SetError.Initializing { item }) { if item == mine { during = 1 } }
+        go.store(1, ONCE_SEQ)
+        // `init` is ending now: refused for the one reason or the other, never without the value.
+        match o.set(mine.clone()) {
+            .Ok(_) => {},
+            .Err(SetError.Initializing { item }) => if item == mine { across = 1 },
+            .Err(SetError.AlreadySet { item }) => if item == mine { across = 1 },
+        }
+        if !t.join_ok() { during = 0 }
+    }
+    if (o.get() ?? "") != "the value that init made, too long to sit inline" { during = 0 }
+    o.release()
+    (during, across)
+}
+
+test "once: 1,000 of 1,000 sets in a running init give the value back" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let during: u64 = 0
+        let across: u64 = 0
+        for i in 0..1000 {
+            let (a, b) = once_set_round(i)
+            during += a
+            across += b
+        }
+        let _ = dbg((during, across))
+        assert during == 1000 && across == 1000
+    }
+}
+
+/// Asks for the value at the same moment as a setter comes. `init` ends only after the setter has its answer.
+priv fn once_race_init(o: Once<u64>, gate: Atomic<u64>, answered: Atomic<u64>, runs: Atomic<u64>, wait: u64) -> u64 needs { std.sys.Poll } {
+    let _ = gate.fetch_add(1, ONCE_SEQ)
+    while gate.load(ONCE_SEQ) < 2 { std.tasks.fiber_yield() }
+    for _ in 0..wait { let _ = gate.load(ONCE_SEQ) }
+    let r = o.get_or_init<u64, str>({ => {
+        let _ = runs.fetch_add(1, ONCE_SEQ)
+        while answered.load(ONCE_SEQ) == 0 { std.tasks.fiber_yield() }
+        .Ok(100)
+    } }) catch { std.tasks.Cancelled { .. } => return 0 }
+    match r { .Ok(v) => v, .Err(_) => 0 }
+}
+
+/// One `set` against the start of one `init`: whether all that was seen fits.
+priv fn once_set_or_init(i: u64) -> bool needs { std.tasks.Tasks, std.sys.Poll } {
+    let o = Once.new<u64>()
+    let gate = Atomic.new<u64>(0)
+    let answered = Atomic.new<u64>(0)
+    let runs = Atomic.new<u64>(0)
+    let won = false
+    let right = false
+    let asked: u64 = 0
+    scope {
+        // One of the two starts a little later, by another amount in each round, so that the start of
+        // `init` falls into every part of `set`.
+        let t = fork { once_race_init(o, gate, answered, runs, if i % 2 == 0 { i / 2 % 40 } else { 0 }) }
+        let _ = gate.fetch_add(1, ONCE_SEQ)
+        while gate.load(ONCE_SEQ) < 2 { std.tasks.fiber_yield() }
+        for _ in 0..(if i % 2 == 0 { 0 } else { i / 2 % 40 }) { let _ = gate.load(ONCE_SEQ) }
+        match o.set(9) {
+            .Ok(_) => { won = true; right = true },
+            // Not `AlreadySet`: `init` cannot have ended yet.
+            .Err(SetError.Initializing { item }) => { right = item == 9 },
+            .Err(SetError.AlreadySet { .. }) => {},
+        }
+        answered.store(1, ONCE_SEQ)
+        asked = t.join_ok()
+    }
+    // Exactly one of the two made the value, and everyone has that one.
+    let made: u64 = if won { 9 } else { 100 }
+    if runs.load(ONCE_SEQ) != (if won { 0 } else { 1 }) || asked != made || (o.get() ?? 0) != made { right = false }
+    o.release()
+    right
+}
+
+test "once: of a set and an init that start together exactly one makes the value" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let wrong: u64 = 0
+        for i in 0..20_000 { if !once_set_or_init(i) { wrong += 1 } }
+        assert wrong == 0
+    }
+}
+
+test "once: an init that traps in an isolated task lets the next caller try" {
+    if !std.tasks.isolates() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let o = Once.new<u64>()
+        let runs = Atomic.new<u64>(0)
+        let right = Atomic.new<u64>(0)
+        let trapped = lock_isolated(8, { _k => {
+            let r = o.get_or_init<u64, u64>({ => {
+                // The others are waiting for this one by then, or come later.
+                let _ = try std.tasks.sleep(std.time.millis(5))
+                let nth = runs.fetch_add(1, ONCE_SEQ)
+                .Ok(if nth < 3 { lock_bad(7) } else { 100 + nth })
+            } }) catch { std.tasks.Cancelled { .. } => return }
+            if r is .Ok(v) && v == 103 { let _ = right.fetch_add(1, ONCE_SEQ) }
+        } })
+        assert trapped == 3
+        assert Atomic.into_inner<u64>(move runs) == 4
+        assert Atomic.into_inner<u64>(move right) == 5
+        assert (o.get() ?? 0u64) == 103
+        o.release()
+    }
+}

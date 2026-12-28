@@ -197,7 +197,7 @@ pub fn copy_call(env: Env, mut s: State, r: Request, word: str, type_args: Vec<s
         return dup_emit(env, mut s, r, n, t, t, args[0].value)?
     }
     let out_t = dot_view_elem(s.b.g.types, t, at)?
-    if word == "to_owned" && out_t.eq(t) { fail reject(at, blood.Code.DotCall, dot_call_args_ro(s, "to_owned", .Some(t))) }
+    if word == "to_owned" && out_t.eq(t) && !(s.b.g.types.nodes[blood.Ordinal.index(t)] is blood.TyNode.Str) { fail reject(at, blood.Code.DotCall, dot_call_args_ro(s, "to_owned", .Some(t))) }
     dup_emit(env, mut s, r, n, t, out_t, args[0].value)?
 }
 
@@ -213,18 +213,20 @@ priv fn dot_view_elem(types: blood.Types, id: blood.TyId, at: blood.Site) -> blo
     }
 }
 
-/// The owned type `.to_owned()` makes of a receiver that is a view, beside the view's own type:
-/// what it looks at (`dot_view_elem`). `None` when the receiver is no view, or views a slice:
-/// slices use `.to_vec()` (`std.slice.to_vec`) instead of `.to_owned()`.
+/// The owned type `.to_owned()` makes of a receiver, beside the receiver's own type: what a view
+/// looks at (`dot_view_elem`), and `str` for text that is owned already, so moving a line between
+/// borrowed and owned text does not change the word it needs. `None` for any other value that is
+/// no view, and for a view of a slice: slices use `.to_vec()` (`std.slice.to_vec`).
 pub fn to_owned_view(s: State, recv: Option<blood.TyId>, at: blood.Site) -> Option<(blood.TyId, blood.TyId)> fails { blood.Unsupported } {
     let .Some(t) = recv else { return .None }
+    if s.b.g.types.nodes[blood.Ordinal.index(t)] is blood.TyNode.Str { return .Some((t, t)) }
     if !(s.b.g.types.nodes[blood.Ordinal.index(t)] is blood.TyNode.View) { return .None }
     let out = dot_view_elem(s.b.g.types, t, at)?
     if s.b.g.types.nodes[blood.Ordinal.index(out)] is blood.TyNode.Slice { .None } else { .Some((t, out)) }
 }
 
-/// `.to_owned()` on the checked view `n` of type `t`: the owned value it looks at (`view str` to
-/// `str`, `view T` to a clone of the `T`, a view of a view to the inner view). Sealed as the
+/// `.to_owned()` on the checked value `n` of type `t`, a view or text: the owned value (`view str`
+/// to `str`, `str` to a copy of it, `view T` to a clone of the `T`, a view of a view to the inner view). Sealed as the
 /// SelfRef member `to_owned`, which `copy_call` reads back.
 pub fn to_owned_call(env: Env, mut s: State, r: Request, n: u32, t: blood.TyId, out_t: blood.TyId, type_args: Vec<std.meta.Ty>, args: Vec<std.meta.CallArg>) -> u32 fails { blood.Rejected, blood.Unsupported } {
     if type_args.len() != 0 || args.len() != 1 || !(args[0].convention is std.meta.Convention.Read) {

@@ -74,7 +74,7 @@ test "the FFI sink releases a grown-out block through std.rt.buf_free_bytes and 
     assert ir.contains("fast:\n  store i64 %want, ptr %lp, align 8\n  %odl = load i64, ptr %dlp, align 8\n  %ndl = call i64 @llvm.umax.i64(i64 %odl, i64 %want)\n  store i64 %ndl, ptr %dlp, align 8\n")
     assert !ir.contains("@free(") && !ir.contains("@getenv(") && !ir.contains("memset")
     assert ir.contains("define internal ptr @__blood_ffi_buf_grow(ptr %old_ptr, i64 %used_bytes, i64 %old_cap, i64 %cap, i64 %elem_size, i64 %align)")
-    assert ir.contains("declare ptr @llvm.threadlocal.address.p0(ptr nonnull) nounwind readnone")
+    assert ir.contains("declare ptr @llvm.threadlocal.address.p0(ptr nonnull) nounwind\n")
     assert ir.contains("%tls_allocs = call ptr @llvm.threadlocal.address.p0(ptr @__blood_heap_allocs)") && !ir.contains("i64, ptr @__blood_heap_")
     assert ir.contains("%a64 = icmp ugt i64 %align, 64\n  %al = select i1 %a64, i64 %align, i64 64\n  %rc = call i32 @posix_memalign(ptr nonnull %slot, i64 %al, i64 %asz)")
     assert ir.contains("i64 %used_b, i64 %cap, i64 %ncap, i64 %elem_size, i64 %elem_align)")

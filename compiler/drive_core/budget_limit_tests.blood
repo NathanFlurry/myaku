@@ -1,0 +1,15 @@
+/// `unsupported budget` as it is printed: the limit, and the type when the stage named one.
+namespace blood.drive_core;
+
+test "a budget gap prints the limit and the type it was met on" {
+    let pres = blood.Presentation { name: "app.f", docs: "", locals: [], slots: ["app.f", "app.Tree"] }
+    let gap = blood.Unsupported { feature: blood.Feature.Budget, site: blood.Site.Whole, rule: blood.budget_limit_rule(blood.BudgetLimit.TypeWalk, 1u32) }
+    assert unsupported_detail(gap, Option<blood.Presentation>.Some(pres.clone())).starts_with("the type `app.Tree` is too large to follow: ")
+    assert unsupported_detail(gap, Option<blood.Presentation>.None).starts_with("a type used here is too large to follow: ")
+    gap.rule = blood.budget_limit_rule(blood.BudgetLimit.TypeWalk, 9u32)
+    assert unsupported_detail(gap, Option<blood.Presentation>.Some(pres)).starts_with("a type used here is too large")
+    gap.feature = blood.Feature.Region
+    assert unsupported_detail(gap, Option<blood.Presentation>.None).starts_with("a type used here is too large")
+    gap.rule = 0u32
+    assert unsupported_detail(gap, Option<blood.Presentation>.None) == ""
+}

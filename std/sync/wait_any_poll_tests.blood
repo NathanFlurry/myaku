@@ -1,0 +1,54 @@
+/// Tests that [[wait_any]] looks at a descriptor before a source listed after it wins, and before an
+/// elapsed deadline answers `None`.
+namespace std.sync;
+
+test "wait_any sees a readable descriptor on a poll, and before a due timer, a signalled inbox or a queued channel listed after it" {
+    provide { std.sys.Poll.Test } {
+        let s = IoSlot.new();
+        let fd = std.os.from_raw(61);
+        let io = wt_io(mut s, fd.borrow());
+        let due = s.timer(0u64);
+        let ib = s.inbox();
+        let ch = Channel.unbounded<u64>();
+        let r = receiver_clone_at<u64>(ch.ptr);
+        let c = s.chan(r);
+        assert io.is_valid() && wt_fire(s, ib) && ch.try_send(7u64).is_ok();
+        // Not readable yet: the sources behind it win, and a poll finds nothing.
+        assert wt_wait(mut s, [io, due], .None) == 1u64;
+        assert wt_wait(mut s, [io, ib], .None) == 1u64;
+        assert wt_wait(mut s, [io, c.source()], .None) == 1u64;
+        assert wt_wait(mut s, [io, ib], .Some(0u64)) == WT_NONE;
+        // Readable: it wins from index 0, and what is behind it keeps its readiness.
+        assert wt_fire(s, ib);
+        assert wt_ready(mut s, 61) && wt_wait(mut s, [io], .Some(0u64)) == 0u64;
+        assert wt_ready(mut s, 61) && wt_wait(mut s, [io, due], .None) == 0u64;
+        assert wt_ready(mut s, 61) && wt_wait(mut s, [io, ib], .None) == 0u64;
+        assert wt_ready(mut s, 61) && wt_wait(mut s, [io, c.source()], .None) == 0u64;
+        assert wt_wait(mut s, [ib, io], .None) == 0u64 && wt_recv(mut s, c) == 7u64;
+        assert s.remove_chan(move c) is .None;
+        Receiver.release<u64>(move r);
+        Channel.release<u64>(move ch);
+        assert wt_remove(mut s, io);
+        let _ = std.os.into_raw(move fd);
+        assert wt_close(move s);
+    }
+}
+
+test "wait_any gives the lower of two readable descriptors, also when an earlier poll latched only the higher" {
+    provide { std.sys.Poll.Test } {
+        let s = IoSlot.new();
+        let fa = std.os.from_raw(62);
+        let fb = std.os.from_raw(63);
+        let a = wt_io(mut s, fa.borrow());
+        let b = wt_io(mut s, fb.borrow());
+        assert a.is_valid() && b.is_valid();
+        // The wait on `a` alone latches `b`.
+        assert wt_ready(mut s, 63) && wt_wait(mut s, [a], .Some(0u64)) == WT_NONE;
+        assert wt_ready(mut s, 62) && wt_wait(mut s, [a, b], .None) == 0u64;
+        assert wt_wait(mut s, [a, b], .None) == 1u64;
+        assert wt_remove(mut s, a) && wt_remove(mut s, b);
+        let _ = std.os.into_raw(move fa);
+        let _ = std.os.into_raw(move fb);
+        assert wt_close(move s);
+    }
+}

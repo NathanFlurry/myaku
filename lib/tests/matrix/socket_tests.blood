@@ -1,0 +1,70 @@
+/// The row of the copy between two sockets. Sockets keep to real time, also in a seeded order.
+namespace myaku_tokio_tests.matrix
+
+pub fn socket_rows() -> Vec<str> { ["myaku.io.TwoWay.copy_sockets".clone()] }
+
+/// Reads to the end, one byte at a time. Whether the bytes came in order.
+priv fn socket_all(fd: std.os.Fd, sum: std.sync.Atomic<u64>) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let next: u64 = 0
+    let good = true
+    loop {
+        let buf = std.bytes.Bytes.new()
+        let n = std.sys.Net.recv_upto(fd, mut buf, 1) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => { std.tasks.fiber_yield(); continue },
+            _ => return false,
+        }
+        if n == 0 { return good }
+        let v = buf.view_of()[0].to_u64()
+        if v != next { good = false }
+        next += 1
+        note(sum, v)
+    }
+}
+priv fn socket_copy(hold: std.sync.Channel<myaku.io.TwoWay>, a: std.os.Fd, b: std.os.Fd, cut: std.sync.Atomic<u64>) needs { std.sys.Net, std.sys.Poll } {
+    let .Some(w) = held(hold) else { return }
+    if (try socket_copy_once(mut w, a, b)) is .Err(_) { note(cut, 0) }
+    put(hold, move w)
+}
+priv fn socket_copy_once(mut w: myaku.io.TwoWay, a: std.os.Fd, b: std.os.Fd) needs { std.sys.Net, std.sys.Poll } fails { std.tasks.Cancelled } {
+    let _ = w.copy_sockets(a, b) catch { std.sys.IoError { .. } => return, _ => ? }
+}
+priv fn socket_end(fd: std.os.Fd) needs { std.sys.Net } { let _ = try std.sys.Net.shutdown_write(fd) }
+
+priv fn socket_cell(rule: u64, seed: u64) -> Saw needs { std.tasks.Tasks, std.sys.Poll, std.sys.Net, std.sys.Unix } {
+    let (a, a_far) = std.sys.Unix.pair_nonblocking() catch { _ => return saw(false, "no socket pair") }
+    let (b, b_far) = std.sys.Unix.pair_nonblocking() catch { _ => { std.sys.Net.close_quiet(move a); std.sys.Net.close_quiet(move a_far); return saw(false, "no socket pair") } }
+    let s = if rule == 1 {
+        let hold = std.sync.Channel.new<myaku.io.TwoWay>(1)
+        put(hold, move myaku.io.TwoWay.new())
+        let sum = std.sync.Atomic.new<u64>(0)
+        let cut = std.sync.Atomic.new<u64>(0)
+        let ordered = scope {
+            let read = fork { socket_all(b_far, sum) }
+            let write = fork { for i in 0u64..3 { let _ = try std.sys.Net.send(a_far, [i.to_u8()]); nap(seed, 5 + i) }; socket_end(a_far) }
+            cut_beside(seed, { => socket_copy(hold, a, b, cut) }, { => () })
+            socket_end(b_far)
+            socket_copy(hold, a, b, cut)
+            write.join_ok()
+            read.join_ok()
+        }
+        let n = std.sync.Atomic.into_inner<u64>(move sum)
+        let c = std.sync.Atomic.into_inner<u64>(move cut)
+        std.sync.Channel.close_drain<myaku.io.TwoWay>(move hold) { move w => { let _ = w.copied() } }
+        Saw { bad: if n == 0x111 && ordered { "" } else { "bytes by digit $n, not 273, in order $ordered" }, cut: c != 0, took: true }
+    } else {
+        judge(rule, seed, .Ready, .Cut, { what => {
+            if what != .Call { socket_end(a_far); socket_end(b_far); return .Ready }
+            let w = myaku.io.TwoWay.new()
+            ready((w.copy_sockets(a, b) catch { std.tasks.Cancelled { .. } => return .Cut, _ => return .Closed }) == (0, 0))
+        } }, { mut sel => { let _ = sel.signal(); .None } })
+    }
+    std.sys.Net.close_quiet(move a)
+    std.sys.Net.close_quiet(move a_far)
+    std.sys.Net.close_quiet(move b)
+    std.sys.Net.close_quiet(move b_far)
+    s
+}
+
+test "matrix: sockets" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert run_rows(socket_rows()) { _, rule, seed => socket_cell(rule, seed) } == 0 }
+}

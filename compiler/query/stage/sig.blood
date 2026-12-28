@@ -620,7 +620,7 @@ pub fn front_run_sig<R: blood_core.Reads + FrontReads>(mut ctx: R, product: bloo
             sig_out = .Some(blood.check.sig_single_in_mut_wants(def, mut arena.env, .None, mut wants)?)
         } catch {
             blood.Rejected { diags } => rej_out = .Some(diags)
-            blood.Unsupported { feature, site } => unsup_out = .Some(blood.Unsupported { feature, site })
+            blood.Unsupported { feature, site, rule } => unsup_out = .Some(blood.Unsupported { feature, site, rule })
         }
         if wants.len() == 0 { break }
         let before = arena.env.sig_count()
@@ -644,7 +644,7 @@ pub fn front_run_sig<R: blood_core.Reads + FrontReads>(mut ctx: R, product: bloo
                 let out_diags = if diags.len() > 0 && diags[0].code is .TypeMismatch | .DuplicateDefinition && sig_fill_impl_target_name(mut ctx, def, mut env)? {
                     try { let _ = blood.check.sig_single_in_mut(def, mut env, .None)?; diags } catch {
                         blood.Rejected { diags: named } => named
-                        blood.Unsupported { feature, site } => return [sig_fault(blood.drive_core.Fault.unsupported(.Contract, member_name.label, blood.Unsupported { feature, site }))]
+                        blood.Unsupported { feature, site, rule } => return [sig_fault(blood.drive_core.Fault.unsupported(.Contract, member_name.label, blood.Unsupported { feature, site, rule }))]
                     }
                 } else { diags }
                 return [sig_fault(blood.drive_core.Fault.rejected(.Contract, member_name.label, out_diags))]

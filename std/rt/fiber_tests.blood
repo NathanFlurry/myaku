@@ -1,0 +1,81 @@
+/// The fiber runtime under the public task syntax: both task layers must give the same answers.
+namespace std.rt.fiber_tests
+
+priv fn pump(fd: std.os.Fd, total: u64) needs { std.sys.Net } {
+    let chunk = std.bytes.Bytes.new()
+    for _ in 0..2048 { chunk.push_str("abcdefghijklmnop") }
+    let sent = 0u64
+    while sent < total {
+        std.sys.Net.send(fd, chunk) catch { _ => return () }
+        sent += 32_768
+    }
+}
+
+priv fn drain(fd: std.os.Fd, total: u64) -> u64 needs { std.sys.Net } {
+    let b = std.bytes.Bytes.new()
+    let got = 0u64
+    while got < total {
+        b.clear()
+        let n = std.sys.Net.recv_upto(fd, mut b, 32_768) catch { _ => 0u64 }
+        if n == 0 { break }
+        got += n
+    }
+    got
+}
+
+/// Both ends of one connection send and receive `total` bytes at once: a reader and a writer task
+/// wait on each descriptor.
+priv fn two_way(total: u64) -> (u64, u64) needs { std.tasks.Tasks, std.sys.Net } fails { std.sys.IoError } {
+    let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+    defer std.sys.Net.close_quiet(move l)
+    let port = std.sys.Net.local_port(l)?
+    let a = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move a)
+    let b = std.sys.Net.accept(l)?
+    defer std.sys.Net.close_quiet(move b)
+    scope {
+        let ra = fork { drain(a, total) }
+        let rb = fork { drain(b, total) }
+        let wa = fork { pump(a, total) }
+        let wb = fork { pump(b, total) }
+        wa.join_ok()
+        wb.join_ok()
+        (ra.join_ok(), rb.join_ok())
+    }
+}
+
+priv const TWO_WAY_BYTES: u64 = 67_108_864u64
+
+test "both ends of a socket send and receive 64 MiB at once on FiberTasks" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.FiberTasks } {
+        assert two_way(TWO_WAY_BYTES)? == (TWO_WAY_BYTES, TWO_WAY_BYTES)
+    }
+}
+
+test "both ends of a socket send and receive 64 MiB at once on PoolTasks" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert two_way(TWO_WAY_BYTES)? == (TWO_WAY_BYTES, TWO_WAY_BYTES)
+    }
+}
+
+test "BLOOD_TASKS=fibers runs PoolTasks on stackful tasks" {
+    let wanted = provide { std.sys.Host } { std.sys.Env.var("BLOOD_TASKS") ?? "" } == "fibers" && std.rt.fiber_supported()
+    assert std.rt.fiber_gate() == wanted
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let t = fork { std.rt.det_sched_slot() != 0u64 }
+            assert t.join_ok() == wanted
+        }
+    }
+}
+
+test "a write to a free thread-local word shows in the check at a switch" {
+    if !std.rt.fiber_supported() { return }
+    std.rt.fiber_tls_mark_free()
+    assert std.rt.fiber_tls_free_intact()
+    let before = std.rt.task_tls_read(504u64)
+    std.rt.task_tls_write(504u64, 1u64)
+    assert !std.rt.fiber_tls_free_intact()
+    std.rt.task_tls_write(504u64, before)
+    assert std.rt.fiber_tls_free_intact()
+}

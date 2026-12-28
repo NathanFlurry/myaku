@@ -1,6 +1,6 @@
 /// Append-only `B2W2` WAL with `XXH64` (default) or `BLAKE3` checksums, group-commit `WriteBatch`,
 /// sector-marked framing (every written 512-byte sector carries a non-zero mark, so only a lost
-/// sector reads as zeros), torn-versus-damaged tail classification, and fail-closed `poisoned` state.
+/// sector reads as zeros), a synced mark in every frame header, torn-versus-damaged tail classification, and fail-closed `poisoned` state.
 namespace kv;
 
 priv const WAL_MAGIC: [u8; 4] = [66u8, 50u8, 87u8, 50u8]
@@ -9,6 +9,13 @@ priv const WAL_VERSION: u16 = 3u16
 pub const kv.internal.WAL_SEG_HEADER_LEN: u64 = 32u64
 priv const WAL_SEG_HEADER_LEN: u64 = kv.internal.WAL_SEG_HEADER_LEN
 priv const WAL_SEG_KIND: u16 = 0xffffu16
+/// Segment header word at byte 12. `WAL_SEG_MARKED`: every frame header says how far the log was
+/// synced when the frame was written ([[wal_lag_code]]) and its CRC is bound to the frame's place in
+/// the log, so recovery can tell a hole a power loss left from damage below the synced point.
+/// `WAL_SEG_PLAIN` segments come from releases before the mark; they are read and appended to as
+/// they are, with any interior hole refused, until the next flush replaces them.
+priv const WAL_SEG_PLAIN: u32 = 0u32
+priv const WAL_SEG_MARKED: u32 = 1u32
 pub const kv.internal.WAL_HEADER_LEN: u64 = 32u64
 priv const WAL_HEADER_LEN: u64 = kv.internal.WAL_HEADER_LEN
 priv const WAL_TAG_XXH64: u64 = 8u64
@@ -16,9 +23,11 @@ priv const WAL_TAG_BLAKE3: u64 = 32u64
 pub const kv.internal.WAL_OP_HDR_LEN: u64 = 9u64
 priv const WAL_OP_HDR_LEN: u64 = kv.internal.WAL_OP_HDR_LEN
 priv const WAL_SEAL_DOMAIN: str = "blood.kv.wal.v3"
-/// Header byte 7: encoded on frames appended under `Ordered` or `Stable` durability.
-/// Recovery rejects any non-zero byte after a lost sector regardless of this flag.
+/// Header byte 7, bit 0: encoded on frames appended under `Ordered` or `Stable` durability. It says
+/// how the frame was meant to be written, not that its sync finished, so recovery never reads it.
 priv const WAL_FLAG_SYNCED: u8 = 1u8
+/// Header byte 7, bit 1: never written; a header that has it is damage.
+priv const WAL_FLAG_UNUSED: u8 = 2u8
 /// User-space buffer cap for `Durability.Async` frames before flushing to the OS descriptor.
 priv const WAL_ASYNC_BUF_CAP: u64 = 65_536u64
 /// Maximum scratch capacity retained across `WalWriter.take_over` rotations (1 MiB) so an
@@ -53,6 +62,14 @@ priv struct WalScan {
     pub had_torn_tail: bool,
 }
 
+/// Where a frame header sits: whether its segment carries synced marks, and the frame offset (sector
+/// marks not counted) the frame starts at.
+@derive(Copy)
+priv struct WalPlace {
+    priv marked: bool,
+    priv start: u64,
+}
+
 pub struct WalWriter {
     /// The writer's owned descriptor (linear `std.os.Fd`, absent once closed): I/O borrows it and
     /// `close` spends it, so no raw `i32` stands in for a live handle and a closed writer cannot
@@ -67,6 +84,16 @@ pub struct WalWriter {
     priv written_bytes: u64,
     /// Prefix of `fd` confirmed by `SyncMode.Stable` (or the durable segment header on open).
     priv synced_bytes: u64,
+    /// Whether the segment carries synced marks ([[WAL_SEG_MARKED]]).
+    priv marked: bool,
+    /// Prefix of `fd` no later write can reach the disk ahead of: everything up to the last
+    /// successful `Ordered` or `Stable` sync. Frame headers record it.
+    priv fenced_bytes: u64,
+    /// True while the log holds frames an earlier writer left and nothing has synced since: the
+    /// writer cannot say they are on disk ([[WalWriter.fence_adopted]]).
+    priv adopted: bool,
+    /// The log ends with a close mark ([[wal_append_close_mark]]).
+    priv sealed: bool,
     /// True once a `sync` fails while `written_bytes > synced_bytes`: the OS may have dropped
     /// those unretained dirty bytes, so a bare retry `sync` cannot be trusted and writes past
     /// `written_bytes` must not leave a zero hole.
@@ -178,6 +205,27 @@ priv fn wal_flags_for(dur: Durability) -> u8 {
     match dur { Durability.Async => 0u8, Durability.Ordered | Durability.Stable => WAL_FLAG_SYNCED }
 }
 
+/// The synced mark: bits 2 to 7 of the flags hold the bit length of the frame bytes between the
+/// synced point and the frame's own start. `0` says everything before the frame was synced, which is
+/// what every append after a synced one says. A longer distance is rounded up, so a mark may claim
+/// less than was synced and never more. (A full offset would need a wider header for every frame.)
+@inline
+priv fn wal_lag_code(lag: u64) -> u8 { ((64u64 - lag.leading_zeros()) << 2u64).to_u8() }
+
+/// The frame offset up to which a frame that starts at `start` and carries `flags` says the log was
+/// synced when it was written.
+priv fn wal_synced_claim(start: u64, flags: u8) -> u64 {
+    let code: u64 = flags.to_u64() >> 2u64
+    let lag: u64 = (1u64 << code) - 1u64
+    if lag >= start { 0u64 } else { start - lag }
+}
+
+/// Whether a frame header of a marked or a plain segment may hold `flags`.
+@inline
+priv fn wal_flags_ok(flags: u8, marked: bool) -> bool {
+    if marked { flags & WAL_FLAG_UNUSED == 0u8 } else { flags <= WAL_FLAG_SYNCED }
+}
+
 @inline
 priv fn wal_magic_at(bytes: [u8], at: u64) -> bool {
     fits_to(bytes.len, at, 4u64) && std.bytes.load_u32_le(bytes, at) == WAL_MAGIC_U32
@@ -188,13 +236,20 @@ priv fn wal_header_at(bytes: [u8], at: u64) -> bool {
     fits_to(bytes.len, at, 6u64) && wal_magic_at(bytes, at) && std.bytes.load_u16_le(bytes, at + 4u64) == WAL_VERSION
 }
 
-/// Whether the 32-byte header at `at` carries its own CRC: the 28 bytes before it, hashed and
-/// truncated to 32 bits. Only such a header's declared body length is worth reading; every caller
-/// checks that the whole header fits before calling this.
-priv fn wal_header_crc_ok(bytes: [u8], at: u64) -> bool {
-    let want: u32 = std.bytes.load_u32_le(bytes, at + 28u64)
-    let got: u32 = (xxh64(bytes[at..at + 28u64]) & 0xffff_ffffu64).to_u32()
-    want == got
+/// The CRC of a frame header: its first 28 bytes hashed and truncated to 32 bits. In a marked
+/// segment the frame's place is mixed in, so a value that holds a copy of a frame is never taken for
+/// a frame when recovery looks for headers after a hole.
+@inline
+priv fn wal_header_crc(head28: [u8], place: WalPlace) -> u32 {
+    let salt: u64 = if place.marked { std.hash.mix64(place.start ^ 0x9e37_79b9_7f4a_7c15u64) } else { 0u64 }
+    ((xxh64(head28) ^ salt) & 0xffff_ffffu64).to_u32()
+}
+
+/// Whether the 32-byte header at `at` of `bytes`, whose frame sits at `place`, carries its own CRC.
+/// Only such a header's declared body length is worth reading; every caller checks that the whole
+/// header fits before calling this.
+priv fn wal_header_crc_ok(bytes: [u8], at: u64, place: WalPlace) -> bool {
+    std.bytes.load_u32_le(bytes, at + 28u64) == wal_header_crc(bytes[at..at + 28u64], place)
 }
 
 priv fn wal_body_valid_with(body: [u8], op_count: u32, allow_blob_ref: bool) -> bool {
@@ -228,12 +283,17 @@ priv fn wal_body_valid(body: [u8], op_count: u32) -> bool {
 
 /// Encodes the 32-byte checksummed segment header written when initializing every active `wal-<id>.log`.
 priv fn wal_encode_seg_header(wal_id: u32, start_seq: u64) -> Vec<u8> {
+    wal_encode_seg_header_kind(wal_id, start_seq, WAL_SEG_MARKED)
+}
+
+/// [[wal_encode_seg_header]] with an explicit feature word ([[WAL_SEG_PLAIN]] or [[WAL_SEG_MARKED]]).
+priv fn wal_encode_seg_header_kind(wal_id: u32, start_seq: u64, feature: u32) -> Vec<u8> {
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(WAL_SEG_HEADER_LEN)
     out.push_u32_le(WAL_MAGIC_U32)
     out.push_u16_le(WAL_VERSION)
     out.push_u16_le(WAL_SEG_KIND)
     out.push_u32_le(wal_id)
-    out.push_u32_le(0u32)
+    out.push_u32_le(feature)
     out.push_u64_le(start_seq)
     let crc: u64 = xxh64(out.view_range(0u64, 24u64))
     out.push_u64_le(crc)
@@ -247,16 +307,20 @@ priv fn wal_verify_seg_header(bytes: [u8], expected_wal_id: u32, expected_start_
     if !wal_header_at(bytes, 0u64) || std.bytes.load_u16_le(bytes, 6u64) != WAL_SEG_KIND { fail Error.Corrupt }
     if xxh64(bytes[0u64..24u64]) != std.bytes.load_u64_le(bytes, 24u64) { fail Error.Corrupt }
     let got_id: u32 = std.bytes.load_u32_le(bytes, 8u64)
-    let reserved: u32 = std.bytes.load_u32_le(bytes, 12u64)
+    let feature: u32 = std.bytes.load_u32_le(bytes, 12u64)
     let start_seq: u64 = std.bytes.load_u64_le(bytes, 16u64)
-    if got_id != expected_wal_id || reserved != 0u32 || start_seq != expected_start_seq
+    if got_id != expected_wal_id || feature > WAL_SEG_MARKED || start_seq != expected_start_seq
         || start_seq == 0u64 || start_seq > MAX_SEQ + 1u64 {
         fail Error.Corrupt
     }
 }
 
+/// Whether the segment whose verified header is `seg` carries synced marks.
 @inline
-priv fn begin_frame(mut out: std.bytes.Bytes, body_len: u64, op_count: u32, base_seq: u64, csum: ChecksumKind, flags: u8) {
+priv fn wal_seg_is_marked(seg: [u8]) -> bool { std.bytes.load_u32_le(seg, 12u64) == WAL_SEG_MARKED }
+
+@inline
+priv fn begin_frame(mut out: std.bytes.Bytes, body_len: u64, op_count: u32, base_seq: u64, csum: ChecksumKind, flags: u8, place: WalPlace) {
     out.clear()
     ensure_cap(mut out, WAL_HEADER_LEN + body_len + wal_tag_len(csum))
     out.push_u32_le(WAL_MAGIC_U32)
@@ -266,7 +330,7 @@ priv fn begin_frame(mut out: std.bytes.Bytes, body_len: u64, op_count: u32, base
     out.push_u64_le(body_len)
     out.push_u64_le(base_seq)
     out.push_u32_le(op_count)
-    let hcrc: u32 = (xxh64(out.view_range(0u64, 28u64)) & 0xffff_ffffu64).to_u32()
+    let hcrc: u32 = wal_header_crc(out.view_range(0u64, 28u64), place)
     out.push_u32_le(hcrc)
 }
 
@@ -285,7 +349,8 @@ priv fn seal_frame(mut out: std.bytes.Bytes, csum: ChecksumKind) {
     }
 }
 
-/// Encodes a complete checksummed frame in one reservation, as an `Async` append writes it.
+/// Encodes a complete checksummed frame of a [[WAL_SEG_PLAIN]] segment in one reservation, as an
+/// `Async` append writes it. Frames of a marked segment depend on their place: [[wal_encode_frame_at]].
 /// The bytes are the frame itself; [[wal_mark_into]] lays them out with their sector marks.
 pub fn kv.internal.wal_encode_frame_into(body: [u8], op_count: u32, base_seq: u64, csum: ChecksumKind, mut out: std.bytes.Bytes) {
     wal_encode_frame_dur(body, op_count, base_seq, csum, Durability.Async, mut out)
@@ -298,7 +363,12 @@ priv fn wal_encode_frame_into(body: [u8], op_count: u32, base_seq: u64, csum: Ch
 
 /// [[wal_encode_frame_into]] for an append made under `dur` (which sets its synced flag).
 priv fn wal_encode_frame_dur(body: [u8], op_count: u32, base_seq: u64, csum: ChecksumKind, dur: Durability, mut out: std.bytes.Bytes) {
-    begin_frame(mut out, body.len, op_count, base_seq, csum, wal_flags_for(dur))
+    wal_encode_frame_at(body, op_count, base_seq, csum, wal_flags_for(dur), WalPlace { marked: false, start: 0u64 }, mut out)
+}
+
+/// Encodes a complete checksummed frame with `flags` for `place`.
+priv fn wal_encode_frame_at(body: [u8], op_count: u32, base_seq: u64, csum: ChecksumKind, flags: u8, place: WalPlace, mut out: std.bytes.Bytes) {
+    begin_frame(mut out, body.len, op_count, base_seq, csum, flags, place)
     out.push_bytes(body)
     seal_frame(mut out, csum)
 }
@@ -310,6 +380,7 @@ priv const WAL_MAX_BODY_LEN: u64 = 0x3fff_ffff_ffff_ffffu64
 @derive(Copy)
 priv struct WalDecodedHeader {
     priv csum: ChecksumKind,
+    priv flags: u8,
     priv body_len: u64,
     priv base_seq: u64,
     priv op_count: u32,
@@ -324,27 +395,34 @@ priv fn wal_header_fields_ok(body_len: u64, base_seq: u64, op_count: u32) -> boo
     ((body_len - 1u64) / WAL_MAX_OP_LEN) < n
 }
 
-/// Decodes and validates the 32-byte frame header at `bytes[at..at + 32]` (magic, version,
+/// [[wal_header_fields_ok]] for a header read back: a marked segment may also hold close marks, which
+/// have no operations, no body, and the sequence number the next frame will use.
+priv fn wal_read_fields_ok(body_len: u64, base_seq: u64, op_count: u32, marked: bool) -> bool {
+    if op_count == 0u32 { return marked && body_len == 0u64 && base_seq != 0u64 && base_seq <= MAX_SEQ }
+    wal_header_fields_ok(body_len, base_seq, op_count)
+}
+
+/// Decodes and validates the 32-byte header at `bytes[at..at + 32]` of a frame at `place` (magic, version,
 /// checksum kind, flags, header CRC, sequence range, op count, and `body_len` bounds).
 /// Shared by complete-frame decoding ([[wal_frame_at]]) and tail classification ([[wal_tail_head]]).
-priv fn wal_decode_header_at(bytes: [u8], at: u64) -> Option<WalDecodedHeader> {
+priv fn wal_decode_header_at(bytes: [u8], at: u64, place: WalPlace) -> Option<WalDecodedHeader> {
     if !fits_to(bytes.len, at, WAL_HEADER_LEN) || !wal_header_at(bytes, at) {
         return Option<WalDecodedHeader>.None
     }
     let .Some(csum) = wal_csum_from_code(bytes[at + 6u64]) else {
         return Option<WalDecodedHeader>.None
     }
-    if bytes[at + 7u64] > WAL_FLAG_SYNCED || !wal_header_crc_ok(bytes, at) {
+    if !wal_flags_ok(bytes[at + 7u64], place.marked) || !wal_header_crc_ok(bytes, at, place) {
         return Option<WalDecodedHeader>.None
     }
     let body_len: u64 = std.bytes.load_u64_le(bytes, at + 8u64)
     let base_seq: u64 = std.bytes.load_u64_le(bytes, at + 16u64)
     let op_count: u32 = std.bytes.load_u32_le(bytes, at + 24u64)
-    if !wal_header_fields_ok(body_len, base_seq, op_count) {
+    if !wal_read_fields_ok(body_len, base_seq, op_count, place.marked) {
         return Option<WalDecodedHeader>.None
     }
     Option<WalDecodedHeader>.Some {
-        value: WalDecodedHeader { csum, body_len, base_seq, op_count },
+        value: WalDecodedHeader { csum, flags: bytes[at + 7u64], body_len, base_seq, op_count },
     }
 }
 
@@ -357,9 +435,9 @@ priv struct WalScanWork {
     priv tail_steps: u64,
 }
 
-priv fn wal_frame_at_counted(bytes: [u8], at: u64, mut work: WalScanWork) -> Option<WalFrame> {
+priv fn wal_frame_at_counted(bytes: [u8], at: u64, marked: bool, mut work: WalScanWork) -> Option<WalFrame> {
     work.header_probes += 1u64
-    let .Some(hdr) = wal_decode_header_at(bytes, at) else {
+    let .Some(hdr) = wal_decode_header_at(bytes, at, WalPlace { marked, start: at }) else {
         return Option<WalFrame>.None
     }
     let tlen: u64 = wal_tag_len(hdr.csum)
@@ -391,10 +469,10 @@ priv fn wal_frame_at_counted(bytes: [u8], at: u64, mut work: WalScanWork) -> Opt
 
 priv fn wal_frame_at_inner(bytes: [u8], at: u64) -> Option<WalFrame> {
     let work: WalScanWork = WalScanWork { header_probes: 0u64, bytes_hashed: 0u64, tail_steps: 0u64 }
-    wal_frame_at_counted(bytes, at, mut work)
+    wal_frame_at_counted(bytes, at, false, mut work)
 }
 
-/// Decodes and checksum-verifies the single complete frame at `at`, or `None`.
+/// Decodes and checksum-verifies the single complete frame of a plain segment at `at`, or `None`.
 @inline
 pub fn kv.internal.wal_frame_at(bytes: [u8], at: u64) -> Option<WalFrame> {
     wal_frame_at_inner(bytes, at)
@@ -417,6 +495,12 @@ priv fn wal_open_pinned_inner(
         let _ = (try std.sys.Fs.close(move fd)).ok()
         fail Error.Io
     }
+    let head: std.bytes.Bytes = std.bytes.Bytes.with_capacity(WAL_SEG_HEADER_LEN)
+    let read: std.Result<u64, std.sys.IoError> = try std.sys.Fs.read_at(fd, 0u64, WAL_SEG_HEADER_LEN, mut head)
+    if !(read is .Ok(_)) || head.len() != WAL_SEG_HEADER_LEN {
+        let _ = (try std.sys.Fs.close(move fd)).ok()
+        fail Error.Io
+    }
     WalWriter {
         fd: Option.Some { value: fd },
         wal_id,
@@ -425,6 +509,10 @@ priv fn wal_open_pinned_inner(
         unsynced_stable: initial_len > WAL_SEG_HEADER_LEN,
         written_bytes: initial_len,
         synced_bytes: if initial_len > WAL_SEG_HEADER_LEN { WAL_SEG_HEADER_LEN } else { initial_len },
+        marked: wal_seg_is_marked(head.view_of()),
+        fenced_bytes: WAL_SEG_HEADER_LEN,
+        adopted: initial_len > WAL_SEG_HEADER_LEN,
+        sealed: false,
         durability_uncertain: false,
         frame_buf: std.bytes.Bytes.with_capacity(1024u64),
         mark_buf: std.bytes.Bytes.new(),
@@ -437,7 +525,8 @@ priv fn wal_open_pinned_inner(
 /// Package-internal helper that opens an existing WAL segment for positional `write_at` appends
 /// starting at `initial_len` without following a trailing symlink. Fails `Io` if `initial_len` is
 /// outside `kv.internal.WAL_SEG_HEADER_LEN..=std.sys.MAX_FILE_LEN` or the opened descriptor's
-/// `stat_fd` length differs from `initial_len` (validates length only, not header contents).
+/// `stat_fd` length differs from `initial_len` (validates length only; of the header it reads only
+/// whether the segment carries synced marks).
 /// Segments are created by `KvDb.open` or by durably writing the bytes returned by `wal_encode_seg_header`; callers must hold an external
 /// single-writer lock (such as `KvDb`'s `LOCK`) because positional writes do not use `O_APPEND`.
 pub fn kv.internal.wal_open_pinned(
@@ -461,10 +550,29 @@ pub fn WalWriter.has_unsynced_ack(w: WalWriter) -> bool { w.unsynced_ack }
 priv fn wal_is_durability_uncertain(w: WalWriter) -> bool { w.durability_uncertain }
 pub fn WalWriter.mark_poisoned(mut w: WalWriter) { w.poisoned = true }
 
+/// The place and the flags of the next frame: where it starts, and how far behind it the synced
+/// point lies.
+priv fn wal_next_head(w: WalWriter, dur: Durability) -> (WalPlace, u8) {
+    if !w.marked { return (WalPlace { marked: false, start: 0u64 }, wal_flags_for(dur)) }
+    let start: u64 = wal_logical_before(w.written_bytes + w.pending_buf.len() - WAL_SEG_HEADER_LEN)
+    let lag: u64 = start - wal_logical_before(w.fenced_bytes - WAL_SEG_HEADER_LEN)
+    (WalPlace { marked: true, start }, wal_flags_for(dur) | wal_lag_code(lag))
+}
+
+/// Syncs the frames an earlier writer left before the first synced append after them, once for each
+/// open. Without it that append could not say they were synced, and a sector lost from them later
+/// would pass for a torn tail and take both.
+priv fn WalWriter.fence_adopted(mut w: WalWriter, dur: Durability) needs { std.sys.Fs } fails { Error } {
+    if !w.adopted || !w.marked || dur is Durability.Async { return }
+    w.flush_pending_and_sync()?
+}
+
 /// Appends one already-validated WAL frame, marking the writer `poisoned` on any I/O failure.
 priv fn wal_append_body_unchecked(mut w: WalWriter, body: [u8], op_count: u32, base_seq: u64, dur: Durability) needs { std.sys.Fs } fails { Error } {
     if w.poisoned { fail Error.Poisoned }
-    wal_encode_frame_dur(body, op_count, base_seq, w.checksum, dur, mut w.frame_buf)
+    w.fence_adopted(dur)?
+    let (place, flags) = wal_next_head(w, dur)
+    wal_encode_frame_at(body, op_count, base_seq, w.checksum, flags, place, mut w.frame_buf)
     w.commit_frame(dur)?
 }
 
@@ -490,10 +598,24 @@ priv fn wal_append_one(mut w: WalWriter, kind: ValueKind, key: [u8], val: [u8], 
         ValueKind.Delete => if val.len != 0u64 { fail Error.InvalidOption }
         ValueKind.BlobRef => fail Error.InvalidOption
     }
-    begin_frame(mut w.frame_buf, WAL_OP_HDR_LEN + key.len + val.len, 1u32, seq, w.checksum, wal_flags_for(dur))
+    w.fence_adopted(dur)?
+    let (place, flags) = wal_next_head(w, dur)
+    begin_frame(mut w.frame_buf, WAL_OP_HDR_LEN + key.len + val.len, 1u32, seq, w.checksum, flags, place)
     push_op(mut w.frame_buf, kind, key, val)
     seal_frame(mut w.frame_buf, w.checksum)
     w.commit_frame(dur)?
+}
+
+/// Ends a log that is synced to its last byte with a frame that holds nothing and only carries the
+/// synced mark, so a store that was closed vouches for its last write too. Before that nothing in the
+/// file could tell a sector lost from that write apart from a power loss during it. A failure here is
+/// dropped: every write is on disk already, and a mark in part is cut off at the next open.
+priv fn wal_append_close_mark(mut w: WalWriter, next_seq: u64) needs { std.sys.Fs } {
+    if !w.marked || w.sealed || w.poisoned || w.pending_buf.len() > 0u64 || next_seq == 0u64 || next_seq > MAX_SEQ
+        || w.written_bytes == WAL_SEG_HEADER_LEN || w.synced_bytes != w.written_bytes { return }
+    let (place, flags) = wal_next_head(w, Durability.Stable)
+    wal_encode_frame_at(b"", 0u32, next_seq, w.checksum, flags, place, mut w.frame_buf)
+    if (try w.commit_frame(Durability.Stable)).is_ok() { w.sealed = true } else { w.untruncated_tail = false }
 }
 
 /// Best-effort cuts `w.fd` back to `w.written_bytes` and `Stable`-syncs the cut, then poisons `w`.
@@ -571,6 +693,7 @@ priv fn WalWriter.flush_pending(mut w: WalWriter) needs { std.sys.Fs } fails { E
 /// below `WAL_ASYNC_BUF_CAP` stage into `pending_buf` (strictly acknowledged frames) and flush
 /// before any cap overflow, unacknowledged write, sync, or close.
 priv fn WalWriter.commit_frame(mut w: WalWriter, dur: Durability) needs { std.sys.Fs } fails { Error } {
+    w.sealed = false
     let frame_len: u64 = w.frame_buf.len()
     let staged_len: u64 = w.written_bytes + w.pending_buf.len()
     let at: u64 = if staged_len > WAL_SEG_HEADER_LEN { staged_len - WAL_SEG_HEADER_LEN } else { 0u64 }
@@ -604,6 +727,10 @@ priv fn WalWriter.commit_frame(mut w: WalWriter, dur: Durability) needs { std.sy
     match res {
         .Ok(_) => {
             w.written_bytes = w.written_bytes + wrote
+            if !(dur is Durability.Async) {
+                w.fenced_bytes = w.written_bytes
+                w.adopted = false
+            }
             match dur {
                 Durability.Async | Durability.Ordered => { w.unsynced_stable = true; w.unsynced_ack = true }
                 Durability.Stable => {
@@ -645,7 +772,7 @@ pub fn WalWriter.take_over(mut w: WalWriter, move next: WalWriter) needs { std.s
     let old: Option<std.os.Fd> = move w.fd
     kv_fd_close_quiet(move old)
     match next {
-        WalWriter { fd, wal_id, checksum, poisoned, unsynced_stable, written_bytes, synced_bytes, durability_uncertain, frame_buf, mark_buf, pending_buf, unsynced_ack, untruncated_tail } => {
+        WalWriter { fd, wal_id, checksum, poisoned, unsynced_stable, written_bytes, synced_bytes, marked, fenced_bytes, adopted, sealed, durability_uncertain, frame_buf, mark_buf, pending_buf, unsynced_ack, untruncated_tail } => {
             w.fd = fd
             w.wal_id = wal_id
             w.checksum = checksum
@@ -653,6 +780,10 @@ pub fn WalWriter.take_over(mut w: WalWriter, move next: WalWriter) needs { std.s
             w.unsynced_stable = unsynced_stable
             w.written_bytes = written_bytes
             w.synced_bytes = synced_bytes
+            w.marked = marked
+            w.fenced_bytes = fenced_bytes
+            w.adopted = adopted
+            w.sealed = sealed
             w.durability_uncertain = durability_uncertain
             w.unsynced_ack = unsynced_ack
             w.untruncated_tail = untruncated_tail
@@ -692,6 +823,8 @@ pub fn WalWriter.flush_pending_and_sync(mut w: WalWriter) needs { std.sys.Fs } f
         .Ok(_) => {
             w.written_bytes = w.written_bytes + pending_n
             w.synced_bytes = w.written_bytes
+            w.fenced_bytes = w.written_bytes
+            w.adopted = false
             w.pending_buf.clear()
             w.unsynced_stable = false
             w.unsynced_ack = false

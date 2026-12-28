@@ -1,0 +1,960 @@
+/// What this module promises.
+///
+/// The rules that need an exact clock (a tick that comes late, a value at the very instant of the deadline)
+/// are tested on the functions that decide them, with made-up times, and once more through the public calls on
+/// a stopped clock. Only cheap tasks can stop the clock, so those tests end at once on threads, where the same
+/// rules are tested with short real sleeps.
+namespace myaku.time
+
+priv const MS: u64 = 1_000_000
+priv fn now() -> u64 { std.sync.wait_clock_ns() }
+
+test "deadline arithmetic: after, left, passed" {
+    let t0 = now()
+    let far = Deadline.after(std.time.seconds(60))
+    assert far.ns() >= t0 + 60_000 * MS && far.ns() <= now() + 60_000 * MS
+    assert !far.passed()
+    assert far.left() <= std.time.seconds(60) && far.left() > std.time.seconds(50)
+    // Zero and not one: a test without tasks may run on a clock that stands at zero.
+    let past = Deadline.at_ns(0)
+    assert past.ns() == 0 && past.passed() && past.left() == std.time.millis(0)
+    assert Deadline.after(std.time.millis(-5)).passed()
+    assert past < far && past == Deadline.at_ns(0)
+    // The longest duration is a point nobody reaches, not an overflow.
+    assert !Deadline.after(std.time.nanos(std.u64.MAX)).passed()
+    assert add_ns(std.u64.MAX - 1, 5) == std.u64.MAX
+}
+
+test "sleep_until returns at the deadline and at once when it has passed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let d = Deadline.after(std.time.millis(10))
+        sleep_until(d)?
+        assert now() >= d.ns()
+        let t0 = now()
+        sleep_until(d)?
+        assert now() - t0 < 1000 * MS
+    }
+}
+
+test "sleep_until fails in a cancelled scope, also when the deadline has passed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        scope {
+            std.tasks.scope_token().cancel()
+            assert (try sleep_until(Deadline.after(std.time.seconds(60)))) is .Err(_)
+            assert (try sleep_until(Deadline.at_ns(1))) is .Err(_)
+        }
+    }
+}
+
+test "interval: the first tick is due at once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t0 = now()
+        let every = Interval.every(std.time.seconds(60), Missed.Skip)
+        let due = every.due_ns()
+        assert due >= t0 && due <= now()
+        assert every.tick()? == due
+        assert every.due_ns() == due + 60_000 * MS
+    }
+}
+
+/// Takes the ticks of an interval at the times in `at`, in ms after its start, and returns when each one
+/// had been due.
+priv fn taken(missed: Missed, period: u64, at: [u64]) -> Vec<u64> {
+    let start = 1000 * MS
+    let due = start
+    let out: Vec<u64> = []
+    for t in at {
+        assert start + t * MS >= due
+        out.push((due - start) / MS)
+        due = next_due(missed, due, start + t * MS, period * MS)
+    }
+    out.push((due - start) / MS)
+    out
+}
+
+// The times of `burst`, `delay` and `skip` in tokio 1.55.0, tests/time_interval.rs.
+test "interval: burst, delay and skip after a late tick" {
+    assert taken(Missed.Burst, 300, [1, 301, 951, 951, 1251, 1501, 1801]) == [0, 300, 600, 900, 1200, 1500, 1800, 2100]
+    assert taken(Missed.Delay, 300, [1, 301, 951, 1252, 1552]) == [0, 300, 600, 1251, 1551, 1851]
+    assert taken(Missed.Skip, 300, [1, 301, 951, 1201, 1501]) == [0, 300, 600, 1200, 1500, 1800]
+}
+
+test "interval_at: the first tick is due at its start, and a start that has passed is a late tick" {
+    let start = Deadline.at_ns(now() + 1000 * MS)
+    let every = interval_at(start, std.time.millis(300), Missed.Burst)
+    assert every.due_ns() == start.ns() && every.period() == std.time.millis(300)
+    // Tokio: `Interval::poll_tick` compares the tick with now in the same way for the first one.
+    for m in [Missed.Burst, Missed.Delay, Missed.Skip] {
+        let now_ns = now() + 1_000_000 * MS
+        assert next_due(m, now_ns - 950 * MS, now_ns, 300 * MS) == match m {
+            Missed.Burst => now_ns - 650 * MS,
+            Missed.Delay => now_ns + 300 * MS,
+            Missed.Skip => now_ns + 250 * MS,
+        }
+    }
+}
+
+test "interval: the rule for late ticks can be read and changed, and keeps the due time" {
+    let every = Interval.every(std.time.millis(300), Missed.Burst)
+    let due = every.due_ns()
+    assert every.missed_rule() == Missed.Burst
+    every.set_missed_rule(Missed.Skip)
+    assert every.missed_rule() == Missed.Skip && every.due_ns() == due
+    // The changed rule is that of the next tick, and a point that has passed stays the due time: the tick is two and
+    // a half periods late. `Burst` would put the next one a period after it, which has passed.
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // Blood may run a test like this in its interpreter, whose clock starts at 0 and moves only with a wait.
+        std.tasks.sleep(std.time.seconds(1)) catch { std.tasks.Cancelled { .. } => {} }
+        let period = 300 * MS
+        let n = now()
+        assert n > 750 * MS
+        let at = n - 750 * MS
+        every.reset_at(Deadline.at_ns(at))
+        assert every.due_ns() == at
+        assert every.fired() == at
+        assert every.due_ns() > n && (every.due_ns() - at) % period == 0
+    }
+}
+
+test "interval: up to 5 ms late counts as on time" {
+    for m in [Missed.Burst, Missed.Delay, Missed.Skip] {
+        assert taken(m, 100, [5, 105]) == [0, 100, 200]
+    }
+    assert taken(Missed.Delay, 100, [6]) == [0, 106]
+    // Late by whole periods: the next multiple is the one after now, never now itself.
+    assert taken(Missed.Skip, 100, [200]) == [0, 300]
+    assert taken(Missed.Skip, 100, [299]) == [0, 300]
+}
+
+/// Stalls for four and a half periods of 20 ms after the first tick, then takes three more. Returns the
+/// due times, and whether no tick was handed out before it was due.
+priv fn stalled(missed: Missed) -> (Vec<u64>, bool) needs { std.tasks.Tasks } fails { std.tasks.Cancelled } {
+    let every = Interval.every(std.time.millis(20), missed)
+    let start = every.tick()?
+    std.tasks.sleep(std.time.millis(90))?
+    let out: Vec<u64> = []
+    let in_time = true
+    for _ in 0..3 {
+        let due = every.tick()?
+        if now() < due { in_time = false }
+        out.push(due - start)
+    }
+    (out, in_time)
+}
+
+test "interval: the three rules on the real clock" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (burst, burst_ok) = stalled(Missed.Burst)?
+        assert burst == [20 * MS, 40 * MS, 60 * MS]
+        let (delay, delay_ok) = stalled(Missed.Delay)?
+        // From the late tick on, one period from when it was taken, which is not a multiple.
+        assert delay[0] == 20 * MS && delay[1] >= 110 * MS && delay[2] >= delay[1] + 20 * MS
+        let (skip, skip_ok) = stalled(Missed.Skip)?
+        assert skip[0] == 20 * MS && skip[1] >= 100 * MS
+        assert skip[1] % (20 * MS) == 0 && skip[2] % (20 * MS) == 0 && skip[2] > skip[1]
+        assert burst_ok && delay_ok && skip_ok
+    }
+}
+
+test "interval: reset starts a new period" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let every = Interval.every(std.time.seconds(60), Missed.Burst)
+        let _ = every.tick()?
+        std.tasks.sleep(std.time.millis(5))?
+        let t0 = now()
+        every.reset()
+        assert every.due_ns() >= t0 + 60_000 * MS && every.due_ns() <= now() + 60_000 * MS
+    }
+}
+
+/// The most a loop below may run when nothing ends it, so that a failure is an assert and not a hang.
+priv const LONGEST: u64 = 2_000 * MS
+
+/// Takes ticks until its scope is cancelled or `LONGEST` has passed. Whether a tick reported the cancel.
+priv fn ticks_until_cancelled(period: std.time.Duration, missed: Missed, work_ns: u64) -> bool needs { std.tasks.Tasks } {
+    let every = Interval.every(period, missed)
+    let end = now() + LONGEST
+    while now() < end {
+        if (try every.tick()) is .Err(_) { return true }
+        let busy = now() + work_ns
+        while now() < busy {}
+    }
+    false
+}
+/// Whether a task beside that loop gets to run after 5 ms and can end it.
+priv fn sibling_ends_ticks(period: std.time.Duration, missed: Missed, work_ns: u64) -> bool needs { std.tasks.Tasks } {
+    scope {
+        let tok = std.tasks.scope_token()
+        let t = fork { ticks_until_cancelled(period, missed, work_ns) }
+        let _ = try std.tasks.sleep(std.time.millis(5))
+        tok.cancel()
+        t.join_ok()
+    }
+}
+
+test "interval: a loop that is always behind lets another task run, and that task can cancel it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert sibling_ends_ticks(std.time.nanos(1), Missed.Burst, 0)
+        assert sibling_ends_ticks(std.time.nanos(1), Missed.Delay, 0)
+        assert sibling_ends_ticks(std.time.nanos(1), Missed.Skip, 0)
+        // Few ticks and much work in each: a turn for the others only after many ticks would come too late.
+        assert sibling_ends_ticks(std.time.millis(6), Missed.Burst, 7 * MS)
+    }
+}
+
+test "interval: a period or a reset near the end of the clock does not trap" {
+    let every = Interval.every(std.time.nanos(std.u64.MAX), Missed.Delay)
+    let _ = every.fired()
+    every.reset()
+    assert every.due_ns() > now()
+    assert next_due(Missed.Burst, std.u64.MAX - 1, std.u64.MAX, 10) == std.u64.MAX
+}
+
+test "interval: a timer arm set to due_ns wins when the tick is due" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let sel = myaku.Select.new()
+        let timer = sel.timer()
+        let every = Interval.every(std.time.millis(5), Missed.Burst)
+        let last: u64 = 0
+        let good = true
+        for _ in 0..4 {
+            sel.set_timer(timer, every.due_ns())
+            let hit = try sel.wait()
+            let due = every.fired()
+            if hit is .Err(_) || now() < due || due <= last { good = false }
+            last = due
+        }
+        myaku.Select.close(move sel)
+        assert good
+    }
+}
+
+priv const QUICK: Backoff = Backoff { base: std.time.Duration { ns: 1000 }, cap: std.time.Duration { ns: 50_000 }, tries: 4, jitter_seed: 0 }
+
+test "retry stops at the first Ok and after tries attempts" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let calls: Vec<u64> = []
+        let ok = retry<u64, str>(QUICK) { n => { calls.push(n); if n < 2 { .Err("not yet") } else { .Ok(n * 10) } } }?
+        assert ok is .Ok(v) && v == 20
+        assert calls == [0, 1, 2]
+        calls.clear()
+        let bad = retry<u64, u64>(QUICK) { n => { calls.push(n); .Err(n) } }?
+        assert bad is .Err(e) && e == 3
+        assert calls == [0, 1, 2, 3]
+        calls.clear()
+        let none = QUICK
+        none.tries = 0
+        let once = retry<u64, u64>(none) { n => { calls.push(n); .Err(n) } }?
+        assert once is .Err(e) && e == 0
+        assert calls == [0]
+    }
+}
+
+test "retry waits the delay between attempts and not after the last one" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let b = Backoff { base: std.time.millis(10), cap: std.time.seconds(60), tries: 3, jitter_seed: 0 }
+        let at: Vec<u64> = []
+        let _ = retry<(), ()>(b) { _ => { at.push(now()); .Err(()) } }?
+        assert at.len() == 3
+        assert at[1] - at[0] >= 10 * MS && at[2] - at[1] >= 20 * MS
+        let slow = Backoff { base: std.time.seconds(3600), cap: std.time.seconds(3600), tries: 1, jitter_seed: 0 }
+        assert (retry<u64, u64>(slow) { n => .Err(n) }?) is .Err(_)
+    }
+}
+
+/// Fails every attempt. Whether the retry ended because its scope was cancelled.
+priv fn retries_until_cancelled(b: Backoff, calls: std.sync.Atomic<u64>) -> bool needs { std.tasks.Tasks } {
+    let r = try retry<u64, u64>(b) { n => { let _ = calls.fetch_add(1, std.sync.Ordering.SeqCst); .Err(n) } }
+    r is .Err(_)
+}
+
+test "retry ends when its scope is cancelled during a delay" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let b = Backoff { base: std.time.seconds(3600), cap: std.time.seconds(3600), tries: 5, jitter_seed: 0 }
+        let calls = std.sync.Atomic.new<u64>(0)
+        scope {
+            let tok = std.tasks.scope_token()
+            let t = fork { retries_until_cancelled(b, calls) }
+            while calls.load(std.sync.Ordering.SeqCst) == 0 { let _ = try std.tasks.sleep(std.time.millis(1)) }
+            tok.cancel()
+            assert t.join_ok()
+        }
+        assert calls.load(std.sync.Ordering.SeqCst) == 1
+    }
+}
+
+/// Fails every attempt until `LONGEST` has passed. Whether the retry ended because its scope was cancelled.
+priv fn retries_at_once(base: std.time.Duration) -> bool needs { std.tasks.Tasks } {
+    let b = Backoff { base, cap: base, tries: std.u64.MAX, jitter_seed: 0 }
+    let end = now() + LONGEST
+    let r = try retry<u64, u64>(b) { n => if now() < end { .Err(n) } else { .Ok(n) } }
+    r is .Err(_)
+}
+
+test "retry without a delay lets another task run, and that task can cancel it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // One nanosecond has passed before the sleep looks at the clock.
+        for ns in [0u64, 1] {
+            scope {
+                let tok = std.tasks.scope_token()
+                let t = fork { retries_at_once(std.time.nanos(ns)) }
+                let _ = try std.tasks.sleep(std.time.millis(5))
+                tok.cancel()
+                assert t.join_ok()
+            }
+        }
+    }
+}
+
+test "backoff doubles up to its cap, and a seed repeats its delays" {
+    let b = Backoff { base: std.time.millis(10), cap: std.time.millis(65), tries: 9, jitter_seed: 0 }
+    let want: Vec<i64> = [10, 20, 40, 65, 65]
+    for i in 0..5 { assert b.delay(i) == std.time.millis(want[i]) }
+    assert b.delay(std.u64.MAX) == std.time.millis(65)
+    let zero = Backoff { base: std.time.millis(0), cap: std.time.millis(65), tries: 9, jitter_seed: 3 }
+    assert zero.delay(std.u64.MAX) == std.time.millis(0)
+    let huge = Backoff { base: std.time.nanos(std.u64.MAX), cap: std.time.nanos(std.u64.MAX), tries: 9, jitter_seed: 3 }
+    assert huge.delay(7) > std.time.seconds(1)
+    let differ = false
+    for seed in 1..50 {
+        let j = b
+        j.jitter_seed = seed
+        let k = j
+        k.jitter_seed = seed + 1
+        for i in 0..5 {
+            assert j.delay(i) == j.delay(i)
+            assert j.delay(i) >= std.time.nanos(want[i].to_u64() * MS / 2) && j.delay(i) <= std.time.millis(want[i])
+            if j.delay(i) != k.delay(i) { differ = true }
+        }
+    }
+    assert differ
+}
+
+/// What the block of a deadline does.
+@derive(std.Eq, std.Show, Copy) priv enum Body { Ready, Late, CutSleep, CutSelect, CutRecv, CutTwice, WaitsThenReady }
+/// The three ways to put a deadline on a block.
+@derive(std.Eq, std.Show, Copy) priv enum Rule { Keep, WorkFirst, Strict }
+priv const RULES: [Rule; 3] = [Rule.Keep, Rule.WorkFirst, Rule.Strict]
+priv fn by_rule<R>(rule: Rule, d: Deadline, f: || -> R from { f } fails E) -> Option<R> fails E {
+    match rule {
+        Rule.Keep => deadline<R>(d, f)?,
+        Rule.WorkFirst => deadline_work_first<R>(d, f)?,
+        Rule.Strict => deadline_strict<R>(d, f)?,
+    }
+}
+
+/// One row: the block, its deadline in ms from now, whether each rule counts what it returned, and when the
+/// call returns, in ms from its start.
+priv struct Row { name: str, body: Body, after_ms: i64, keep: bool, work_first: bool, strict: bool, end_ms: u64 }
+
+priv fn table() -> Vec<Row> {
+    [
+        Row { name: "ready before", body: .Ready, after_ms: 60_000, keep: true, work_first: true, strict: true, end_ms: 0 },
+        Row { name: "ready before, after a wait", body: .WaitsThenReady, after_ms: 60_000, keep: true, work_first: true, strict: true, end_ms: 2 },
+        Row { name: "ready at the same instant", body: .Ready, after_ms: 0, keep: false, work_first: true, strict: false, end_ms: 0 },
+        Row { name: "ready late without waiting", body: .Late, after_ms: 5, keep: true, work_first: true, strict: false, end_ms: 10 },
+        Row { name: "cut in a sleep", body: .CutSleep, after_ms: 5, keep: false, work_first: false, strict: false, end_ms: 5 },
+        Row { name: "cut in a select", body: .CutSelect, after_ms: 5, keep: false, work_first: false, strict: false, end_ms: 5 },
+        Row { name: "cut in a receive", body: .CutRecv, after_ms: 5, keep: false, work_first: false, strict: false, end_ms: 5 },
+        Row { name: "every wait after the cut fails too", body: .CutTwice, after_ms: 5, keep: false, work_first: false, strict: false, end_ms: 5 },
+        Row { name: "cut, deadline already passed", body: .CutSleep, after_ms: 0, keep: false, work_first: false, strict: false, end_ms: 0 },
+    ]
+}
+
+priv fn note_cut(mut seen: Vec<str>, ok: bool) { if !ok { seen.push("cut") } }
+/// Runs a block of the table. It writes what it saw into the caller's buffer.
+priv fn act(b: Body, d: Deadline, stopped: bool, mut seen: Vec<str>) -> u64 needs { std.tasks.Tasks, std.sys.Poll } {
+    match b {
+        Body.Ready => {},
+        Body.WaitsThenReady => note_cut(mut seen, (try std.tasks.sleep(std.time.millis(2))) is .Ok(_)),
+        // Time that passes while the block computes. On a stopped clock the test moves it.
+        Body.Late => if stopped { myaku.testkit.advance(std.time.millis(10)) } else { while now() < d.ns() + 5 * MS {} },
+        Body.CutSleep => note_cut(mut seen, (try std.tasks.sleep(std.time.seconds(3600))) is .Ok(_)),
+        Body.CutSelect => {
+            let sel = myaku.Select.new()
+            let never = sel.signal()
+            let hit = try sel.wait()
+            note_cut(mut seen, hit is .Ok(_))
+            let _ = never
+            myaku.Select.close(move sel)
+        },
+        Body.CutRecv => {
+            let q = std.sync.Channel.new<u64>(1)
+            let v = q.with_receiver() { rx => myaku.queue.recv<u64>(rx) catch { myaku.Closed { .. } => 2, std.tasks.Cancelled { .. } => 0 } }
+            note_cut(mut seen, v != 0)
+            std.sync.Channel.release(move q)
+        },
+        Body.CutTwice => {
+            let first = (try std.tasks.sleep(std.time.seconds(3600))) is .Ok(_)
+            note_cut(mut seen, first || (try std.tasks.sleep(std.time.millis(1))) is .Ok(_))
+        },
+    }
+    seen.push("end")
+    7
+}
+
+/// The rows that one rule gets wrong, as text, so a failed comparison prints them.
+priv fn wrong_rows(rule: Rule, stopped: bool) -> str needs { std.tasks.Tasks, std.sys.Poll } {
+    let wrong: Vec<str> = []
+    for row in table() {
+        let seen: Vec<str> = []
+        let t0 = now()
+        let d = Deadline.after(std.time.millis(row.after_ms))
+        let got = by_rule<u64>(rule, d) { act(row.body, d, stopped, mut seen) }
+        let took = now() - t0
+        let want = match rule { Rule.Keep => row.keep, Rule.WorkFirst => row.work_first, Rule.Strict => row.strict }
+        let cut = !(row.body == Body.Ready || row.body == Body.Late || row.body == Body.WaitsThenReady)
+        // With a deadline that has passed, `deadline` alone does not run the block.
+        let runs = row.after_ms > 0 || rule != Rule.Keep
+        let want_seen: Vec<str> = if !runs { [] } else if cut { ["cut", "end"] } else { ["end"] }
+        // On a running clock only a deadline far away is known not to have been waited for.
+        let in_time = if stopped { took == row.end_ms * MS } else { took < 30_000 * MS }
+        if (got is .Some(7)) != want || (got is .None) == want || seen != want_seen || !in_time { wrong.push("${row.name} (${took} ns)") }
+    }
+    std.text.join(wrong, "; ")
+}
+
+// On threads the timer of a deadline runs beside the block, so a block that was cut and one that was only slow
+// both return in a cancelled scope. Only the first one had a wait that noticed it.
+test "the deadline table: a value counts unless a wait was cut, and deadline_strict drops a late one" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for rule in RULES { assert wrong_rows(rule, false) == "" }
+    }
+}
+
+test "stopped clock: the deadline table, all three rules, each call back at the exact time" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if !myaku.testkit.test_mode() { return }
+        for rule in RULES { assert wrong_rows(rule, true) == "" }
+    }
+}
+
+test "stopped clock: a wait that ends at the very instant of the deadline counts, except with deadline_strict" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if !myaku.testkit.test_mode() { return }
+        for ms in 1..20u64 {
+            let d = Deadline.at_ns(now() + ms * MS)
+            assert deadline_strict(d) { try std.tasks.sleep(d.left()) } is .None
+            assert now() == d.ns()
+            // Either may come first, the wait or the cut, but the answer has to agree with what the block saw.
+            for rule in [Rule.Keep, Rule.WorkFirst] {
+                let d = Deadline.at_ns(now() + ms * MS)
+                let ok = false
+                let got = by_rule<()>(rule, d) { ok = (try std.tasks.sleep(d.left())) is .Ok(_) }
+                assert (got is .Some(_)) == ok
+                assert now() == d.ns()
+            }
+            // One nanosecond earlier is in time for all.
+            for rule in RULES {
+                let d = Deadline.at_ns(now() + ms * MS)
+                assert by_rule<bool>(rule, d) { (try std.tasks.sleep(std.time.nanos(d.ns() - now() - 1))) is .Ok(_) } is .Some(true)
+            }
+        }
+    }
+}
+
+/// What two nested deadlines did: whether each gave its block's value, whether the inner block's wait was cut,
+/// whether the outer block could still wait after it, and how many ms all of it took.
+@derive(std.Eq, std.Show, Copy) priv struct Nested { outer: bool, inner: bool, cut: bool, went_on: bool, took_ms: u64 }
+
+priv fn nested_inner(rule: Rule, ms: i64, mut n: Nested) needs { std.tasks.Tasks } {
+    let hour = std.time.seconds(3600)
+    let got = by_rule<()>(rule, Deadline.after(std.time.millis(ms))) { n.cut = (try std.tasks.sleep(hour)) is .Err(_) }
+    n.inner = got is .Some(_)
+    n.went_on = (try std.tasks.sleep(std.time.millis(1))) is .Ok(_)
+}
+priv fn nested(outer: Rule, inner: Rule, outer_ms: i64, inner_ms: i64) -> Nested needs { std.tasks.Tasks } {
+    let n = Nested { outer: false, inner: false, cut: false, went_on: false, took_ms: 0 }
+    let t0 = now()
+    let got = by_rule<()>(outer, Deadline.after(std.time.millis(outer_ms))) { nested_inner(inner, inner_ms, mut n) }
+    n.outer = got is .Some(_)
+    n.took_ms = (now() - t0) / MS
+    n
+}
+
+test "stopped clock: nested deadlines, in all nine pairs of rules" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if !myaku.testkit.test_mode() { return }
+        for outer in RULES { for inner in RULES {
+            // The inner one ends its block only.
+            assert nested(outer, inner, 20, 5) == Nested { outer: true, inner: false, cut: true, went_on: true, took_ms: 6 }
+            // `deadline` does not run a block whose deadline has passed, so nothing in it is cut.
+            assert nested(outer, inner, 20, 0) == Nested { outer: true, inner: false, cut: inner != Rule.Keep, went_on: true, took_ms: 1 }
+            // The outer one cuts the wait inside of the inner block. The inner deadline has not passed, so its
+            // answer is the block's.
+            assert nested(outer, inner, 5, 20) == Nested { outer: false, inner: true, cut: true, went_on: false, took_ms: 5 }
+            let runs = outer != Rule.Keep
+            assert nested(outer, inner, 0, 20) == Nested { outer: false, inner: runs, cut: runs, went_on: false, took_ms: 0 }
+            assert nested(outer, inner, 5, 5) == Nested { outer: false, inner: false, cut: true, went_on: false, took_ms: 5 }
+        } }
+    }
+}
+
+/// An hour's wait under a deadline of `ms`, for a caller that cancels the scope around it.
+priv fn outer_cut(rule: Rule, ms: i64) -> (bool, bool) needs { std.tasks.Tasks } {
+    let hour = std.time.seconds(3600)
+    let got = by_rule<bool>(rule, Deadline.after(std.time.millis(ms))) { (try std.tasks.sleep(hour)) is .Err(_) }
+    (got is .Some(true), std.tasks.scope_cancelled())
+}
+
+test "stopped clock: an outer cancel ends a deadline block at once, with all three rules" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if !myaku.testkit.test_mode() { return }
+        for rule in RULES {
+            // The deadline has not passed, so the answer is the block's own.
+            for (ms, want, end_ms) in [(1000i64, (true, true), 5u64), (3i64, (false, false), 3u64)] {
+                let t0 = now()
+                scope {
+                    let tok = std.tasks.scope_token()
+                    let t = fork { (outer_cut(rule, ms), now()) }
+                    let _ = try std.tasks.sleep(std.time.millis(5))
+                    tok.cancel()
+                    let (got, at) = t.join_ok()
+                    assert got == want
+                    assert at - t0 == end_ms * MS
+                }
+            }
+        }
+    }
+}
+
+test "stopped clock: sleep_until ends at its time, however far away" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if !myaku.testkit.test_mode() { return }
+        // Longer than one `Duration` holds, 292 years.
+        for ns in [1u64, 999_999, 3_600_000 * MS, 1 << 63] {
+            let d = Deadline.at_ns(now() + ns)
+            sleep_until(d)?
+            assert now() == d.ns()
+        }
+    }
+}
+
+/// Ticks at 0, then works until 650 ms, then takes five ticks. When each was taken, in ms from the start.
+priv fn ticks_after_stall(missed: Missed) -> Vec<u64> needs { std.tasks.Tasks } fails { std.tasks.Cancelled } {
+    let every = Interval.every(std.time.millis(300), missed)
+    let t0 = every.tick()?
+    let out: Vec<u64> = []
+    let _ = every.tick()?
+    out.push((now() - t0) / MS)
+    std.tasks.sleep(std.time.millis(650))?
+    for _ in 0..4 {
+        let _ = every.tick()?
+        out.push((now() - t0) / MS)
+    }
+    out
+}
+
+// The shape of `burst`, `delay` and `skip` in tokio 1.55.0, tests/time_interval.rs: 300 ms a period, a task that
+// is busy from 300 to 950 ms.
+test "stopped clock: burst, delay and skip hand out ticks at the exact times" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if !myaku.testkit.test_mode() { return }
+        assert ticks_after_stall(Missed.Burst)? == [300, 950, 950, 1200, 1500]
+        assert ticks_after_stall(Missed.Delay)? == [300, 950, 1250, 1550, 1850]
+        assert ticks_after_stall(Missed.Skip)? == [300, 950, 1200, 1500, 1800]
+    }
+}
+
+test "stopped clock: retry waits exactly the delays of its schedule" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if !myaku.testkit.test_mode() { return }
+        for seed in 0..5u64 {
+            let b = Backoff { base: std.time.seconds(1), cap: std.time.seconds(5), tries: 6, jitter_seed: seed }
+            let at: Vec<u64> = []
+            let _ = retry<(), ()>(b) { _ => { at.push(now()); .Err(()) } }?
+            assert at.len() == 6 && now() == at[5]
+            for i in 0..5 { assert at[i + 1] - at[i] == b.delay(i).ns.to_u64() }
+        }
+    }
+}
+
+test "a deadline is called right inside a fork" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        scope {
+            let t = fork { timeout(std.time.millis(5)) { (try std.tasks.sleep(std.time.seconds(3600))) is .Err(_) } is .None }
+            assert t.join_ok()
+            let t = fork { deadline_work_first(Deadline.after(std.time.millis(5))) { (try std.tasks.sleep(std.time.seconds(3600))) is .Err(_) } is .None }
+            assert t.join_ok()
+            let t = fork { deadline_strict(Deadline.after(std.time.millis(5))) { (try std.tasks.sleep(std.time.seconds(3600))) is .Err(_) } is .None }
+            assert t.join_ok()
+        }
+    }
+}
+
+/// Loops for up to `LONGEST` over a wait that never has to wait, under a deadline of 5 ms. Whether a wait
+/// was cut.
+priv fn cuts_ready_loop(ticks: bool) -> bool needs { std.tasks.Tasks } {
+    let every = Interval.every(std.time.nanos(1), Missed.Burst)
+    let end = now() + LONGEST
+    let cut = false
+    let got = timeout(std.time.millis(5)) {
+        while !cut && now() < end {
+            if ticks { cut = (try every.tick()) is .Err(_) } else { cut = (try std.tasks.sleep(std.time.millis(0))) is .Err(_) }
+        }
+    }
+    cut && got is .None
+}
+
+test "a deadline cuts a loop over an interval that is always behind" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert cuts_ready_loop(true) }
+}
+
+test "a deadline cuts a loop over sleeps of zero" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert cuts_ready_loop(false) }
+}
+
+// The timer often cancels the scope between the end of the sleep and the end of the block.
+test "a wait that succeeded right at the deadline counts, also with work first" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let lost: u64 = 0
+        for i in 0..800 {
+            let d = Deadline.after(std.time.nanos((100 + i % 30) * 1000))
+            let finished = false
+            let got = by_rule<()>(if i % 2 == 0 { Rule.Keep } else { Rule.WorkFirst }, d) { finished = (try std.tasks.sleep(d.left())) is .Ok(_) }
+            if finished && got is .None { lost += 1 }
+        }
+        assert lost == 0
+    }
+}
+
+/// An hour's sleep under a deadline of 5 ms, with the failure let out. Tried again when the 5 ms were over before the
+/// block began, which happens to a thread that is off its core.
+priv fn lets_out(rule: Rule) -> Option<u64> needs { std.tasks.Tasks } fails { std.tasks.Cancelled } {
+    loop {
+        let begun = false
+        let got = by_rule<u64>(rule, Deadline.after(std.time.millis(5))) { begun = true; std.tasks.sleep(std.time.seconds(3600))?; 1 }?
+        if begun { return got }
+    }
+}
+
+test "a wait that a deadline cuts passes its failure on, with all three rules" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for rule in RULES { assert (try lets_out(rule)) is .Err(_) }
+    }
+}
+
+test "a deadline that has passed does not start its block, except with work first and strict" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let starts: u64 = 0
+        for _ in 0..1000 {
+            assert timeout(std.time.millis(0)) { starts += 1 } is .None
+            assert timeout(std.time.millis(-5)) { starts += 1 } is .None
+            assert deadline(Deadline.at_ns(now())) { starts += 1 } is .None
+        }
+        assert starts == 0
+        for _ in 0..1000 { assert deadline_work_first(Deadline.at_ns(now())) { starts += 1 } is .Some(_) }
+        assert starts == 1000
+        for _ in 0..1000 { assert deadline_strict(Deadline.at_ns(now())) { starts += 1 } is .None }
+        assert starts == 2000
+    }
+}
+
+/// Loops over a deadline that has passed until `stop` is set or `LONGEST` has passed. Whether it was set.
+priv fn too_late_until(stop: std.sync.Atomic<u64>) -> bool {
+    let end = now() + LONGEST
+    let past = Deadline.at_ns(now())
+    while now() < end {
+        let _ = deadline(past) { () }
+        if stop.load(std.sync.Ordering.SeqCst) == 1 { return true }
+    }
+    false
+}
+
+// Can fail only on cheap tasks with one scheduler. The loop has no other wait.
+test "a loop over a deadline that has passed lets another task run" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let stop = std.sync.Atomic.new<u64>(0)
+        scope {
+            let loop_task = fork { too_late_until(stop) }
+            let other = fork { stop.store(1, std.sync.Ordering.SeqCst) }
+            other.join_ok()
+            assert loop_task.join_ok()
+        }
+    }
+}
+
+test "asking whether the scope is cancelled counts as a wait that was cut" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let end = now() + LONGEST
+        let got = timeout(std.time.millis(5)) { while !std.tasks.scope_cancelled() && now() < end { std.tasks.fiber_yield() } }
+        assert got is .None && now() < end
+    }
+}
+
+@derive(std.Eq, std.Show, Copy) priv struct Refused { code: u64 }
+priv fn refuse(code: u64) -> u64 fails { Refused } { if code > 0 { fail Refused { code } }; 1 }
+
+priv fn refuse_in_time(code: u64) -> Option<u64> needs { std.tasks.Tasks } fails { Refused } {
+    timeout(std.time.seconds(3600)) { refuse(code)? }?
+}
+
+test "a block's own failure comes out as it is, and ends the timer" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t0 = now()
+        assert (try refuse_in_time(4)) is .Err(e) && e.code == 4
+        assert (try refuse_in_time(0)) is .Ok(v) && v is .Some(1)
+        assert now() - t0 < 10_000 * MS
+    }
+}
+
+test "the caller's scope is not cancelled after a deadline has cut its block" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        scope {
+            let got = timeout(std.time.millis(2)) { (try std.tasks.sleep(std.time.seconds(3600))) is .Ok(_) }
+            assert got is .None
+            assert !std.tasks.scope_cancelled()
+            assert (try std.tasks.sleep(std.time.millis(1))) is .Ok(_)
+        }
+    }
+}
+
+test "nested deadlines: the shorter one wins" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let hour = std.time.seconds(3600)
+        let short = std.time.millis(5)
+        let t0 = now()
+        // The inner one is shorter: only it ends, and the outer block goes on.
+        let outer = timeout(hour) {
+            let inner = timeout(short) { (try std.tasks.sleep(hour)) is .Err(_) }
+            inner is .None && (try std.tasks.sleep(std.time.millis(1))) is .Ok(_)
+        }
+        assert outer is .Some(true)
+        // The outer one is shorter: it cuts the wait inside the inner block.
+        let cut = false
+        let outer = timeout(short) {
+            let inner = timeout(hour) { (try std.tasks.sleep(hour)) is .Err(_) }
+            cut = inner is .Some(true)
+        }
+        assert outer is .None && cut
+        assert now() - t0 < 60_000 * MS
+    }
+}
+
+/// Takes an item inside two deadlines, the outer one `d` and the inner one an hour away, and goes on until `d` has
+/// passed, without a wait. What came out of the inner call and of the outer one, 0 for `None`.
+priv fn late_in_both(outer: Rule, inner: Rule, stopped: bool, d: Deadline, rx: std.sync.Receiver<u64>) -> (u64, u64) needs { std.tasks.Tasks, std.sys.Poll } {
+    let from_inner: u64 = 0
+    let got = by_rule<u64>(outer, d) {
+        let v = by_rule<u64>(inner, Deadline.after(std.time.seconds(3600))) {
+            let v = myaku.queue.recv<u64>(rx) catch { myaku.Closed { .. } => 0, std.tasks.Cancelled { .. } => 0 }
+            if stopped { myaku.testkit.advance(std.time.millis(55)) } else { while now() < d.ns() + 5 * MS {} }
+            // The scheduler sees here that `d` has passed.
+            std.tasks.fiber_yield()
+            v
+        }
+        from_inner = v ?? 0
+        from_inner
+    }
+    (from_inner, got ?? 0)
+}
+/// [[late_in_both]] for each pair of rules that keep a late value: how often the item came out of the inner call and
+/// of the outer one, of how many. `in_task` makes the calls in a forked task.
+priv fn late_pairs(stopped: bool, in_task: bool) -> (u64, u64, u64) needs { std.tasks.Tasks, std.sys.Poll } {
+    let q = std.sync.Channel.new<u64>(1)
+    let rx = q.with_receiver { r => r.share() }
+    let (from_inner, from_outer, of) = (0u64, 0u64, 0u64)
+    for outer in [Rule.Keep, Rule.WorkFirst] { for inner in RULES {
+        let _ = q.try_send(9)
+        let (i, o) = if in_task {
+            scope { let t = fork { late_in_both(outer, inner, stopped, Deadline.after(std.time.millis(50)), rx) }; t.join_ok() }
+        } else { late_in_both(outer, inner, stopped, Deadline.after(std.time.millis(50)), rx) }
+        if i == 9 { from_inner += 1 }
+        if o == 9 { from_outer += 1 }
+        of += 1
+    } }
+    std.sync.Receiver.release(move rx)
+    std.sync.Channel.release(move q)
+    (from_inner, from_outer, of)
+}
+
+test "stopped clock: nested deadlines in a forked task keep an item that came out late, in all pairs of rules" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if !myaku.testkit.test_mode() { return }
+        assert late_pairs(true, true) == (6, 6, 6)
+    }
+}
+
+test "nested deadlines: a late item comes out of the inner one, wherever the call is made" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for in_task in [false, true] {
+            let (from_inner, _, of) = late_pairs(false, in_task)
+            assert from_inner == of
+        }
+    }
+}
+
+test "nested deadlines: a late item comes out of the outer one too, wherever the call is made" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for in_task in [false, true] {
+            let (_, from_outer, of) = late_pairs(false, in_task)
+            assert from_outer == of
+        }
+    }
+}
+
+test "one deadline at the sooner of two points keeps a late item, wherever the call is made" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let q = std.sync.Channel.new<u64>(1)
+        let rx = q.with_receiver { r => r.share() }
+        let _ = q.try_send(9)
+        let outer = Deadline.after(std.time.millis(50))
+        let d = std.num.min<Deadline>(outer, Deadline.after(std.time.seconds(3600)))
+        let got = deadline(d) {
+            let v = myaku.queue.recv<u64>(rx) catch { myaku.Closed { .. } => 0, std.tasks.Cancelled { .. } => 0 }
+            while now() < d.ns() + 5 * MS {}
+            v
+        }
+        std.sync.Receiver.release(move rx)
+        std.sync.Channel.release(move q)
+        assert got == .Some(9)
+    }
+}
+
+/// A deadline block that only its caller's scope can end. Whether it was, and with the block's own answer:
+/// the deadline has not passed.
+priv fn cut_from_outside(inside: std.sync.Atomic<u64>) -> bool needs { std.tasks.Tasks } {
+    let got = timeout(std.time.seconds(3600)) {
+        inside.store(1, std.sync.Ordering.SeqCst)
+        (try std.tasks.sleep(std.time.seconds(3600))) is .Err(_)
+    }
+    got is .Some(true) && std.tasks.scope_cancelled()
+}
+
+test "an outer cancel ends a deadline block" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        scope {
+            let tok = std.tasks.scope_token()
+            let inside = std.sync.Atomic.new<u64>(0)
+            let t = fork { cut_from_outside(inside) }
+            while inside.load(std.sync.Ordering.SeqCst) == 0 { let _ = try std.tasks.sleep(std.time.millis(1)) }
+            tok.cancel()
+            assert t.join_ok()
+        }
+    }
+}
+
+/// A function of a caller's own that passes its block on.
+priv fn quickly<R>(f: || -> R from { f }) -> Option<R> needs { std.tasks.Tasks } { timeout(std.time.millis(5), f) }
+
+test "a deadline works inside a function that takes a block itself" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert quickly() { (try std.tasks.sleep(std.time.seconds(3600))) is .Err(_) } is .None
+    }
+}
+
+test "retry with a deadline for each attempt" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let got = retry<u64, u64>(QUICK) { n =>
+            let r = timeout(std.time.millis(5)) { (try std.tasks.sleep(std.time.seconds(if n < 2 { 3600 } else { 0 }))) is .Ok(_) }
+            if r is .Some(true) { .Ok(n) } else { .Err(n) }
+        }?
+        assert got is .Ok(v) && v == 2
+    }
+}
+
+/// Sends `n` items, each about 20 us after the one before, which is when the limit of the receiver runs out.
+priv fn keep_send(q: std.sync.Channel<u64>, n: u64) needs { std.tasks.Tasks } {
+    for i in 0..n {
+        if i % 4 == 0 { let _ = try std.tasks.sleep(std.time.nanos(15_000 + i % 40 * 300)) }
+        let _ = q.send(i + 1)
+    }
+    q.close()
+}
+/// Receives until the queue is closed, each time under `timeout`. The limit is shorter after an item and longer after
+/// none, so it stays near the time that an item takes, on a fast machine and on a busy one. How many items the calls
+/// returned, how many items the blocks held, how many blocks began and were cut, and the sum of the items.
+priv fn keep_receive(rx: std.sync.Receiver<u64>) -> (u64, u64, u64, u64) needs { std.tasks.Tasks, std.sys.Poll } {
+    let kept: u64 = 0
+    let held: u64 = 0
+    let none: u64 = 0
+    let sum: u64 = 0
+    let limit: u64 = 20_000
+    loop {
+        let begun = false
+        let ended = false
+        let got = timeout(std.time.nanos(limit)) {
+            begun = true
+            let v = myaku.queue.recv<u64>(rx) catch { myaku.Closed { .. } => { ended = true; 0 }, std.tasks.Cancelled { .. } => 0 }
+            if v != 0 { held += 1 }
+            v
+        }
+        if ended { break }
+        match got {
+            .Some(v) => { limit -= limit / 32; if v != 0 { kept += 1; sum += v } },
+            .None => { limit += limit / 8 + 100; if begun { none += 1 } },
+        }
+    }
+    (kept, held, none, sum)
+}
+
+/// Receives one item under a limit of 10 ms.
+priv fn keep_one(rx: std.sync.Receiver<u64>) -> u64 needs { std.tasks.Tasks, std.sys.Poll } {
+    timeout(std.time.millis(10)) { myaku.queue.recv<u64>(rx) catch { myaku.Closed { .. } => 0, std.tasks.Cancelled { .. } => 0 } } ?? 0
+}
+
+test "stopped clock: an item that came in time counts, though its receiver got its core back late" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if !myaku.testkit.test_mode() { return }
+        let q = std.sync.Channel.new<u64>(1)
+        let rx = q.with_receiver { r => r.share() }
+        let got = scope {
+            let t = fork { keep_one(rx) }
+            let _ = try std.tasks.sleep(std.time.millis(1))
+            // Sent at 1 ms, and 20 ms go by before the receiver runs again.
+            let _ = q.try_send(5)
+            myaku.testkit.advance(std.time.millis(20))
+            t.join_ok()
+        }
+        std.sync.Receiver.release(move rx)
+        std.sync.Channel.release(move q)
+        assert got == 5
+    }
+}
+
+/// An item sent when the limit of its receiver runs out, in the order that the seed picks. Whether it was
+/// returned by the call or is still in the queue.
+priv fn keep_or_leave(turns: u64) -> bool needs { std.tasks.Tasks, std.sys.Poll } {
+    let q = std.sync.Channel.new<u64>(1)
+    let rx = q.with_receiver { r => r.share() }
+    let got = scope {
+        let t = fork { keep_one(rx) }
+        let _ = try std.tasks.sleep(std.time.millis(10))
+        for _ in 0..turns { std.tasks.fiber_yield() }
+        let _ = q.try_send(9)
+        t.join_ok()
+    }
+    let left = q.try_recv().ok() ?? 0
+    std.sync.Receiver.release(move rx)
+    std.sync.Channel.release(move q)
+    got + left == 9
+}
+
+test "timeout: an item sent at the instant of the limit is returned or stays in the queue, in 1,000 orders" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // On threads there is no order to pick, and each round takes 10 real ms.
+        let seeds: u64 = if myaku.testkit.test_mode() { 1000 } else { 50 }
+        assert myaku.testkit.sweep(seeds) { s => keep_or_leave(s % 5) } is .None
+    }
+}
+
+test "timeout: 20,000 items received at about the time the limit runs out, and none is lost" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let n: u64 = 20_000
+        let q = std.sync.Channel.new<u64>(4)
+        let rx = q.with_receiver { r => r.share() }
+        let (kept, held, none, sum) = scope {
+            let sender = fork { keep_send(q, n) }
+            let r = keep_receive(rx)
+            sender.join_ok()
+            r
+        }
+        std.sync.Receiver.release(move rx)
+        std.sync.Channel.release(move q)
+        assert held == n
+        assert kept == n
+        assert sum == n * (n + 1) / 2
+        // Without calls that ran out the limit was not at the edge, and the test would show nothing.
+        assert none > 100
+    }
+}

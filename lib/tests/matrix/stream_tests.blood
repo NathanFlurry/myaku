@@ -1,0 +1,159 @@
+/// The rows of the streams, of the copies and of the played scripts.
+namespace myaku_tokio_tests.matrix
+
+pub fn stream_rows() -> Vec<str> {
+    let rows: Vec<str> = []
+    for n in ["myaku.stream.map_ordered", "myaku.stream.map_unordered", "myaku.stream.merge", "myaku.stream.merge_or_back", "myaku.io.TwoWay.copy_pipes", "myaku.testkit.Script.play_read",
+        "myaku.testkit.Script.play_write"] { rows.push(n.clone()) }
+    rows
+}
+/// Runs the stream to its end. Whether a cancel cut it, and the item that it gave back.
+priv fn stream_run(name: str, a: std.sync.Receiver<u64>, b: std.sync.Receiver<u64>, to: std.sync.Sink<u64>) -> (bool, Option<u64>) needs { std.tasks.Tasks, std.sys.Poll } {
+    if name == "myaku.stream.merge" { return ((try myaku.stream.merge<u64>(a, b, to)) is .Err(_), .None) }
+    let back: Option<u64> = .None
+    if name == "myaku.stream.map_ordered" { myaku.stream.map_ordered<u64, u64>(a, to, 2) { v => v } }
+    else if name == "myaku.stream.map_unordered" { myaku.stream.map_unordered<u64, u64>(a, to, 2) { v => v } }
+    else { back = myaku.stream.merge_or_back<u64>(a, b, to) }
+    // These have no failure to tell a cancel with.
+    (std.tasks.scope_cancelled(), back)
+}
+/// One item through a stream whose inputs are at their end after it. In a cancelled scope the item stays where it is.
+priv fn stream_once(name: str) -> Got needs { std.tasks.Tasks, std.sys.Poll } {
+    let q = std.sync.Channel.new<u64>(1)
+    let _ = q.try_send(7)
+    let rx = q.with_receiver { r => r.share() }
+    let none = std.sync.Channel.new<u64>(1)
+    let rx2 = none.with_receiver { r => r.share() }
+    q.close()
+    none.close()
+    let out = std.sync.Channel.new<u64>(1)
+    let to = out.sink()
+    let (cut, back) = stream_run(name, rx, rx2, to)
+    let got = out.try_recv().ok()
+    let left = q.len()
+    std.sync.Sink.release(move to)
+    std.sync.Channel.release(move out)
+    std.sync.Receiver.release(move rx)
+    std.sync.Receiver.release(move rx2)
+    std.sync.Channel.release(move q)
+    std.sync.Channel.release(move none)
+    if !cut && got == .Some(7) && left == 0 { .Ready } else if cut && got is .None && left == 1 && back is .None { .Cut } else { .Wrong }
+}
+priv fn stream_flow(name: str, rule: u64, seed: u64) -> Saw needs { std.tasks.Tasks, std.sys.Poll } {
+    if rule == 4 { return judge(rule, seed, .Ready, .Cut, { what => if what == .Call { stream_once(name) } else { .Ready } }, { mut sel => { let _ = sel.signal(); .None } }) }
+    let a = std.sync.Channel.new<u64>(4)
+    let b = std.sync.Channel.new<u64>(4)
+    // `merge` has no way to give back the item it holds while `out` is full, and says so; so there `out` has room.
+    let out = std.sync.Channel.new<u64>(if name == "myaku.stream.merge_or_back" { 1 } else { 4 })
+    let ra = a.with_receiver { r => r.share() }
+    let rb = b.with_receiver { r => r.share() }
+    let to = out.sink()
+    let s = if rule == 1 {
+        let sum = std.sync.Atomic.new<u64>(0)
+        let left = std.sync.Atomic.new<u64>(0)
+        cut_beside(seed, { => { let (_, back) = stream_run(name, ra, rb, to); if back is .Some(v) { note(sum, v) } } },
+            { => for i in 0u64..3 { if i == 1 { let _ = b.try_send(i) } else { let _ = a.try_send(i) }; nap(seed, 5 + i) } })
+        while out.try_recv().ok() is .Some(v) { note(sum, v) }
+        while a.try_recv().ok() is .Some(v) { note(sum, v); note(left, v) }
+        while b.try_recv().ok() is .Some(v) { note(sum, v); note(left, v) }
+        let n = std.sync.Atomic.into_inner<u64>(move sum)
+        let l = std.sync.Atomic.into_inner<u64>(move left)
+        Saw { bad: if n == 0x111 { "" } else { "items by digit $n, not 273" }, cut: l != 0, took: l != 0x111 }
+    } else {
+        // Only `Last` ends the inputs.
+        judge(rule, seed, .Ready, .Cut, { what => if what == .Call { let (cut, _) = stream_run(name, ra, rb, to); if cut { .Cut } else { .Ready } } else { a.close(); b.close(); .Ready } },
+            { mut sel => { let _ = sel.signal(); .None } })
+    }
+    std.sync.Sink.release(move to)
+    std.sync.Receiver.release(move rb)
+    std.sync.Receiver.release(move ra)
+    std.sync.Channel.release(move out)
+    std.sync.Channel.release(move b)
+    std.sync.Channel.release(move a)
+    s
+}
+
+priv fn stream_pipe_get(p: myaku.io.PipeEnd) -> Option<u64> needs { std.sys.Poll } {
+    let buf = std.bytes.Bytes.new()
+    let n = p.read(mut buf, 1) catch { _ => 0 }
+    if n == 1 { .Some(buf.view_of()[0].to_u64()) } else { .None }
+}
+priv fn stream_copy(rule: u64, seed: u64) -> Saw needs { std.tasks.Tasks, std.sys.Poll } {
+    let (a, a_far) = myaku.io.pipe(1)
+    let (b, b_far) = myaku.io.pipe(1)
+    let s = if rule == 1 {
+        // The copy is cancelled on the way and goes on with the same `TwoWay`: every byte arrives once, in order.
+        let hold = std.sync.Channel.new<myaku.io.TwoWay>(1)
+        put(hold, move myaku.io.TwoWay.new())
+        let sum = std.sync.Atomic.new<u64>(0)
+        let cut = std.sync.Atomic.new<u64>(0)
+        let ordered = scope {
+            let read = fork { stream_all(b_far, sum) }
+            let write = fork { for i in 0u64..3 { a_far.write([i.to_u8()]) catch { _ => break }; nap(seed, 5 + i) }; a_far.finish() }
+            cut_beside(seed, { => stream_copy_some(hold, a, b, cut) }, { => () })
+            b_far.finish()
+            stream_copy_some(hold, a, b, cut)
+            write.join_ok()
+            read.join_ok()
+        }
+        let n = std.sync.Atomic.into_inner<u64>(move sum)
+        let c = std.sync.Atomic.into_inner<u64>(move cut)
+        std.sync.Channel.close_drain<myaku.io.TwoWay>(move hold) { move w => { let _ = w.copied() } }
+        Saw { bad: if n == 0x111 && ordered { "" } else { "bytes by digit $n, not 273, in order $ordered" }, cut: c != 0, took: true }
+    } else {
+        judge(rule, seed, .Ready, .Cut, { what => {
+            if what != .Call { a_far.finish(); b_far.finish(); return .Ready }
+            let w = myaku.io.TwoWay.new()
+            ready((w.copy_pipes(a, b) catch { std.tasks.Cancelled { .. } => return .Cut, _ => return .Closed }) == (0, 0))
+        } }, { mut sel => { let _ = sel.signal(); .None } })
+    }
+    a.close()
+    b.close()
+    a_far.close()
+    b_far.close()
+    s
+}
+priv fn stream_all(p: myaku.io.PipeEnd, sum: std.sync.Atomic<u64>) -> bool needs { std.sys.Poll } {
+    let next: u64 = 0
+    let good = true
+    while stream_pipe_get(p) is .Some(v) { if v != next { good = false }; next += 1; note(sum, v) }
+    good
+}
+priv fn stream_copy_some(hold: std.sync.Channel<myaku.io.TwoWay>, a: myaku.io.PipeEnd, b: myaku.io.PipeEnd, cut: std.sync.Atomic<u64>) needs { std.sys.Poll } {
+    let .Some(w) = held(hold) else { return }
+    if (try stream_copy_once(mut w, a, b)) is .Err(_) { note(cut, 0) }
+    put(hold, move w)
+}
+priv fn stream_copy_once(mut w: myaku.io.TwoWay, a: myaku.io.PipeEnd, b: myaku.io.PipeEnd) needs { std.sys.Poll } fails { std.tasks.Cancelled } {
+    let _ = w.copy_pipes(a, b) catch { myaku.Closed { .. } => return, _ => ? }
+}
+
+/// Plays one step of a script of its own. In a cancelled scope the step stays.
+priv fn stream_play(reads: bool, step: bool) -> Got needs { std.tasks.Tasks } {
+    let s = myaku.testkit.Script.new()
+    if step { if reads { s.read(b"x") } else { s.write(b"x") } }
+    let buf = std.bytes.Bytes.new()
+    let got = if reads {
+        let n = s.play_read(mut buf, 4) catch { std.tasks.Cancelled { .. } => return if s.is_done() == !step { .Cut } else { .Wrong }, _ => return .Wrong }
+        if n == 1 { Got.Ready } else { Got.Closed }
+    } else {
+        s.play_write(b"x") catch { std.tasks.Cancelled { .. } => return if s.is_done() == !step { .Cut } else { .Wrong }, _ => return .Closed }
+        Got.Ready
+    }
+    if s.is_done() { got } else { .Wrong }
+}
+priv fn stream_script(name: str, rule: u64, seed: u64) -> Saw needs { std.tasks.Tasks, std.sys.Poll } {
+    let reads = name == "myaku.testkit.Script.play_read"
+    if rule != 1 { return judge(rule, seed, .Closed, .Cut, { what => if what == .Call { stream_play(reads, rule != 2) } else { .Ready } }, { mut sel => { let _ = sel.signal(); .None } }) }
+    let how = std.sync.Atomic.new<u64>(0)
+    cut_beside(seed, { => for _ in 0u64..8 { note(how, match stream_play(reads, true) { .Ready => 0, .Cut => 1, _ => 2 }) } }, { => () })
+    let h = std.sync.Atomic.into_inner<u64>(move how)
+    Saw { bad: if h < 0x100 { "" } else { "a step was played and not told, or told and not played: $h" }, cut: h >= 16, took: h % 16 > 0 }
+}
+
+priv fn stream_cell(name: str, rule: u64, seed: u64) -> Saw needs { std.tasks.Tasks, std.sys.Poll } {
+    if name == "myaku.io.TwoWay.copy_pipes" { stream_copy(rule, seed) } else if name.starts_with("myaku.testkit.") { stream_script(name, rule, seed) } else { stream_flow(name, rule, seed) }
+}
+test "matrix: streams" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert run_rows(stream_rows()) { name, rule, seed => stream_cell(name, rule, seed) } == 0 }
+}

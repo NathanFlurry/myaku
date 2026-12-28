@@ -170,6 +170,8 @@ pub struct FnEmitter {
     union_fn_slot_caps: Vec<UnionCapRef> = Vec.new()
     ptr_width: PtrWidth = PtrWidth.B64
     target: LlvmTarget = LlvmTarget.X86_64Linux
+    /// What the image is linked as: it decides how [[tls_local]] reads a thread-local's address.
+    rt_mode: RtMode = RtMode.Program
     simd_isa: SimdIsa = SimdIsa.Generic
     target_attrs: TargetCpuAttrs = TargetCpuAttrs {}
     source: Option<UnitSource> = Option<UnitSource>.None
@@ -227,12 +229,14 @@ pub fn fresh_tmp(mut fe: FnEmitter) -> u64 {
 /// per-function counter and writes the address call immediately before the line that uses the
 /// returned local — exactly where the deleted body-text pass (`llvm_tls.blood`) put it. One
 /// call per referencing line, so a line that names the same global twice keeps one local.
+/// [[tls_addr_call]] says why LLVM cannot keep the address across a call, and why the caller must
+/// not either.
 pub fn tls_local(mut out: str, mut fe: FnEmitter, name: str) -> str {
     let gsym = "@$name"
     add_rt_sym(mut fe.tls_refs, gsym)
     fe.tls = fe.tls + 1
     let local = "%__tls.$name.${fe.tls}"
-    inst_ir2(mut out, fe, "  ~0 = call ptr @llvm.threadlocal.address.p0(ptr ~1)", local, gsym)
+    inst_ir2(mut out, fe, "  ~0 = ~1", local, tls_addr_call(fe.rt_mode, fe.target, gsym))
     local
 }
 

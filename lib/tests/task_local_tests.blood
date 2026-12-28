@@ -1,0 +1,94 @@
+/// Translated from tests/task_local.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 6 tests: 4 translated, 2 dropped.
+///
+/// - `task_local!` is a `std.tasks.LocalKey`, and `KEY.scope(v, f)` is `std.tasks.with_local(KEY, v) { f }`. A key holds
+///   one word, so a `bool` is 0 or 1.
+/// - `KEY.get()` is `std.tasks.local_get(KEY)`.
+/// - A destructor is a `defer` inside the task.
+///
+/// Differs from Tokio:
+/// - A task that has no value under a key reads 0. There `get` panics and `try_get` fails.
+/// - A task starts with the values of the one that starts it. There it starts with none, which is why the source wraps
+///   each future before the spawn. `local` checks both ways.
+///
+/// Dropped:
+/// - take_value, poll_after_take_value_should_fail: they take the value back out of a future that has not run yet, or
+///   between two polls of it. A value here belongs to a task that runs, and there is no future that carries it.
+namespace myaku_tokio_tests
+
+/// The value under `key` on both sides of a wait, or 0 if it changed.
+priv fn task_local_across(key: std.tasks.LocalKey, ms: i64) -> u64 needs { std.tasks.Tasks } {
+    let before = std.tasks.local_get(key)
+    rt_pause(ms)
+    if std.tasks.local_get(key) == before { before } else { 0 }
+}
+// task_local.rs: local
+test "task_local: local" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let id = std.tasks.LocalKey.new()
+        let foo = std.tasks.LocalKey.new()
+        let got = scope {
+            // The value is set in the task.
+            let j1 = fork { std.tasks.with_local(id, 1) { (task_local_across(id, 0), std.tasks.local_get(foo)) } }
+            // And here before it starts. The value here changes while the task sleeps.
+            std.tasks.local_set(id, 2)
+            let j2 = fork { task_local_across(id, 10) }
+            std.tasks.local_set(id, 9)
+            let j3 = fork { std.tasks.with_local(foo, 1) { (std.tasks.local_get(id), task_local_across(foo, 0)) } }
+            (j1.join_ok(), j2.join_ok(), j3.join_ok(), std.tasks.local_get(id))
+        }
+        std.tasks.local_set(id, 0)
+        assert got == ((1, 0), 2, (9, 1), 9)
+    }
+}
+
+/// A task with 42 under `key` that waits, if it `waits`, and then ends. What its cleanup reads there.
+priv fn task_local_at_end(waits: bool) -> u64 needs { std.tasks.Tasks } {
+    let key = std.tasks.LocalKey.new()
+    let polled = std.sync.Channel.new<bool>(1)
+    let dropped = std.sync.Channel.new<u64>(1)
+    let (read, cut) = std.tasks.TaskSet.run<u64, u64, (Option<u64>, bool)>(.{ keep_results: true }, { move i => {
+        std.tasks.with_local(key, 42) {
+            defer { let _ = dropped.try_send(std.tasks.local_get(key)) }
+            let _ = polled.try_send(true)
+            if waits { let _ = try std.tasks.sleep(std.time.seconds(3_600)) }
+        }
+        i
+    } }) { set =>
+        let p = set.spawner()
+        let started = p.start(5)
+        p.release()
+        let _ = rt_soon(polled)
+        if waits && started is .Ok(key) { let _ = set.cancel(key) }
+        let read = rt_soon(dropped)
+        (read, task_abort_end(set) is .Cancelled)
+    }
+    polled.release()
+    dropped.release()
+    if cut == waits { read ?? 0 } else { 0 }
+}
+// task_local.rs: task_local_available_on_abort
+test "task_local: task_local_available_on_abort" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert task_local_at_end(true) == 42 }
+}
+// task_local.rs: task_local_available_on_completion_drop
+test "task_local: task_local_available_on_completion_drop" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert task_local_at_end(false) == 42 }
+}
+
+// task_local.rs: get_value. Where the source looks for a value that was taken, this looks after the block that had it.
+test "task_local: get_value" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let key = std.tasks.LocalKey.new()
+        assert std.tasks.local_get(key) == 0
+        assert std.tasks.with_local(key, 1) { std.tasks.local_get(key) } == 1
+        assert std.tasks.local_get(key) == 0
+        // The same in a task, whose next block has another value.
+        let got = scope {
+            let t = fork { (std.tasks.with_local(key, 1) { task_local_across(key, 1) }, std.tasks.local_get(key), std.tasks.with_local(key, 2) { task_local_across(key, 1) }) }
+            t.join_ok()
+        }
+        assert got == (1, 0, 2)
+    }
+}

@@ -1,0 +1,36 @@
+/// Translated from tests/fs_copy.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 2 tests: 2 translated, 0 dropped. The head of `fs_helpers_tests.blood` says what
+/// stands for Tokio's calls.
+namespace myaku_tokio_tests
+
+test "fs_copy: copy" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = files_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        scope {
+            let from = dir.join("foo.txt")?
+            let to = dir.join("bar.txt")?
+            files_put(from, "Hello File!")?
+            assert std.sys.Fs.copy_file(from, to)? == 11
+            assert files_hold(from, "Hello File!")
+            assert files_hold(to, "Hello File!")
+        }
+    }
+}
+
+test "fs_copy: copy_permissions" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = files_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        scope {
+            let from = dir.join("foo.txt")?
+            let to = dir.join("bar.txt")?
+            // Nobody may write to the first file, so neither to the second.
+            std.sys.Fs.close(move std.sys.Fs.open_mode_os(std.path.OsPath.from_str(from), .CreateNew, 0o444)?)?
+            let _ = std.sys.Fs.copy_file(from, to)?
+            assert std.sys.Fs.stat(from)?.mode & 0o777 == 0o444
+            assert std.sys.Fs.stat(to)?.mode & 0o777 == 0o444
+        }
+    }
+}

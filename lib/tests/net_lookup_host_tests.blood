@@ -1,0 +1,31 @@
+/// Translated from tests/net_lookup_host.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 3 tests, all translated. `lookup_host` is `std.sys.Dns.resolve` with the port put to each address.
+namespace myaku_tokio_tests
+
+test "net_lookup_host: lookup_socket_addr" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let addr = std.sys.SocketAddr.localhost(8000)
+        assert net_lookup(addr.ip().text(), addr.port()) == [addr]
+    }
+}
+
+test "net_lookup_host: lookup_str_socket_addr" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert std.sys.SocketAddr.parse("127.0.0.1:8000")? == std.sys.SocketAddr.localhost(8000)
+        assert net_lookup("127.0.0.1", 8000) == [std.sys.SocketAddr.localhost(8000)]
+    }
+}
+
+test "net_lookup_host: resolve_dns" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // In a task, where a lookup must not hold up the others.
+        let hosts = scope {
+            let t = fork { net_lookup("localhost", 3000) }
+            t.join_ok()
+        }
+        assert hosts.len() > 0
+        let want = if hosts[0].is_v4() { std.sys.SocketAddr.localhost(3000) } else { std.sys.SocketAddr.localhost_v6(3000) }
+        assert hosts[0] == want
+    }
+}

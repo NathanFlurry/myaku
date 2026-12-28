@@ -106,7 +106,7 @@ test "unit_rt_ir emits TLS side-stack { ptr, len, cap, dispose } without overwri
     assert wasi.contains("@__blood_clone_cap = private thread_local global i64 0, align 8")
     assert wasi.contains("@__blood_cloning = private thread_local global i1 false, align 1")
     assert wasi.contains("@__blood_clone_inline = private thread_local global [64 x { ptr, ptr }] zeroinitializer, align 4")
-    assert ir.contains("declare ptr @llvm.threadlocal.address.p0(ptr nonnull) nounwind readnone")
+    assert ir.contains("declare ptr @llvm.threadlocal.address.p0(ptr nonnull) nounwind\n")
     let sched = extract_ir_fn(ir, "define hidden void @__blood_schedule_drop(")
     let grow = extract_ir_fn(ir, "define private fastcc ptr @__blood_dead_grow(")
     let push_slow = extract_ir_fn(ir, "define private fastcc void @__blood_dead_push_slow(")
@@ -121,16 +121,16 @@ test "unit_rt_ir emits TLS side-stack { ptr, len, cap, dispose } without overwri
     assert push_slow.contains("cold noinline #0") && push_slow.contains("call fastcc ptr @__blood_dead_grow(")
     assert free_heap.contains("cold noinline #0") && free_heap.contains("call void @free(ptr %f_heap)")
     assert drain.contains("ptr %tls_inline, ptr %r_heap") && drain.contains("call fastcc void @__blood_dead_free_heap(")
-    assert drain.contains("%tls_head = call ptr @llvm.threadlocal.address.p0(ptr @__blood_dead_head)")
+    assert drain.contains("%tls_head = ${tls_addr_call(RtMode.Program, LlvmTarget.X86_64Linux, "@__blood_dead_head")}")
     assert drain.contains("store i1 true, ptr %tls_draining, align 1")
     assert drain.contains("store i1 false, ptr %tls_draining, align 1")
     assert sched.contains("%busy = load i1, ptr %tls_draining, align 1")
     let alloc = extract_ir_fn(ir, "define hidden noalias nonnull ptr @__blood_cell_alloc(")
     assert alloc.contains("%sz_z = icmp eq i64 %size, 0\n  %sz = select i1 %sz_z, i64 1, i64 %size")
     assert !alloc.contains("store i64 1, ptr")
-    assert alloc.contains("%tls_allocs = call ptr @llvm.threadlocal.address.p0(ptr @__blood_heap_allocs)") && !alloc.contains(", ptr @__blood_heap_")
+    assert alloc.contains("%tls_allocs = ${tls_addr_call(RtMode.Program, LlvmTarget.X86_64Linux, "@__blood_heap_allocs")}") && !alloc.contains(", ptr @__blood_heap_")
     let restore = extract_ir_fn(ir, "define hidden void @__blood_arena_restore(")
-    assert restore.contains("%tls_wm = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_wm)") && !restore.contains(", ptr @__blood_arena_")
+    assert restore.contains("%tls_wm = ${tls_addr_call(RtMode.Program, LlvmTarget.X86_64Linux, "@__blood_arena_wm")}") && !restore.contains(", ptr @__blood_arena_")
     assert ir.contains("@__blood_draining = hidden thread_local(initialexec) global i1 false, align 1")
     assert alloc.contains("%count = load i64, ptr %tls_allocs, align 8")
     assert alloc.contains("store i64 %next_b, ptr %tls_bytes, align 8")
@@ -162,7 +162,7 @@ test "unit_rt_ir emits TLS side-stack { ptr, len, cap, dispose } without overwri
     }
     for fn_ir in [clone_sched, clone_grow, clone_push_slow, clone_free_heap, clone_drain] {
         assert !fn_ir.contains(", ptr @__blood_clone_head") && !fn_ir.contains(", ptr @__blood_cloning")
-        assert fn_ir.contains("@llvm.threadlocal.address.p0")
+        assert fn_ir.contains("@GOTTPOFF")
     }
 }
 
@@ -343,7 +343,7 @@ test "compiled TLS side-stack preserves header words, grows on wide trees, and f
         shard_test_write("$dir/rt_host.ll", unit_rt_ir(RtInput { target: host_target, arena_capacity_bytes: 65536, unchecked_bounds: false })?)?
         let win_rt: str = "target triple = \"x86_64-pc-windows-msvc\"\n"
         win_rt.push(unit_rt_ir(RtInput { target: "x86_64-pc-windows-msvc", arena_capacity_bytes: 65536, unchecked_bounds: false })?)
-        assert win_rt.contains("declare ptr @llvm.threadlocal.address.p0(ptr nonnull) nounwind readnone")
+        assert win_rt.contains("declare ptr @llvm.threadlocal.address.p0(ptr nonnull) nounwind\n")
         assert win_rt.contains("call ptr @llvm.threadlocal.address.p0(ptr @__blood_dead_head)")
         shard_test_write("$dir/rt_win.ll", win_rt)?
         shard_test_write("$dir/driver.c", drop_stack_driver_c())?
@@ -406,10 +406,10 @@ test "a constant state slot addresses its cell directly from typed frame constan
     assert reg_ssa(fe, 9) == "0" && reg_uint_const(fe, 9) is Option.None
     let get_out: str = ""
     state_get_op(mut get_out, mut fe, 0, 1)
-    assert get_out == "  %sca_0 = call ptr @llvm.threadlocal.address.p0(ptr @__blood_heap_allocs)\n  %r_0 = load i64, ptr %sca_0, align 8\n"
+    assert get_out == "  %sca_0 = ${tls_addr_call(RtMode.Program, LlvmTarget.X86_64Linux, "@__blood_heap_allocs")}\n  %r_0 = load i64, ptr %sca_0, align 8\n"
     let set_out: str = ""
     state_set_op_for(mut set_out, mut fe, 3, 2, RtMode.Program, LlvmTarget.X86_64Linux)
-    assert set_out == "  %sca_1 = call ptr @llvm.threadlocal.address.p0(ptr @__blood_buffer_copies)\n  store i64 %r_2, ptr %sca_1, align 8\n"
+    assert set_out == "  %sca_1 = ${tls_addr_call(RtMode.Program, LlvmTarget.X86_64Linux, "@__blood_buffer_copies")}\n  store i64 %r_2, ptr %sca_1, align 8\n"
     assert fe.tls_refs.contains("@__blood_heap_allocs") && fe.tls_refs.contains("@__blood_buffer_copies")
     let value_out: str = ""
     state_get_op(mut value_out, mut fe, 2, 0)
@@ -439,7 +439,7 @@ test "a constant state slot addresses its cell directly from typed frame constan
     assert reg_uint_const(raw_text_fe, 0) == Option.Some(4)
     let baked_const_out: str = ""
     state_get_op(mut baked_const_out, mut raw_text_fe, 1, 0)
-    assert baked_const_out == "  %sca_0 = call ptr @llvm.threadlocal.address.p0(ptr @__blood_heap_allocs)\n  %r_1 = load i64, ptr %sca_0, align 8\n"
+    assert baked_const_out == "  %sca_0 = ${tls_addr_call(RtMode.Program, LlvmTarget.X86_64Linux, "@__blood_heap_allocs")}\n  %r_1 = load i64, ptr %sca_0, align 8\n"
 }
 
 /// A `RtStateGet`/`RtStateSet` unit addresses a constant slot's cell directly and declares every
@@ -484,7 +484,7 @@ test "state cell units declare and load their cells, and the emitted unit compil
         let ir = emit_fn_unit(fixture_unit_input_with(w, 2, StepCount.Off, false, [slot_ref])?)?
         assert ir.contains("@__blood_buffer_copies = external hidden thread_local(initialexec) global i64, align 8")
         assert ir.contains("@__blood_argc = external hidden global i32, align 4")
-        assert ir.contains("call ptr @llvm.threadlocal.address.p0(ptr @__blood_buffer_copies)") && ir.contains("call ptr @llvm.threadlocal.address.p0(ptr @__blood_copy_deadline)")
+        assert ir.contains("${tls_addr_call(RtMode.Program, LlvmTarget.X86_64Linux, "@__blood_buffer_copies")}") && ir.contains("${tls_addr_call(RtMode.Program, LlvmTarget.X86_64Linux, "@__blood_copy_deadline")}")
         assert ir.contains("getelementptr inbounds i8, ptr @__blood_argc, i64 0")
         assert !ir.contains("@__blood_rt_state_get(i8 14)")
         assert !ir.contains("@__blood_rt_state_set(i8 9)")

@@ -1,0 +1,54 @@
+/// Translated from tests/fs_uring.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 8 tests: 3 translated, 5 dropped. A runtime that is shut down
+/// is a scope that is cancelled while its tasks call; it has to end soon. The head of `fs_helpers_tests.blood` says what
+/// stands for Tokio's calls.
+///
+/// Dropped:
+/// - shutdown_retries_interrupted_wait: a signal that interrupts the wait for a ring. No file call uses a ring here.
+/// - completion_waker_panic_preserves_uring, drop_cancelled_waker_outside_lock, drop_cancelled_write_buffer_outside_lock: a
+///   wait has no waker that a caller can make.
+/// - cancel_completed_open_closes_fd: polls an open by hand until the file is open and drops it before it gives the file
+///   out. A task gets the result of its open, cancelled or not. `fs_uring_cancel_open_tests.blood` counts descriptors.
+namespace myaku_tokio_tests
+
+test "fs_uring: shutdown_runtime_while_performing_io_uring_ops" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = files_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("f")?
+        scope {
+            files_put(path, Vec.filled<u8>(1023, 20u8))?
+            let t0 = std.sys.Clock.now()
+            assert files_cut(.Open, path, 100) >= 100
+            assert std.sys.Clock.now() - t0 < 5_000_000_000
+        }
+    }
+}
+
+test "fs_uring: open_many_files" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = files_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("f")?
+        scope {
+            files_make(dir.path(), 512)?
+            assert files_many(.Open, dir.path()) == 10_000
+        }
+    }
+}
+
+test "fs_uring: cancel_op_future" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = files_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("f")?
+        scope {
+            files_put(path, Vec.filled<u8>(1023, 20u8))?
+            let t0 = std.sys.Clock.now()
+            assert files_cut(.Open, path, 1) >= 1
+            assert std.sys.Clock.now() - t0 < 5_000_000_000
+            assert files_do(.Open, path)
+        }
+    }
+}

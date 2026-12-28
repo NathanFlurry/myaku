@@ -1004,7 +1004,6 @@ priv fn export_framed_wrapper(
     let eh_push: str = if eh_mark { export_eh_mark_push_ir("", "%mnode", "%xframe", pal) } else { "" }
     let eh_pop: str = if eh_mark { export_eh_mark_pop_ir("", pal) } else { "" }
     let mask_push: str = if mask_node { export_mask_node_push_ir("", "%uwnode", target) } else { "" }
-    let mask_pop: str = if mask_node && !eh_mark { export_mask_node_pop_ir("", pal) } else { "" }
     let cs_save_ir: str = if !spec.firewall { "${export_cont_save_clear_ir(target, "%cs_save", "cs_sv_done")}cs_sv_done:\n" } else { "" }
     // `cs_push` must stay strictly after `eh_push` and `mask_push`: `eh_pop`/`mask_pop` restore
     // the pre-push head and unlink `%csnode` in one store.
@@ -1019,7 +1018,7 @@ priv fn export_framed_wrapper(
     ] } else { Vec.new() }
     let eh_mask_save: str = if mask_eh { "${embed_unwind_save_ir(target, "exp_uw_ok")}exp_uw_ok:\n" } else { "" }
     let enter: str = if spec.track_arena {
-        "call void @__blood_export_enter(ptr %xframe, ptr %owned_arena, i64 %wm_in)\n${cs_save_ir}${eh_push}${mask_push}${cs_push}${eh_mask_save}${spec.body}  %base_out = load ptr, ptr %base_ptr, align $pal"
+        "call void @__blood_export_enter(ptr %xframe, ptr %owned_arena, i64 %wm_in)\n${cs_save_ir}${eh_push}${mask_push}${cs_push}${eh_mask_save}${spec.body}  %base_now = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_base)\n  %base_out = load ptr, ptr %base_now, align $pal"
     } else {
         "call void @__blood_export_enter(ptr %xframe, ptr $skip_arena_sentinel, i64 0)\n${cs_save_ir}${eh_push}${mask_push}${cs_push}${eh_mask_save}${spec.body}  br label %done"
     }
@@ -1089,7 +1088,8 @@ priv fn export_framed_wrapper(
         // registers generated `@__blood_drop_slice_*` glue, so no ObjC throw is expected there.
         // `mask_pop`/`eh_pop` are rendered indented with a trailing newline; `push_cont_restore_blocks`
         // adds the block indent, so push the bare instruction line.
-        if mask_pop.len() > 3 { done_head.push(mask_pop[2..(mask_pop.len() - 1)].clone()) }
+        // The body may be a task that went on on another thread, so the head's address is taken again.
+        if mask_node && !eh_mark { done_head.push("%uw_hq = call ptr @llvm.threadlocal.address.p0(ptr @__blood_ctx_restore_head)"); done_head.push("store ptr %uw_in, ptr %uw_hq, align $pal") }
         if eh_pop.len() > 3 { done_head.push(eh_pop[2..(eh_pop.len() - 1)].clone()) }
         done_head.push("call void @__blood_export_leave(ptr %xframe)")
         push_cont_restore_blocks(mut blocks, target, "n", move done_head, "done", [move ret_inst])
@@ -1241,6 +1241,16 @@ priv fn emit_export_wrapper_plan_at(m: BirModule, mut e: Emit, target: LlvmTarge
         return out
     }
     let is_internal: bool = is_internal_export_sym(syms.c_name)
+    // C may call this entry below the catch point of a task, as [[callback_hides_catch]] says. The runtime's own entries
+    // run no C between them and the job, and a `signal_safe` body ends the process on any trap. // fork:fiber
+    if has_task_catch(ctx.rt_mode, target) && !f.signal_safe && !is_internal { // fork:fiber
+        let head: str = ""
+        push_cb_jmp_save(mut e.traps, mut t, mut head, ctx.rt_mode, target)?
+        st.body = "${head}${st.body}"
+        let back: str = ""
+        for inst in cb_jmp_restore_insts("ret") { back.push(inst); back.push("\n  ") }
+        ret_inst = "${back}${ret_inst}"
+    }
     // A `signal_safe` callback is a symbol for C in the same image (`sigaction` is handed its
     // address), never a public entry: `hidden`, no `dllexport`, no Wasm export. Internal runtime
     // hooks (`blood.INTERNAL_EXPORT_HOOKS` / `__blood_*`) get `rt_visibility(ctx.rt_mode)`

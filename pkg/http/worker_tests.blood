@@ -1795,3 +1795,21 @@ test "WorkerPool.new accepts exactly WorkerPool.max_workers() workers and fails 
         assert refused
     }
 }
+
+test "a pool on cheap tasks may have a thousand workers, and starts one for each scheduler unless told" {
+    if std.os.target_os() == 3u8 { return }
+    provide { std.tasks.Tasks = std.tasks.FiberTasks, WTestGateMem, WTestHandler, SseHub.None } {
+        if std.tasks.layer() is .Threads { return }
+        for (asked, want) in [(0u64, std.num.max<u64>(4u64, std.tasks.schedulers())), (1_000u64, 1_000u64)] {
+            let pool: WorkerPool = WorkerPool.new(wt_config(1_024u64, asked))?
+            defer pool.release()
+            let kept: u64 = std.sync.Shared.with<WorkerPoolInner, u64>(pool.inner, |inn: WorkerPoolInner| -> u64 { inn.n_workers })
+            assert kept == want
+            scope {
+                let run = fork { WorkerPool.run(pool) }
+                pool.close()
+                std.tasks.Task.join_ok<()>(move run)
+            }
+        }
+    }
+}

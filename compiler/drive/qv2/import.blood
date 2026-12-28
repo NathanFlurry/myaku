@@ -670,6 +670,41 @@ priv fn query_derive_hint(target_name: str, expand_only: bool) -> str {
     }
 }
 
+/// The hint for a method the checker did not find because it, or the type it belongs to, is
+/// private to another file. The binder leaves such a method out of the caller's candidates, so
+/// only a look at the declarations can tell it from a method that does not exist. "" otherwise.
+priv fn query_private_method_hint(mut cs: blood.query.QuerySession, mut cache: QueryDiagNameCache, sites: ImportSites, own: [QuerySlotTarget], path: str, diag: blood.Diag) -> str needs { std.sys.Fs } {
+    if !(diag.code is blood.Code.DotCall | blood.Code.TraitImpl) || diag.args.len() == 0 { return "" }
+    let blood.DiagArg.Word { text: member } = diag.args[0] else { return "" }
+    let owner_slot: Option<blood.SlotPath> = .None
+    for arg in diag.args {
+        if arg is blood.DiagArg.Ty { ty } && blood.Ordinal.index(ty.root) < ty.types.nodes.len() {
+            if ty.types.nodes[blood.Ordinal.index(ty.root)] is blood.TyNode.Named { slot, .. } && !slot.forwarded && slot.slots.len() != 0 {
+                owner_slot = .Some(slot.clone())
+            }
+        }
+    }
+    let steps = (owner_slot ?? return "").slots
+    if steps[0].to_u64() >= own.len { return "" }
+    let QuerySlotTarget.Follow(owner) = own[steps[0].to_u64()] else { return "" }
+    // A type reached through another definition's signature is one hop further for each step.
+    for k in 1..steps.len() {
+        let QuerySlotTarget.Follow(next) = query_callee_slot_target_at(mut cs, mut cache, owner, steps[k].to_u64()) else { return "" }
+        owner = next
+    }
+    let owner_name = cs.binding(owner) ?? return ""
+    let method = owner_name.clone()
+    method.label = "${owner_name.label}.$member"
+    let site = sites.names.get_cloned(method) ?? return ""
+    if site.path == path { return "" }
+    let shown = query_def_display_name(owner_name)
+    let owner_row = (cs.member_at(owner) ?? return "") ?? return ""
+    if owner_row.visibility is .Private { return blood.private_method_text(member, shown, site.path, true) }
+    let method_id = cs.named(method) ?? return ""
+    let row = (cs.member_at(method_id) ?? return "") ?? return ""
+    if row.visibility is .Private { blood.private_method_text(member, shown, site.path, false) } else { "" }
+}
+
 /// Names a verdict's diagnostics lazily: only a refused evaluation builds a context, and a
 /// non-rejected fault still names `pres.name` without hydrating `pres.slots`. Only rejected
 /// faults hydrate direct slots, keeping the highest rejected stage (`Contract`/`Sig`/`Expand`/`Load`
@@ -697,6 +732,7 @@ fn query_issue_contexts(mut cs: blood.query.QuerySession, sites: ImportSites) ->
     let tried_keys: Vec<Set<u64>> = []
     let entry_stage_rank: Vec<u8> = []
     let want_origins: Vec<Set<blood.NominalOrigin>> = []
+    let private_hints: Vec<str> = []
     let entry_at = Map.new<blood_core.DefId, u64>()
     let skipped = Set.new<blood_core.DefId>()
     for issue in issues {
@@ -704,6 +740,8 @@ fn query_issue_contexts(mut cs: blood.query.QuerySession, sites: ImportSites) ->
         if skipped.contains(id) { continue }
         let fault = blood_core.unpacked<blood.drive_core.Fault>(issue.fault.view_of()) ?? continue
         let stage = fault.stage
+        // A budget gap names the type it met a limit on by its slot.
+        let names_slot = fault.why is blood.drive.Why.Unsupported { gap } && blood.budget_rule_slot(gap.rule) is .Some(_)
         let (is_rejected, diags): (bool, Vec<blood.Diag>) = match fault.why {
             blood.drive.Why.Rejected { diags } => (true, diags)
             _ => (false, [])
@@ -742,13 +780,13 @@ fn query_issue_contexts(mut cs: blood.query.QuerySession, sites: ImportSites) ->
                     }
                 }
                 let .Some(context) = ctx_opt else { let _ = skipped.insert(id); continue }
-                let own: Vec<QuerySlotTarget> = if is_rejected {
+                let own: Vec<QuerySlotTarget> = if is_rejected || names_slot {
                     query_own_slot_targets(mut cs, id, stage)
                 } else {
                     []
                 }
                 context.pres.name = display
-                if is_rejected {
+                if is_rejected || names_slot {
                     context.pres.slots = query_slot_names(mut cs, mut cache, own.view_of())
                 } else {
                     context.pres.slots = []
@@ -767,6 +805,7 @@ fn query_issue_contexts(mut cs: blood.query.QuerySession, sites: ImportSites) ->
                     entry_stage_rank.push(0u8)
                 }
                 want_origins.push(Set.new<blood.NominalOrigin>())
+                private_hints.push("")
                 entry_at.insert(id, idx)
                 idx
             }
@@ -793,6 +832,9 @@ fn query_issue_contexts(mut cs: blood.query.QuerySession, sites: ImportSites) ->
         }
         if !is_rejected { continue }
         for diag in diags {
+            if private_hints[at] == "" {
+                private_hints[at] = query_private_method_hint(mut cs, mut cache, sites, own_tables[at].view_of(), entries[at].path, diag)
+            }
             if diag.code is blood.Code.WorkerViolation && diag.args.len() >= 3u64 {
                 if diag.args[0] is blood.DiagArg.Word { text } && text == "unshared_extern" {
                     if diag.args[1] is blood.DiagArg.Num { n: a } && diag.args[2] is blood.DiagArg.Num { n: b } {
@@ -833,7 +875,8 @@ fn query_issue_contexts(mut cs: blood.query.QuerySession, sites: ImportSites) ->
     let out = Map.with_capacity<blood_core.DefId, blood.diag.DiagSpanContext>(entries.len())
     let at = 0u64
     for ctx in move entries {
-        let hint = query_derive_hint(entry_derive_target[at], !entry_non_expand[at])
+        let derived = query_derive_hint(entry_derive_target[at], !entry_non_expand[at])
+        let hint = if derived == "" { private_hints[at].clone() } else { derived }
         out.insert(ids[at], blood.diag.DiagSpanContext.Store { ctx, hint })
         at += 1u64
     }

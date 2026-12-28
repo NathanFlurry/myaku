@@ -557,6 +557,8 @@ test "std_archive_unit_stamp folds export cones only for @export units" {
     let plain_elide = DirectFnUnit { elide_heap_deadline: true, ..plain_tt.clone() }
     assert std_archive_unit_stamp(dep, plain_tt, mut nc) == std_archive_unit_stamp(dep, plain_ff, mut nc)
     assert std_archive_unit_stamp(dep, plain_tt, mut nc) != std_archive_unit_stamp(dep, plain_elide, mut nc)
+    let plain_ff_elide = DirectFnUnit { elide_heap_deadline: true, ..plain_ff.clone() } // fork:fiber
+    assert std_archive_unit_stamp(dep, plain_elide, mut nc) == std_archive_unit_stamp(dep, plain_ff_elide, mut nc) // fork:fiber
 
     let exp_tt = sat_export_fn_unit("std.sa.exp", 41u64, Option.Some("c_sa_exp"), true, true)?
     let exp_tf = sat_export_fn_unit("std.sa.exp", 41u64, Option.Some("c_sa_exp"), true, false)?
@@ -2273,6 +2275,54 @@ test "prepare_std_archive_ir propagates cross-bucket clean buffer facts without 
     assert !caller_body.contains("buf_cow")
     // `iab_mut` is exported from `libblood_std.a` -> must NOT assume `never_static` -> keeps `buf_cow`.
     assert mut_body.contains("buf_cow")
+}
+
+// fork:fiber
+test "prepare_std_archive_ir seals a heap-budgeted unit with the stamp a program's plan gives it" {
+    let triple = "x86_64-unknown-linux-gnu"
+    let em = sat_emitter(86u64, "")?
+    let cc = CcIdentity { version: "clang 19", target: triple.clone(), flags: sat_base_flags() }
+    let h_entry = sat_hash(8701u64)
+    let h_bud = sat_hash(8702u64)
+    let bt: Vec<compiler.BirTypeNode> = [sat_buf_types()[2].clone()]
+    let f_entry = sat_bir_fn([], [], [0u32], 0u32, [compiler.BirOp.Const { dst: 0u32, value: compiler.BirLiteral.Unit }], 0u32, false, false)
+    let f_bud = sat_bir_fn([], [], [0u32], 0u32, [compiler.BirOp.Const { dst: 0u32, value: compiler.BirLiteral.Unit }], 0u32, false, false)
+    f_bud.budget = Option.Some(compiler.BirBudget { max_buffer_copies: Option.None, max_heap_allocs: Option.Some(0), max_steps: Option.None })
+    let link_units: Vec<blood.link.LinkUnit> = [
+        blood.link.LinkUnit { id: h_entry, unit: sat_bir_unit(h_entry, f_entry, bt.clone(), 1u64)?, refs: [Option.Some(h_entry)] },
+        blood.link.LinkUnit { id: h_bud, unit: sat_bir_unit(h_bud, f_bud, bt, 1u64)?, refs: [Option.Some(h_bud)] },
+    ]
+    let sig_unit = sat_fn_sig_nullary(blood.TyNode.Unit)
+    let lineages: Vec<blood.DefSubject> = [blood.DefSubject.Instance { id: h_entry }, blood.DefSubject.Instance { id: h_bud }]
+    let syms = blood.query.PureSymbolTable.empty()
+    for (hh, nm) in [(h_entry, "std.sa.bud_entry"), (h_bud, "std.sa.bud_leaf")] {
+        syms.base.insert(hh, compiler.public_symbol(nm))
+        syms.counts.insert(hh, 1u64)
+    }
+    let edges: Vec<Vec<Option<u32>>> = [[], []]
+    let closed = blood.query.finish_closed_program(
+        triple,
+        blood.query.CloseEntrySeed.Main { lineage: blood.ingest.Lineage { hi: 86u64, lo: 1u64 }, hash: h_entry },
+        move link_units,
+        blood.Sigs { lineages, slot: [], defs: [h_entry, h_bud], sigs: [sig_unit.clone(), sig_unit], edges },
+        syms, [], [],
+    )?
+    let gnodes: Vec<blood.query.ClosedNodeEntry> = []
+    for fu in closed.units { gnodes.push(sat_node_entry(blood.query.CloseNode.Inst { memo: fu.content }, fu.id, 0u8, [])) }
+    closed.graph_nodes = gnodes
+
+    let (_, inp, _, _) = emit_build_direct_input_labeled(
+        closed.clone(), blood.drive_core.EmitPurpose.Release, "", cc.clone(), "", em, 1u64, Option<str>.None, Map.new(),
+    )?
+    let prepared = prepare_std_archive_ir(move closed, cc, em, Map.new(), Map.new(), 1u64)?
+    let dep = emit_shard_dep_index_w(inp.table, 1u64)
+    let nc = emit_refs_cache()
+    let Option.Some(fu) = inp.fn_units.get_view(blood.query.CloseNode.Inst { memo: h_bud }) else { assert false; return }
+    // Without this the test would hold for a unit whose stamp folds nothing.
+    assert fu.elide_heap_deadline
+    let want = std_archive_unit_stamp(dep, fu, mut nc)
+    let sealed: Vec<blood.Hash> = [u.unit_stamp for u in prepared.units if u.content == h_bud]
+    assert sealed == [want]
 }
 
 test "std_archive BFS handles diamonds, cycles, duplicate blocked seeds, and worklist reuse" {

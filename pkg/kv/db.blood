@@ -315,6 +315,7 @@ priv fn KvDbTail.load(
             let wal: WalWriter = kv.internal.wal_open_pinned(
                 wal_file_path(dir, st.wal_id), st.wal_id, opts.checksum, replay.wal_len, replay.wal_file_id,
             )?
+            wal.sealed = replay.sealed
             std.Result<(WalReplay, WalWriter), Error>.Ok { value: (replay, wal) }
         }
     } catch { e => std.Result<(WalReplay, WalWriter), Error>.Err { error: e } }
@@ -623,6 +624,7 @@ pub fn KvDb.close(move db: KvDb) needs { std.sys.Fs } fails { Error } {
             .Err(error) => Option<Error>.Some { value: error }
         }
     } else { Option<Error>.None }
+    if sync_err is .None { wal_append_close_mark(mut db.wal, db.manifest.next_seq) }
     let closed: std.Result<(), Error> = try close_parts(move db)
     if sync_err is .Some(error) { fail error }
     if closed is .Err(error) { fail error }

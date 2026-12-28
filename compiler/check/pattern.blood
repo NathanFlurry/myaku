@@ -93,7 +93,7 @@ pub fn pat_total(env: Env, mut s: State, t: blood.TyId, p: Pat, at: blood.Site) 
 priv fn pat_product(left: Vec<PatRow>, right: Vec<PatRow>, at: blood.Site) -> Vec<PatRow> fails { blood.Unsupported, blood.Rejected } {
     let out: Vec<PatRow> = []
     for x in left { for y in right {
-        if out.len() >= 1024 { fail gap(at, blood.Feature.Budget) }
+        if out.len() >= 1024 { fail over_limit(at, blood.BudgetLimit.OrPattern) }
         let slots = x.slots.clone()
         for b in y.slots {
             for a in x.slots { if a.name == b.name { fail reject(at, blood.Code.UnsupportedPattern, [blood.DiagArg.Word { text: b.name.clone() }]) } }
@@ -131,7 +131,7 @@ priv fn pat_or(env: Env, mut s: State, alts: Vec<std.meta.Pat>, place: PatPlace,
                     }
                 }
             }
-            if rows.len() >= 1024 { fail gap(at, blood.Feature.Budget) }
+            if rows.len() >= 1024 { fail over_limit(at, blood.BudgetLimit.OrPattern) }
             rows.push(move row)
         }
         shapes.push(move normalized)

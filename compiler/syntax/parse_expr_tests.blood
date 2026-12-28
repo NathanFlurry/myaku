@@ -3199,3 +3199,70 @@ test "expr_word_primary leaves newline-leading lparen separate from applied type
         _ => false,
     };
 }
+
+test "try in the head of a match, if, while or for leaves the brace to the arms or the body" {
+    let (m, mid) = expr_fixture("{ match try f(x) {\n .Ok(v) => v\n .Err(_) => 9\n} }")?
+    assert match m.exprs[mid.index()].kind {
+        SurfaceExprKind.Block { tail: Option.Some(tail), .. } => match m.exprs[tail.index()].kind {
+            SurfaceExprKind.Match { scrutinee, arms } => arms.len() == 2 && m.exprs[scrutinee.index()].kind is SurfaceExprKind.TryResult { .. }
+            _ => false,
+        }
+        _ => false,
+    }
+    let (i, iid) = expr_fixture("{ if try f(x) { 1 } else { 9 } }")?
+    assert match i.exprs[iid.index()].kind {
+        SurfaceExprKind.Block { tail: Option.Some(tail), .. } => i.exprs[tail.index()].kind is SurfaceExprKind.If { .. }
+        _ => false,
+    }
+    // Outside a head the brace still belongs to the operand: a trailing closure of the call.
+    let (t, tid) = expr_fixture("{ let r = try f(x) { y => y }\n r }")?
+    assert t.exprs[tid.index()].kind is SurfaceExprKind.Block { .. }
+    // In a head the first of two braces is still the operand's closure, as it always was.
+    let (o, oid) = expr_fixture("{ if c { match try f() { g(1) } { .Ok(v) => v, .Err(_) => 9 } } }")?
+    assert o.exprs[oid.index()].kind is SurfaceExprKind.Block { .. }
+    assert o.exprs.any(|e| match e.kind { SurfaceExprKind.Match { scrutinee, arms } => arms.len() == 2 && o.exprs[scrutinee.index()].kind is SurfaceExprKind.TryResult { .. }, _ => false })
+    // The braced form keeps its own block in a head.
+    let (b, bid) = expr_fixture("{ match try { f(x)? } { .Ok(v) => v, .Err(_) => 9 } }")?
+    assert match b.exprs[bid.index()].kind {
+        SurfaceExprKind.Block { tail: Option.Some(tail), .. } => b.exprs[tail.index()].kind is SurfaceExprKind.Match { .. }
+        _ => false,
+    }
+}
+
+/// How often `src` holds a `try` in a head whose operand is a call without a closure, and one with.
+/// A refused source counts as (99, the byte it was refused at).
+priv fn try_heads(src: str) -> (u64, u64) fails { Rejected } {
+    let t = match (try expr_fixture(src)) { .Ok((t, _)) => t, .Err(r) => return (99, refusal_span(r.diags[0]).0.to_u64()) }
+    let (bare, own): (u64, u64) = (0, 0)
+    for e in t.exprs {
+        let head: SurfaceExprId = match e.kind { SurfaceExprKind.Match { scrutinee, .. } => scrutinee, SurfaceExprKind.If { cond, .. } => cond, _ => continue }
+        let SurfaceExprKind.TryResult { operand } = t.exprs[head.index()].kind else { continue }
+        // A closure of the operand lies inside the operand's span.
+        let span = t.exprs[operand.index()].span
+        if src[span.lo.to_u64()..span.hi.to_u64()].contains("{") { own = own + 1 } else { bare = bare + 1 }
+    }
+    (bare, own)
+}
+
+/// A head with two braces reads as it did before a lone brace was accepted, on one line or more.
+test "in a head, the first of two braces stays the operand's closure across lines, type arguments and an if" {
+    assert try_heads("{ match try f() { 4 } { .Ok(v) => v, .Err(_) => 0 } }")? == (0, 1)
+    assert try_heads("{ let v = match try f() { 4 }\n { .Ok(v) => v, .Err(_) => 0 }\n v }")? == (0, 1)
+    assert try_heads("{ if try f() { 4 }\n { 1 } else { 2 } }")? == (0, 1)
+    assert try_heads("{ match try g\n .f() { 4 } { .Ok(v) => v, .Err(_) => 0 } }")? == (0, 1)
+    assert try_heads("{ match try g.\n f() { 4 } { .Ok(v) => v, .Err(_) => 0 } }")? == (0, 1)
+    assert try_heads("{ match try a +\n f() { 4 } { .Ok(v) => v, .Err(_) => 0 } }")? == (0, 1)
+    assert try_heads("{ match try f<u8, u8>() { 4 } { .Ok(v) => v, .Err(_) => 0 } }")? == (0, 1)
+    assert try_heads("{ match try f() { 4 }.g<u8, u8>() { 5 } { .Ok(v) => v, .Err(_) => 0 } }")? == (0, 1)
+}
+
+/// What comes after the arms or the body must not be taken for a second brace of the head.
+test "in a head, a lone brace stays the arms or the body whatever follows it" {
+    assert try_heads("{ let a = match try f(x) { .Ok(v) => v, .Err(_) => 0 }\n let b = if c { 1 } else { 2 }\n a + b }")? == (1, 0)
+    assert try_heads("{ match try f(x) { .Ok(v) => v, .Err(_) => 0 }\n if c { 1 } else { 2 } }")? == (1, 0)
+    assert try_heads("{ match try f(x) { .Ok(_) => (), .Err(_) => () }; { 1 } }")? == (1, 0)
+    assert try_heads("{ g(if try f(x) { 1 } else { 2 }, { 3 }) }")? == (1, 0)
+    assert try_heads("{ (match try f(x) { .Ok(v) => v, .Err(_) => 0 }, { 3 }) }")? == (1, 0)
+    assert try_heads("{ match c { .A => match try f(x) { .Ok(v) => v, .Err(_) => 0 }, .B => { 3 } } }")? == (1, 0)
+    assert try_heads("{ match c {\n .A => match try f(x) { .Ok(v) => v, .Err(_) => 0 }\n .B => { 3 }\n } }")? == (1, 0)
+}

@@ -401,11 +401,17 @@ pub fn bir_prior_src_with(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunct
     Option.None
 }
 
-// --- Bitset `VbCapMap` (bits 0..62 = capture id, bit 63 = unknown; zero `local_operands` allocs) ---
+// --- Bitset `VbCapMap` (bits 0..62 = capture id within a window, bit 63 = unknown; zero `local_operands` allocs) ---
+// Captures past the 63rd get windows of their own. Counting them as unknown instead made every later
+// call that takes a block touch all captures, moved ones included (`OwnRule.UseUninit` on valid code).
 
 pub const CAP_UNK: u64 = 1u64 << 63
 pub struct VbCapPlace { place: compiler.BirPlace, mutates: bool }
-pub struct VbCapMap { all: Vec<VbCapPlace>, has_mut: bool, regs: Vec<u64>, slots: Vec<u64> }
+/// The masks of one window: bit `i` is capture `CAP_WINDOW * window + i` of `VbCapMap.all`.
+pub struct VbCapWindow { regs: Vec<u64>, slots: Vec<u64> }
+/// `regs` and `slots` are window 0, `more` the windows after it. `CAP_UNK` is set in all windows or in none.
+pub struct VbCapMap { all: Vec<VbCapPlace>, has_mut: bool, regs: Vec<u64>, slots: Vec<u64>, more: Vec<VbCapWindow> = [] }
+pub const CAP_WINDOW: u64 = 63u64
 
 priv fn vb_can_hold_closure(types: Vec<compiler.BirTypeNode>, ty: u32, depth: u32) -> bool {
     if depth > 8 || ty.to_u64() >= types.len() { return true }
@@ -459,10 +465,17 @@ priv fn cap_args_deref_mut(op: compiler.BirOp) -> bool {
     } else { false }
 }
 
-/// Bitmask of captures reachable from a call op (`CAP_UNK` means all captures in `caps.all`).
-priv fn vb_call_cap_mask(caps: VbCapMap, op: compiler.BirOp) -> u64 {
+/// Bitmask of the captures of window `w` reachable from a call op (`CAP_UNK` means all captures in `caps.all`).
+priv fn vb_call_cap_mask(caps: VbCapMap, op: compiler.BirOp, w: u64) -> u64 {
     if caps.all.len() == 0 { return 0 }
-    cap_op_mask(caps.regs, caps.slots, op)
+    if w == 0 { cap_op_mask(caps.regs, caps.slots, op) } else { cap_op_mask(caps.more[w - 1].regs, caps.more[w - 1].slots, op) }
+}
+
+/// Copies every `CAP_UNK` of `from` into `to`, returning whether `to` changed.
+priv fn cap_share_unk(from: Vec<u64>, mut to: Vec<u64>) -> bool {
+    let ch = false
+    for i: u64 in 0..from.len() { if cap_or(mut to, i.to_u32(), from[i] & CAP_UNK) { ch = true } }
+    ch
 }
 
 priv fn vb_cap_map_with_defs(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, cfg: BirCfg) -> VbCapMap {
@@ -479,6 +492,34 @@ priv fn vb_cap_map_with_defs(types: Vec<compiler.BirTypeNode>, f: compiler.BirFu
     let slot_hold = [vb_can_hold_closure(types, f.slots[si].ty, 0) for si: u64 in 0..ns]
     let regs = [if cfg.def_block.get(ri) == cfg.nb && reg_hold[ri] { CAP_UNK } else { 0u64 } for ri: u64 in 0..nr]
     let slots = [if !(f.slots[si].kind is compiler.BirSlotKind.Local || f.slots[si].kind is compiler.BirSlotKind.Temp) && slot_hold[si] { CAP_UNK } else { 0u64 } for si: u64 in 0..ns]
+    let more: Vec<VbCapWindow> = []
+    let base = CAP_WINDOW
+    while base < all.len() { more.push(VbCapWindow { regs: regs.clone(), slots: slots.clone() }); base += CAP_WINDOW }
+    vb_cap_solve(f, cfg, all, has_mut, reg_hold, slot_hold, 0, mut regs, mut slots)
+    // Each window follows its own captures. Only `CAP_UNK` passes between them, until none learns of a new one.
+    while more.len() > 0 {
+        for w: u64 in 0..more.len() {
+            let VbCapWindow { regs: wr, slots: ws } = more[w].clone()
+            let _ = cap_share_unk(regs, mut wr); let _ = cap_share_unk(slots, mut ws)
+            vb_cap_solve(f, cfg, all, has_mut, reg_hold, slot_hold, (w + 1) * CAP_WINDOW, mut wr, mut ws)
+            let _ = cap_share_unk(wr, mut regs); let _ = cap_share_unk(ws, mut slots)
+            more[w] = VbCapWindow { regs: wr, slots: ws }
+        }
+        // Window 0 has every `CAP_UNK` now. The round was the last if that is news to nobody.
+        vb_cap_solve(f, cfg, all, has_mut, reg_hold, slot_hold, 0, mut regs, mut slots)
+        let same = for x in more { if !cap_same_unk(regs, x.regs) || !cap_same_unk(slots, x.slots) { break false } } else { true }
+        if same { break }
+    }
+    VbCapMap { all, has_mut, regs, slots, more }
+}
+
+priv fn cap_same_unk(a: Vec<u64>, b: Vec<u64>) -> bool {
+    for i: u64 in 0..a.len() { if (a[i] & CAP_UNK) != (b[i] & CAP_UNK) { break false } } else { true }
+}
+
+/// Raises the masks of the window that starts at capture `base` to their least fixpoint above what they hold.
+priv fn vb_cap_solve(f: compiler.BirFunction, cfg: BirCfg, all: Vec<VbCapPlace>, has_mut: bool, reg_hold: Vec<bool>, slot_hold: Vec<bool>, base: u64, mut regs: Vec<u64>, mut slots: Vec<u64>) {
+    let nr = f.reg_types.len(); let ns = f.slots.len()
     let rbuf: Vec<u32> = []
     let wbuf: Vec<u32> = []
     let has_csr = cfg.inst_d0.len() > 0 && cfg.read_off.len() > 0
@@ -492,7 +533,7 @@ priv fn vb_cap_map_with_defs(types: Vec<compiler.BirTypeNode>, f: compiler.BirFu
                     let bits: u64 = 0
                     for a in captures {
                         if a is compiler.BirCallArg.ByPlace { place, .. } {
-                            bits = bits | (if next_cap < 63 { 1u64 << next_cap } else { CAP_UNK })
+                            if next_cap >= base && next_cap - base < CAP_WINDOW { bits = bits | (1u64 << (next_cap - base)) }
                             if place.root.to_u64() < ns { bits = bits | slots[place.root.to_u64()] }
                             next_cap = next_cap + 1
                         } else if a is compiler.BirCallArg.ByValue { reg, .. } && reg.to_u64() < nr { bits = bits | regs[reg.to_u64()] }
@@ -572,7 +613,7 @@ priv fn vb_cap_map_with_defs(types: Vec<compiler.BirTypeNode>, f: compiler.BirFu
                                 let n = all.len()
                                 let w = cm
                                 while w != 0 {
-                                    let ci = w.trailing_zeros()
+                                    let ci = base + w.trailing_zeros()
                                     w = w & (w - 1)
                                     if ci >= n { break }
                                     if !all[ci].mutates { continue }
@@ -611,7 +652,6 @@ priv fn vb_cap_map_with_defs(types: Vec<compiler.BirTypeNode>, f: compiler.BirFu
         } }
         if !ch { break }
     }
-    VbCapMap { all, has_mut, regs, slots }
 }
 
 priv fn vb_ty_no_inline_borrow(m: compiler.BirModule, abi: compiler.AbiMemo, ty: u32, depth: u32) -> bool {

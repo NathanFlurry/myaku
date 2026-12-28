@@ -1,0 +1,25 @@
+/// Translated from tests/io_read.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 2 tests: 1 translated, 1 dropped.
+///
+/// read: a pipe stands for the reader. Bytes that are written after the first read show that it was asked once.
+///
+/// Dropped:
+/// - read_buf_bad_async_read: a reader that puts another buffer in place of the one it got. That is about `ReadBuf`, which
+///   a reader trait fills, and a trait method cannot name the services a stream needs.
+namespace myaku_tokio_tests
+
+test "io_read: read" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (a, b) = myaku.io.pipe(64)
+        assert mem_put(a, b"hello world") == 1
+        let buf = std.bytes.Bytes.new()
+        assert io_pipe_read(b, mut buf, 11) == 11
+        assert buf.view_of() == b"hello world"
+        assert b.try_read(mut buf, 11) is .None
+        assert mem_put(a, b"!") == 1
+        assert io_pipe_read(b, mut buf, 11) == 1
+        a.close()
+        b.close()
+    }
+}

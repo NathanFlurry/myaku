@@ -1,0 +1,129 @@
+/// Translated from src/sync/tests/semaphore_batch.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 21 tests: 9 translated, 5 dropped, 7 that poll a future by hand and are left to
+/// polled_semaphore_tests.blood. The source tests the inner semaphore, which hands out bare counts: taking
+/// is `acquire` and then `forget`, and its `release(n)` is `add(n)`. A poll that must be ready is a wait
+/// that returns. The helpers are in sync_semaphore_tests.blood.
+///
+/// Dropped:
+/// - validates_max_permits, try_acquire_validates_max_permits, acquire_validates_max_permits,
+///   acquire_validates_top_bit_permits: no `u64` is above the limit.
+/// - release_permits_at_drop: a waker that gives a permit back when it is dropped. A wake here is a
+///   signal from the standard library, and it runs no code of the caller.
+///
+/// Left to polled_semaphore_tests.blood: poll_acquire_one_unavailable, poll_acquire_many_unavailable,
+/// poll_acquire_one_zero_permits, close_semaphore_notifies_permit1, close_semaphore_notifies_permit2,
+/// cancel_acquire_releases_permits, update_permits_many_times.
+namespace myaku_tokio_tests
+
+/// `assert_ready_ok!(task::spawn(s.acquire(n)).poll())`.
+priv fn semaphore_batch_acquire(s: myaku.Semaphore, n: u64) needs { std.sys.Poll } { sync_semaphore_acquire(s, n).forget() }
+/// `assert_ok!(s.try_acquire(n))`.
+priv fn semaphore_batch_try(s: myaku.Semaphore, n: u64) { sync_semaphore_take(s, n).forget() }
+
+// semaphore_batch.rs: poll_acquire_one_available
+test "semaphore_batch: poll_acquire_one_available" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let s = myaku.Semaphore.new(100)
+        assert s.available() == 100
+        semaphore_batch_acquire(s, 1)
+        assert s.available() == 99
+        s.release()
+    }
+}
+
+// semaphore_batch.rs: poll_acquire_many_available
+test "semaphore_batch: poll_acquire_many_available" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let s = myaku.Semaphore.new(100)
+        assert s.available() == 100
+        semaphore_batch_acquire(s, 5)
+        assert s.available() == 95
+        semaphore_batch_acquire(s, 5)
+        assert s.available() == 90
+        s.release()
+    }
+}
+
+// semaphore_batch.rs: try_acquire_one_available
+test "semaphore_batch: try_acquire_one_available" {
+    let s = myaku.Semaphore.new(100)
+    assert s.available() == 100
+    semaphore_batch_try(s, 1)
+    assert s.available() == 99
+    semaphore_batch_try(s, 1)
+    assert s.available() == 98
+    s.release()
+}
+
+// semaphore_batch.rs: try_acquire_many_available
+test "semaphore_batch: try_acquire_many_available" {
+    let s = myaku.Semaphore.new(100)
+    assert s.available() == 100
+    semaphore_batch_try(s, 5)
+    assert s.available() == 95
+    semaphore_batch_try(s, 5)
+    assert s.available() == 90
+    s.release()
+}
+
+// semaphore_batch.rs: try_acquire_one_unavailable
+test "semaphore_batch: try_acquire_one_unavailable" {
+    let s = myaku.Semaphore.new(1)
+    semaphore_batch_try(s, 1)
+    assert s.available() == 0
+    assert sync_semaphore_refuses(s, 1)
+    s.add(1)
+    assert s.available() == 1
+    semaphore_batch_try(s, 1)
+    s.add(1)
+    assert s.available() == 1
+    s.release()
+}
+
+// semaphore_batch.rs: try_acquire_many_unavailable
+test "semaphore_batch: try_acquire_many_unavailable" {
+    let s = myaku.Semaphore.new(5)
+    semaphore_batch_try(s, 1)
+    assert s.available() == 4
+    assert sync_semaphore_refuses(s, 5)
+    s.add(1)
+    assert s.available() == 5
+    semaphore_batch_try(s, 5)
+    s.add(1)
+    assert s.available() == 1
+    s.add(1)
+    assert s.available() == 2
+    s.release()
+}
+
+// semaphore_batch.rs: max_permits_doesnt_panic
+test "semaphore_batch: max_permits_doesnt_panic" {
+    let s = myaku.Semaphore.new(std.u64.MAX)
+    assert s.available() == std.u64.MAX
+    s.release()
+}
+
+// semaphore_batch.rs: close_semaphore_prevents_acquire
+test "semaphore_batch: close_semaphore_prevents_acquire" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let s = myaku.Semaphore.new(5)
+        s.close()
+        assert s.available() == 5
+        assert sync_semaphore_visit(s, 1) == SyncSemaphoreEnd.Closed
+        assert s.available() == 5
+        assert sync_semaphore_visit(s, 1) == SyncSemaphoreEnd.Closed
+        assert s.available() == 5
+        s.release()
+    }
+}
+
+// semaphore_batch.rs: forget_permits_basic
+test "semaphore_batch: forget_permits_basic" {
+    let s = myaku.Semaphore.new(10)
+    assert s.forget(4) == 4
+    assert s.available() == 6
+    assert s.forget(10) == 6
+    assert s.available() == 0
+    s.release()
+}

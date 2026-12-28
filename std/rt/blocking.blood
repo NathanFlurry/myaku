@@ -12,6 +12,11 @@ pub const BLOCKING_DEFAULT_CAP: u64 = 64u64;
 /// Queued plus reserved jobs at which [[blocking_fork]] refuses with `.Overloaded` instead of parking.
 pub const BLOCKING_QUEUE_CAP: u64 = 1024u64;
 pub const BLOCKING_IDLE_NS: u64 = 5_000_000_000u64;
+/// A helper that has had no job for this long gives the C library's free memory back to the system, once no other has ended a job for as // fork:fiber
+/// long either. Where jobs never stop ending it does so at most every `BLOCKING_TRIM_EVERY_NS`. The free top of an arena goes back by // fork:fiber
+/// itself ([[lower_glibc_trim]]); this is for the free pages between blocks that live on. // fork:fiber
+priv const BLOCKING_TRIM_IDLE_NS: u64 = 1_000_000_000u64; // fork:fiber
+priv const BLOCKING_TRIM_EVERY_NS: u64 = 5_000_000_000u64; // fork:fiber
 pub const BLOCKING_ENTRY_ARG: u64 = 0xFFFF_FFFF_FFFF_FFFFu64;
 pub const BLK_LOCK_OFF: u64 = 17536u64;
 pub const BLK_WAKE_OFF: u64 = 17540u64;
@@ -51,6 +56,9 @@ pub const BLK_DONE_WAKE_OFF: u64 = 17668u64;
 /// that read it when reserving its worker resets the backoff only if no failure armed one since
 /// ([[blocking_finish_spawn_since]]), so a stale success never erases a newer backoff.
 priv const BLK_SPAWN_ARM_GEN_OFF: u64 = 17672;
+/// When a helper last ended a job, ns, `0` for none since the last trim, and when that trim was (both under `BLK_LOCK_OFF`). // fork:fiber
+priv const BLK_TRIM_DUE_OFF: u64 = 17680; // fork:fiber
+priv const BLK_TRIM_AT_OFF: u64 = 17688; // fork:fiber
 
 /// Heap FIFO node for `std.rt.OffPoolTasks`: `{ next, code, live, pay, gen, _pad, env... }` (16-byte aligned payload).
 pub const BLK_NODE_NEXT: u64 = 0u64;
@@ -141,6 +149,8 @@ pub fn blocking_width() -> u64 {
 @overflow(wrap)
 priv fn blocking_base_cap_at(page: u64) -> u64 {
     let cap: u64 = pool_ld(page + BLK_CAP_OFF);
+    let helpers: u64 = fiber_block_threads(cap); // fork:fiber Cheap tasks: enough for every line of `fiber_block.blood`.
+    if helpers != 0 { return helpers } // fork:fiber
     if cap == 0 { BLOCKING_DEFAULT_CAP } else { cap }
 }
 
@@ -577,6 +587,7 @@ priv fn blocking_node_new(live: u64, code: u64, env: u64, pay: u64) -> u64 {
 /// waiter's) to take off `live`.
 @overflow(trap)
 pub fn blocking_fork(live: u64, code: u64, env: u64, pay: u64) -> std.Result<(), BlockingForkError> {
+    fiber_other_threads_ok() // fork:fiber
     let nc = JobEnv { cell: 0, w1: 0, w2: 0, w3: 0, w4: 0 };
     let nc_a: u64 = job_env_addr(nc);
     let pt: u8 = rt_try_run(rt_job_parts_fn(|| -> () {
@@ -737,6 +748,7 @@ pub fn blocking_run_inline(live: u64, code: u64, env: u64, pay: u64) -> bool {
 @overflow(wrap)
 pub fn blocking_done_at(page: u64, live: u64) {
     let _ = std.rt.atomic_fetch_add_at<u64>(live, LIVE_DONE, std.sync.Ordering.SeqCst);
+    live_wake_task(live); // fork:fiber
     std.sync.fence(std.sync.Ordering.SeqCst);
     if page != 0u64 { blocking_wake_waiters_at(page) }
 }
@@ -746,6 +758,7 @@ pub fn blocking_done_at(page: u64, live: u64) {
 @overflow(trap)
 pub fn blocking_done(live: u64) {
     let _ = std.rt.atomic_fetch_add_at<u64>(live, LIVE_DONE, std.sync.Ordering.SeqCst);
+    live_wake_task(live); // fork:fiber
     std.sync.fence(std.sync.Ordering.SeqCst);
     let page: u64 = if std.os.target_os() == 3u8 { 0u64 } else { std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_PAGE), std.sync.Ordering.Acquire) };
     if page != 0u64 { blocking_wake_waiters_at(page) }
@@ -904,8 +917,26 @@ priv fn blocking_retire_locked(page: u64, ctx: u64) {
     }
 }
 
+/// How many idle threads `page` keeps: `BLOCKING_MAX_IDLE`, but all it may have once stackful tasks run. // fork:fiber
+/// There every blocking call of the process goes through these threads, so a burst of 48 calls now and then // fork:fiber
+/// would end 32 threads and start as many each time. They still end after `BLOCKING_IDLE_NS` without a job. // fork:fiber
+priv fn blocking_idle_max(page: u64) -> u64 { // fork:fiber
+    if rt_atomic_load_u64(root_at(ROOT_FIBER_SHARED), 0u64) != 0u64 { blocking_base_cap_at(page) } else { BLOCKING_MAX_IDLE } // fork:fiber
+} // fork:fiber
+
+/// Whether a helper without a job since `since` is to trim now, with the lock held; counts the trim as made. // fork:fiber
+@overflow(wrap) // fork:fiber
+priv fn blocking_trim_due_locked(page: u64, since: u64, now: u64) -> bool { // fork:fiber
+    let ended = pool_ld(page + BLK_TRIM_DUE_OFF) // fork:fiber
+    if ended == 0u64 || sub_sat_u64(now, since) < BLOCKING_TRIM_IDLE_NS { return false } // fork:fiber
+    if sub_sat_u64(now, ended) < BLOCKING_TRIM_IDLE_NS && sub_sat_u64(now, pool_ld(page + BLK_TRIM_AT_OFF)) < BLOCKING_TRIM_EVERY_NS { return false } // fork:fiber
+    pool_st(page + BLK_TRIM_DUE_OFF, 0u64) // fork:fiber
+    pool_st(page + BLK_TRIM_AT_OFF, now) // fork:fiber
+    true // fork:fiber
+} // fork:fiber
+
 /// Pops the next queued blocking job, trimming slabs and parking up to `BLOCKING_IDLE_NS` when
-/// idle (up to `BLOCKING_MAX_IDLE` cached threads), or tearing down and returning `0` to exit.
+/// idle (up to [[blocking_idle_max]] cached threads), or tearing down and returning `0` to exit. // fork:fiber
 @overflow(trap)
 priv fn blocking_take_or_exit(san: bool) -> u64 {
     let ctx: u64 = tls_get(TLS_WORKER_CTX);
@@ -917,7 +948,8 @@ priv fn blocking_take_or_exit(san: bool) -> u64 {
         std.rt.mutex_unlock_at(page + BLK_LOCK_OFF, page + BLK_OWNER_OFF);
         return fast
     }
-    if pool_ld(page + BLK_IDLE_OFF) >= BLOCKING_MAX_IDLE {
+    if pool_ld(page + BLK_IDLE_OFF) >= blocking_idle_max(page) { // fork:fiber
+        if !san { pool_st(page + BLK_TRIM_DUE_OFF, std.rt.monotonic_ns()) } // fork:fiber
         blocking_retire_locked(page, ctx);
         std.rt.mutex_unlock_at(page + BLK_LOCK_OFF, page + BLK_OWNER_OFF);
         worker_teardown(true);
@@ -933,8 +965,11 @@ priv fn blocking_take_or_exit(san: bool) -> u64 {
         for k: u64 in 0..BUF_CACHE_CLASSES { buf_flush_class(k, table, false) }
         if table >= 8u64 { slab_trim_pool(table, SLAB_KEEP_IDLE) }
     }
-    let deadline: u64 = add_sat_u64(std.rt.monotonic_ns(), BLOCKING_IDLE_NS);
+    let since: u64 = std.rt.monotonic_ns(); // fork:fiber
+    let deadline: u64 = add_sat_u64(since, BLOCKING_IDLE_NS); // fork:fiber
     std.rt.mutex_lock_at(page + BLK_LOCK_OFF, page + BLK_OWNER_OFF);
+    // A sanitizer's allocator is not the C library's. // fork:fiber
+    if !san { pool_st(page + BLK_TRIM_DUE_OFF, since) } // fork:fiber
     loop {
         let got: u64 = blocking_pop_locked(page);
         if got != 0u64 {
@@ -943,8 +978,15 @@ priv fn blocking_take_or_exit(san: bool) -> u64 {
             break got
         }
         let now: u64 = std.rt.monotonic_ns();
+        if blocking_trim_due_locked(page, since, now) { // fork:fiber
+            // Without the lock: it may take milliseconds. This helper does not count as idle meanwhile, and looks for a job again after. // fork:fiber
+            std.rt.mutex_unlock_at(page + BLK_LOCK_OFF, page + BLK_OWNER_OFF) // fork:fiber
+            let _ = std.rt.trim_heap() // fork:fiber
+            std.rt.mutex_lock_at(page + BLK_LOCK_OFF, page + BLK_OWNER_OFF) // fork:fiber
+            continue // fork:fiber
+        } // fork:fiber
         let idle: u64 = pool_ld(page + BLK_IDLE_OFF);
-        if now >= deadline || idle >= BLOCKING_MAX_IDLE {
+        if now >= deadline || idle >= blocking_idle_max(page) { // fork:fiber
             blocking_retire_locked(page, ctx);
             std.rt.mutex_unlock_at(page + BLK_LOCK_OFF, page + BLK_OWNER_OFF);
             worker_teardown(true);
@@ -954,7 +996,7 @@ priv fn blocking_take_or_exit(san: bool) -> u64 {
         if ctx != 0u64 { rt_store_u64(ctx, WCTX_IDLE, 1u64) }
         let seq: u32 = std.rt.atomic_load_at<u32>(page + BLK_WAKE_OFF, std.sync.Ordering.Relaxed);
         std.rt.mutex_unlock_at(page + BLK_LOCK_OFF, page + BLK_OWNER_OFF);
-        park_u32_timeout(page + BLK_WAKE_OFF, seq, deadline - now);
+        park_u32_timeout(page + BLK_WAKE_OFF, seq, std.num.min<u64>(deadline - now, BLOCKING_TRIM_IDLE_NS)); // fork:fiber
         std.rt.mutex_lock_at(page + BLK_LOCK_OFF, page + BLK_OWNER_OFF);
         pool_st(page + BLK_IDLE_OFF, sub_sat_u64(pool_ld(page + BLK_IDLE_OFF), 1));
         if ctx != 0u64 { rt_store_u64(ctx, WCTX_IDLE, 0u64) }
@@ -965,13 +1007,14 @@ priv fn blocking_take_or_exit(san: bool) -> u64 {
 priv fn blocking_worker_init_step(ctx_a: u64) {
     provide { ThreadSys } { ThreadSys.thread_init() };
     tls_set(TLS_FLAGS, tls_get(TLS_FLAGS) | POOL_WORKER_BIT | BLK_WORKER_BIT);
-    let me: u64 = pool_tid();
+    let me: u64 = pool_thread_tid(); // fork:fiber
     rt_store_u64(ctx_a, WCTX_ME, me);
     let page: u64 = blocking_ctx_page(ctx_a);
     rt_store_u64(ctx_a, WCTX_PAGE, page);
     pool_worker_scrub_tid(page, me);
     let san: bool = (rt_sanitize_flags() & CACHE_SAN_ACTIVE) != 0u64;
     rt_store_u64(ctx_a, WCTX_SAN, if san { 1u64 } else { 0u64 });
+    lower_glibc_trim(); // fork:fiber
     if !san { let _ = worker_try_enter() }
 }
 

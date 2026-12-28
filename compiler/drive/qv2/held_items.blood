@@ -1,0 +1,116 @@
+namespace blood.drive;
+
+// An unknown name refuses the whole import, so every other error of the file used to wait for the
+// next run. Here the import is repeated on a private copy of the store with the body of each
+// refused function left empty, and the other definitions of the refused files are checked read
+// only. Nothing of it is published. An unknown name outside a function body (a signature, a type)
+// has no body to leave out: then only the unknown names are reported, as before.
+
+/// The capture with the refused bodies blanked, the files they are in, and the names left out.
+priv struct HeldCapture {
+    delta: blood.ingest.IngestDelta
+    paths: Set<str> = Set.new<str>()
+    names: Set<str> = Set.new<str>()
+}
+
+/// `text` with the inside of the block at `span` blanked; lines and columns stay where they were.
+priv fn held_blank(text: str, span: blood.TextSpan) -> Option<str> {
+    let (lo, hi) = (span.lo.to_u64(), span.hi.to_u64())
+    if hi > text.len || lo + 2 > hi || text.byte(lo) != '{' || text.byte(hi - 1) != '}' { return .None }
+    let gap = ""
+    for i in lo + 1..hi - 1 { gap.push(if text.byte(i) == '\n' { "\n" } else { " " }) }
+    .Some("${text[0..lo + 1]}$gap${text[hi - 1..text.len]}")
+}
+
+/// The body block and the declared name of the function or test that `at` lies in.
+priv fn held_item(s: blood.Surface, at: blood.TextSpan) -> Option<(blood.TextSpan, str)> {
+    for it in s.items {
+        if at.hi == 0u32 || at.lo < it.span.lo || at.hi > it.span.hi { continue }
+        let body = match it.kind {
+            blood.SurfaceItemKind.Fn { body, .. } => body
+            blood.SurfaceItemKind.Test { body, .. } => body
+            _ => return .None
+        }
+        let (ns, short) = blood.declared_binding(it, if it.ns != "" { it.ns } else { s.ns }, it.name)
+        return .Some((s.exprs[blood.Ordinal.index(body)].span, blood.declared_join(ns, short)))
+    }
+    .None
+}
+
+/// `None` unless every fault is an unknown name inside a body.
+priv fn held_capture(rows: Vec<blood.ingest.LocatedFault>, delta: blood.ingest.IngestDelta) -> Option<HeldCapture> {
+    if rows.len() == 0 { return .None }
+    let out = HeldCapture { delta: qv2_capture_copy(delta) }
+    for row in rows {
+        if !qv2_is_unbound_only(row) { return .None }
+        let blood.Site.Text { lo, hi } = row.diags[0].site else { return .None }
+        let done = for k in 0..out.delta.ops.len() {
+            let blood.ingest.DeltaOp.Upsert { unit } = out.delta.ops[k] else { continue }
+            if unit.path != row.path { continue }
+            let s = blood.resolve.parse_for_unit(unit.path, unit.batch, unit.text) ?? return .None
+            let (body, name) = held_item(s, blood.TextSpan { lo, hi }) ?? return .None
+            if lo < body.lo || hi > body.hi { return .None }
+            let text = held_blank(unit.text, body) ?? return .None
+            out.delta.ops[k] = .Upsert { unit: blood.ingest.SourceUnit { path: unit.path.clone(), batch: unit.batch.clone(), text } }
+            let _ = out.paths.insert(row.path.clone())
+            let _ = out.names.insert(name)
+            break true
+        } else { false }
+        if !done { return .None }
+    }
+    .Some(out)
+}
+
+/// The refusals the user wrote. One about a definition in `held` is about the blanked body, and a
+/// link blocked behind it is no cause of its own: the unknown name is already reported.
+priv fn held_own_issues(issues: [blood.query.QueryIssue], held: Set<blood_core.DefId>) -> Vec<blood.query.QueryIssue> {
+    let kept: Vec<blood.query.QueryIssue> = []
+    for issue in issues {
+        if issue.blocked { continue }
+        if issue.member_id() is .Some(id) && held.contains(id) { continue }
+        kept.push(issue.clone())
+    }
+    kept
+}
+
+/// The other refusals of the files `rows` names, rendered one after another; "" when there are
+/// none or when they cannot be found without the unknown names. `owner` is a copy the caller
+/// throws away.
+priv fn qv2_held_errors(
+    move owner: blood.store_v2.Session, lib: QueryStd, rows: Vec<blood.ingest.LocatedFault>, delta: blood.ingest.IngestDelta,
+    rule: blood.ingest.CommitRule, names: Map<blood.PackageId, str>, request: blood.query.QueryRequest, fmt: blood.diag.RenderFormat,
+) -> str needs { std.sys.Fs, std.sys.Process } {
+    let held = held_capture(rows, delta) ?? return ""
+    let sites = ImportSites {}
+    let decls: Vec<V2Decl> = []
+    let edits = import_query_edits(mut owner, lib, held.delta, rule, [], request.workers, names, mut decls, mut sites) ?? return ""
+    let prefix = move sites.library.prefix
+    sites.library.prefix = .None
+    let _ = blood.query.ingest_mounted(mut owner, move edits, move prefix) ?? return ""
+    let ask = request.clone()
+    ask.cache_dir = ""
+    let key = blood.query.close_target_key()
+    if ask.parameters.get_cloned(key) is .Some(raw) && (try blood_core.unpacked<blood.query.CloseTarget>(raw)) is .Ok(target) {
+        ask.parameters.insert(key, blood_core.packed(qv2_close_target_runtime(mut owner, decls, sites, target)))
+    }
+    let roots: Vec<blood_core.Product> = []
+    // Left out of the roots is not enough: a caller of a blanked function asks for it all the same.
+    let blanked: Set<blood_core.DefId> = Set.new<blood_core.DefId>()
+    for d in decls {
+        if !held.paths.contains(d.path) { continue }
+        let id = qv2_maybe_id(mut owner, d.name) ?? continue
+        if held.names.contains(blood.declared_join(d.name.ns, d.name.label)) { let _ = blanked.insert(id) }
+        else { roots.push(blood.query.member_product(id, .Access)) }
+    }
+    if roots.len() == 0 { return "" }
+    ask.scope = .Roots(roots)
+    let cs = blood.query.QuerySession.inspect(move owner, ask) ?? return ""
+    let out = ""
+    cs.result.issues = held_own_issues(cs.result.issues.view_of(), blanked)
+    if !cs.is_clean() {
+        let contexts = query_issue_contexts(mut cs, sites)
+        out = qv2_render_verdict(cs.result.issues.view_of(), fmt, "check", contexts).text
+    }
+    cs.close()
+    out
+}

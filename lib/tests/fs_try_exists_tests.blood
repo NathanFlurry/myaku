@@ -1,0 +1,46 @@
+/// Translated from tests/fs_try_exists.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 1 test: 1 translated, 0 dropped. `set_permissions` is the program `chmod`, since std sets the mode of a folder only when it
+/// makes it. The head of `fs_helpers_tests.blood` says what
+/// stands for Tokio's calls.
+namespace myaku_tokio_tests
+
+/// A file in a folder that may be read and not entered, and that folder. Root may enter it all the same.
+priv fn files_closed_folder(dir: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let folder = "$dir/baz"
+    std.sys.Fs.create_dir_mode(folder, 0o700)?
+    files_put("$folder/baz.txt", "Hello File!")?
+    let chmod = std.sys.command("chmod")
+    std.sys.arg(mut chmod, "244")
+    std.sys.arg(mut chmod, folder)
+    let out = std.sys.Process.run_status(chmod)?
+    assert out.status == std.sys.Exit.Code { code: 0 }
+    "$folder/baz.txt"
+}
+/// The folder can be removed again.
+priv fn files_open_folder(dir: str) needs { std.sys.Process } {
+    let chmod = std.sys.command("chmod")
+    std.sys.arg(mut chmod, "700")
+    std.sys.arg(mut chmod, "$dir/baz")
+    let _ = try std.sys.Process.run_status(chmod)
+}
+priv fn files_root() -> bool needs { std.sys.Fs } {
+    // Only root may read this file.
+    files_open_fails("/etc/shadow", .Read) is .None
+}
+
+test "fs_try_exists: try_exists" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = files_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        scope {
+            let there = dir.join("foo.txt")?
+            files_put(there, "Hello File!")?
+            assert std.sys.Fs.exists(there)?
+            assert !(std.sys.Fs.exists(dir.join("bar.txt")?)?)
+            let closed = files_closed_folder(dir.path())?
+            defer files_open_folder(dir.path())
+            assert files_root() || ((try std.sys.Fs.exists(closed)) is .Err(e) && e.kind is .Denied)
+        }
+    }
+}

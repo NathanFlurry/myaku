@@ -849,9 +849,8 @@ test "Env.close_gen traps when called inside the FromTape provide scope" {
     }
 }
 
-@skip("known concurrency gap: a Gen.FromTape checkout traps a concurrent SimTapeStore draw")
-@tag("known-bug", "concurrency-repro")
-@timeout(ms: 2000)
+// fork:fiber was skipped as a known gap: the draw trapped.
+@timeout(ms: 20000)
 test "repro: SimTapeStore and Gen.FromTape do not race-trap on concurrent PoolTasks draws" {
     if std.os.target_os() == 3u8 { return }
     let drawing = std.sync.WaitFlag.new()
@@ -865,10 +864,10 @@ test "repro: SimTapeStore and Gen.FromTape do not race-trap on concurrent PoolTa
             let worker = fork {
                 let _ = env_random_bytes4()
                 drawing.notify_all()
-                while !done.is_set() { let _ = env_random_bytes4() }
+                while !done.is_set() { let _ = env_random_bytes4(); std.tasks.fiber_yield() } // fork:fiber
             }
             let started: bool = drawing.wait_timeout(1_000_000_000u64)
-            // Each draw checks the tape out; today a `SimRandom` draw in that window traps.
+            // Each draw checks the tape out; a `SimRandom` draw in that window waits until it is back. (fork:fiber)
             for _ in 0u64..5000u64 { let _ = std.Gen.bool() }
             // Set even when the worker started late, so the join below always returns.
             done.notify_all()
@@ -876,5 +875,90 @@ test "repro: SimTapeStore and Gen.FromTape do not race-trap on concurrent PoolTa
             started
         }
         assert started && TapeCtrl.draws().len() > 5000u64
+    }
+}
+
+// fork:fiber from here on
+test "a draw waits while another task has the tape checked out, and draws from the tape that comes back" {
+    if std.os.target_os() == 3u8 { return }
+    let asking = Atomic.new<u32>(0u32)
+    let drawn = Atomic.new<u32>(0u32)
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, SimTapeStore } {
+        TapeCtrl.load([5u64, 6u64, 7u64, 8u64])
+        let got: Vec<u64> = scope {
+            let (t, tok) = TapeCtrl.take_tape()
+            // Two waiters: the tape that comes back wakes both.
+            let a = fork {
+                let _ = asking.fetch_add(1u32, std.sync.Ordering.SeqCst)
+                let v = TapeCtrl.pick(100u64)
+                let _ = drawn.fetch_add(1u32, std.sync.Ordering.SeqCst)
+                v
+            }
+            let b = fork {
+                let _ = asking.fetch_add(1u32, std.sync.Ordering.SeqCst)
+                let v = TapeCtrl.pick(100u64)
+                let _ = drawn.fetch_add(1u32, std.sync.Ordering.SeqCst)
+                v
+            }
+            while asking.load(std.sync.Ordering.SeqCst) < 2u32 { let _ = try std.tasks.sleep(std.time.millis(1)) }
+            let _ = try std.tasks.sleep(std.time.millis(20))
+            assert drawn.load(std.sync.Ordering.SeqCst) == 0u32
+            assert t.pick(100u64) == 5u64
+            TapeCtrl.put_tape(move t, tok)
+            let x = a.join_ok()
+            let y = b.join_ok()
+            if x < y { [x, y] } else { [y, x] }
+        }
+        assert got == [6u64, 7u64]
+        assert TapeCtrl.pick(100u64) == 8u64
+    }
+}
+
+priv fn take_turns() needs { TapeCtrl } {
+    for _ in 0u64..50u64 {
+        let (t, tok) = TapeCtrl.take_tape()
+        let _ = t.pick(100u64)
+        // The tape is out across a wait, so on one scheduler the others meet it gone too.
+        std.tasks.fiber_yield()
+        TapeCtrl.put_tape(move t, tok)
+    }
+}
+
+test "tasks that check the tape out at the same time take turns" {
+    if std.os.target_os() == 3u8 { return }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, SimTapeStore } {
+        scope {
+            let a = fork { take_turns() }
+            let b = fork { take_turns() }
+            let c = fork { take_turns() }
+            take_turns()
+            a.join_ok()
+            b.join_ok()
+            c.join_ok()
+        }
+        assert TapeCtrl.draws().len() == 200u64
+    }
+}
+
+test "a cancel does not end the wait for the tape" {
+    if std.os.target_os() == 3u8 { return }
+    let asking = Atomic.new<u32>(0u32)
+    let drew = Atomic.new<u64>(0u64)
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, SimTapeStore } {
+        TapeCtrl.load([3u64])
+        scope {
+            let (t, tok) = TapeCtrl.take_tape()
+            let waiter = fork {
+                let _ = asking.fetch_add(1u32, std.sync.Ordering.SeqCst)
+                let v = TapeCtrl.pick(100u64)
+                drew.store(v, std.sync.Ordering.SeqCst)
+            }
+            while asking.load(std.sync.Ordering.SeqCst) == 0u32 { let _ = try std.tasks.sleep(std.time.millis(1)) }
+            std.tasks.Task.cancel(move waiter)
+            let _ = try std.tasks.sleep(std.time.millis(20))
+            assert drew.load(std.sync.Ordering.SeqCst) == 0u64
+            TapeCtrl.put_tape(move t, tok)
+        }
+        assert drew.load(std.sync.Ordering.SeqCst) == 3u64
     }
 }

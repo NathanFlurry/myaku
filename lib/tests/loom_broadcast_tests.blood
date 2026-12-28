@@ -1,0 +1,187 @@
+/// Translated from src/sync/tests/loom_broadcast.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 5 tests: 5 translated. A test runs once for each of 1,000 seeds, and the seed picks which task goes next.
+/// **That explores the order of tasks on one scheduler, not the order of memory between cores**, which loom
+/// does explore. The last test runs the same rounds on real cores, in the orders that chance gives. See
+/// loom_notify_tests.blood, which also has the helpers.
+///
+/// What the source drops is closed. A sender that a task ends is handed to it. broadcast_two sends an `Arc` so
+/// that loom can report a value that is never freed. A value here has one owner, so it sends a plain string.
+namespace myaku_tokio_tests
+
+/// Sends each word and then closes the sender. Each send must reach somebody.
+priv fn loom_broadcast_send(hand: std.sync.Channel<myaku.broadcast.Sender<str>>, words: [str]) {
+    let tx = loom_take<myaku.broadcast.Sender<str>>(hand)
+    for w in words {
+        loom_turn()
+        loom_check(sync_broadcast_send<str>(tx, w.clone()) > 0)
+    }
+    loom_turn()
+    tx.close()
+}
+/// How many values were sent to this receiver until the channel closed: read or missed.
+priv fn loom_broadcast_count(rx: myaku.broadcast.Receiver<str>) -> u64 needs { std.sys.Poll } {
+    let num: u64 = 0
+    loop {
+        loom_turn()
+        match sync_broadcast_wait<str>(rx) {
+            SyncBroadcastNow.Value(_) => { num += 1 },
+            SyncBroadcastNow.Lagged(n) => { num += n },
+            SyncBroadcastNow.Closed => return num,
+            SyncBroadcastNow.Empty => { assert false },
+            SyncBroadcastNow.Cancelled => { assert false },
+        }
+    }
+}
+/// Reads exactly these words and then the end.
+priv fn loom_broadcast_read(rx: myaku.broadcast.Receiver<str>, words: [str]) needs { std.sys.Poll } {
+    for w in words {
+        loom_turn()
+        assert sync_broadcast_wait<str>(rx) is SyncBroadcastNow.Value(got) && got == w
+    }
+    loom_turn()
+    assert sync_broadcast_wait<str>(rx) is SyncBroadcastNow.Closed
+}
+
+// loom_broadcast.rs: broadcast_send
+priv fn loom_broadcast_broadcast_send_round() needs { std.tasks.Tasks, std.sys.Poll } {
+    let tx1 = myaku.broadcast.new<str>(2)
+    let rx = tx1.subscribe()
+    let hand2 = loom_hand<myaku.broadcast.Sender<str>>(tx1.share())
+    let hand1 = loom_hand<myaku.broadcast.Sender<str>>(move tx1)
+    scope {
+        let th1 = fork { loom_broadcast_send(hand1, ["one", "two", "three"]) }
+        let th2 = fork { loom_broadcast_send(hand2, ["eins", "zwei", "drei"]) }
+        loom_check(loom_broadcast_count(rx) == 6)
+        th1.join_ok()
+        th2.join_ok()
+    }
+    rx.close()
+    loom_empty<myaku.broadcast.Sender<str>>(move hand1)
+    loom_empty<myaku.broadcast.Sender<str>>(move hand2)
+}
+test "loom_broadcast: broadcast_send" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { loom_model() { => loom_broadcast_broadcast_send_round() } }
+}
+
+// loom_broadcast.rs: broadcast_two
+priv fn loom_broadcast_broadcast_two_round() needs { std.tasks.Tasks, std.sys.Poll } {
+    let tx = myaku.broadcast.new<str>(16)
+    let rx1 = tx.subscribe()
+    let rx2 = tx.subscribe()
+    let hand = loom_hand<myaku.broadcast.Sender<str>>(move tx)
+    scope {
+        let th1 = fork { loom_broadcast_read(rx1, ["hello", "world"]) }
+        let th2 = fork { loom_broadcast_read(rx2, ["hello", "world"]) }
+        loom_broadcast_send(hand, ["hello", "world"])
+        th1.join_ok()
+        th2.join_ok()
+    }
+    rx1.close()
+    rx2.close()
+    loom_empty<myaku.broadcast.Sender<str>>(move hand)
+}
+test "loom_broadcast: broadcast_two" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { loom_model() { => loom_broadcast_broadcast_two_round() } }
+}
+
+// loom_broadcast.rs: broadcast_wrap
+priv fn loom_broadcast_broadcast_wrap_round() needs { std.tasks.Tasks, std.sys.Poll } {
+    let tx = myaku.broadcast.new<str>(2)
+    let rx1 = tx.subscribe()
+    let rx2 = tx.subscribe()
+    let hand = loom_hand<myaku.broadcast.Sender<str>>(move tx)
+    scope {
+        let th1 = fork { loom_broadcast_count(rx1) }
+        let th2 = fork { loom_broadcast_count(rx2) }
+        loom_broadcast_send(hand, ["one", "two", "three"])
+        loom_check(th1.join_ok() == 3)
+        loom_check(th2.join_ok() == 3)
+    }
+    rx1.close()
+    rx2.close()
+    loom_empty<myaku.broadcast.Sender<str>>(move hand)
+}
+test "loom_broadcast: broadcast_wrap" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { loom_model() { => loom_broadcast_broadcast_wrap_round() } }
+}
+
+priv fn loom_broadcast_drop_rx(hand: std.sync.Channel<myaku.broadcast.Receiver<str>>) {
+    loom_turn()
+    loom_take<myaku.broadcast.Receiver<str>>(hand).close()
+}
+
+// loom_broadcast.rs: drop_rx
+priv fn loom_broadcast_drop_rx_round() needs { std.tasks.Tasks, std.sys.Poll } {
+    let tx = myaku.broadcast.new<str>(16)
+    let rx1 = tx.subscribe()
+    let rx2 = loom_hand<myaku.broadcast.Receiver<str>>(tx.subscribe())
+    let hand = loom_hand<myaku.broadcast.Sender<str>>(move tx)
+    scope {
+        let th1 = fork { loom_broadcast_read(rx1, ["one", "two", "three"]) }
+        let th2 = fork { loom_broadcast_drop_rx(rx2) }
+        loom_broadcast_send(hand, ["one", "two", "three"])
+        th1.join_ok()
+        th2.join_ok()
+    }
+    rx1.close()
+    loom_empty<myaku.broadcast.Receiver<str>>(move rx2)
+    loom_empty<myaku.broadcast.Sender<str>>(move hand)
+}
+test "loom_broadcast: drop_rx" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { loom_model() { => loom_broadcast_drop_rx_round() } }
+}
+
+/// Reads until the channel ends or a value was missed.
+priv fn loom_broadcast_read_on(rx: myaku.broadcast.Receiver<u64>) needs { std.sys.Poll } {
+    while sync_broadcast_wait<u64>(rx) is SyncBroadcastNow.Value(_) { loom_turn() }
+}
+priv fn loom_broadcast_flood(hand: std.sync.Channel<myaku.broadcast.Sender<u64>>, times: u64) {
+    let tx = loom_take<myaku.broadcast.Sender<u64>>(hand)
+    for i in 0..times {
+        loom_turn()
+        let _ = sync_broadcast_send<u64>(tx, i)
+    }
+    tx.close()
+}
+
+// loom_broadcast.rs: drop_multiple_rx_with_overflow. A receiver that missed a value is dropped while a sender
+// overwrites values that the other receiver has not read. The reader starts after two sends into one place, so
+// it has always missed one and its loop ends.
+priv fn loom_broadcast_drop_multiple_rx_with_overflow_round() needs { std.tasks.Tasks, std.sys.Poll } {
+    let tx = myaku.broadcast.new<u64>(1)
+    let hand_rx = loom_hand<myaku.broadcast.Receiver<u64>>(tx.subscribe())
+    let rx2 = tx.subscribe()
+    let _ = sync_broadcast_send<u64>(tx, 0)
+    let hand = loom_hand<myaku.broadcast.Sender<u64>>(tx.share())
+    scope {
+        let th1 = fork { loom_broadcast_flood(hand, 100) }
+        loom_turn()
+        let _ = sync_broadcast_send<u64>(tx, 0)
+        let th2 = fork {
+            let rx = loom_take<myaku.broadcast.Receiver<u64>>(hand_rx)
+            loom_broadcast_read_on(rx)
+            rx.close()
+        }
+        th1.join_ok()
+        th2.join_ok()
+    }
+    tx.close()
+    rx2.close()
+    loom_empty<myaku.broadcast.Receiver<u64>>(move hand_rx)
+    loom_empty<myaku.broadcast.Sender<u64>>(move hand)
+}
+test "loom_broadcast: drop_multiple_rx_with_overflow" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { loom_model() { => loom_broadcast_drop_multiple_rx_with_overflow_round() } }
+}
+
+// The same rounds without a seed: on several cores if the run has them, in whatever order they get.
+test "loom_broadcast: without a seed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        loom_free() { => loom_broadcast_broadcast_send_round() }
+        loom_free() { => loom_broadcast_broadcast_two_round() }
+        loom_free() { => loom_broadcast_broadcast_wrap_round() }
+        loom_free() { => loom_broadcast_drop_rx_round() }
+        loom_free() { => loom_broadcast_drop_multiple_rx_with_overflow_round() }
+    }
+}

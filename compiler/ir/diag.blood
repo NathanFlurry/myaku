@@ -517,6 +517,9 @@ pub fn worker_violation_fix(name: str, extra: str) -> str {
 /// prints it after the refused `dyn Name`, and `unsupported_fix` after a `trait_object` gap.
 pub const TRAIT_OBJECT_FIX: str = "Blood has no trait objects yet: use a closed `enum` with one variant per case, a generic parameter `<T: Trait>` (monomorphized, no vtable), or a `service` with one `layer` per implementation"
 
+/// What a `provide` item must be. Printed for an item that is no provider at all.
+pub const PROVIDE_FIX: str = "an item of `provide` names a layer, written bare (`provide { MyLayer }`), with its arguments (`provide { MyLayer(path) }`) or for one service (`provide { MyService = MyLayer }`); a service of your own is not a layer, so name a layer that serves it"
+
 /// The fix appended to an `unsupported` refusal: the spellings the checker places. Call this
 /// from the composer that prints the feature; never match the string yourself.
 pub fn unsupported_fix(f: Feature) -> str {
@@ -524,6 +527,14 @@ pub fn unsupported_fix(f: Feature) -> str {
     else if f is Feature.Ownership { "a value that is kept (stored, returned or moved on) must be owned, and copies are stated, never implicit: write `.clone()` where it is kept, `move x` if the caller gives it up, or return `-> view T` to hand back the parameter itself" }
     else if f is Feature.Closure { "a closure is second-class: pass a closure literal directly as a call argument (such as `{ x => my_fn(x) }` or `{ (a) -> u64 => a + 1 }`) rather than storing a closure or passing a generic/effectful/fallible named `fn` directly; inside `fork { ... }`, move inline closure calls (such as `Shared.with` or `Shared.with_mutex`) into a named `fn`" }
     else if f is Feature.Construct { what: Construct.TraitObject } { TRAIT_OBJECT_FIX }
+    else if f is Feature.Construct { what: Construct.Provide } { PROVIDE_FIX }
+    else if f is Feature.Construct { what: Construct.LayerStep } { "the setup part of a layer takes only `let` and `defer`, and each is plain data or one call of a `fn` whose arguments are names from above it, with no call inside a call: move the rest into one `fn` that opens the state (`let st = open_it(path)`) and one that closes it (`defer close_it(st)`)" }
+    else if f is Feature.Construct { what: Construct.IndexNominal } { "this type has no index of its own: take a slice of it first (`x.view_of()[0]`), or write a method that returns the element" }
+    else if f is Feature.Construct { what: Construct.GenericTrait } { "a trait, or an op of a trait, that has type parameters with bounds of their own cannot be used this way yet: put the bound on the `fn` that uses the trait, or write one `fn` for each concrete type" }
+    else if f is Feature.Construct { what: Construct.Malformed } { "the compiler has no form for the expression at this place: give the call or block here its own `let`, or move it into a small named `fn` (a block that calls the block it was given must be such a `fn`, not a closure inside another call)" }
+    else if f is Feature.Construct { what: Construct.InvalidBir } { "the compiler wrote a step here that its own checks refuse; this is a fault of the compiler, not of the code: move the expression at this place into a small `fn` that takes the values as parameters (for an atomic behind a view: `fn add(a: std.sync.Atomic<u64>) { .. }`)" }
+    else if f is Feature.Budget { "a type or an expression here is larger than the compiler follows (64 types inside each other, 65536 steps over one type, 256 borrowed views in one value, 1024 alternatives in one pattern): split it into smaller parts" }
+    else if f is Feature.Link { stop: blood.link.LinkStop.BadCallback } { "a `fn` or block that is handed over as a value cannot be built here: it may not call itself, directly or through the `fn` or type it is handed to (a type that is released through a callback may not hold itself), and it may not hold a block of its own; use a loop, or a named `fn` that takes what it needs as parameters" }
     else if f is Feature.Construct { what: Construct.FieldDefault } { "a field or parameter default must be a closed value (a literal, `const`, list, `[x; n]`, `std.buf.new<T>()`, struct/enum initializer, or `fn` call with no `needs` or `fails`): simplify the default, wrap it in a helper `fn`, or supply the value explicitly" }
     else { "" }
 }
@@ -597,22 +608,91 @@ pub fn partial_gap_text(g: PartialGap, local: str) -> str {
 /// `Feature.Ownership` (codes `101..=114`, disjoint from `PartialGap` `1..=6`).
 pub const BIR_OWN_RULE_BASE: u32 = 100u32
 
+/// One sentence per ownership rule of the written function, in `blood.prove.OwnRule` order: what
+/// the code does with the value, then what to write instead. No sentence names the rule: a reader
+/// cannot act on `BorrowedDef`, and each sentence is still found by its own words.
 priv const BIR_OWN_RULES: [str; 14] = [
-    "BIR ownership rule Missing: function ownership metadata is missing",
-    "BIR ownership rule Dimensions: ownership metadata dimensions disagree with function IR",
-    "BIR ownership rule BorrowedDef: borrowed register defined by a non-borrowing op",
-    "BIR ownership rule BorrowedReturn: function returns a borrowed register as owned",
-    "BIR ownership rule HoleAtDrop: dropping a slot that still has a moved-out field",
-    "BIR ownership rule HoleAtReturn: returning while a slot still has a moved-out field",
-    "BIR ownership rule FillOccupied: storing into an already-initialized owning slot",
-    "BIR ownership rule LivenessMismatch: register liveness disagrees with ownership plan",
-    "BIR ownership rule SlotMismatch: slot state disagrees across control-flow merge",
-    "BIR ownership rule UseUninit: reading from an uninitialized or already-moved slot",
-    "BIR ownership rule BorrowedWrite: mutating or dropping a borrowed or lending slot",
-    "BIR ownership rule LenderKilled: lender was overwritten or dropped while a loan was live",
-    "BIR ownership rule BorrowWithoutLoan: borrowed value used without an active loan",
-    "BIR ownership rule LinearAtExit: linear value left unconsumed at function exit",
+    "the compiler has no record of who owns the values in this function; this is a fault of the compiler, not of the code: move the step at this place into a small `fn` of its own",
+    "the compiler's record of who owns the values does not fit this function; this is a fault of the compiler, not of the code: move the step at this place into a small `fn` of its own",
+    "this would copy a value out of a place that is only borrowed, and the value holds something that may not be copied (such as a lock, an atomic or a `linear` value): bind the borrowed view to a name first and use it from there (`let view = xs.view_linear()`, then `view[0].f()`, not `xs.view_linear()[0].f()`), or take the value as a parameter of a small `fn`",
+    "this function returns a value it only borrows as if it owned it: return `x.clone()`, or declare the result as a view (`-> view T`)",
+    "a field was moved out of this value, and the value is then dropped with that field missing: take the whole value apart (`let S { a, b } = move s`), or put a value back into the field first",
+    "a field was moved out of this value, and the function returns while that field is still missing: take the whole value apart (`let S { a, b } = move s`), or put a value back into the field before the return",
+    "a value is stored in a place that still holds one: take the old value out first (`std.mem.replace(mut place, new)`), or store into a new `let`",
+    "the compiler lost track of where this value is last used; this is a fault of the compiler, not of the code: move the step at this place into a small `fn` of its own",
+    "a value is moved on one branch and still held on another, so it has no one state where the branches meet: move it on every branch, or on none",
+    "a value is read on a path where it was already moved or never set: use `x.clone()` for the first use, or set it on every path; if the code moves it only once, give each `try` or callback block here a `fn` of its own",
+    "a place is changed or dropped while something borrowed from it is still in use: finish with the borrowed value first, clone what is kept (`x.clone()`), or loop by index in place of `for x in xs`",
+    "a value is replaced, moved or dropped while something borrowed from it is still in use: clone the borrowed part before this step, or move the step that borrows into a small `fn` that takes the value as a parameter",
+    "a borrowed value is used where the value it was borrowed from is not held: bind the owner with its own `let` first, and borrow from that name",
+    "a value that must be used up is still held when the function ends: pass it on with `move x`, call the function that ends it, or take it apart (`let S { .. } = move x`)",
 ]
+
+/// A limit the compiler stops at instead of working without an end. The code travels in
+/// `Unsupported.rule` on `Feature.Budget`, so `unsupported budget` says which limit was met
+/// without a change of the wire form. `rule` 0 names no limit.
+@derive(Copy, Eq)
+pub enum BudgetLimit { TypeWalk, ViewPaths, OrPattern, CatchPattern, MatchTests, ValueSteps, TypeNest }
+
+/// Wire code base of a `BudgetLimit` in the low byte of `Unsupported.rule` (`201..=207`, append-only).
+pub const BUDGET_RULE_BASE: u32 = 200u32
+
+priv struct BudgetLimitRow { limit: BudgetLimit, body: str }
+
+/// What each limit is and how to stay under it, in `BudgetLimit` order. The numbers are the ones
+/// the refusing stage compares with: `MAX_TYPE_DEPTH`, `MAX_KIND_WALK_STEPS` and `MAX_VIEW_PATHS`
+/// in `blood.own`, 1024 rows and 128 nested types in `blood.check`.
+priv const BUDGET_LIMITS: [BudgetLimitRow; 7] = [
+    BudgetLimitRow { limit: BudgetLimit.TypeWalk, body: "is too large to follow: the compiler stops at 64 types inside each other and at 65536 steps over one type; move some of its fields behind a `Shared<T>` or a handle, or split it into smaller structs that are passed on their own" },
+    BudgetLimitRow { limit: BudgetLimit.ViewPaths, body: "holds or returns more than 256 borrowed views that must be told apart: own some of them (`.clone()`), or pass them as one slice" },
+    BudgetLimitRow { limit: BudgetLimit.OrPattern, body: "has more than 1024 alternatives in one arm (`a | b | ..`): write one arm for each alternative, or split them over several `match` expressions of at most 1024" },
+    BudgetLimitRow { limit: BudgetLimit.CatchPattern, body: "has more than 1024 alternatives in one arm: name the error type alone (`E { .. }`), or split the arm" },
+    BudgetLimitRow { limit: BudgetLimit.MatchTests, body: "needs more tests than the compiler writes for one `match`: match on fewer values at once, or move part of the arms into a second `match`" },
+    BudgetLimitRow { limit: BudgetLimit.ValueSteps, body: "is reached through too many steps to follow where it came from: bind the parts on the way with their own `let`, or move the step into a small `fn`" },
+    BudgetLimitRow { limit: BudgetLimit.TypeNest, body: "holds more than 128 types inside each other, or holds itself with other type arguments at every level (`struct T<A> { next: Vec<T<Vec<A>>> }`): split it into smaller structs, or keep the type arguments the same when it holds itself" },
+]
+
+/// Wire code of `l` (`201..=207`, append-only), with no type named.
+pub fn budget_limit_code(l: BudgetLimit) -> u32 {
+    let k = match l {
+        BudgetLimit.TypeWalk => 1u32, BudgetLimit.ViewPaths => 2u32, BudgetLimit.OrPattern => 3u32,
+        BudgetLimit.CatchPattern => 4u32, BudgetLimit.MatchTests => 5u32, BudgetLimit.ValueSteps => 6u32,
+        BudgetLimit.TypeNest => 7u32,
+    }
+    BUDGET_RULE_BASE + k
+}
+
+/// `rule` for a limit met by the type at `slot` of the definition's own table: the limit in the
+/// low byte, `slot + 1` above it. A slot past 24 bits is left out rather than wrapped.
+pub fn budget_limit_rule(l: BudgetLimit, slot: u32) -> u32 {
+    if slot >= 0xffffffu32 { budget_limit_code(l) } else { budget_limit_code(l) | ((slot + 1u32) << 8u32) }
+}
+
+pub fn budget_rule_limit(rule: u32) -> Option<BudgetLimit> {
+    let code = rule & 0xffu32
+    if code > BUDGET_RULE_BASE && (code - BUDGET_RULE_BASE).to_u64() <= BUDGET_LIMITS.len {
+        Option.Some { value: BUDGET_LIMITS[(code - BUDGET_RULE_BASE - 1u32).to_u64()].limit }
+    } else { Option.None }
+}
+
+/// The slot of the type a limit was met on, when the refusing stage named one.
+pub fn budget_rule_slot(rule: u32) -> Option<u32> {
+    let k = rule >> 8u32
+    if k == 0u32 || budget_rule_limit(rule) is Option.None { Option.None } else { Option.Some { value: k - 1u32 } }
+}
+
+/// The sentence `unsupported budget` prints for a limit, about `type_name` (the spelled type, or
+/// "" when the stage did not name one).
+pub fn budget_limit_text(l: BudgetLimit, type_name: str) -> str {
+    let subject = match l {
+        BudgetLimit.TypeWalk | BudgetLimit.ViewPaths | BudgetLimit.TypeNest => if type_name == "" { "a type used here" } else { "the type `$type_name`" }
+        BudgetLimit.OrPattern => "this `match`"
+        BudgetLimit.CatchPattern => "this `catch`"
+        BudgetLimit.MatchTests => "this `match`"
+        BudgetLimit.ValueSteps => "a value used here"
+    }
+    "$subject ${BUDGET_LIMITS[(budget_limit_code(l) - BUDGET_RULE_BASE - 1u32).to_u64()].body}"
+}
 
 /// Human-readable BIR ownership verifier rule text for `Unsupported.rule`, or "" when `rule`
 /// does not encode a `blood.prove.OwnRule`.
@@ -747,7 +827,7 @@ priv fn missing_needs_hint(service: str) -> str {
     if service == "std.test.Asserts" {
         "inside a `test \"...\" { ... }` block `std.test.Asserts` is automatic; on a helper `fn`, add `needs { std.test.Asserts }` after the return type"
     } else {
-        "add `needs { $service }` after the return type (`fn f(...) -> R needs { $service }`), or wire it at a root (`main` / `test`) with `provide { $service } { ... }` (or `provide { $service = MyLayer } { ... }`)"
+        "add `needs { $service }` after the return type (`fn f(...) -> R needs { $service }`), or wire it at a root (`main` / `test`) with `provide { $service = MyLayer } { ... }`, where `MyLayer` is a layer that serves it (only a service of the platform, such as `std.os.Libc`, is provided by its own name)"
     }
 }
 
@@ -828,3 +908,25 @@ pub struct Rejected { diags: Vec<Diag> }
 @derive impl bind.Pack for Feature;
 @derive impl bind.Pack for Unsupported;
 @derive impl bind.Pack for Rejected;
+
+/// The way out of a refusal over something private in `file`. Nobody edits std, so there the
+/// advice to mark it `pub` would be a dead end.
+priv fn unprivate_text(file: str, advice: str) -> str {
+    if file.starts_with("std/") { "it is internal to `std`, so use a `pub` declaration of `std` instead" } else { advice.clone() }
+}
+
+/// What a use of a private name is told: where the declaration is and what to write. `sibling` is
+/// a use from the declaring namespace, which reaches the name only without its namespace.
+pub fn private_name_text(name: str, ns: str, short: str, file: str, file_only: bool, sibling: bool) -> str {
+    if file_only { return "`$name` is private to $file; ${unprivate_text(file, "mark it and the type it belongs to `pub` to use it from another file")}" }
+    if sibling { return "`$name` is private to namespace `$ns` ($file); inside that namespace write `$short`" }
+    if ns == "" { return "`$name` is private ($file); ${unprivate_text(file, "mark it `pub` to use it from here")}" }
+    "`$name` is private to namespace `$ns` ($file); ${unprivate_text(file, "mark it `pub` to use it from another namespace")}"
+}
+
+/// What a dot call of a private method is told. A method is reached only from the file that
+/// declares it, also from a file of the same namespace.
+pub fn private_method_text(method: str, owner: str, file: str, owner_private: bool) -> str {
+    if owner_private { return "`$owner` is private to $file, and so are its methods; ${unprivate_text(file, "mark `$owner` `pub` to call `.$method` from another file")}" }
+    "`$owner.$method` is private to $file; ${unprivate_text(file, "mark it `pub` to call it from another file")}"
+}

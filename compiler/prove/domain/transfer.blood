@@ -215,12 +215,14 @@ priv fn vb_call_read_only(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunct
 
 priv fn vb_for_cap_havoc(caps: VbCapMap, op: compiler.BirOp, mut out: Vec<u32>) {
     if !caps.has_mut { return () }
-    let m = vb_call_cap_mask(caps, op); if m == 0 { return () }
-    let all = (m & CAP_UNK) != 0
-    for ci: u64 in 0..caps.all.len() {
-        if caps.all[ci].mutates && (all || (ci < 63 && (m & (1u64 << ci)) != 0)) {
-            let r = caps.all[ci].place.root
-            if !out.contains(r) { out.push(r) }
+    for w: u64 in 0..caps.more.len() + 1 {
+        let m = vb_call_cap_mask(caps, op, w); if m == 0 { continue }
+        let all = (m & CAP_UNK) != 0; let base = w * CAP_WINDOW
+        for ci: u64 in base..std.num.min(base + CAP_WINDOW, caps.all.len()) {
+            if caps.all[ci].mutates && (all || (m & (1u64 << (ci - base))) != 0) {
+                let r = caps.all[ci].place.root
+                if !out.contains(r) { out.push(r) }
+            }
         }
     }
 }

@@ -1,0 +1,34 @@
+/// An unbound name that spells a private declaration of another file says so.
+namespace blood.ingest;
+
+priv fn pn_unit(path: str, text: str) -> SourceUnit { SourceUnit { path: path.clone(), batch: "t", text: text.clone() } }
+
+/// What the first unknown name of `caller` is told, bound against `lib` and `caller`.
+priv fn pn_hint(lib: str, caller: str) -> str fails { blood.drive_core.Corrupt, blood.Unsupported } {
+    let user = pn_unit("src/b.blood", caller)
+    let delta = IngestDelta { ops: [DeltaOp.Upsert { unit: pn_unit("src/a.blood", lib) }, DeltaOp.Upsert { unit: user.clone() }] }
+    let ix = stage_projected(delta, CommitRule.Always, 2)?.index
+    let own_lins = fbt_own_lins([user.clone()], ix)
+    let out = frozen_m2_par_inner([user], ix, build_dot_index(ix), own_lins, 1, false, [])
+    fbt_unbound_hint(out, 0)
+}
+
+test "private name: a sibling file that writes the namespace is told the short name" {
+    let lib = "namespace pm;\npriv fn helper(n: u64) -> u64 { n }\n"
+    assert pn_hint(lib, "namespace pm;\npub fn f() -> u64 { pm.helper(1) }\n")? ==
+        "`pm.helper` is private to namespace `pm` (src/a.blood); inside that namespace write `helper`"
+    // The short name is reached: nothing is refused.
+    assert pn_hint(lib, "namespace pm;\npub fn f() -> u64 { helper(1) }\n")? == ""
+}
+
+test "private name: another namespace is told to mark it pub" {
+    let lib = "namespace pe;\npriv fn hid(n: u64) -> u64 { n }\n"
+    let want = "`pe.hid` is private to namespace `pe` (src/a.blood); mark it `pub` to use it from another namespace"
+    assert pn_hint(lib, "namespace pe.inner;\npub fn f() -> u64 { hid(1) }\n")? == want
+    assert pn_hint(lib, "namespace other;\npub fn f() -> u64 { pe.hid(1) }\n")? == want
+}
+
+test "private name: a private test and a misspelling keep the old hint" {
+    assert !pn_hint("namespace p;\npriv test \"zz_only\" { () }\n", "namespace p;\npub fn f() { p.zz_only() }\n")?.contains("private")
+    assert !pn_hint("namespace p;\npriv fn zz_hidden() {}\n", "namespace p;\npub fn f() { p.zz_hiddenx() }\n")?.contains("private")
+}

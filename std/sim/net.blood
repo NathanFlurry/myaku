@@ -1217,6 +1217,25 @@ priv fn simnet_local_port_op(st: NetState, fd: i32) -> u16 fails { std.sys.IoErr
     }
 }
 
+// fork:fiber
+priv fn simnet_peer_addr_op(st: NetState, fd: i32) -> std.sys.SocketAddr fails { std.sys.IoError } {
+    let .Some(idx) = simnet_slot(fd, st.sockets.len()) else { fail simnet_badf() };
+    let .Some(sock) = st.sockets[idx] else { fail simnet_badf() };
+    let peer: Option<std.sys.SocketAddr> = match sock.role {
+        .Connected { conn } => if conn.connect_pending || conn.connect_err != 0 {
+            .None
+        } else if conn.is_v6 {
+            .Some(std.sys.SocketAddr.v6_scoped(conn.peer_addr_v6, conn.peer_port, conn.peer_scope_v6))
+        } else {
+            .Some(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(conn.peer_addr), conn.peer_port))
+        },
+        .Datagram { dgram } => dgram.peer,
+        .DatagramV6 { dgram } => dgram.peer,
+        .Unbound { .. } | .UnboundV6 { .. } | .Listening { .. } | .ListeningV6 { .. } => .None,
+    }
+    peer ?? fail std.sys.io_of(std.os.ENOTCONN, "")
+}
+
 priv fn simnet_bind_dgram_core(
     mut st: NetState, fd: i32, port: u16, is_v6: bool,
     addr4: u32, addr6: std.sys.Ipv6Addr, scope6: u32,
@@ -2309,6 +2328,10 @@ pub shareable service NetCtrl {
     fn set_nonblocking(fd: i32, on: bool) fails { std.sys.IoError };
     fn is_nonblocking(fd: i32) -> bool;
     fn local_port(fd: i32) -> u16 fails { std.sys.IoError };
+    // fork:fiber
+    fn peer_addr(_fd: i32) -> std.sys.SocketAddr fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOTSUP, "")
+    }
     fn send_chunk(fd: i32, bytes: Vec<u8>, now_ns: u64, dec: NetDecision) -> u64 fails { std.sys.IoError };
     fn recv_chunk(fd: i32, max_len: u64, now_ns: u64, dec: NetDecision) -> Vec<u8> fails { std.sys.IoError };
     fn readable(fd: i32, now_ns: u64) -> u64 fails { std.sys.IoError };
@@ -2383,6 +2406,10 @@ pub layer SimNetStore(): NetCtrl {
     }
     fn local_port(fd: i32) -> u16 fails { std.sys.IoError } {
         simnet_unwrap_io<u16>(std.sync.Shared.with_mutex<NetState, Result<u16, std.sys.IoError>>(state, |mut st: NetState| -> Result<u16, std.sys.IoError> { try { .Ok(simnet_local_port_op(st, fd)?) } catch { e => .Err(e) } }))?
+    }
+    // fork:fiber
+    fn peer_addr(fd: i32) -> std.sys.SocketAddr fails { std.sys.IoError } {
+        simnet_unwrap_io<std.sys.SocketAddr>(std.sync.Shared.with_mutex<NetState, Result<std.sys.SocketAddr, std.sys.IoError>>(state, |mut st: NetState| -> Result<std.sys.SocketAddr, std.sys.IoError> { try { .Ok(simnet_peer_addr_op(st, fd)?) } catch { e => .Err(e) } }))?
     }
     fn send_chunk(fd: i32, bytes: Vec<u8>, now_ns: u64, dec: NetDecision) -> u64 fails { std.sys.IoError } {
         simnet_unwrap_io<u64>(std.sync.Shared.with_mutex<NetState, Result<u64, std.sys.IoError>>(state, |mut st: NetState| -> Result<u64, std.sys.IoError> { try { .Ok(simnet_send_chunk_op(mut st, fd, bytes, now_ns, dec)?) } catch { e => .Err(e) } }))?
@@ -2703,6 +2730,10 @@ pub layer SimNet: std.sys.Net needs { NetCtrl, ClockCtrl, TapeCtrl } {
     }
     fn local_port(fd: std.os.Fd) -> u16 fails { std.sys.IoError } {
         NetCtrl.local_port(fd.raw)?
+    }
+    // fork:fiber
+    fn peer_addr(fd: std.os.Fd) -> std.sys.SocketAddr fails { std.sys.IoError } {
+        NetCtrl.peer_addr(fd.raw)?
     }
     fn send(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
         if NetCtrl.is_connected_dgram(fd.raw) {

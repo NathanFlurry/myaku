@@ -1,0 +1,77 @@
+/// What a deadline does to a receive: an item that was not taken stays queued. One that was taken arrives, unless a later
+/// wait of the same block was cut.
+namespace guide04
+
+/// Receives one item, and computes past `late` before it returns.
+fn receive_slowly(jobs: std.sync.Receiver<str>, late: myaku.time.Deadline) -> str needs { std.sys.Poll } {
+    let job = myaku.queue.recv<str>(jobs) catch { myaku.Closed { .. } => "closed", std.tasks.Cancelled { .. } => "cut" }
+    while !late.passed() {}
+    job
+}
+
+fn show(got: Option<str>) -> str { match got { .Some(v) => v.clone(), .None => "nothing" } }
+
+fn four_deadlines(jobs: std.sync.Receiver<str>) -> Vec<str> needs { std.tasks.Tasks, std.sys.Poll } {
+    let lines: Vec<str> = []
+
+    // The deadline passes while the block computes. The block returned a value, so the value counts.
+    let d = myaku.time.Deadline.after(std.time.millis(100))
+    let got = myaku.time.deadline(d) { receive_slowly(jobs, d) }
+    lines.push("late, but returned: ${show(got)}")
+
+    // `d` has passed by now, so the block does not start and the next job stays in the queue.
+    let got = myaku.time.deadline(d) { receive_slowly(jobs, d) }
+    lines.push("too late to start: ${show(got)}, still queued: ${jobs.len()}")
+
+    // Tokio's order: the work runs once, also after the deadline.
+    let got = myaku.time.deadline_work_first(d) { jobs.try_recv().ok() ?? "empty" }
+    lines.push("work first: ${show(got)}")
+
+    // The queue is empty, so the wait is cut.
+    let got = myaku.time.timeout(std.time.millis(10)) { receive_slowly(jobs, d) }
+    lines.push("a wait was cut: ${show(got)}")
+    lines
+}
+
+/// Takes a job, and then waits for a second one that does not come. It returns the first job.
+fn receive_twice(jobs: std.sync.Receiver<str>) -> str needs { std.sys.Poll } {
+    let first = myaku.queue.recv<str>(jobs) catch { myaku.Closed { .. } => "closed", std.tasks.Cancelled { .. } => "cut" }
+    let _: Option<str> = try myaku.queue.recv<str>(jobs)
+    first
+}
+
+/// The deadline cuts the second wait. So the answer is `.None`, though the block returned the job, and the job is gone.
+fn loses_a_job(jobs: std.sync.Receiver<str>) -> str needs { std.sys.Poll } {
+    let got = myaku.time.timeout(std.time.millis(10)) { receive_twice(jobs) }
+    "received twice: ${show(got)}, still queued: ${jobs.len()}"
+}
+
+/// Fails twice, then answers.
+fn call_server(attempt: u64) -> Result<str, str> { if attempt < 2 { .Err("busy") } else { .Ok("answer on attempt $attempt") } }
+
+/// Up to five attempts with growing pauses, all of them under one deadline.
+fn ask(limit: std.time.Duration) -> str needs { std.tasks.Tasks } {
+    let pauses = myaku.time.Backoff { base: std.time.millis(1), cap: std.time.millis(20), tries: 5, jitter_seed: 1 }
+    let got = myaku.time.timeout(limit) {
+        myaku.time.retry<str, str>(pauses) { attempt => call_server(attempt) } catch { std.tasks.Cancelled { .. } => .Err("cut") }
+    }
+    match got { .Some(.Ok(text)) => text.clone(), .Some(.Err(why)) => why.clone(), .None => "too late" }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.FiberTasks } {
+        let jobs = std.sync.Channel.new<str>(8)
+        let _ = jobs.send("job 1")
+        let _ = jobs.send("job 2")
+        let lines = jobs.with_receiver { rx => four_deadlines(rx) }
+        for line in lines { let _ = try std.sys.Stdio.write_out("$line\n") }
+        std.sync.Channel.release(move jobs)
+        let more = std.sync.Channel.new<str>(8)
+        let _ = more.send("job 3")
+        let line = more.with_receiver { rx => loses_a_job(rx) }
+        let _ = try std.sys.Stdio.write_out("$line\n")
+        std.sync.Channel.release(move more)
+        let _ = try std.sys.Stdio.write_out("${ask(std.time.seconds(5))}\n")
+        0
+    }
+}

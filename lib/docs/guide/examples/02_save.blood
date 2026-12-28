@@ -1,0 +1,34 @@
+/// A save runs while its owner goes on handling ticks. The end of the save is one more arm of the select.
+namespace guide02b
+
+fn save(move page: str) -> u64 needs { std.tasks.Tasks } {
+    let _ = try std.tasks.sleep(std.time.millis(25))
+    page.len()
+}
+
+/// Starts the save and counts ticks until it ends.
+fn save_and_tick(saves: myaku.task.WorkSet<str, u64>) -> (u64, u64) needs { std.sys.Poll } {
+    let sel = myaku.Select.new()
+    defer myaku.Select.close(move sel)
+    let tick = sel.timer()
+    let every = myaku.time.Interval.every(std.time.millis(5), myaku.time.Missed.Skip)
+    let started = myaku.task.work<str, u64>(saves, "the whole page", mut sel)
+    let .Ok(running) = move started else { return (0, 0) }
+    let ticks: u64 = 0
+    loop {
+        sel.set_timer(tick, every.due_ns())
+        let hit = sel.wait() catch { std.tasks.Cancelled { .. } => break }
+        if hit == running.arm() { break }
+        let _ = every.fired()
+        ticks += 1
+    }
+    match running.finish() { .Finished(bytes) => (bytes, ticks), _ => (0, ticks) }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.FiberTasks } {
+        let (bytes, ticks) = myaku.task.WorkSet.run<str, u64, (u64, u64)>(myaku.task.SetOpts {}, { move page: str => save(move page) }) { saves => save_and_tick(saves) }
+        let _ = try std.sys.Stdio.write_out("saved $bytes bytes, ticked meanwhile: ${ticks > 0}\n")
+        0
+    }
+}

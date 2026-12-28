@@ -422,15 +422,96 @@ priv fn fb_offer_visible_privates(mut acc: blood.resolve.NearBound, ix: NameInde
     }
 }
 
+/// The private declaration an unbound name spells exactly, as the text that says so. `missed` is
+/// tried as written and then below each namespace that encloses the failing item, innermost first.
+/// `written` is the whole dotted name in the source: a namespace without a public name is unknown
+/// to the caller's file, so the refusal stops at its first segment.
+priv fn private_note(ix: NameIndex, path: str, missed: str, written: str, bo: ParBindOut, fi: u64, parsed: Option<blood.Surface>, site: blood.Site) -> Option<str> {
+    if ix.privs.len() == 0 && ix.frozen.privs.slots.len() == 0 { return .None }
+    let (lex, _) = fb_diag_realm(bo, fi, parsed, bo.faults[fi].span, site)
+    if private_owner(ix, path, missed) is .Some((ns, short, file, file_only)) {
+        let sibling = !file_only && fb_lex_matches(lex, ns)
+        return .Some(blood.private_name_text(missed, ns, short, file, file_only, sibling))
+    }
+    let named = written.clone()
+    while named.len > missed.len {
+        if private_owner(ix, path, named) is .Some((ns, short, file, file_only)) {
+            return .Some(blood.private_name_text(named, ns, short, file, file_only, false))
+        }
+        named = ing_split_qualified(named).0.clone()
+    }
+    let scope = lex ?? return .None
+    loop {
+        if scope == "" { break .None }
+        let full = blood.declared_join(scope, missed)
+        if private_owner(ix, path, full) is .Some((ns, short, file, file_only)) {
+            break .Some(blood.private_name_text(full, ns, short, file, file_only, false))
+        }
+        scope = ing_split_qualified(scope).0.clone()
+    }
+}
+
+/// The dotted name the source of unit `i` spells from `missed` on, or `missed` when the site is
+/// not where the text has it.
+priv fn fb_written_name(units: UnitList, i: u64, missed: str, site: blood.Site) -> str {
+    let blood.Site.Text { lo, .. } = site else { return missed.clone() }
+    match units {
+        .Units { units: xs } => if i < xs.len { fb_name_from(xs[i].text, lo.to_u64(), missed) } else { missed.clone() }
+        .Ops { ops, order } => if i < order.len && order[i] < ops.len && ops[order[i]] is DeltaOp.Upsert { unit } {
+            fb_name_from(unit.text, lo.to_u64(), missed)
+        } else { missed.clone() }
+    }
+}
+
+priv fn fb_name_from(text: str, lo: u64, missed: str) -> str {
+    let end = lo + missed.len
+    if end > text.len { return missed.clone() }
+    for k in 0..missed.len { if text.byte(lo + k) != missed.byte(k) { return missed.clone() } }
+    while end < text.len {
+        let b = text.byte(end)
+        let part = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '.'
+        if !part { break }
+        end += 1
+    }
+    text[lo..end].clone()
+}
+
+/// The namespace, short name and file of a private non-test declaration outside `path` that
+/// `full` names, and whether only its own file reaches it. The packages are tried with the
+/// package of `path` first.
+priv fn private_owner(ix: NameIndex, path: str, full: str) -> Option<(str, str, str, bool)> {
+    let (ns, short) = ing_split_qualified(full)
+    let pkgs: Vec<blood.PackageId> = [pkg_id_of_path(ix.pkgs, path)]
+    for p in ix.pkgs { pkgs.push(p.id) }
+    for pkg in pkgs {
+        if ix.privs.get_view(NsShortKey { pkg, ns: ns.clone(), short: short.clone() }) is .Some(po) {
+            if po.file != path && !ix.test_lineages.contains(po.lineage) {
+                return .Some((ns.clone(), short.clone(), po.file.clone(), po.file_only))
+            }
+        }
+    }
+    if ix.frozen.privs.slots.len() == 0 { return .None }
+    let cands = ix.frozen.privs.probe(CatalogName { ns: ns.clone(), name: short.clone() }) ?? return .None
+    for cand in cands {
+        if cand.0 != path && !ix.test_lineages.contains(cand.1) {
+            return .Some((ns.clone(), short.clone(), cand.0.clone(), false))
+        }
+    }
+    .None
+}
+
 priv fn fb_enrich_unbound_entries(mut bound: Vec<ParBindOut>, units: UnitList, ix: NameIndex, pub_by_name: Map<str, Lineage>, trusts: [u8]) {
     let has_tests = ix.test_lineages.len() > 0
     let need_lex = has_tests && (ix.privs.len() > 0 || ix.frozen.privs.slots.len() > 0)
+    let has_privates = ix.privs.len() > 0 || ix.frozen.privs.slots.len() > 0
     for i in 0..bound.len() {
         if !fb_file_has_unbound(bound[i]) { continue }
         let tb: u8 = if i < trusts.len { trusts[i] } else { 0u8 }
         let trust = fb_owner_trust(tb)
         let path = bound[i].path.clone()
         let parsed = fb_parse_unit_for_realm(units, i, trust, need_lex || (has_tests && path == ""))
+        // Parsed again on this error path only: the realm of the near hints above keeps its own input.
+        let private_parsed = fb_parse_unit_for_realm(units, i, trust, has_privates)
         let snippet_privs = if has_tests && path == "" { fb_snippet_own_privs(parsed) } else { [] }
         for fi in 0..bound[i].faults.len() {
             for di in 0..bound[i].faults[fi].diags.len() {
@@ -464,6 +545,16 @@ priv fn fb_enrich_unbound_entries(mut bound: Vec<ParBindOut>, units: UnitList, i
                             Option.None => continue
                         }
                     }
+                }
+                // An exact private name is the cause; a near public name beside it would only mislead.
+                if private_note(ix, path, missed, fb_written_name(units, i, missed, bound[i].faults[fi].diags[di].site), bound[i], fi, private_parsed, bound[i].faults[fi].diags[di].site) is .Some(text) {
+                    let msg = if has_dollar_note { "${text}; ${note}" } else { text }
+                    if alen == 1 {
+                        bound[i].faults[fi].diags[di].args.push(blood.DiagArg.Word { text: msg })
+                    } else {
+                        bound[i].faults[fi].diags[di].args[1] = blood.DiagArg.Word { text: msg }
+                    }
+                    continue
                 }
                 let (lex, bind_ns) = fb_diag_realm(bound[i], fi, parsed, bound[i].faults[fi].span, bound[i].faults[fi].diags[di].site)
                 let is_user = trust is Option.Some(blood.PackageTrust.User)

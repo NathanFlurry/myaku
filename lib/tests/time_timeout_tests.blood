@@ -1,0 +1,140 @@
+/// Translated from tests/time_timeout.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 8 tests, all translated. `timeout` and `timeout_at` are `myaku.time.deadline_work_first`, which has their
+/// order: the work is tried once even when the time is over, and a value that it returned without being cut counts,
+/// however late. `myaku.time.deadline` and `myaku.time.timeout` differ only in that they do not start the work when
+/// the time is over, so the tests with time left run on them too. A oneshot is a queue with one slot.
+///
+/// A timeout that is polled by hand is a task of its own that waits in it. The head of
+/// `time_sleep_tests.blood` says which tests run on a stopped clock.
+namespace myaku_tokio_tests
+
+/// `timeout_at(at_ns, rx)` as a task: the value it got, `None` if it elapsed.
+priv fn timeout_recv(at_ns: u64, q: std.sync.Channel<u64>, done: Atomic<u64>) -> Option<u64> needs { std.tasks.Tasks, std.sys.Poll } { timeout_recv_by(true, at_ns, q, done) }
+/// The same with `polls_once` for Tokio's order, or without it for `deadline`.
+priv fn timeout_recv_by(polls_once: bool, at_ns: u64, q: std.sync.Channel<u64>, done: Atomic<u64>) -> Option<u64> needs { std.tasks.Tasks, std.sys.Poll } {
+    let rx = q.with_receiver { r => r.share() }
+    let d = myaku.time.Deadline.at_ns(at_ns)
+    let got = if polls_once { myaku.time.deadline_work_first(d) { timeout_take(rx) } } else { myaku.time.deadline(d) { timeout_take(rx) } }
+    std.sync.Receiver.release(move rx)
+    done.store(time_now(), std.sync.Ordering.SeqCst)
+    got
+}
+priv fn timeout_take(rx: std.sync.Receiver<u64>) -> u64 needs { std.sys.Poll } {
+    myaku.queue.recv<u64>(rx) catch { myaku.Closed { .. } => 0, std.tasks.Cancelled { .. } => 0 }
+}
+/// Waits for a value under a timeout of `after`, lets `pass` go by, and sends the value. What the wait got, and
+/// whether it was still waiting before that.
+priv fn timeout_answered(polls_once: bool, after: std.time.Duration, pass: std.time.Duration) -> (Option<u64>, bool) needs { std.tasks.Tasks, std.sys.Poll } {
+    let stopped = time_stop()
+    // The real clock may move by more than `pass` on a busy machine.
+    let at = myaku.time.Deadline.after(if stopped { after } else { std.time.seconds(3600) }).ns()
+    let q = std.sync.Channel.new<u64>(1)
+    let done = Atomic.new<u64>(0)
+    let waited = true
+    let got = scope {
+        let fut = fork { timeout_recv_by(polls_once, at, q, done) }
+        time_advance(stopped, std.time.nanos(0))
+        if done.load(std.sync.Ordering.SeqCst) != 0 { waited = false }
+        time_advance(stopped, pass)
+        if done.load(std.sync.Ordering.SeqCst) != 0 { waited = false }
+        if q.try_send(7) is .Err(_) { waited = false }
+        fut.join_ok()
+    }
+    std.sync.Channel.release(move q)
+    (got, waited)
+}
+/// Waits for a value that never comes until `after_ms` has passed. What the wait got, and whether it ended when it
+/// should.
+priv fn timeout_unanswered(polls_once: bool, after_ms: i64) -> (Option<u64>, bool) needs { std.tasks.Tasks, std.sys.Poll } {
+    let stopped = time_stop()
+    let at = myaku.time.Deadline.after(std.time.millis(after_ms)).ns()
+    let q = std.sync.Channel.new<u64>(1)
+    let done = Atomic.new<u64>(0)
+    let good = true
+    let got = scope {
+        let fut = fork { timeout_recv_by(polls_once, at, q, done) }
+        if after_ms > 0 {
+            time_advance(stopped, std.time.nanos(0))
+            if !time_asleep(stopped, at, done) { good = false }
+        }
+        time_advance(stopped, std.time.millis(after_ms + 1))
+        // `is_woken`: before anything waits for it.
+        if stopped && !time_woke(stopped, at, time_now(), done) { good = false }
+        fut.join_ok()
+    }
+    std.sync.Channel.release(move q)
+    (got, good && time_woke(stopped, at, time_now(), done))
+}
+
+// time_timeout.rs: simultaneous_deadline_future_completion. On the real clock, as there.
+test "time_timeout: simultaneous_deadline_future_completion" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for _ in 0..2000 { assert myaku.time.deadline_work_first(myaku.time.Deadline.at_ns(time_now())) { 1u64 } == .Some(1) }
+    }
+}
+
+// time_timeout.rs: completed_future_past_deadline. On the real clock, as there.
+test "time_timeout: completed_future_past_deadline" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for _ in 0..2000 { assert myaku.time.deadline_work_first(myaku.time.Deadline.at_ns(time_now() - 1000 * TIME_MS)) { 1u64 } == .Some(1) }
+    }
+}
+
+// time_timeout.rs: future_and_deadline_in_future
+test "time_timeout: future_and_deadline_in_future" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for polls_once in [true, false] { assert timeout_answered(polls_once, std.time.millis(100), std.time.millis(90)) == (.Some(7), true) }
+    }
+}
+
+// time_timeout.rs: future_and_timeout_in_future. The two forms of a timeout are one here.
+test "time_timeout: future_and_timeout_in_future" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for polls_once in [true, false] { assert timeout_answered(polls_once, std.time.millis(100), std.time.millis(90)) == (.Some(7), true) }
+    }
+}
+
+// time_timeout.rs: very_large_timeout
+test "time_timeout: very_large_timeout" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for polls_once in [true, false] {
+            assert timeout_answered(polls_once, std.time.nanos(std.u64.MAX), std.time.seconds(TIME_TEN_YEARS_S)) == (.Some(7), true)
+        }
+    }
+}
+
+// time_timeout.rs: deadline_now_elapses
+test "time_timeout: deadline_now_elapses" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for polls_once in [true, false] { assert timeout_unanswered(polls_once, 0) == (.None, true) }
+    }
+}
+
+// time_timeout.rs: deadline_future_elapses
+test "time_timeout: deadline_future_elapses" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for polls_once in [true, false] { assert timeout_unanswered(polls_once, 300) == (.None, true) }
+    }
+}
+
+// time_timeout.rs: timeout_is_not_exhausted_by_future. A read that is always ready is a wait on a queue that
+// always has an item.
+test "time_timeout: timeout_is_not_exhausted_by_future" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let q = std.sync.Channel.new<u64>(1)
+        let rx = q.with_receiver { r => r.share() }
+        // So that a failure is an assert and not a hang.
+        let end = time_now() + 20_000 * TIME_MS
+        let got = myaku.time.deadline_work_first(myaku.time.Deadline.after(std.time.millis(1))) {
+            while time_now() < end {
+                let _ = q.try_send(0)
+                if (myaku.queue.recv<u64>(rx) catch { myaku.Closed { .. } => 1, std.tasks.Cancelled { .. } => 1 }) == 1 { break }
+            }
+        }
+        std.sync.Receiver.release(move rx)
+        std.sync.Channel.release(move q)
+        assert got is .None
+        assert time_now() < end
+    }
+}

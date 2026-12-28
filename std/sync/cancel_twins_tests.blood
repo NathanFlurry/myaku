@@ -1,0 +1,516 @@
+/// Waits of `std.sync` that a cancel ends, beside the plain ones, which it does not.
+namespace std.tasks
+
+/// A cancelled wait must not take longer than this. The old way looked again every 5 ms or more; the bound
+/// leaves room for a busy machine.
+priv const TWIN_PROMPT_NS: u64 = 15_000_000
+
+priv enum Twin { Permits, Count, Token }
+
+/// Starts one waiter in a scope of its own and cancels that scope once it waits. Answers whether the wait
+/// told the cancel, and the nanoseconds from the cancel to the waiter's end.
+priv fn cancelled_wait(kind: Twin) -> (bool, u64) needs { Tasks } {
+    let sem = std.sync.Semaphore.new(0)
+    let latch = std.sync.Latch.new(1)
+    let src = CancelSource.new()
+    let elsewhere = src.token()
+    let at = std.sync.Atomic.new<u64>(0u64)
+    let told = scope {
+        let t = fork {
+            let told = match kind {
+                .Permits => !std.rt.sem_acquire_or_cancelled(sem, 1),
+                .Count => !std.rt.latch_wait_or_cancelled(latch),
+                .Token => { elsewhere.wait(); scope_cancelled() && !elsewhere.is_cancelled() },
+            }
+            (told, std.sync.wait_clock_ns() - at.load(std.sync.Ordering.SeqCst))
+        }
+        shielded() { let _ = try sleep(std.time.millis(5)) }
+        at.store(std.sync.wait_clock_ns(), std.sync.Ordering.SeqCst)
+        scope_token().cancel()
+        t.join_ok()
+    }
+    CancelSource.close(move src)
+    latch.count_down()
+    assert sem.available_permits() == 0
+    told
+}
+
+/// Every cancel is told, and most are told in time. Not all: a busy machine takes the core away for longer than the
+/// bound now and then. A wait that looks again every 20 ms or more is late each time, since the cancel comes 5 ms in.
+priv fn twins_told() needs { Tasks } {
+    for kind in [Twin.Permits, Twin.Count, Twin.Token] {
+        let late = 0u64
+        for _ in 0u64..5u64 {
+            let (told, took) = cancelled_wait(kind)
+            assert told
+            if took >= TWIN_PROMPT_NS { late += 1u64 }
+        }
+        assert late <= 2u64
+    }
+}
+
+test "a cancel ends a wait for permits, for a latch and for another scope's token, without polling" {
+    if std.os.target_os() == 3u8 { return }
+    provide { Tasks = PoolTasks } { twins_told() }
+    provide { Tasks = FiberTasks } { twins_told() }
+}
+
+/// What a waiter waits for wakes it, and in a scope that is cancelled already nothing is taken that is there.
+priv fn twins_answer() -> bool needs { Tasks } {
+    let sem = std.sync.Semaphore.new(1)
+    let latch = std.sync.Latch.new(1)
+    let woken = scope {
+        let a = fork { std.rt.sem_acquire_or_cancelled(sem, 2) }
+        let b = fork { std.rt.latch_wait_or_cancelled(latch) }
+        let _ = try sleep(std.time.millis(2))
+        sem.release(1)
+        latch.count_down()
+        let took = a.join_ok()
+        b.join_ok() && took
+    }
+    sem.release(2)
+    let late = scope {
+        scope_token().cancel()
+        !std.rt.sem_acquire_or_cancelled(sem, 2) && !std.rt.latch_wait_or_cancelled(latch) && !std.rt.sem_acquire_or_cancelled(sem, 0)
+    }
+    woken && late && sem.available_permits() == 2
+}
+
+test "a wait that starts in a cancelled scope takes nothing, and a release or the last count wakes a waiter" {
+    if std.os.target_os() == 3u8 { return }
+    provide { Tasks = PoolTasks } { assert twins_answer() }
+    provide { Tasks = FiberTasks } { assert twins_answer() }
+}
+
+/// Waits until `n` tasks have said that they are about to wait, and then some, so that they do wait.
+priv fn until_waiting(here: std.sync.Atomic<u32>, n: u32) needs { Tasks } {
+    shielded() {
+        while here.load(std.sync.Ordering.SeqCst) < n { let _ = try sleep(std.time.Duration { ns: 200_000 }) }
+        let _ = try sleep(std.time.millis(2))
+    }
+}
+
+/// What a parked waiter waits for comes just before the cancel. Answers how many rounds told the cancel instead: one
+/// does if a busy machine holds a task up between its word and its wait, since a wait that starts late takes nothing.
+priv fn came_first(rounds: u64) -> u64 needs { Tasks } {
+    let missed = 0u64
+    for _ in 0..rounds {
+        let sem = std.sync.Semaphore.new(0)
+        let latch = std.sync.Latch.new(1)
+        let here = std.sync.Atomic.new<u32>(0u32)
+        let (permits, count) = scope {
+            let a = fork { let _ = here.fetch_add(1u32, std.sync.Ordering.SeqCst); std.rt.sem_acquire_or_cancelled(sem, 1) }
+            let b = fork { let _ = here.fetch_add(1u32, std.sync.Ordering.SeqCst); std.rt.latch_wait_or_cancelled(latch) }
+            until_waiting(here, 2)
+            sem.release(1)
+            latch.count_down()
+            scope_token().cancel()
+            let permits = a.join_ok()
+            let count = b.join_ok()
+            // Neither wait ended by the cancel, so neither leaves the mark that one did.
+            assert !(permits && count) || !scope_token().noticed()
+            (permits, count)
+        }
+        assert sem.available_permits() == (if permits { 0 } else { 1 })
+        if !permits || !count { missed += 1 }
+    }
+    missed
+}
+
+test "what comes just before the cancel wins over it" {
+    if std.os.target_os() == 3u8 { return }
+    provide { Tasks = PoolTasks } { assert came_first(50) <= 5 }
+    provide { Tasks = FiberTasks } { assert came_first(50) <= 5 }
+}
+
+/// The plain forms keep waiting in a cancelled scope: both end only by what they wait for.
+priv fn plain_waits() -> bool needs { Tasks } {
+    let sem = std.sync.Semaphore.new(0)
+    let latch = std.sync.Latch.new(1)
+    let ended = std.sync.Atomic.new<u32>(0u32)
+    scope {
+        let a = fork { sem.acquire(1); let _ = ended.fetch_add(1u32, std.sync.Ordering.SeqCst) }
+        let b = fork { latch.wait(); let _ = ended.fetch_add(1u32, std.sync.Ordering.SeqCst) }
+        let ok = shielded<bool>() {
+            let _ = try sleep(std.time.millis(2))
+            true
+        }
+        scope_token().cancel()
+        let early = shielded<bool>() { let _ = try sleep(std.time.millis(30)); ended.load(std.sync.Ordering.SeqCst) != 0u32 }
+        sem.release(1)
+        latch.count_down()
+        a.join_ok()
+        b.join_ok()
+        ok && !early
+    }
+}
+
+test "the plain waits keep waiting in a cancelled scope" {
+    if std.os.target_os() == 3u8 { return }
+    provide { Tasks = PoolTasks } { assert plain_waits() }
+    provide { Tasks = FiberTasks } { assert plain_waits() }
+}
+
+/// Tasks that take and give one permit while others like them are cancelled: no permit is lost.
+priv fn permits_kept(rounds: u64) -> bool needs { Tasks } {
+    let sem = std.sync.Semaphore.new(1)
+    let taken = std.sync.Atomic.new<u64>(0u64)
+    for _ in 0..rounds {
+        scope {
+            for _ in 0..4 {
+                task_forget(fork {
+                    while std.rt.sem_acquire_or_cancelled(sem, 1) {
+                        let _ = taken.fetch_add(1u64, std.sync.Ordering.SeqCst)
+                        fiber_yield()
+                        sem.release(1)
+                        if scope_cancelled() { break }
+                    }
+                })
+            }
+            shielded() { let _ = try sleep(std.time.millis(1)) }
+            scope_token().cancel()
+        }
+    }
+    sem.available_permits() == 1 && taken.load(std.sync.Ordering.SeqCst) > rounds
+}
+
+test "a permit released as a waiter is cancelled is not lost" {
+    if std.os.target_os() == 3u8 { return }
+    provide { Tasks = PoolTasks } { assert permits_kept(20) }
+    provide { Tasks = FiberTasks } { assert permits_kept(20) }
+}
+
+priv fn token_arm(tok: CancelToken) -> u64 needs { Tasks } { tok.wait(); 2 }
+
+test "a race with an arm that waits for a token ends with the other arm" {
+    if std.os.target_os() == 3u8 { return }
+    let src = CancelSource.new()
+    provide { Tasks = PoolTasks } {
+        for _ in 0..20 { let won: u64 = race { { let _ = try sleep(std.time.millis(1)); 1 }, token_arm(src.token()) }; assert won == 1 }
+    }
+    provide { Tasks = FiberTasks } {
+        let t = std.sync.wait_clock_ns()
+        for _ in 0..200 { let won: u64 = race { { fiber_yield(); 1 }, token_arm(src.token()) }; assert won == 1 }
+        // A look every 5 ms would take a second.
+        assert std.sync.wait_clock_ns() - t < 200_000_000
+    }
+    CancelSource.close(move src)
+}
+
+/// How a wait for an item or for a place ended.
+@derive(std.Eq, Copy) priv enum Ended { Got { n: u64 }, Closed, Cut { n: u64 } }
+
+priv fn take_or_cut(ch: std.sync.Channel<u64>) -> Ended {
+    let n = ch.recv_cancel() catch {
+        std.sync.ChannelClosed { .. } => return .Closed,
+        Cancelled { .. } => return .Cut { n: 0 },
+    }
+    .Got { n }
+}
+priv fn put_or_cut(ch: std.sync.Channel<u64>, n: u64) -> Ended {
+    match ch.send_cancel(n) {
+        .Ok(_) => .Got { n: 0 },
+        .Err(e) => match e { .Closed { item: _ } => .Closed, .Cancelled { item } => .Cut { n: item } },
+    }
+}
+
+/// Parks one wait on a queue of `cap` places (0: no limit), then does `act`. Answers how the wait ended and how
+/// long after `act`.
+@derive(std.Eq, Copy) priv enum Act { Cancel, Close, Serve, ServeThenCancel }
+priv fn queue_wait(cap: u64, send: bool, act: Act) -> (Ended, u64) needs { Tasks, std.test.Asserts } {
+    let ch = std.sync.Channel.new<u64>(cap)
+    if send { for i in 0..cap { assert ch.try_send(i).is_ok() } }
+    let here = std.sync.Atomic.new<u32>(0u32)
+    let out = scope {
+        let t = fork {
+            here.store(1u32, std.sync.Ordering.SeqCst)
+            let e = if send { put_or_cut(ch, 77) } else { take_or_cut(ch) }
+            (e, std.sync.wait_clock_ns())
+        }
+        until_waiting(here, 1)
+        let at = std.sync.wait_clock_ns()
+        match act {
+            .Cancel => scope_token().cancel(),
+            .Close => ch.close(),
+            _ => {
+                if send { assert ch.try_recv().is_ok() } else { assert ch.try_send(55).is_ok() }
+                if act == .ServeThenCancel { scope_token().cancel() }
+            },
+        }
+        let (e, end) = t.join_ok()
+        (e, if end > at { end - at } else { 0 })
+    }
+    // The queue is still open after a cancel, and holds what it held.
+    if act == .Cancel { assert !ch.is_closed() && ch.len() == (if send { cap } else { 0 }) }
+    ch.close_drain() { move _ => () }
+    out
+}
+
+priv fn queue_waits_told() needs { Tasks, std.test.Asserts } {
+    // A ring, a queue too large for one, and one without a limit, which no send waits for.
+    let cases: Vec<(u64, bool)> = [(1, false), (1, true), (5000, false), (5000, true), (0, false)]
+    for (cap, send) in cases {
+        let (cut, took) = queue_wait(cap, send, .Cancel)
+        assert cut == .Cut { n: if send { 77 } else { 0 } }
+        assert took < TWIN_PROMPT_NS
+        let (closed, _) = queue_wait(cap, send, .Close)
+        assert closed == .Closed
+        let want = Ended.Got { n: if send { 0 } else { 55 } }
+        let (served, _) = queue_wait(cap, send, .Serve)
+        assert served == want
+        // As in `came_first`, a task that is held up may start its wait after the cancel.
+        let first: u64 = 0
+        for _ in 0..10 { let (e, _) = queue_wait(cap, send, .ServeThenCancel); if e == want { first += 1 } }
+        assert first >= 8
+    }
+}
+
+test "recv_cancel and send_cancel name a cancel, a close and what they got, and a cut send gives its item back" {
+    if std.os.target_os() == 3u8 { return }
+    provide { Tasks = PoolTasks } { queue_waits_told() }
+    provide { Tasks = FiberTasks } { queue_waits_told() }
+}
+
+/// In a scope that is cancelled already nothing is taken or queued, and a closed queue is not told apart.
+priv fn queue_takes_nothing() needs { Tasks, std.test.Asserts } {
+    let ch = std.sync.Channel.new<u64>(4)
+    defer std.sync.Channel.release(move ch)
+    assert ch.try_send(1).is_ok()
+    scope {
+        scope_token().cancel()
+        for _ in 0..1000 {
+            assert take_or_cut(ch) == .Cut { n: 0 }
+            assert put_or_cut(ch, 9) == .Cut { n: 9 }
+        }
+        // The plain forms keep their answers: an item that is there, and room.
+        assert (ch.recv() catch { std.sync.ChannelClosed { .. } => 0 }) == 1
+        assert ch.send(2).is_ok()
+    }
+    assert ch.len() == 1 && take_or_cut(ch) == .Got { n: 2 }
+}
+
+test "recv_cancel and send_cancel take and queue nothing in a cancelled scope, where the plain forms do" {
+    if std.os.target_os() == 3u8 { return }
+    provide { Tasks = PoolTasks } { queue_takes_nothing() }
+    provide { Tasks = FiberTasks } { queue_takes_nothing() }
+}
+
+/// One wait inside an `@export` frame, where nothing wakes it for a cancel: only its own look every 50 ms ends it.
+/// Without that look the round never ends.
+priv fn queue_cut_in_export(send: bool) -> Ended needs { Tasks, std.test.Asserts } {
+    let ch = std.sync.Channel.new<u64>(1)
+    if send { assert ch.try_send(1).is_ok() }
+    let here = std.sync.Atomic.new<u32>(0u32)
+    let out = scope {
+        let t = fork {
+            let depth: u64 = std.rt.tls_get(std.sync.TLS_EXPORT_DEPTH)
+            std.rt.tls_set(std.sync.TLS_EXPORT_DEPTH, 1u64)
+            defer std.rt.tls_set(std.sync.TLS_EXPORT_DEPTH, depth)
+            here.store(1u32, std.sync.Ordering.SeqCst)
+            if send { put_or_cut(ch, 77) } else { take_or_cut(ch) }
+        }
+        // The wait has to be parked first, or it would see the cancel without the look.
+        until_waiting(here, 1)
+        shielded() { let _ = try sleep(std.time.millis(20)) }
+        scope_token().cancel()
+        t.join_ok()
+    }
+    assert ch.len() == (if send { 1 } else { 0 })
+    ch.close_drain() { move _ => () }
+    out
+}
+
+test "a cancel ends recv_cancel and send_cancel inside an @export frame" {
+    if std.os.target_os() == 3u8 { return }
+    provide { Tasks = PoolTasks } {
+        assert queue_cut_in_export(false) == .Cut { n: 0 }
+        assert queue_cut_in_export(true) == .Cut { n: 77 }
+    }
+}
+
+/// A wait that is parked, then cut or served. Answers how it ended and whether the scope's token says that a wait
+/// noticed the cancel, which is how a caller tells a block that was cut from one that was only slow.
+priv fn queue_notice(send: bool, serve: bool) -> (Ended, bool) needs { Tasks, std.test.Asserts } {
+    let ch = std.sync.Channel.new<u64>(1)
+    if send { assert ch.try_send(1).is_ok() }
+    let here = std.sync.Atomic.new<u32>(0u32)
+    let out = scope {
+        let t = fork {
+            here.store(1u32, std.sync.Ordering.SeqCst)
+            if send { put_or_cut(ch, 77) } else { take_or_cut(ch) }
+        }
+        until_waiting(here, 1)
+        assert !scope_token().noticed()
+        if serve { if send { assert ch.try_recv().is_ok() } else { assert ch.try_send(55).is_ok() } }
+        scope_token().cancel()
+        let e = t.join_ok()
+        (e, scope_token().noticed())
+    }
+    ch.close_drain() { move _ => () }
+    out
+}
+
+priv fn queue_notices() needs { Tasks, std.test.Asserts } {
+    for send in [false, true] {
+        let (cut, noticed) = queue_notice(send, false)
+        assert cut is .Cut
+        assert noticed
+        // A wait that got what it waited for leaves no mark. One that a busy machine held up may still be cut.
+        for _ in 0..10 { let (e, marked) = queue_notice(send, true); assert marked == (e is .Cut) }
+    }
+}
+
+test "a cut recv_cancel or send_cancel marks the cancel as noticed, and a served one does not" {
+    if std.os.target_os() == 3u8 { return }
+    provide { Tasks = PoolTasks } { queue_notices() }
+    provide { Tasks = FiberTasks } { queue_notices() }
+}
+
+/// A barrier for one never parks, but in a scope that is cancelled already it tells the cancel like any other.
+priv fn barrier_for_one() needs { Tasks, std.test.Asserts } {
+    let b = std.sync.Barrier.new(1u64)
+    assert (try b.wait_cancel()) is .Ok(true)
+    scope {
+        scope_token().cancel()
+        assert (try b.wait_cancel()) is .Err
+        // The plain form keeps its answer.
+        assert b.wait()
+    }
+    assert (try b.wait_cancel()) is .Ok(true)
+}
+
+test "Barrier.wait_cancel on a barrier for one fails in a cancelled scope, where the plain wait leads" {
+    if std.os.target_os() == 3u8 { return }
+    provide { Tasks = PoolTasks } { barrier_for_one() }
+    provide { Tasks = FiberTasks } { barrier_for_one() }
+}
+
+/// Several tasks send and receive in scopes that are cancelled again and again. Every item that a send queued is
+/// received once: answers how many went in, came out, and were cut on either side.
+priv fn queue_storm(rounds: u64) -> (u64, u64, u64) needs { Tasks, std.test.Asserts } {
+    let ch = std.sync.Channel.new<u64>(2)
+    let sent = std.sync.Atomic.new<u64>(0u64)
+    let got = std.sync.Atomic.new<u64>(0u64)
+    let cuts = std.sync.Atomic.new<u64>(0u64)
+    for r in 0..rounds {
+        scope {
+            for w in 0..3 {
+                task_forget(fork {
+                    loop (i: u64 = 1) {
+                        if put_or_cut(ch, i) is .Cut { n } { assert n == i; let _ = cuts.fetch_add(1u64, std.sync.Ordering.SeqCst); break }
+                        let _ = sent.fetch_add(i, std.sync.Ordering.SeqCst)
+                        if (i + w) % 7 == 0 { fiber_yield() }
+                        continue(i + 1)
+                    }
+                })
+                task_forget(fork {
+                    loop {
+                        match take_or_cut(ch) {
+                            .Got { n } => { let _ = got.fetch_add(n, std.sync.Ordering.SeqCst) },
+                            _ => { let _ = cuts.fetch_add(1u64, std.sync.Ordering.SeqCst); break },
+                        }
+                    }
+                })
+            }
+            shielded() { let _ = try sleep(std.time.Duration { ns: (200_000 + r * 37_000 % 900_000).to_i64() }) }
+            scope_token().cancel()
+        }
+    }
+    let left: Vec<u64> = []
+    let _ = ch.drain(mut left)
+    let rest: u64 = 0
+    for n in left { rest += n }
+    std.sync.Channel.release(move ch)
+    (sent.load(std.sync.Ordering.SeqCst), got.load(std.sync.Ordering.SeqCst) + rest, cuts.load(std.sync.Ordering.SeqCst))
+}
+
+test "no item is lost or told twice when senders and receivers are cancelled again and again" {
+    if std.os.target_os() == 3u8 { return }
+    provide { Tasks = PoolTasks } { let (a, b, c) = queue_storm(50); assert a == b && a > 0 && c == 300 }
+    provide { Tasks = FiberTasks } { let (a, b, c) = queue_storm(200); assert a == b && a > 0 && c == 1200 }
+}
+
+/// Two tasks wait on one queue and one of them is cancelled just as what one of them needs arrives. The cancel may
+/// find the task that got the wake: the other must hear of it. Answers in how many rounds the cut task got nothing;
+/// a lost wake shows as a round that never ends.
+priv fn queue_wake_kept(rounds: u64, send: bool) -> u64 needs { Tasks, std.test.Asserts } {
+    let cut: u64 = 0
+    for r in 0..rounds {
+        let ch = std.sync.Channel.new<u64>(1)
+        if send { assert ch.try_send(1).is_ok() }
+        let here = std.sync.Atomic.new<u32>(0u32)
+        let src = CancelSource.new()
+        scope {
+            let a = fork {
+                let got = false
+                let _ = with_cancel(src) {
+                    let _ = here.fetch_add(1u32, std.sync.Ordering.SeqCst)
+                    let e = if send { put_or_cut(ch, 2) } else { take_or_cut(ch) }
+                    got = e is .Got
+                }
+                got
+            }
+            let b = fork { let _ = here.fetch_add(1u32, std.sync.Ordering.SeqCst); if send { put_or_cut(ch, 3) } else { take_or_cut(ch) } }
+            while here.load(std.sync.Ordering.SeqCst) < 2u32 { fiber_yield() }
+            if r % 3 != 0 { fiber_yield() }
+            if r % 2 == 0 { src.token().cancel(); if r % 5 == 0 { let _ = try sleep(std.time.Duration { ns: 100_000 }) } }
+            if send { assert ch.try_recv().is_ok() } else { assert ch.try_send(1).is_ok() }
+            if r % 2 == 1 { src.token().cancel() }
+            let served = a.join_ok()
+            if !served { cut += 1 }
+            // If the cut task was served after all, the other one still waits for its own.
+            else if send { let _ = ch.recv() catch { std.sync.ChannelClosed { .. } => 0 } } else { assert ch.send(2).is_ok() }
+            let other = b.join_ok()
+            assert other is .Got
+        }
+        CancelSource.close(move src)
+        ch.close_drain() { move _ => () }
+    }
+    cut
+}
+
+test "a wake that meets a cancelled recv_cancel or send_cancel reaches the other one that waits" {
+    if std.os.target_os() == 3u8 { return }
+    for send in [false, true] {
+        provide { Tasks = PoolTasks } { assert queue_wake_kept(500, send) > 0 }
+        provide { Tasks = FiberTasks } { assert queue_wake_kept(5000, send) > 0 }
+    }
+}
+
+priv struct Stop {}
+priv fn lent_fails(ch: std.sync.Channel<u64>) fails { Stop } {
+    ch.lend_receiver(|r: std.sync.Receiver<u64>| -> () { if r.len() == 0 { fail Stop {} } })
+}
+
+test "a lent receiver leaves the queue open at the end of its block, and with_receiver closes it" {
+    let ch = std.sync.Channel.new<u64>(4)
+    for i in 0..3 {
+        assert ch.try_send(i).is_ok()
+        let n = ch.lend_receiver() { r =>
+            // A share that is gone before the block ends does not close it either.
+            let s = r.share()
+            let n = s.recv() catch { std.sync.ChannelClosed { .. } => 99 }
+            std.sync.Receiver.release(move s)
+            n
+        }
+        assert n == i && !ch.is_closed()
+    }
+    assert (try lent_fails(ch)) is .Err
+    assert !ch.is_closed() && ch.try_send(7).is_ok()
+    // One that outlives the block closes the queue when it is released as the last one.
+    let kept = ch.lend_receiver() { r => r.share() }
+    assert !ch.is_closed()
+    std.sync.Receiver.release(move kept)
+    assert ch.is_closed()
+    ch.close_drain() { move _ => () }
+
+    let other = std.sync.Channel.new<u64>(4)
+    other.with_receiver() { _r => () }
+    assert other.is_closed()
+    // Lent on a closed queue, and closed inside the loan.
+    other.lend_receiver() { r => assert r.is_closed() }
+    std.sync.Channel.release(move other)
+    let last = std.sync.Channel.new<u64>(4)
+    last.lend_receiver() { _r => last.close() }
+    std.sync.Channel.release(move last)
+}

@@ -1,0 +1,225 @@
+/// Translated from tests/task_blocking.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 18 tests: 15 translated, 3 dropped.
+///
+/// - `spawn_blocking` and `block_in_place` are both `std.tasks.blocking`: the calling task waits, and the block runs on a
+///   helper thread. A `spawn_blocking` whose handle is awaited later is a `fork` of such a call.
+/// - `thread::sleep` is `task_blocking_hold`, which keeps its thread busy, on the machine's clock. A sleep of std would
+///   let the thread go.
+/// - `block_on` is a `scope`, and a runtime inside a runtime is a scope inside a blocking call. A runtime that is shut
+///   down is a `std.tasks.TaskSet`.
+/// - `start_paused` is a stopped clock, on cheap tasks. There a blocking call has no helper thread and runs where it
+///   stands, so no clock can move meanwhile. On threads the clock runs, and those tests check what holds then too.
+///
+/// Dropped:
+/// - no_block_in_current_thread_scheduler, no_block_in_current_thread_block_on: they want a panic when
+///   `block_in_place` is called on a runtime with one thread. `std.tasks.blocking` works on every layer and with one
+///   scheduler; `block_in_block` and `yes_block_in_threaded_block_on` show it.
+/// - useful_panic_message_when_dropping_rt_in_rt: it wants a panic when a runtime is dropped inside another. A scope
+///   may end anywhere here; `can_enter_current_thread_rt_from_within_block_in_place` shows it.
+namespace myaku_tokio_tests
+
+/// `thread::sleep`: holds the thread for `ms` milliseconds of real time. By the calendar's clock, as every other one
+/// stands still while a test has stopped it.
+priv fn task_blocking_hold(ms: i64) needs { std.sys.Clock } {
+    let from = std.sys.Clock.wall()
+    while task_blocking_ms(from) < ms {}
+}
+/// Whole milliseconds of real time since `from`.
+priv fn task_blocking_ms(from: std.time.Timestamp) -> i64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns - from.ns) / 1_000_000 }
+
+// task_blocking.rs: basic_blocking
+test "task_blocking: basic_blocking" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for _ in 0..100 {
+            let out = scope { let t = fork { std.tasks.blocking() { task_blocking_hold(5); "hello" } }; t.join_ok() }
+            assert out == "hello"
+        }
+    }
+}
+
+// task_blocking.rs: block_in_blocking, block_in_block. The two differ in how the outer call is made there.
+test "task_blocking: block_in_blocking and block_in_block" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for _ in 0..200 {
+            let out = scope {
+                let t = fork { std.tasks.blocking() { std.tasks.blocking() { task_blocking_hold(5) }; "hello" } }
+                t.join_ok()
+            }
+            assert out == "hello"
+        }
+    }
+}
+
+// task_blocking.rs: yes_block_in_threaded_block_on
+test "task_blocking: yes_block_in_threaded_block_on" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert scope { std.tasks.blocking() { 7u64 } } == 7 }
+}
+
+// task_blocking.rs: yes_block_outside_runtime
+test "task_blocking: yes_block_outside_runtime" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert std.tasks.blocking() { "hello" } == "hello" }
+}
+
+// task_blocking.rs: can_enter_current_thread_rt_from_within_block_in_place. The source runs an empty block inside.
+test "task_blocking: can_enter_current_thread_rt_from_within_block_in_place" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let got = scope {
+            std.tasks.blocking() { scope { let t = fork { rt_pause(1); 3u64 }; t.join_ok() } }
+        }
+        assert got == 3
+    }
+}
+
+/// Waits to be cancelled, and then still stays until `open` is set. So a shutdown with no time finds every member running.
+priv fn task_blocking_member(started: Atomic<u64>, gone: Atomic<u64>, open: Atomic<u64>) -> u64 needs { std.tasks.Tasks } {
+    let _ = rt_add(started)
+    let got = task_abort_sleep(gone)
+    std.tasks.shielded() { while rt_count(open) == 0 { rt_pause(1) } }
+    got
+}
+/// Inside a scope: ends the `n` waiting members of a set, by `cancel_all` or by a shutdown with no time to spare. Whether
+/// that alone ended them. Leaving a set cancels its members too, so all of it is looked at while the set is open.
+priv fn task_blocking_shutdown(n: u64, at_once: bool) -> bool needs { std.tasks.Tasks, std.sys.Poll } {
+    let started = Atomic.new<u64>(0)
+    let gone = Atomic.new<u64>(0)
+    let open = Atomic.new<u64>(0)
+    scope {
+        std.tasks.TaskSet.run<u64, u64, bool>(.{}, { move _ => task_blocking_member(started, gone, open) }) { set =>
+            let p = set.spawner()
+            for _ in 0..n { polled_must(p.start(0) is .Ok(_)) }
+            while rt_count(started) < n { rt_pause(1) }
+            // Only a shutdown says who still runs, and only it refuses a later start.
+            let told = if at_once { set.cancel_all(); true } else {
+                let left = set.shutdown(std.time.nanos(0)).len()
+                left == n && p.start(0) is .Err(_)
+            }
+            p.release()
+            let _ = rt_add(open)
+            let idle = myaku.time.timeout(std.time.seconds(10)) { (try set.wait_idle()) is .Ok(_) } ?? false
+            told && idle && set.len() == 0 && rt_count(gone) == n
+        }
+    }
+}
+// task_blocking.rs: can_shutdown_with_zero_timeout_in_runtime. The source shuts an empty runtime down. Here also one with
+// tasks.
+test "task_blocking: can_shutdown_with_zero_timeout_in_runtime" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert task_blocking_shutdown(0, false) && task_blocking_shutdown(8, false) }
+}
+// task_blocking.rs: can_shutdown_now_in_runtime
+test "task_blocking: can_shutdown_now_in_runtime" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert task_blocking_shutdown(0, true) && task_blocking_shutdown(8, true) }
+}
+
+/// Reads a queue with 200 items to its end inside one blocking call. More than a task may take in one turn, so a call
+/// that still counted against the task's turn would have to give way where it cannot.
+priv fn task_blocking_read_all() -> u64 needs { std.tasks.Tasks, std.sys.Poll } {
+    let (tx, rx) = myaku.queue.unbounded<u64>()
+    for i in 0..200u64 { let _ = tx.try_send(i) }
+    tx.close()
+    let n = std.tasks.blocking() {
+        let n = 0u64
+        loop {
+            let got: Option<u64> = try rx.recv()
+            if got is .None { break n }
+            n += 1
+        }
+    }
+    let _ = rx.close()
+    n
+}
+// task_blocking.rs: coop_disabled_in_block_in_place
+test "task_blocking: coop_disabled_in_block_in_place" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let got = myaku.time.timeout(std.time.seconds(20)) { scope { let t = fork { task_blocking_read_all() }; t.join_ok() } }
+        assert got == .Some(200)
+    }
+}
+// task_blocking.rs: coop_disabled_in_block_in_place_in_block_on. No task of its own. A hang runs into the time limit of the
+// test command, which stands for the source's second thread.
+test "task_blocking: coop_disabled_in_block_in_place_in_block_on" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert scope { task_blocking_read_all() } == 200 }
+}
+
+// task_blocking.rs: blocking_when_paused
+test "task_blocking: blocking_when_paused" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cheap = polled_start()
+        scope {
+            let from = time_now()
+            let a = myaku.time.timeout(std.time.seconds(3)) { std.tasks.blocking() { task_blocking_hold(1); 1u64 } }
+            // The call takes far longer than its limit, by the machine's clock.
+            let b = myaku.time.timeout(std.time.millis(1)) { std.tasks.blocking() { task_blocking_hold(50); 2u64 } }
+            assert a == .Some(1)
+            assert b == .Some(2)
+            assert !cheap || time_now() == from
+        }
+    }
+}
+
+// task_blocking.rs: blocking_release_preserves_fractional_deadline. A sleep that has one nanosecond left ends at its own
+// time and after the blocking call, not at the next whole millisecond.
+test "task_blocking: blocking_release_preserves_fractional_deadline" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cheap = polled_start()
+        let finished = Atomic.new<bool>(false)
+        scope {
+            let start = time_now()
+            if cheap { std.tasks.clock_advance(std.time.nanos(999_999)) }
+            let blocker = fork { std.tasks.blocking() { task_blocking_hold(5); rt_set(finished) } }
+            assert !cheap || time_now() - start == 999_999
+            assert (try myaku.time.sleep_until(myaku.time.Deadline.at_ns(start + TIME_MS))) is .Ok(_)
+            // On threads the clock runs beside the call, and only the deadline can be checked.
+            assert if cheap { rt_is(finished) && time_now() - start == TIME_MS } else { time_now() - start >= TIME_MS }
+            blocker.join_ok()
+        }
+        assert rt_is(finished)
+    }
+}
+
+// task_blocking.rs: blocking_task_wakes_paused_runtime
+test "task_blocking: blocking_task_wakes_paused_runtime" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let _ = polled_start()
+        let t0 = std.sys.Clock.wall()
+        let got = scope { let t = fork { myaku.time.timeout(std.time.seconds(15)) { std.tasks.blocking() { task_blocking_hold(1); 4u64 } } }; t.join_ok() }
+        assert got == .Some(4)
+        assert task_blocking_ms(t0) < 10_000
+    }
+}
+
+// task_blocking.rs: unawaited_blocking_task_wakes_paused_runtime. On threads the sleep is short, as it takes real time.
+test "task_blocking: unawaited_blocking_task_wakes_paused_runtime" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cheap = polled_start()
+        let t0 = std.sys.Clock.wall()
+        scope {
+            let from = time_now()
+            let a = fork { std.tasks.blocking() { task_blocking_hold(1) } }
+            assert joinset_sleep(cheap, 15)
+            a.join_ok()
+            assert !cheap || time_now() - from == 15_000 * TIME_MS
+        }
+        assert task_blocking_ms(t0) < 10_000
+    }
+}
+
+// task_blocking.rs: panicking_blocking_task_wakes_paused_runtime. A trap in the call ends the member that made it. That holds
+// on a stopped clock, where the call runs in the member itself. On a helper thread the trap still ends the process, whatever
+// the set says, so on threads this checks nothing.
+test "task_blocking: panicking_blocking_task_wakes_paused_runtime" {
+    if !std.tasks.isolates() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if !polled_start() { return }
+        let t0 = std.sys.Clock.wall()
+        let code = std.tasks.TaskSet.run<u64, u64, u64>(.{ isolate: true, keep_results: true }, { move i => { std.tasks.blocking() { task_blocking_hold(1); rt_trap(1) }; i } }) { set =>
+            let p = set.spawner()
+            let _ = p.start(5)
+            p.release()
+            let end = myaku.time.timeout(std.time.seconds(15)) { task_abort_end(set) }
+            match end { .Some(.Trapped { code }) => code, _ => 0 }
+        }
+        assert code == std.r#test.TrapKind.BoundsCheck.code().to_u64()
+        assert task_blocking_ms(t0) < 10_000
+    }
+}

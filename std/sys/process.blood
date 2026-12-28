@@ -385,6 +385,8 @@ pub fn std.sys.wait_no_reap(idtype: i32, id: i32, nohang: bool) -> Option<std.sy
     };
     let options: i32 = std.sys.WEXITED | std.sys.WNOWAIT | (if nohang { std.sys.WNOHANG } else { 0i32 });
     let raw_id: u32 = id.to_u32();
+    // fork:fiber A wait that a cancel can end and that holds no core. Threads keep the plain call for a group and for any child.
+    if !nohang && (idtype == std.sys.P_PID || task_wait_here()) { return wait_no_reap_parked(idtype, id)? };
     loop {
         let info: std.sys.WaitSigInfo = std.sys.WaitSigInfo.zero();
         let got: std.os.Attempt<i32> = try {
@@ -399,6 +401,21 @@ pub fn std.sys.wait_no_reap(idtype: i32, id: i32, nohang: bool) -> Option<std.sy
             std.os.Attempt.Again => continue,
             std.os.Attempt.Err { code } => fail std.sys.io_of(code, "waitid"),
         }
+    }
+}
+
+/// [[std.sys.wait_no_reap]] without `WNOHANG`: looks, then waits for the exit of the one child, or a little for a
+/// group or any child, which have no descriptor. Fails [[child_cancelled]] once the caller's scope is cancelled. (fork:fiber)
+priv fn wait_no_reap_parked(idtype: i32, id: i32) -> Option<std.sys.WaitIdInfo> needs { std.sys.ProcSys } fails { std.sys.IoError } {
+    let one: bool = idtype == std.sys.P_PID
+    let pidfd: i32 = if one && !task_wait_here() { task_pidfd(id) } else { -1 }
+    defer { provide { std.os.Libc } { std.sys.close_raw(pidfd) } }
+    loop (nap_ns: u64 = TASK_WAIT_NAP_NS) {
+        let seen: Option<std.sys.WaitIdInfo> = std.sys.wait_no_reap(idtype, id, true)?
+        if seen is Option.Some(_) { break seen }
+        if io_scope_cancelled() { fail child_cancelled("waitid") }
+        if one { child_exit_step(id, pidfd, .None, "waitid")? } else { task_nap(nap_ns) }
+        continue(std.num.min<u64>(nap_ns * 2u64, RUN_EXIT_POLL_NS))
     }
 }
 
@@ -467,6 +484,8 @@ pub struct std.sys.BatchSlot {
     child: std.sys.Child,
     out: Vec<u8>,
     err: Vec<u8>,
+    /// What the batch's queue watches for the child's exit; `-1` where the host has none. (fork:fiber)
+    exit_fd: i32 = -1,
 }
 
 /// Runs `cmd` once through the selected [[std.sys.Process.run_status]] layer. Only exit code zero
@@ -649,6 +668,7 @@ priv fn batch_step(
                         });
                         let at: u64 = active.len() - 1;
                         let _ = register_child(mut poller, next, active[at].child)?;
+                        active[at].exit_fd = register_exit(mut poller, next, active[at].child); // fork:fiber
                         ()
                     },
                     Result.Err(error) => {
@@ -717,9 +737,11 @@ priv fn batch_step(
         return StepResult.Failed { err: value }
     };
     let open: u64 = open_streams(active)
-    if moved == 0 && reaped == 0 && (spin || open == 0) {
+    // fork:fiber The wait above slept already when the queue tells of an exit: a nap would only add to it.
+    let told: bool = exits_watched(active) == active.len();
+    if moved == 0 && reaped == 0 && (spin || (open == 0 && !told)) {
         let nap_us: i32 = if spin || open > 0 { BATCH_NAP_MIN_US } else { idle_us }
-        if !(std.os.target() is .Windows) {
+        if task_wait_here() { task_nap(nap_us.to_u64() * 1_000u64) } else if !(std.os.target() is .Windows) { // fork:fiber
             if !(std.os.target() is .Wasm) {
                 provide { std.sys.SleepSys } { std.sys.SleepSys.usleep(nap_us) }
             }
@@ -804,14 +826,20 @@ priv fn batch_window(
     let active: Vec<std.sys.BatchSlot> = Vec.new();
     let next: u64 = 0;
     let idle_us: i32 = BATCH_NAP_MIN_US;
-    let prior: std.sys.SigSet = provide { std.sys.ProcSys } { hold_signals() };
+    // fork:fiber A mask belongs to the thread, which a cheap task shares and may leave.
+    let task: bool = task_wait_here();
+    let prior: std.sys.SigSet = provide { std.sys.ProcSys } { if task { thread_mask() } else { hold_signals() } };
+    let guard: Option<BatchGuard> = if task { batch_guard_open(prior) } else { Option.None };
+    let told: Option<std.sys.Signal> = Option.None;
     let failed: Option<std.sys.IoError> = try {
         let poller: std.sys.Poller = provide { std.os.Libc } { provide { std.sys.Poll.Live } { std.sys.Poll.open()? } };
         let events: Vec<std.sys.PollEvent> = Vec.new();
         let stepped: Option<std.sys.IoError> = loop {
-            if provide { std.sys.ProcSys } { signal_pending(prior) } {
+            if task { told = batch_guard_told(guard) }; // fork:fiber
+            if told is Option.Some(_) || (!task && provide { std.sys.ProcSys } { signal_pending(prior) }) { // fork:fiber
                 break Option.Some(std.sys.io_of(std.os.EINTR, ""))
             };
+            if io_scope_cancelled() { break Option.Some(child_cancelled("")) }; // fork:fiber
             let finished: Vec<u64> = Vec.new();
             let outcome: StepResult = batch_step(cmds, limit, launch, prior, progress.stopped_early, mut next, mut idle_us, mut active, mut poller, mut events, mut results, mut finished);
             // Every index this step finished is reported before the step's own answer, so a batch
@@ -865,7 +893,7 @@ priv fn batch_window(
         },
         Option.None => Result.Ok(results),
     };
-    provide { std.sys.ProcSys } { release_signals(prior) };
+    batch_guard_close(move guard, told); if !task { provide { std.sys.ProcSys } { release_signals(prior) } }; // fork:fiber
     answer
 }
 

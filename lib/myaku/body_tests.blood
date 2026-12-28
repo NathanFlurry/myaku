@@ -1,0 +1,618 @@
+/// What this module promises. Every test runs on the task layer the test command picks; see the README.
+namespace myaku.body
+
+priv fn body_nap(ms: i64) needs { std.tasks.Tasks } { let _ = try std.tasks.sleep(std.time.millis(ms)) }
+
+// What a call answered, as a number: a failure passed on with `?` would leave handles unclosed, which
+// the compiler refuses.
+priv const BODY_LEFT: u64 = 1001
+priv const BODY_CANCELLED: u64 = 1002
+priv const BODY_END: u64 = 1003
+priv const BODY_NOTHING: u64 = 1004
+
+/// Writes a chunk of one byte: 0, or why not.
+priv fn body_put(w: Writer, v: u64) -> u64 needs { std.sys.Poll } {
+    let r = w.write([v.to_u8()]) catch { std.tasks.Cancelled { .. } => return BODY_CANCELLED }
+    if r is .Ok(_) { 0 } else { BODY_LEFT }
+}
+/// The one byte of the next chunk.
+priv fn body_get(r: Reader) -> u64 needs { std.sys.Poll } {
+    let got = r.next() catch { std.tasks.Cancelled { .. } => return BODY_CANCELLED }
+    match got { .Some(c) => c[0].to_u64(), .None => BODY_END }
+}
+/// The one byte of a chunk that is there now.
+priv fn body_now(r: Reader) -> u64 {
+    match r.try_next() { .Some(c) => c[0].to_u64(), .None => if r.end() is .Some(_) { BODY_END } else { BODY_NOTHING } }
+}
+/// 0 once the reader left.
+priv fn body_until_left(w: Writer) -> u64 needs { std.sys.Poll } {
+    w.reader_left() catch { std.tasks.Cancelled { .. } => return BODY_CANCELLED }
+    0
+}
+priv fn body_hit(mut sel: myaku.Select, a: myaku.Arm, within_ns: u64) -> bool needs { std.sys.Poll } {
+    let hit = sel.wait_until(.Some(std.sync.wait_clock_ns() + within_ns)) catch { std.tasks.Cancelled { .. } => return false }
+    hit is .Some(h) && h == a
+}
+priv const BODY_SOON: u64 = 5_000_000_000
+
+test "chunks arrive in order and then the verdict" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (w, r) = new(3)
+        let in_order = scope {
+            let writer = fork {
+                let refused: u64 = 0
+                for i in 0..500 { if body_put(w, i % 251) != 0 { refused += 1 } }
+                refused
+            }
+            let ok = true
+            for i in 0..500 { if body_get(r) != i % 251 { ok = false } }
+            writer.join_ok() == 0 && ok
+        }
+        assert in_order
+        assert r.end() is .None
+        w.end(End.Finished)
+        assert body_get(r) == BODY_END
+        assert r.end() is .Some(e) && e == End.Finished
+        // The end is not used up by reading it.
+        assert body_get(r) == BODY_END
+        assert r.end() is .Some(_)
+        r.leave()
+    }
+}
+
+test "a failed end is seen after the last chunk" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (w, r) = new(2)
+        assert body_put(w, 1) == 0 && body_put(w, 2) == 0
+        // The body is full: the end needs no place and does not wait.
+        w.end(End.Failed(42))
+        assert r.end() is .None
+        assert body_get(r) == 1
+        assert r.end() is .None
+        assert body_get(r) == 2
+        // Known from the last chunk on, before the reader asks for another.
+        assert r.end() is .Some(e) && e == End.Failed(42)
+        assert body_get(r) == BODY_END
+        assert r.end() is .Some(e) && e == End.Failed(42)
+        r.leave()
+    }
+}
+
+test "the end wakes a reader that waits" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (w, r) = new(1)
+        let got = scope {
+            let reader = fork { body_get(r) }
+            body_nap(10)
+            w.end(End.Failed(7))
+            reader.join_ok()
+        }
+        assert got == BODY_END
+        assert r.end() is .Some(e) && e == End.Failed(7)
+        r.leave()
+    }
+}
+
+test "a body without chunks still has a verdict" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (w, r) = new(1)
+        assert r.end() is .None
+        w.end(End.Finished)
+        assert r.end() is .Some(e) && e == End.Finished
+        assert body_get(r) == BODY_END
+        r.leave()
+    }
+}
+
+test "an empty chunk is a chunk and not the end" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (w, r) = new(2)
+        let sent = w.write([]) catch { std.tasks.Cancelled { .. } => .Err([]) }
+        assert sent is .Ok(_)
+        w.end(End.Finished)
+        assert r.end() is .None
+        let got = r.next() catch { std.tasks.Cancelled { .. } => .None }
+        assert got is .Some(c) && c.len() == 0
+        assert body_get(r) == BODY_END
+        r.leave()
+    }
+}
+
+test "write waits when the body is full" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (w, r) = new(2)
+        assert body_put(w, 1) == 0 && body_put(w, 2) == 0
+        let third = Atomic.new<u64>(0)
+        scope {
+            let writer = fork { let a = body_put(w, 3); third.store(1, std.sync.Ordering.SeqCst); a }
+            body_nap(20)
+            assert third.load(std.sync.Ordering.SeqCst) == 0
+            assert body_get(r) == 1
+            assert writer.join_ok() == 0
+        }
+        assert body_get(r) == 2 && body_get(r) == 3
+        w.end(End.Finished)
+        r.leave()
+    }
+}
+
+test "a reader that is slower than the writer never sees more than the bound" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (w, r) = new(4)
+        let ahead = Atomic.new<u64>(0)
+        let most = scope {
+            let writer = fork {
+                for i in 0..200 { let _ = body_put(w, i); let _ = ahead.fetch_add(1, std.sync.Ordering.SeqCst) }
+            }
+            let most: u64 = 0
+            for i in 0..200 {
+                let written = ahead.load(std.sync.Ordering.SeqCst)
+                if written > i && written - i > most { most = written - i }
+                assert body_get(r) == i
+                if i % 16 == 0 { body_nap(1) }
+            }
+            writer.join_ok()
+            most
+        }
+        assert most <= 4
+        w.end(End.Finished)
+        r.leave()
+    }
+}
+
+test "the writer learns that the reader left" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (w, r) = new(1)
+        let learned = scope {
+            let watcher = fork { body_until_left(w) }
+            body_nap(10)
+            r.leave()
+            watcher.join_ok()
+        }
+        assert learned == 0
+        // And at once when it left before.
+        assert body_until_left(w) == 0
+        w.end(End.ReaderLeft)
+    }
+}
+
+test "a write that waits for room ends when the reader leaves" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (w, r) = new(1)
+        assert body_put(w, 1) == 0
+        let answers = scope {
+            let writer = fork { body_put(w, 2) }
+            let watcher = fork { body_until_left(w) }
+            body_nap(10)
+            r.leave()
+            (writer.join_ok(), watcher.join_ok())
+        }
+        assert answers.0 == BODY_LEFT && answers.1 == 0
+        w.end(End.ReaderLeft)
+    }
+}
+
+test "a write after the reader left hands the chunk back" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (w, r) = new(4)
+        r.leave()
+        let sent = w.write(b"abc") catch { std.tasks.Cancelled { .. } => .Ok(()) }
+        assert sent is .Err(c) && c.len() == 3 && c[0] == 'a' && c[2] == 'c'
+        w.end(End.ReaderLeft)
+    }
+}
+
+test "a cancelled read leaves the chunks, and a cancelled write leaves the body usable" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (w, r) = new(1)
+        let seen = Atomic.new<u64>(0)
+        let _ = try { with_timeout(std.time.millis(20)) { seen.store(body_get(r), std.sync.Ordering.SeqCst) } }
+        assert seen.load(std.sync.Ordering.SeqCst) == BODY_CANCELLED
+        assert body_put(w, 1) == 0
+        let _ = try { with_timeout(std.time.millis(20)) { seen.store(body_put(w, 2), std.sync.Ordering.SeqCst) } }
+        assert seen.load(std.sync.Ordering.SeqCst) == BODY_CANCELLED
+        assert body_get(r) == 1
+        assert body_put(w, 3) == 0
+        w.end(End.Finished)
+        // The chunk of the cancelled write is not counted, so the end is where it should be.
+        assert body_get(r) == 3
+        assert r.end() is .Some(e) && e == End.Finished
+        r.leave()
+    }
+}
+
+test "a cancelled reader_left says so" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (w, r) = new(1)
+        let seen = Atomic.new<u64>(0)
+        let _ = try { with_timeout(std.time.millis(20)) { seen.store(body_until_left(w), std.sync.Ordering.SeqCst) } }
+        assert seen.load(std.sync.Ordering.SeqCst) == BODY_CANCELLED
+        w.end(End.Finished)
+        r.leave()
+    }
+}
+
+test "try_next never waits" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (w, r) = new(2)
+        assert body_now(r) == BODY_NOTHING
+        assert body_put(w, 1) == 0
+        assert body_now(r) == 1
+        assert body_now(r) == BODY_NOTHING
+        w.end(End.Finished)
+        assert body_now(r) == BODY_END
+        r.leave()
+    }
+}
+
+test "an arm fires on a chunk and on the end" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (w, r) = new(4)
+        let sel = myaku.Select.new()
+        let data = r.arm(mut sel)
+        assert !body_hit(mut sel, data, 0)
+        assert body_put(w, 1) == 0 && body_put(w, 2) == 0
+        assert body_hit(mut sel, data, 0)
+        assert body_now(r) == 1
+        // One chunk is left, so the arm is still ready.
+        assert body_hit(mut sel, data, 0)
+        assert body_now(r) == 2
+        let ended = scope {
+            let waiter = fork {
+                body_nap(10)
+                body_put(w, 3)
+            }
+            let woke = body_hit(mut sel, data, BODY_SOON)
+            waiter.join_ok() == 0 && woke
+        }
+        assert ended
+        assert body_now(r) == 3
+        w.end(End.Finished)
+        assert body_hit(mut sel, data, 0)
+        assert body_now(r) == BODY_END
+        sel.close()
+        r.leave()
+    }
+}
+
+test "an arm bound after the chunks and the end were written fires at once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (w, r) = new(4)
+        assert body_put(w, 1) == 0
+        w.end(End.Failed(3))
+        let sel = myaku.Select.new()
+        let data = sel.signal()
+        r.attach(sel, data)
+        assert body_hit(mut sel, data, 0) && body_now(r) == 1
+        assert body_hit(mut sel, data, 0) && body_now(r) == BODY_END
+        assert r.end() is .Some(e) && e == End.Failed(3)
+        sel.close()
+        r.leave()
+    }
+}
+
+/// Reads a whole body through a select and adds up its bytes.
+priv fn body_sum_by_arm(r: Reader) -> u64 needs { std.sys.Poll } {
+    let sel = myaku.Select.new()
+    let data = r.arm(mut sel)
+    let sum: u64 = 0
+    while r.end() is .None {
+        if !body_hit(mut sel, data, BODY_SOON) { sum = BODY_NOTHING; break }
+        if r.try_next() is .Some(c) { sum += c[0].to_u64() }
+    }
+    sel.close()
+    sum
+}
+
+test "a select loop reads a whole body while it is written" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for round in 0..20 {
+            let (w, r) = new(1 + round % 3)
+            let sum = scope {
+                let reader = fork { body_sum_by_arm(r) }
+                for _ in 0..100 { let _ = body_put(w, 1) }
+                w.end(End.Finished)
+                reader.join_ok()
+            }
+            assert sum == 100
+            r.leave()
+        }
+    }
+}
+
+test "chunks a reader did not read are dropped when it leaves after the end" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (w, r) = new(3)
+        assert body_put(w, 1) == 0 && body_put(w, 2) == 0
+        w.end(End.Finished)
+        assert body_get(r) == 1
+        assert r.end() is .None
+        r.leave()
+    }
+}
+
+/// Reads to the end by waiting: the sum of the bytes, or [[BODY_NOTHING]] if the end had no verdict.
+priv fn body_sum_to_end(r: Reader) -> u64 needs { std.sys.Poll } {
+    let sum: u64 = 0
+    loop {
+        let v = body_get(r)
+        if v == BODY_END { break }
+        if v == BODY_CANCELLED { return v }
+        sum += v
+    }
+    if r.end() is .Some(e) && e == End.Finished { sum } else { BODY_NOTHING }
+}
+
+test "a reader that sees the end always finds the verdict, also when it races the writer" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for _ in 0..300 {
+            let (w, r) = new(1)
+            let sum = scope {
+                let reader = fork { body_sum_to_end(r) }
+                let _ = body_put(w, 2)
+                let _ = body_put(w, 3)
+                w.end(End.Finished)
+                reader.join_ok()
+            }
+            assert sum == 5
+            r.leave()
+        }
+    }
+}
+
+/// Asks the queue again and again until it is closed, then says whether the verdict was there. A reader
+/// that waits is too slow to look in the moment between a close and a verdict stored after it.
+priv fn body_spin_to_end(r: Reader, ready: Atomic<u64>) -> bool needs { std.tasks.Tasks } {
+    ready.store(1, std.sync.Ordering.SeqCst)
+    let looks: u64 = 0
+    loop {
+        let _ = r.rx.try_recv() catch { myaku.Closed { .. } => break }
+        looks += 1
+        // On one core the writer needs a turn.
+        if looks % 10_000 == 0 { body_nap(1) }
+    }
+    r.end() is .Some(_)
+}
+
+test "the verdict is there before the close can be seen" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let missing: u64 = 0
+        for _ in 0..500 {
+            let (w, r) = new(1)
+            let ready = Atomic.new<u64>(0)
+            let found = scope {
+                let reader = fork { body_spin_to_end(r, ready) }
+                while ready.load(std.sync.Ordering.SeqCst) == 0 { body_nap(1) }
+                w.end(End.Finished)
+                reader.join_ok()
+            }
+            if !found { missing += 1 }
+            r.leave()
+        }
+        assert missing == 0
+    }
+}
+
+test "a reader that leaves while chunks are written stops the writer, and no write is stuck" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for round in 0..100 {
+            let (w, r) = new(2)
+            let stopped = scope {
+                let writer = fork {
+                    let last: u64 = 0
+                    while last == 0 { last = body_put(w, 1) }
+                    last
+                }
+                for _ in 0..round % 7 { let _ = body_get(r) }
+                r.leave()
+                writer.join_ok()
+            }
+            assert stopped == BODY_LEFT
+            w.end(End.ReaderLeft)
+        }
+    }
+}
+
+test "reads that are cancelled just as chunks arrive lose none and keep the count right" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (w, r) = new(2)
+        let total = Atomic.new<u64>(0)
+        scope {
+            let writer = fork { for _ in 0..60 { let _ = body_put(w, 1); body_nap(1) } }
+            for _ in 0..20 {
+                let _ = try { with_timeout(std.time.millis(3)) {
+                    loop {
+                        let v = body_get(r)
+                        if v == BODY_CANCELLED { break }
+                        let _ = total.fetch_add(v, std.sync.Ordering.SeqCst)
+                    }
+                } }
+            }
+            // The rest, so the writer can finish.
+            while total.load(std.sync.Ordering.SeqCst) < 60 { let _ = total.fetch_add(body_get(r), std.sync.Ordering.SeqCst) }
+            writer.join_ok()
+        }
+        assert total.load(std.sync.Ordering.SeqCst) == 60
+        assert r.end() is .None
+        w.end(End.Finished)
+        assert r.end() is .Some(e) && e == End.Finished
+        r.leave()
+    }
+}
+
+/// A loop that holds the two ends of the bodies it is working on, if there are any.
+priv struct BodyHeld { reading: Option<Reader>, writing: Option<Writer> }
+priv fn body_held_step(h: BodyHeld) -> u64 needs { std.sys.Poll } {
+    let put = if h.writing is .Some(w) { body_put(w, 7) } else { BODY_NOTHING }
+    if put != 0 { return put }
+    if h.reading is .Some(r) { body_now(r) } else { BODY_NOTHING }
+}
+
+test "a reader and a writer in an Option can be used in place" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (w, r) = new(1)
+        let h = BodyHeld { reading: .Some(r), writing: .Some(w) }
+        let got = (body_held_step(h), body_held_step(h))
+        let BodyHeld { reading, writing } = h
+        if move writing is .Some(w) { w.end(End.Finished) }
+        if move reading is .Some(r) { r.leave() }
+        assert got == (7, 7)
+    }
+}
+
+priv fn body_try(w: Writer, v: u64) -> bool { w.try_write([v.to_u8()]) is .Ok(_) }
+
+test "a body is written without waiting, and an arm says when there is room or the reader left" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (w, r) = new(2)
+        let sel = myaku.Select.new()
+        let room = w.arm(mut sel)
+        assert body_hit(mut sel, room, 0)
+        assert body_try(w, 1)
+        // There is room still, so the arm is ready still.
+        assert body_hit(mut sel, room, 0) && body_hit(mut sel, room, 0)
+        assert body_try(w, 2)
+        assert !body_try(w, 3)
+        assert !body_hit(mut sel, room, 0)
+        assert body_now(r) == 1
+        assert body_hit(mut sel, room, 0)
+        assert body_try(w, 3)
+        assert !body_try(w, 4) && !w.is_reader_gone()
+        assert body_now(r) == 2 && body_now(r) == 3
+        assert body_try(w, 4) && body_try(w, 5)
+        // The room that was there in between is gone, and so is the arm's readiness.
+        assert !body_hit(mut sel, room, 0)
+        r.leave()
+        assert body_hit(mut sel, room, 0)
+        assert w.is_reader_gone()
+        assert !body_try(w, 6)
+        // Bound after the reader left, an arm fires at once. The first one goes before it until it is turned off.
+        let late = sel.signal()
+        w.attach(sel, late)
+        assert body_hit(mut sel, room, 0)
+        sel.enable(room, false)
+        assert body_hit(mut sel, late, 0)
+        sel.close()
+        w.end(End.ReaderLeft)
+    }
+}
+
+/// Writes `n` chunks from a loop that waits only in its select.
+priv fn body_feed_by_arm(w: Writer, n: u64) -> bool needs { std.sys.Poll } {
+    let sel = myaku.Select.new()
+    let room = w.arm(mut sel)
+    let sent: u64 = 0
+    let ok = true
+    while sent < n && ok {
+        if body_try(w, 1) { sent += 1 } else { ok = body_hit(mut sel, room, BODY_SOON) }
+    }
+    sel.close()
+    ok
+}
+
+test "two writers, one waiting in a select and one in write, miss no room" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (w, r) = new(2)
+        let (fed, sum) = scope {
+            let a = fork { body_feed_by_arm(w, 3000) }
+            let b = fork { for _ in 0..3000 { let _ = body_put(w, 1) } }
+            let sum: u64 = 0
+            while sum < 6000 {
+                let v = body_get(r)
+                if v != 1 { break }
+                sum += v
+            }
+            // Ends a writer that is stuck, so that the test fails and does not hang.
+            r.leave()
+            b.join_ok()
+            (a.join_ok(), sum)
+        }
+        w.end(End.Finished)
+        assert fed && sum == 6000
+    }
+}
+
+/// A chunk that holds a number, and the number in it.
+priv fn body_numbered(v: u64) -> Vec<u8> { let b = std.bytes.Bytes.new(); b.push_u64_le(v); std.bytes.Bytes.into_vec(move b) }
+priv fn body_number(c: Vec<u8>) -> u64 {
+    let v: u64 = 0
+    for i in 0..c.len() { v = v * 256 + c[c.len() - 1 - i].to_u64() }
+    v
+}
+
+test "write_or_back: a chunk is written, or comes back from a cancel and from a reader that left" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (w, r) = new(1)
+        assert w.write_or_back(b"a") is .Ok(_)
+        let cut = myaku.time.deadline_work_first(myaku.time.Deadline.after(std.time.millis(10))) { w.write_or_back(b"b") }
+        assert cut is .Some(.Err(myaku.queue.Unsent.Cancelled { item })) && item == b"b"
+        assert body_get(r) == 97
+        assert w.write_or_back(b"c") is .Ok(_)
+        // The count of written chunks holds only what the reader can get, or it would never see the end.
+        w.end(End.Finished)
+        assert body_get(r) == 99 && r.end() is .Some(_)
+        r.leave()
+        let (w2, r2) = new(1)
+        r2.leave()
+        assert w2.write_or_back(b"d") is .Err(myaku.queue.Unsent.Closed { item }) && item == b"d"
+        w2.end(End.ReaderLeft)
+    }
+}
+
+/// What the writers of the test below count.
+priv struct BodyStorm { sent: Atomic<u64>, back: Atomic<u64>, back_sum: Atomic<u64>, dropped: Atomic<u64> }
+priv fn body_add(a: Atomic<u64>, n: u64) { let _ = a.fetch_add(n, std.sync.Ordering.SeqCst) }
+priv fn body_read(a: Atomic<u64>) -> u64 { a.load(std.sync.Ordering.SeqCst) }
+/// Writes the numbers from `lo` to `hi`, each under a deadline of its own that comes after 0 to 200 microseconds.
+priv fn body_storm(s: BodyStorm, w: Writer, lo: u64, hi: u64) needs { std.tasks.Tasks, std.sys.Poll } {
+    for v in lo..hi {
+        let started = false
+        // 7919 is a prime, so the deadlines take every value in an order that looks random.
+        let r = myaku.time.deadline_work_first(myaku.time.Deadline.after(std.time.nanos(v * 7919 % 200 * 1000))) {
+            started = true
+            w.write_or_back(body_numbered(v))
+        }
+        match r {
+            .Some(.Ok(_)) => body_add(s.sent, 1),
+            .Some(.Err(myaku.queue.Unsent.Cancelled { item })) => { body_add(s.back, 1); body_add(s.back_sum, body_number(item)) },
+            .Some(.Err(myaku.queue.Unsent.Closed { .. })) => body_add(s.dropped, 1),
+            // A deadline that passed before the block began: no chunk was made.
+            .None => if started { body_add(s.dropped, 1) } else { body_add(s.back, 1); body_add(s.back_sum, v) },
+        }
+    }
+}
+
+test "write_or_back: of 20,000 writes cancelled at random, each is read once or comes back once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (w, r) = new(2)
+        let s = BodyStorm { sent: Atomic.new<u64>(0), back: Atomic.new<u64>(0), back_sum: Atomic.new<u64>(0), dropped: Atomic.new<u64>(0) }
+        let read: u64 = 0
+        let sum: u64 = 0
+        let all: u64 = 20_000
+        scope {
+            let reader = fork {
+                let n: u64 = 0
+                let total: u64 = 0
+                while body_read(s.sent) + body_read(s.back) + body_read(s.dropped) < all || n < body_read(s.sent) {
+                    if r.try_next() is .Some(c) { n += 1; total += body_number(c); if n % 16 == 0 { body_nap(1) } } else { body_nap(1) }
+                }
+                (n, total)
+            }
+            let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for i in 0u64..8 { tasks.push_linear(fork { body_storm(s, w, i * 2500, i * 2500 + 2500) }) }
+            for t in move tasks { t.join_ok() }
+            let (n, total) = reader.join_ok()
+            read = n
+            sum = total
+        }
+        w.end(End.Finished)
+        // Every chunk was read and counted once.
+        assert r.end() is .Some(_)
+        r.leave()
+        assert body_read(s.dropped) == 0
+        assert read == body_read(s.sent)
+        assert read + body_read(s.back) == all
+        assert sum + body_read(s.back_sum) == all * (all - 1) / 2
+        assert read > 100 && body_read(s.back) > 100
+    }
+}

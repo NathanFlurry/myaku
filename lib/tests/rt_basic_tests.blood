@@ -1,0 +1,326 @@
+/// Translated from tests/rt_basic.rs, tests/rt_common_before_park.rs, tests/rt_busy_tick.rs,
+/// tests/rt_time_start_paused.rs, tests/rt_shutdown_err.rs, tests/rt_panic.rs and tests/rt_local.rs of tokio 1.55.0
+/// (MIT, see NOTICE).
+///
+/// Tests of the runtime with one thread. How the pieces map is said at the top of `rt_common_tests.blood`. A
+/// runtime with a fixed seed is `std.tasks.fiber_seed`, which also puts all tasks on one thread. Threads have no
+/// such seed, so those tests say nothing there. An error that says "the runtime is shutting down" is an `IoError`
+/// whose `is_cancelled` holds.
+///
+/// From tests/rt_basic.rs: 22 tests, 8 translated, 14 dropped.
+/// From tests/rt_common_before_park.rs: 4 tests, 1 translated, 3 dropped.
+/// From tests/rt_busy_tick.rs: 4 tests, 2 translated, 2 dropped.
+/// From tests/rt_time_start_paused.rs: 1 tests, 1 translated, 0 dropped.
+/// From tests/rt_shutdown_err.rs: 5 tests, 3 translated, 2 dropped.
+/// From tests/rt_panic.rs: 7 tests, 0 translated, 7 dropped.
+/// From tests/rt_local.rs: 9 tests, 1 translated, 8 dropped.
+///
+/// Dropped:
+/// - rt_basic.rs: spawned_task_does_not_progress_without_block_on: a task must not run before its runtime is
+///   entered. The schedulers here are threads of their own, and a task runs from its fork on.
+/// - rt_basic.rs: block_on_waker_matches_its_clone, runtime_usable_after_waker_panics_in_driver,
+///   deferred_wake_is_delivered_before_block_on_returns,
+///   panicking_deferred_waker_does_not_abort_or_drop_other_wakes: they hand the runtime a waker of their own. A
+///   task here is woken by what it waits on, and no code of the caller runs then.
+/// - rt_basic.rs: yielded_task_resumes_after_poll_hook_panics, runtime_usable_after_park_callbacks_panic,
+///   before_park_yields; rt_common_before_park.rs: before_park_wakes_block_on_task, before_park_spawns_task,
+///   before_park_does_not_stall_spawned_timer: a function that the runtime calls when a thread starts, stops or
+///   sleeps, or around a turn of a task. There are no such functions here; `std.tasks.runtime_stats` counts
+///   these events instead.
+/// - rt_basic.rs: wake_in_drop_after_panic: what cleanup code may do while a panic unwinds. No cleanup code
+///   runs at a trap.
+/// - rt_basic.rs: timeout_panics_when_no_time_handle: a runtime built without timers. Timers are always there.
+/// - rt_basic.rs: default_runtime_name_should_be_none, different_runtime_names: they set up a runtime value:
+///   its builder, its handles, its name, its number. There is no such value here. The layer comes from outside,
+///   and the environment says how many schedulers it has.
+/// - rt_basic.rs: spawns_do_nothing, shutdown_all_concurrent_block_on: what a runtime value does after a panic
+///   has shut it down. A trap ends the program, so nothing is left to ask; `shutdown_on_panic` shows that.
+/// - rt_busy_tick.rs: zero_busy_tick_panics, zero_io_events_per_tick_panics: settings of the builder that must
+///   not be 0. There are no such settings.
+/// - rt_shutdown_err.rs: test_join_error_panic, test_join_error_cancelled: how a failed join turns into an I/O
+///   error. A join here gives what the task returned or failed with, and never an I/O error of its own.
+/// - rt_panic.rs: current_handle_panic_caller, builder_worker_threads_panic_caller,
+///   builder_max_blocking_threads_panic_caller, builder_global_queue_interval_panic_caller,
+///   builder_event_interval_interval_panic_caller, builder_name_panic_caller: which line a panic names when a
+///   runtime is built with a bad setting, or asked for where there is none. There is no builder, and the
+///   compiler refuses a fork where no task layer is provided.
+/// - rt_panic.rs: into_panic_panic_caller: which line a panic names when a join error that is no panic is taken
+///   for one. A join has no such error value.
+/// - rt_local.rs: test_spawn_from_handle, test_spawn_local_on_runtime_object, test_spawn_local_from_guard,
+///   test_spawn_from_guard_other_thread: they start a task through a runtime value or a guard of it. There is
+///   neither; a fork inside a scope is the one way.
+/// - rt_local.rs: test_spawn_local_from_guard_other_thread, test_spawn_local_panic,
+///   test_spawn_local_in_current_thread_runtime, test_spawn_local_in_multi_thread_runtime: a panic when a task
+///   that is bound to its thread is started from the wrong place. Any task may bind itself for a while with
+///   `std.tasks.pinned`, so there is no wrong place.
+namespace myaku_tokio_tests
+
+/// How often a task has been given a scheduler so far.
+priv fn rt_switches() -> u64 { let n = 0u64; for s in std.tasks.runtime_stats().schedulers { n += s.switches }; n }
+
+// rt_basic.rs: no_extra_poll. Two polls a message there, one for the message and one that finds no other, are one
+// turn of the task here. A turn is two switches: to the task, and back to the test.
+test "rt_basic: no_extra_poll" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if polled_start() {
+            let q = std.sync.Channel.unbounded<bool>()
+            let turns: Vec<u64> = []
+            scope {
+                let t = fork { while rt_recv(q, false) {} }
+                std.tasks.run_until_idle()
+                turns.push(rt_switches())
+                let _ = q.try_send(true)
+                std.tasks.run_until_idle()
+                turns.push(rt_switches())
+                std.tasks.run_until_idle()
+                turns.push(rt_switches())
+                q.close()
+                std.tasks.run_until_idle()
+                turns.push(rt_switches())
+                t.join_ok()
+            }
+            q.release()
+            assert turns[1] - turns[0] == 2
+            assert turns[2] == turns[1]
+            assert turns[3] - turns[2] == 2
+        }
+    }
+}
+
+// rt_basic.rs: acquire_mutex_in_drop. Three tasks end one after the other: each wakes the next as it ends.
+test "rt_basic: acquire_mutex_in_drop" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let inboxes = rt_channels(3)
+        let ended = Atomic.new<u64>(0)
+        std.tasks.TaskSet.run<u64, (), ()>(.{}, { move i => {
+            let _ = rt_recv(inboxes[i], false)
+            if i > 0 { let _ = inboxes[i - 1].try_send(true) }
+            let _ = rt_add(ended)
+        } }) { set =>
+            let p = set.spawner()
+            for i in 0..3u64 { let _ = p.start(i) }
+            p.release()
+            rt_yield()
+        }
+        rt_release(move inboxes)
+        assert rt_count(ended) == 3
+    }
+}
+
+// rt_basic.rs: drop_tasks_in_context. What a cancelled task does last still runs as a task: it can fork and wait.
+test "rt_basic: drop_tasks_in_context" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let never = std.sync.Channel.new<bool>(1)
+        let ended = Atomic.new<u64>(0)
+        std.tasks.TaskSet.run<u64, (), ()>(.{}, { move _ => {
+            let _ = rt_recv(never, false)
+            if rt_hello() == "hello" { let _ = rt_add(ended) }
+        } }) { set => let p = set.spawner(); let _ = p.start(0); p.release() }
+        never.release()
+        assert rt_count(ended) == 1
+    }
+}
+
+// rt_basic.rs: spawn_two
+test "rt_basic: spawn_two" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let q = std.sync.Channel.new<str>(1)
+        let out = scope { let t = fork { rt_send_from_child(q) }; let out = rt_recv(q, "closed"); t.join_ok(); out }
+        q.release()
+        assert out == "ZOMG"
+    }
+}
+
+/// Sends from a thread 10 ms from now, and waits for it in the task that started that thread.
+priv fn rt_answer_from_thread(q: std.sync.Channel<str>) -> str needs { std.tasks.Tasks } {
+    scope {
+        let t = fork { std.tasks.blocking() { rt_pause(10); let _ = q.try_send("ZOMG") } }
+        let out = rt_recv(q, "closed")
+        t.join_ok()
+        out
+    }
+}
+// rt_basic.rs: spawn_remote. There the test ends with the counts of the queues, for which there is no counter here.
+test "rt_basic: spawn_remote" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let q = std.sync.Channel.new<str>(1)
+        let out = scope { let t = fork { rt_answer_from_thread(q) }; t.join_ok() }
+        q.release()
+        assert out == "ZOMG"
+    }
+}
+
+// rt_basic.rs: shutdown_on_panic
+test "rt_basic: shutdown_on_panic" {
+    provide { std.sys.Host, std.os.Libc, std.test.TrapChild, std.tasks.PoolTasks } {
+        std.r#test.expect_trap_msg("index 1 out of bounds") { rt_trap_beside_wait() }
+    }
+}
+/// A task traps while the scope's owner waits for something that never comes.
+priv fn rt_trap_beside_wait() needs { std.tasks.Tasks } {
+    let never = std.sync.Channel.new<bool>(1)
+    scope { let t = fork { rt_trap(1) }; let _ = rt_recv(never, false); t.join_ok() }
+    never.release()
+}
+
+/// The order in which eight tasks end that each give way a few times.
+priv fn rt_order() -> Vec<u64> needs { std.tasks.Tasks } {
+    let q = std.sync.Channel.unbounded<u64>()
+    let order: Vec<u64> = []
+    scope {
+        let ts = rt_tasks()
+        for i in 0..8u64 { ts.push_linear(fork { for _ in 0..3 { std.tasks.fiber_yield() }; let _ = q.try_send(i) }) }
+        rt_join(move ts)
+    }
+    while q.try_recv() is .Ok(i) { order.push(i) }
+    q.release()
+    order
+}
+// rt_basic.rs: rng_seed, rng_seed_multi_enter. The seed picks the order of the tasks: the same one gives the same
+// orders, one after the other, and some other seed gives another.
+test "rt_basic: rng_seed and rng_seed_multi_enter" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if polled_start() {
+            std.tasks.fiber_seed(7)
+            let a1 = rt_order()
+            let a2 = rt_order()
+            std.tasks.fiber_seed(7)
+            let b1 = rt_order()
+            let b2 = rt_order()
+            assert a1.len() == 8 && a1 == b1 && a2 == b2
+            let other = false
+            for seed in 8..18u64 { std.tasks.fiber_seed(seed); if rt_order() != a1 { other = true } }
+            assert other
+        }
+    }
+}
+
+// rt_common_before_park.rs: wake_from_other_thread_block_on
+test "rt_common_before_park: wake_from_other_thread_block_on" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let n = myaku.Notify.new()
+        let woken = scope {
+            let t = fork { std.tasks.blocking() { rt_pause(5); n.notify_one() } }
+            let woken = (myaku.time.timeout(std.time.seconds(20)) { n.wait()? } catch { _ => .None }) is .Some(_)
+            t.join_ok()
+            woken
+        }
+        n.release()
+        assert woken
+    }
+}
+
+/// Sends every four bytes back until the other side has closed.
+priv fn rt_echo(raw: i32) needs { std.sys.Net } {
+    let c = std.os.from_raw(raw)
+    loop {
+        let b = std.bytes.Bytes.new()
+        while b.len() < 4 { let n = std.sys.Net.recv_upto(c, mut b, 4 - b.len()) catch { _ => 0 }; if n == 0 { break } }
+        if b.len() < 4 { break }
+        let _ = try std.sys.Net.send(c, b.view_of())
+    }
+    std.sys.Net.close_quiet(move c)
+}
+/// Sends four bytes and waits for them, `rounds` times. How often they came back.
+priv fn rt_ping(port: u16, rounds: u64) -> u64 needs { std.sys.Net } {
+    let c = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch { _ => return 0 }
+    let done = 0u64
+    for _ in 0..rounds {
+        let _ = try std.sys.Net.send(c, std.bytes.of_str("ping"))
+        let b = std.bytes.Bytes.new()
+        while b.len() < 4 { let n = std.sys.Net.recv_upto(c, mut b, 4 - b.len()) catch { _ => 0 }; if n == 0 { break } }
+        if b.len() == 4 { done += 1 }
+    }
+    std.sys.Net.close_quiet(move c)
+    done
+}
+/// 16 clients send and receive while eight tasks give way in a loop. How many answers they got.
+priv fn rt_busy_echo() -> u64 needs { std.tasks.Tasks, std.sys.Net } fails { std.sys.IoError } {
+    let (l, port) = rt_listen()?
+    let done = Atomic.new<bool>(false)
+    let answers = Atomic.new<u64>(0)
+    // On threads a task that only gives way keeps its thread busy, so there are 3.
+    let load = if rt_schedulers() > 0 { 8u64 } else { 3 }
+    scope {
+        let ts = rt_tasks()
+        for _ in 0..load { ts.push_linear(fork { rt_spin(done) }) }
+        let clients = rt_tasks()
+        for _ in 0..16 {
+            clients.push_linear(fork { let _ = answers.fetch_add(rt_ping(port, 16), std.sync.Ordering.SeqCst) })
+        }
+        for _ in 0..16 {
+            if (try std.sys.Net.accept(l)) is .Ok(c) { let raw = std.os.into_raw(move c); ts.push_linear(fork { rt_echo(raw) }) }
+        }
+        rt_join(move clients)
+        rt_set(done)
+        rt_join(move ts)
+    }
+    std.sys.Net.close_quiet(move l)
+    rt_count(answers)
+}
+// rt_busy_tick.rs: multi_thread_busy_tick, current_thread_busy_tick. There a turn takes one event of the kernel at a
+// time. How many a turn takes cannot be set here.
+test "rt_busy_tick: multi_thread_busy_tick and current_thread_busy_tick" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert rt_busy_echo()? == 256 }
+}
+
+// rt_time_start_paused.rs: test_start_paused
+test "rt_time_start_paused: test_start_paused" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if polled_start() {
+            let same = myaku.testkit.paused() {
+                let now = time_now()
+                let same = true
+                for _ in 0..5 { rt_compute(1_000_000); if time_now() != now { same = false } }
+                same
+            }
+            assert same
+        }
+    }
+}
+/// Computes `n` steps, which takes time whatever the clock says.
+priv fn rt_compute(n: u64) { let x = 1u64; for _ in 0..n { x = std.u64.black_box(x ^ (x << 5) ^ 77) } }
+/// Holds the thread for `ms` milliseconds without a wait. Not for a stopped clock.
+priv fn rt_real_pause(ms: u64) needs { std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    while std.sys.Clock.now() < t0 + ms * TIME_MS {}
+}
+
+/// Accepts in a scope that is cancelled. What the error says of itself.
+priv fn rt_accept_when_ending() -> Option<bool> needs { std.tasks.Tasks, std.sys.Net } fails { std.sys.IoError } {
+    let (l, _) = rt_listen()?
+    let said = Atomic.new<u64>(0)
+    std.tasks.TaskSet.run<u64, (), ()>(.{}, { move _ => {
+        while !std.tasks.scope_cancelled() { rt_pause(1) }
+        match (try std.sys.Net.accept(l)) {
+            .Ok(c) => std.sys.Net.close_quiet(move c),
+            .Err(e) => said.store(if e.is_cancelled() { 1 } else { 2 }, std.sync.Ordering.SeqCst),
+        }
+    } }) { set => let p = set.spawner(); let _ = p.start(0); p.release() }
+    std.sys.Net.close_quiet(move l)
+    if rt_count(said) == 0 { .None } else { .Some(rt_count(said) == 1) }
+}
+// rt_shutdown_err.rs: test_is_rt_shutdown_err
+test "rt_shutdown_err: test_is_rt_shutdown_err" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert rt_accept_when_ending()? == .Some(true) }
+}
+
+// rt_shutdown_err.rs: test_is_not_rt_shutdown_err, test_other_error_kinds_and_strings. There is no text to compare
+// here, so the kinds are what is left: not found, timed out, interrupted, broken pipe, refused, reset.
+test "rt_shutdown_err: test_is_not_rt_shutdown_err and test_other_error_kinds_and_strings" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for code in [2i32, 110, 4, 32, 111, 104] { assert !std.sys.io_of(code, "the scope was cancelled").is_cancelled() }
+    }
+}
+
+// rt_local.rs: test_spawn_local_in_runtime
+test "rt_local: test_spawn_local_in_runtime" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let q = std.sync.Channel.new<u64>(1)
+        let got = std.tasks.pinned() {
+            scope { let t = fork { std.tasks.pinned() { rt_yield(); let _ = q.try_send(5) } }; let got = rt_recv(q, 0); t.join_ok(); got }
+        }
+        q.release()
+        assert got == 5
+    }
+}

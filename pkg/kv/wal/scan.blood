@@ -113,11 +113,11 @@ priv fn wal_logical_before(p: u64) -> u64 {
 
 /// Whether header byte `i` of a frame a writer would append at `seq` may hold `b`. Only the
 /// magic, version, checksum code, flags, top `body_len` cap bits, and `base_seq` are fixed.
-priv fn wal_header_byte_ok(i: u64, b: u8, seq: u64) -> bool {
+priv fn wal_header_byte_ok(i: u64, b: u8, seq: u64, marked: bool) -> bool {
     if i < 4u64 { return b == WAL_MAGIC[i] }
     if i == 4u64 || i == 5u64 { return b.to_u64() == ((WAL_VERSION.to_u64() >> ((i - 4u64) * 8u64)) & 0xffu64) }
     if i == 6u64 { return b <= 1u8 }
-    if i == 7u64 { return b <= WAL_FLAG_SYNCED }
+    if i == 7u64 { return wal_flags_ok(b, marked) }
     if i == 15u64 { return b <= 0x3fu8 }
     if i >= 16u64 && i < 24u64 { return b.to_u64() == ((seq >> ((i - 16u64) * 8u64)) & 0xffu64) }
     true
@@ -151,7 +151,7 @@ priv fn wal_whole_tail_is_torn(rel_avail: u64, at: u64, body_len: u64, tlen: u64
     zs <= wal_phys_at(tag_off) || (last_sec >= WAL_HEAD_BYTES && zs <= last_sec)
 }
 
-/// What the header of the frame expected at frame offset `at` (base_seq `seq`) shows of it.
+/// What the header of the frame expected at offset `at` of the bytes read (base_seq `seq`) shows of it.
 @derive(Copy)
 priv enum WalTailHead {
     /// Not a header this log would write next: a stray byte, a foreign or impossible header, a wrong seq.
@@ -162,27 +162,27 @@ priv enum WalTailHead {
     Whole { csum: ChecksumKind, body_len: u64, op_count: u32 },
 }
 
-priv fn wal_tail_head(body: [u8], at: u64, seq: u64, logical_zs: u64, mut work: WalScanWork) -> WalTailHead {
+priv fn wal_tail_head(body: [u8], at: u64, seq: u64, place: WalPlace, logical_zs: u64, mut work: WalScanWork) -> WalTailHead {
     work.header_probes += 1u64
     let h_end: u64 = if body.len - at < WAL_HEADER_LEN { body.len } else { at + WAL_HEADER_LEN }
     let written: u64 = if logical_zs < h_end {
         if logical_zs < at { at } else { logical_zs }
     } else { h_end }
     for k: u64 in at..written {
-        if !wal_header_byte_ok(k - at, body[k], seq) { return WalTailHead.Bad }
+        if !wal_header_byte_ok(k - at, body[k], seq, place.marked) { return WalTailHead.Bad }
     }
     if written > at + 16u64 {
         let bl: u64 = std.bytes.load_u64_le(body, at + 8u64)
-        if bl < WAL_OP_HDR_LEN || bl > WAL_MAX_BODY_LEN { return WalTailHead.Bad }
+        if (bl < WAL_OP_HDR_LEN && !(place.marked && bl == 0u64)) || bl > WAL_MAX_BODY_LEN { return WalTailHead.Bad }
     }
     if written >= at + 28u64 {
         let bl: u64 = std.bytes.load_u64_le(body, at + 8u64)
         let bseq: u64 = std.bytes.load_u64_le(body, at + 16u64)
         let ops: u32 = std.bytes.load_u32_le(body, at + 24u64)
-        if bseq != seq || !wal_header_fields_ok(bl, bseq, ops) { return WalTailHead.Bad }
+        if bseq != seq || !wal_read_fields_ok(bl, bseq, ops, place.marked) { return WalTailHead.Bad }
     }
-    if fits_to(body.len, at, WAL_HEADER_LEN) && wal_header_crc_ok(body, at) {
-        match wal_decode_header_at(body, at) {
+    if fits_to(body.len, at, WAL_HEADER_LEN) && wal_header_crc_ok(body, at, place) {
+        match wal_decode_header_at(body, at, place) {
             .Some(hdr) => {
                 if hdr.base_seq != seq { return WalTailHead.Bad }
                 return WalTailHead.Whole { csum: hdr.csum, body_len: hdr.body_len, op_count: hdr.op_count }
@@ -198,9 +198,16 @@ priv fn wal_tail_head(body: [u8], at: u64, seq: u64, logical_zs: u64, mut work: 
 
 /// Whether the bytes after the last whole frame are what a crash leaves behind. `phys` is the file
 /// after its segment header, `body` its frame bytes ([[wal_unmark]]), and the tail starts at frame
-/// offset `at`, where the frame with base_seq `seq` would go. A crash cuts an append short or loses
-/// trailing sectors of it (leaving zeros to the end of the file), never an interior hole followed
-/// by non-zero bytes, so the tail is torn exactly when:
+/// offset `at`, where the frame with base_seq `seq` would go. A crash cuts an append short, loses
+/// trailing sectors of it ([[wal_tail_is_cut]]), or loses any other sectors of what was not synced
+/// yet. Only a marked segment can tell the last kind from damage ([[wal_tail_hole_is_torn]]); in a
+/// plain one it is refused.
+priv fn wal_tail_is_torn(phys: [u8], body: [u8], at: u64, seq: u64, marked: bool, mut work: WalScanWork) -> bool {
+    wal_tail_is_cut(phys, body, at, seq, marked, mut work) || (marked && wal_tail_hole_is_torn(phys, at, seq))
+}
+
+/// Whether the tail is an append cut short, or one that lost its trailing sectors (zeros to the end
+/// of the file), which is so exactly when:
 /// - it is all zero, or
 /// - every sector touching the written prefix `[ps, zs)` past the first carries [[WAL_SECTOR_MARK]]
 ///   (no lost or unmarked sector is followed by any non-zero byte), and
@@ -208,10 +215,11 @@ priv fn wal_tail_head(body: [u8], at: u64, seq: u64, logical_zs: u64, mut work: 
 ///   expected next frame, or the header is whole with a valid CRC and plausible lengths, every
 ///   written op header in the body prefix is consistent with `body_len` and `op_count`, and the
 ///   frame runs past EOF or lost its trailing sector or whole tag to the zeros ending the file.
-/// Anything else (any non-zero byte after a lost sector, an impossible or inconsistent header, a
+/// This says no to anything else (any non-zero byte after a lost sector, an impossible or inconsistent header, a
 /// flipped bit in a written frame whatever zeros its value holds, a stray byte, a foreign header, a
-/// wrong sequence) is damage: recovery refuses it as `Corrupt` with the file untouched.
-priv fn wal_tail_is_torn(phys: [u8], body: [u8], at: u64, seq: u64, mut work: WalScanWork) -> bool {
+/// wrong sequence). Unless [[wal_tail_hole_is_torn]] explains it, that is damage: recovery refuses it
+/// as `Corrupt` with the file untouched.
+priv fn wal_tail_is_cut(phys: [u8], body: [u8], at: u64, seq: u64, marked: bool, mut work: WalScanWork) -> bool {
     let ps: u64 = wal_phys_end(at)
     if ps >= phys.len { return true }
     let zs: u64 = wal_zero_suffix(phys, ps)
@@ -225,7 +233,7 @@ priv fn wal_tail_is_torn(phys: [u8], body: [u8], at: u64, seq: u64, mut work: Wa
         s += WAL_SECTOR
     }
     let logical_zs: u64 = wal_logical_before(zs)
-    match wal_tail_head(body, at, seq, logical_zs, mut work) {
+    match wal_tail_head(body, at, seq, WalPlace { marked, start: at }, logical_zs, mut work) {
         WalTailHead.Bad => false
         WalTailHead.Cut => true
         WalTailHead.Whole { csum, body_len, op_count } => {
@@ -236,13 +244,13 @@ priv fn wal_tail_is_torn(phys: [u8], body: [u8], at: u64, seq: u64, mut work: Wa
     }
 }
 
-priv fn wal_scan_and_collect_counted(phys: [u8], min_seq: u64, mut work: WalScanWork) -> (WalScan, Vec<WalFrame>, Vec<u8>) fails { Error } {
+priv fn wal_scan_and_collect_counted(phys: [u8], min_seq: u64, marked: bool, mut work: WalScanWork) -> (WalScan, Vec<WalFrame>, Vec<u8>) fails { Error } {
     if phys.len == 0u64 {
         return (WalScan { valid_end: 0u64, last_seq: min_seq, frame_count: 0u64, had_torn_tail: false }, Vec.new<WalFrame>(), Vec.new<u8>())
     }
     let body: Vec<u8> = wal_unmark(phys)?
     let out: Vec<WalFrame> = Vec.with_capacity<WalFrame>(body.len() / 256u64 + 8u64)
-    let (at, last_seq) = wal_scan_frames(phys, body.view_of(), min_seq, mut out, mut work)?
+    let (at, last_seq) = wal_scan_frames(phys, body.view_of(), min_seq, marked, mut out, mut work)?
     let valid_end: u64 = wal_phys_end(at)
     (WalScan { valid_end, last_seq, frame_count: out.len(), had_torn_tail: valid_end < phys.len }, out, body)
 }
@@ -253,9 +261,9 @@ priv fn wal_scan_and_collect_counted(phys: [u8], min_seq: u64, mut work: WalScan
 /// the last whole frame are cut off only when [[wal_tail_is_torn]] says a crash left them; any
 /// other unreadable tail fails `Corrupt`. Deciding from the first bad frame and the frame chain
 /// after it keeps the scan linear however many forged headers follow.
-priv fn wal_scan_and_collect(phys: [u8], min_seq: u64) -> (WalScan, Vec<WalFrame>, Vec<u8>) fails { Error } {
+priv fn wal_scan_and_collect(phys: [u8], min_seq: u64, marked: bool) -> (WalScan, Vec<WalFrame>, Vec<u8>) fails { Error } {
     let work: WalScanWork = WalScanWork { header_probes: 0u64, bytes_hashed: 0u64, tail_steps: 0u64 }
-    wal_scan_and_collect_counted(phys, min_seq, mut work)?
+    wal_scan_and_collect_counted(phys, min_seq, marked, mut work)?
 }
 
 /// Whether every sector frame bytes `[at, end)` touch past the first carries [[WAL_SECTOR_MARK]].
@@ -274,17 +282,16 @@ priv fn wal_frame_marked(phys: [u8], at: u64, end: u64) -> bool {
 
 /// Walks the whole, marked frames from the start of `bytes` (the frame bytes of `phys`), checking
 /// the sequence chain, then judges what follows the last one. Answers its end and the last seq.
-priv fn wal_scan_frames(phys: [u8], bytes: [u8], min_seq: u64, mut out: Vec<WalFrame>, mut work: WalScanWork) -> (u64, u64) fails { Error } {
+priv fn wal_scan_frames(phys: [u8], bytes: [u8], min_seq: u64, marked: bool, mut out: Vec<WalFrame>, mut work: WalScanWork) -> (u64, u64) fails { Error } {
     let at: u64 = 0u64
     let last_seq: u64 = min_seq
     let has_prev: bool = false
     let prev_end_seq: u64 = 0u64
     loop {
-        match wal_frame_at_counted(bytes, at, mut work) {
+        match wal_frame_at_counted(bytes, at, marked, mut work) {
             .Some(f) => {
                 if !wal_frame_marked(phys, at, f.end) { break }
-                if f.op_count == 0u32 || f.base_seq == 0u64 || f.base_seq > MAX_SEQ
-                    || f.op_count.to_u64() - 1u64 > MAX_SEQ - f.base_seq {
+                if !wal_read_fields_ok(f.body_len, f.base_seq, f.op_count, marked) {
                     fail Error.Corrupt
                 }
                 if !has_prev && f.base_seq <= min_seq {
@@ -293,7 +300,7 @@ priv fn wal_scan_frames(phys: [u8], bytes: [u8], min_seq: u64, mut out: Vec<WalF
                 if has_prev && f.base_seq != prev_end_seq + 1u64 {
                     fail Error.Corrupt
                 }
-                let end_seq: u64 = f.base_seq + f.op_count.to_u64() - 1u64
+                let end_seq: u64 = f.base_seq - 1u64 + f.op_count.to_u64()
                 prev_end_seq = end_seq
                 has_prev = true
                 if end_seq > last_seq { last_seq = end_seq }
@@ -303,13 +310,13 @@ priv fn wal_scan_frames(phys: [u8], bytes: [u8], min_seq: u64, mut out: Vec<WalF
             .None => break
         }
     }
-    if wal_phys_end(at) < phys.len && !wal_tail_is_torn(phys, bytes, at, sat_add_u64(last_seq, 1u64), mut work) { fail Error.Corrupt }
+    if wal_phys_end(at) < phys.len && !wal_tail_is_torn(phys, bytes, at, sat_add_u64(last_seq, 1u64), marked, mut work) { fail Error.Corrupt }
     (at, last_seq)
 }
 
-/// Scans `phys` and enforces foreign-format, future-version, and mid-log-hole refusal.
+/// Scans `phys`, the frames of a plain segment, and enforces foreign-format, future-version, and mid-log-hole refusal.
 priv fn wal_scan_and_check(phys: [u8], min_seq: u64) -> WalScan fails { Error } {
-    let (scan, _frames, _body) = wal_scan_and_collect(phys, min_seq)?
+    let (scan, _frames, _body) = wal_scan_and_collect(phys, min_seq, false)?
     scan
 }
 
@@ -318,7 +325,7 @@ priv fn wal_scan_and_check(phys: [u8], min_seq: u64) -> WalScan fails { Error } 
 priv fn wal_scan_and_check_counted(phys: [u8], min_seq: u64) -> (std.Result<WalScan, Error>, WalScanWork) {
     let work: WalScanWork = WalScanWork { header_probes: 0u64, bytes_hashed: 0u64, tail_steps: 0u64 }
     let res: std.Result<WalScan, Error> = try {
-        let (scan, _frames, _body) = wal_scan_and_collect_counted(phys, min_seq, mut work)?
+        let (scan, _frames, _body) = wal_scan_and_collect_counted(phys, min_seq, false, mut work)?
         std.Result<WalScan, Error>.Ok { value: scan }
     } catch { e => std.Result<WalScan, Error>.Err { error: e } }
     (res, work)

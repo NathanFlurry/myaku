@@ -211,12 +211,9 @@ test "wait_any in an already-cancelled scope fails Cancelled before looking at i
             let found = io_slot_find_kind(s, ib, WAIT_KIND_INBOX);
             let cell = if found is .Some(v) { s.rows[v].cell } else { 0u64 };
             let kept = cell != 0u64 && std.rt.atomic_load_at<u32>(cell + INBOX_PENDING, Ordering.Acquire) != 0u32;
-            // A parked round that lost to an overlapping cancel hands a won signal back.
-            let took = inbox_take(cell);
-            wait_give_back(s, ib);
-            let back = took && std.rt.atomic_load_at<u32>(cell + INBOX_PENDING, Ordering.Acquire) != 0u32;
+            // fork:fiber: nothing is handed back any more, see wait_any_link_tests.blood for a parked round.
             let ok = wt_close(move s);
-            if ok && gated && kept && back { r } else { WT_IOERR }
+            if ok && gated && kept { r } else { WT_IOERR } // fork:fiber
         };
         assert res == WT_CANCELLED;
     }
@@ -775,70 +772,7 @@ test "stress: channel sends racing scope cancels and short deadlines lose no ite
     }
 }
 
-test "wait_restore_taken preserves queued FIFO order, bound ready bit, latched IO hit, and inbox signal" {
-    provide { std.sys.Poll.Test } {
-        let page = wt_page();
-        let s = IoSlot.new();
-        assert std.rt.io_slot_bind(mut s, page, 3u64);
-        let bit = 1u64 << 3u64;
-        let ibs: Vec<WaitSource> = [];
-        for k in 0u64..66u64 { ibs.push(s.inbox()) }
-        for k in 0u64..66u64 { assert wt_fire(s, ibs[k]) }
-        let out: Vec<WaitSource> = [];
-        assert wt_turn(mut s, mut out) == 64u64;
-        // ibs[64] is at the head of the backlog ahead of ibs[65].
-        assert wt_remove(mut s, ibs[65]);
-        let slot64 = match io_slot_find(s, ibs[64]) { .Some(v) => v, .None => 0u64 };
-        let prev64 = s.rows[slot64];
-        let saved_head = s.head;
-        let q = prev64;
-        q.queued = false;
-        q.hit = false;
-        s.rows[slot64] = q;
-        io_slot_settle(mut s);
-        assert (wt_bits(page, std.rt.POOL_IOSLOT_READY_OFF) & bit) == 0u64;
-        // Rolling back must restore the row, head, and bound ready bit without re-queueing at the back.
-        wait_restore_taken(mut s, slot64, prev64, saved_head, ibs[64]);
-        assert (wt_bits(page, std.rt.POOL_IOSLOT_READY_OFF) & bit) != 0u64;
-        assert wt_fire(s, ibs[0]);
-        assert wt_turn(mut s, mut out) == 2u64 && out[0] == ibs[64] && out[1] == ibs[0];
-        assert (wt_bits(page, std.rt.POOL_IOSLOT_READY_OFF) & bit) == 0u64;
-
-        // Rolling back a latched IO row restores hit without queueing it.
-        let io_row = IoRow {
-            gen: 1u32, kind: WAIT_KIND_IO, live: true, hit: true, queued: false, armed: false,
-            fd: -1, due: 0u64, cell: 0u64, qpos: 0u64,
-        };
-        let io_slot = s.rows.len();
-        s.rows.push(io_row);
-        let cleared = io_row;
-        cleared.hit = false;
-        s.rows[io_slot] = cleared;
-        wait_restore_taken(mut s, io_slot, io_row, s.head, wait_source_make(WAIT_KIND_IO, io_slot, 1u32));
-        assert s.rows[io_slot].hit && !s.rows[io_slot].queued;
-        let dead = io_row;
-        dead.live = false;
-        s.rows[io_slot] = dead;
-
-        // Rolling back a non-queued inbox take restores INBOX_PENDING.
-        let ib = s.inbox();
-        assert wt_fire(s, ib);
-        let ib_slot = match io_slot_find_kind(s, ib, WAIT_KIND_INBOX) { .Some(v) => v, .None => 0u64 };
-        let ib_prev = s.rows[ib_slot];
-        assert inbox_take(ib_prev.cell);
-        wait_restore_taken(mut s, ib_slot, ib_prev, s.head, ib);
-        assert std.rt.atomic_load_at<u32>(ib_prev.cell + INBOX_PENDING, Ordering.Acquire) != 0u32;
-
-        // Rolling back timer and channel is a no-op (nothing mutated on take).
-        let tm = s.timer(0u64);
-        let tm_slot = match io_slot_find(s, tm) { .Some(v) => v, .None => 0u64 };
-        wait_restore_taken(mut s, tm_slot, s.rows[tm_slot], s.head, tm);
-        assert wt_wait(mut s, [tm], .None) == 0u64;
-
-        assert wt_close(move s);
-        std.rt.cell_free(page);
-    }
-}
+// fork:fiber: the test of `wait_restore_taken` went with it. A wait never puts back what it took.
 
 test "IoSlot inbox_n tracks add and remove and still delivers inbox signals after dropping to zero" {
     provide { std.sys.Poll.Live, std.sys.Clock.Live } {

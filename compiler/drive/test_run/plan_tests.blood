@@ -1651,7 +1651,7 @@ test "K2 pipes summarize plain passes but preserve test output and listings" {
     let pass = k2_reduce(move r)
     let compact = k2_render(pass, .Compact)
     assert compact.code == 0
-    assert compact.text == "ok listed=0 picked=60 executed=60 passed=60 failed=0 skipped=0 refused=0\n"
+    assert compact.text == "ok listed=0 picked=60 executed=60 passed=60 failed=0 skipped=0 refused=0 vm=60\n"
     assert k2_render(pass, .Tty).text.contains("t59 (depth 0, Direct)")
     assert k2_render(pass, .Json).text.contains("\"name\":\"t59\"")
     let last = pass.choices[59].clone()
@@ -1666,7 +1666,7 @@ test "K2 pipes summarize plain passes but preserve test output and listings" {
     let mixed_compact = k2_render(mixed_r.clone(), .Compact)
     // A passing Auto cutover is a plain pass in compact output; tty keeps the route and its reason.
     assert mixed_compact.code == 0
-    assert mixed_compact.text == "ok listed=0 picked=60 executed=60 passed=60 failed=0 skipped=0 refused=0\n"
+    assert mixed_compact.text == "ok listed=0 picked=60 executed=60 passed=60 failed=0 skipped=0 refused=0 vm=59 native=1\n"
     assert k2_render(mixed_r.clone(), .Tty).text.contains("cutover to native: VM step-budget cutover")
     assert k2_render(mixed_r, .Tty).text.contains("t0 (depth 0, Direct)")
     last.observation = .None
@@ -2868,7 +2868,7 @@ test "K2 receipt renders stack header, locals, and truncation markers cleanly wi
         }]
     })
     let pass_text = k2_render(pass_r, .Compact).text
-    assert pass_text == "ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0\n"
+    assert pass_text == "ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0 vm=1\n"
     let fail_obs = blood.runner.TestObservation {
         engine: .Vm, stop: .Failed, ran: 1, detail: "assertion_failed: 1 != 2"
         frames: [
@@ -5368,7 +5368,7 @@ test "K2 slowest ranks elapsed_ms desc then name asc, truncates, renders compact
         choices: [K2Choice { name: "app.slow", id: "1:1", depth: 0, reason: .Direct, cases: 1, tier: .Some(.Pure), engine: .Some(.Vm), observation: .Some(obs) }]
     })
     let base_compact = k2_render(base, .Compact).text
-    assert base_compact == "ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0\n"
+    assert base_compact == "ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0 vm=1\n"
     let base_json = k2_render(base, .Json).text
     assert !base_json.contains("\"slowest\"")
     // Requested slowest with empty list (e.g. all cached) keeps compact one-line and emits empty JSON array.

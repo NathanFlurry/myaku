@@ -911,7 +911,7 @@ priv fn sg_join_member(i: u64, was_dirty: bool, phase: u64, phase_widen: bool, f
     let active_after = ws.active
     wstate[i] = Option.Some { value: ws }
     let _ = std.mem.replace<Option<TypeMemo>>(mut join_memos[i], move jm)
-    if overflow { fail SccGap { member: i, gap: sg_gap(0, blood.Feature.Budget) } }
+    if overflow { fail SccGap { member: i, gap: sg_view_gap() } }
     commit_joined(i, move joined, active_after, prev_active, widen, phase, readers_i, mut cur, mut seed_gen, mut dirty, mut held, mut join_needed, mut last_join_phase, mut last_join_widen, mut trash)
 }
 
@@ -1183,7 +1183,7 @@ priv fn solve_scc_sigs_with_options(members: Vec<SccMemberInput>, width: u64, fa
                                 let ws_active = ws.active
                                 wstate[i] = Option.Some { value: ws }
                                 join_memos[i] = jm_back
-                                if ws_overflow { fail SccGap { member: i, gap: sg_gap(0, blood.Feature.Budget) } }
+                                if ws_overflow { fail SccGap { member: i, gap: sg_view_gap() } }
                                 let joined = std.mem.replace<Option<blood.FactsSig>>(mut jslots[j].out, Option.None) ?? fail sg_malformed(0)
                                 if commit_joined(i, move joined, ws_active, jslots[j].prev_active, false, phase, readers[i], mut cur, mut seed_gen, mut dirty, mut held, mut join_needed, mut last_join_phase, mut last_join_widen, mut trash) { changed = true }
                             }

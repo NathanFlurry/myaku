@@ -1,0 +1,758 @@
+/// Deadlines, shields and helper calls on both task layers.
+namespace std.tasks
+
+priv fn hour() needs { Tasks } fails { Cancelled } { sleep(std.time.seconds(3600))? }
+
+/// `.None` within the time limit of the test: the deadline ends a wait of an hour, and only that wait.
+priv fn deadline_ends_a_wait() needs { Tasks, std.test.Asserts } {
+    let got = with_deadline<u64>(std.sync.wait_clock_ns() + 5_000_000) { { let _ = try hour() }; 1 }
+    assert got is .None
+    assert !scope_cancelled()
+    let far = std.sync.wait_clock_ns() + 60_000_000_000
+    assert with_deadline<u64>(far) { 7 } == .Some(7)
+}
+
+/// The scope around the call ends a wait inside it too, long before the deadline.
+priv fn outer_cancel_reaches_in() needs { Tasks, std.test.Asserts } {
+    let far = std.sync.wait_clock_ns() + 3_600_000_000_000
+    let ended = scope {
+        let tok = scope_token()
+        let t = fork { with_deadline<bool>(far) { (try hour()) is .Err } }
+        let _ = try sleep(std.time.millis(2))
+        Tasks.cancel(tok)
+        t.join_ok()
+    }
+    assert ended == .Some(true)
+}
+
+/// A sleep inside a shield completes in a cancelled scope; the same sleep outside it does not.
+priv fn shield_keeps_a_wait() needs { Tasks, std.test.Asserts } {
+    scope {
+        Tasks.cancel(scope_token())
+        assert (try sleep(std.time.millis(1))) is .Err
+        assert (try { shielded() { sleep(std.time.millis(1))? }? }) is .Ok
+        assert shielded<Option<u64>>() { with_deadline<u64>(std.sync.wait_clock_ns() + 60_000_000_000) { 3 } } == .Some(3)
+        // A deadline inside the shield still ends a wait.
+        assert shielded<bool>() { with_deadline<u64>(std.sync.wait_clock_ns() + 5_000_000) { { let _ = try hour() }; 1 } is .None }
+        assert scope_cancelled()
+    }
+}
+
+priv fn blocking_answers() needs { Tasks, std.test.Asserts } {
+    let base = 40u64
+    assert blocking<u64>() { base + 2 } == 42
+}
+
+priv fn all_of_them() needs { Tasks, std.test.Asserts } {
+    deadline_ends_a_wait()
+    outer_cancel_reaches_in()
+    shield_keeps_a_wait()
+    blocking_answers()
+}
+
+test "a deadline, a shield and a helper call do what they say on stackful tasks" {
+    if std.os.target_os() == 3u8 { return }
+    provide { Tasks = FiberTasks } { scope {
+        let t = fork { all_of_them() }
+        t.join_ok()
+    } }
+}
+
+test "a deadline, a shield and a helper call do what they say on the thread layer" {
+    if std.os.target_os() == 3u8 { return }
+    provide { Tasks = PoolTasks } { all_of_them() }
+}
+
+/// Opens short deadline scopes on a helper thread until `until`.
+priv fn helper_scopes(until: u64) {
+    while std.sync.wait_clock_ns() < until {
+        let _ = with_deadline<bool>(until + 100_000) {
+            let f = std.sync.WaitFlag.new()
+            let _ = f.wait_cancel(.Some(1_000))
+            std.sync.WaitFlag.close(move f)
+            true
+        }
+    }
+}
+
+/// How many of `rounds` deadlines passed before their block ended. Each comes due while helper threads open scopes under
+/// it, so the cancel and the helpers want the same lock.
+priv fn cut_over_helpers(rounds: u64, helpers: u64, after_ns: u64) -> u64 needs { Tasks } {
+    let cut = 0u64
+    for _ in 0..rounds {
+        let now = std.sync.wait_clock_ns()
+        let r = with_deadline_strict<()>(now + after_ns) {
+            scope {
+                let ts = Vec.new_linear<Task<(), NoError>>()
+                for _ in 0..helpers { ts.push_linear(fork { blocking<()>() { helper_scopes(now + 1_200_000) } }) }
+                ts.drain_with { move t => t.join_ok() }
+            }
+        }
+        if r is .None { cut += 1 }
+    }
+    cut
+}
+
+test "a deadline comes due while helper threads open scopes under it, on stackful tasks" {
+    if std.os.target_os() == 3u8 { return }
+    provide { Tasks = FiberTasks } { scope {
+        let t = fork { (cut_over_helpers(1_000, 8, 1_000_000), cut_over_helpers(20, 8, 60_000_000_000)) }
+        assert t.join_ok() == (1_000, 0)
+    } }
+}
+
+test "a deadline comes due while helper threads open scopes under it, on the thread layer" {
+    if std.os.target_os() == 3u8 { return }
+    provide { Tasks = PoolTasks } { assert (cut_over_helpers(1_000, 8, 1_000_000), cut_over_helpers(20, 8, 60_000_000_000)) == (1_000, 0) }
+}
+
+/// Many deadlines due at once, some closed by their tasks before the cancel they asked for has run.
+priv fn deadlines_together(n: u64) -> u64 needs { Tasks } {
+    let at = std.sync.wait_clock_ns() + 2_000_000
+    let cut = 0u64
+    scope {
+        let ts = Vec.new_linear<Task<bool, NoError>>()
+        for i in 0..n {
+            ts.push_linear(fork {
+                with_deadline_strict<()>(at) {
+                    if i % 2 == 0 { let _ = try hour() } else { while std.sync.wait_clock_ns() < at { fiber_yield() } }
+                } is .None
+            })
+        }
+        ts.drain_with { move t => if t.join_ok() { cut += 1 } }
+    }
+    cut
+}
+
+test "a thousand deadlines come due together on stackful tasks" {
+    if std.os.target_os() == 3u8 { return }
+    provide { Tasks = FiberTasks } { scope {
+        let t = fork { deadlines_together(1_000) }
+        assert t.join_ok() == 1_000
+    } }
+}
+
+/// A read of a silent peer ends at the deadline.
+priv fn deadline_ends_a_read() -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+    defer std.sys.Net.close_quiet(move l)
+    let a = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(l)?), .None)?
+    defer std.sys.Net.close_quiet(move a)
+    let b = std.bytes.Bytes.new()
+    with_deadline<bool>(std.sync.wait_clock_ns() + 20_000_000) { (try std.sys.Net.recv_upto(a, mut b, 16)) is .Err } is .None
+}
+
+test "a deadline ends a socket read, on both layers" {
+    provide { std.sys.Host, Tasks = FiberTasks } { assert deadline_ends_a_read()? }
+    provide { std.sys.Host, Tasks = PoolTasks } { assert deadline_ends_a_read()? }
+}
+
+@derive(std.Eq, std.Show, Copy) priv struct Stopped { at: u64 }
+
+priv fn from_now(ns: u64) -> u64 { std.sync.wait_clock_ns() + ns }
+priv const FAR_NS: u64 = 3_600_000_000_000u64
+priv const SOON_NS: u64 = 5_000_000u64
+
+/// The nearer of two deadlines ends the wait, and only its own call says so.
+priv fn nested_deadlines() needs { Tasks, std.test.Asserts } {
+    // The inner one is nearer: the outer block goes on, and can wait again.
+    let outer = with_deadline<bool>(from_now(FAR_NS)) {
+        let inner = with_deadline<()>(from_now(SOON_NS)) { let _ = try hour() }
+        inner is .None && !scope_cancelled() && (try sleep(std.time.millis(1))) is .Ok
+    }
+    assert outer == .Some(true)
+    // The outer one is nearer: both blocks end, the inner in time by its own clock.
+    let kept = false
+    let cut = with_deadline<()>(from_now(SOON_NS)) {
+        let inner = with_deadline<bool>(from_now(FAR_NS)) { (try hour()) is .Err }
+        kept = inner == .Some(true) && scope_cancelled()
+    }
+    assert cut is .None && kept
+    assert !scope_cancelled()
+}
+
+/// Computes for `ns` and gives the other tasks turns meanwhile.
+priv fn busy_for(ns: u64) {
+    let until = from_now(ns)
+    while std.sync.wait_clock_ns() < until { fiber_yield() }
+}
+
+/// A late answer counts, and a block that failed fails the call, late or not.
+priv fn deadline_answers() needs { Tasks, std.test.Asserts } {
+    assert with_deadline<u64>(from_now(SOON_NS)) { busy_for(2 * SOON_NS); 9 } == .Some(9)
+    let failed = try with_deadline<u64>(from_now(FAR_NS)) { if job_id() != 0 { fail Stopped { at: 4 } }; 1 }
+    assert failed is .Err(e) && e == Stopped { at: 4 }
+    let failed_late = try with_deadline<u64>(from_now(SOON_NS)) { hour()?; 1 }
+    assert failed_late is .Err
+    assert !scope_cancelled()
+}
+
+/// The value comes back however late; the mark says whether the deadline cut a wait, not that it passed, and
+/// not that the scope around the call ended one.
+priv fn deadline_says_if_it_cut() needs { Tasks, std.test.Asserts } {
+    let slow = with_deadline_cut<u64>(from_now(200_000)) {
+        let until = from_now(1_000_000)
+        while std.sync.wait_clock_ns() < until { fiber_yield() }
+        9
+    }
+    assert slow == (9, false)
+    assert with_deadline_cut<bool>(from_now(SOON_NS)) { (try hour()) is .Err } == (true, true)
+    assert with_deadline_cut<u64>(from_now(FAR_NS)) { 7 } == (7, false)
+    let failed = try with_deadline_cut<u64>(from_now(FAR_NS)) { if job_id() != 0 { fail Stopped { at: 4 } }; 1 }
+    assert failed is .Err(e) && e == Stopped { at: 4 }
+    scope {
+        Tasks.cancel(scope_token())
+        assert with_deadline_cut<bool>(from_now(FAR_NS)) { (try hour()) is .Err } == (true, false)
+        // Late enough that on threads the fork that watches the clock is told of that cancel before the block waits.
+        let late = with_deadline_cut<bool>(from_now(FAR_NS)) {
+            let until = from_now(2_000_000)
+            while std.sync.wait_clock_ns() < until { fiber_yield() }
+            (try hour()) is .Err
+        }
+        assert late == (true, false)
+        // The scope around the call was told already, and this block meets no wait.
+        assert with_deadline_cut<u64>(from_now(FAR_NS)) { 7 } == (7, false)
+    }
+    // The outer deadline passes while the block of the inner one computes: no wait was cut, so neither says so.
+    let inner_cut = true
+    let outer = with_deadline_cut<u64>(from_now(SOON_NS)) {
+        let (value, cut) = with_deadline_cut<u64>(from_now(FAR_NS)) {
+            let until = from_now(3 * SOON_NS)
+            while std.sync.wait_clock_ns() < until { fiber_yield() }
+            9
+        }
+        inner_cut = cut
+        value
+    }
+    assert outer == (9, false) && !inner_cut
+    // A wait in a scope of the block's own counts as well.
+    let deep = with_deadline_cut<bool>(from_now(SOON_NS)) { scope { let t = fork { (try hour()) is .Err }; t.join_ok() } }
+    assert deep == (true, true)
+}
+
+/// The body writes a buffer of the caller's.
+priv fn deadline_fills_a_buffer() needs { Tasks, std.test.Asserts } {
+    let got: Vec<u64> = []
+    let done = with_deadline<()>(from_now(FAR_NS)) { for i in 0..10u64 { got.push(i); fiber_yield() } }
+    assert done is .Some && got.len() == 10
+    let cut = with_deadline<()>(from_now(SOON_NS)) { got.push(10); let _ = try hour(); got.push(11) }
+    assert cut is .None && got.len() == 12
+}
+
+/// A source fired by another task ends the block, one fired before does so at the first wait, and the
+/// scope around the call ends it too without the source being fired.
+priv fn source_ends_a_block() needs { Tasks, std.test.Asserts } {
+    let src = CancelSource.new()
+    assert with_cancel<u64>(src) { 5 } == .Some(5)
+    let cut = scope {
+        let t = fork { with_cancel<bool>(src) { (try hour()) is .Err } }
+        let _ = try sleep(std.time.millis(2))
+        src.cancel()
+        t.join_ok()
+    }
+    assert cut is .None && !scope_cancelled()
+    let saw = false
+    assert with_cancel<()>(src) { saw = (try hour()) is .Err && scope_cancelled() } is .None
+    assert saw
+    CancelSource.close(move src)
+
+    let calm = CancelSource.new()
+    let ended = scope {
+        let tok = scope_token()
+        let t = fork { with_cancel<bool>(calm) { (try hour()) is .Err } }
+        let _ = try sleep(std.time.millis(2))
+        Tasks.cancel(tok)
+        t.join_ok()
+    }
+    assert ended == .Some(true)
+    let failed = try with_cancel<u64>(calm) { if job_id() != 0 { fail Stopped { at: 7 } }; 1 }
+    assert failed is .Err(e) && e == Stopped { at: 7 }
+    CancelSource.close(move calm)
+}
+
+/// One source ends many blocks, some about to end by themselves.
+priv fn one_source_many_blocks(n: u64) -> u64 needs { Tasks } {
+    let src = CancelSource.new()
+    let cut = 0u64
+    scope {
+        let ts = Vec.new_linear<Task<bool, NoError>>()
+        for i in 0..n {
+            ts.push_linear(fork { with_cancel<()>(src) { let _ = try sleep(if i % 2 == 0 { std.time.seconds(3600) } else { std.time.millis(2) }) } is .None })
+        }
+        let _ = try sleep(std.time.millis(2))
+        src.cancel()
+        let i = 0u64
+        ts.drain_with { move t => { if t.join_ok() || i % 2 == 1 { cut += 1 }; i += 1 } }
+    }
+    CancelSource.close(move src)
+    cut
+}
+
+priv fn block_forms() needs { Tasks, std.test.Asserts } {
+    nested_deadlines()
+    deadline_answers()
+    deadline_says_if_it_cut()
+    deadline_fills_a_buffer()
+    source_ends_a_block()
+    assert one_source_many_blocks(60) == 60
+}
+
+test "deadlines nest, fail and write to the caller, and a source ends a block, on both layers" {
+    if std.os.target_os() == 3u8 { return }
+    provide { Tasks = FiberTasks } { scope {
+        let t = fork { block_forms() }
+        t.join_ok()
+    } }
+    provide { Tasks = PoolTasks } { block_forms() }
+}
+
+/// Runs `wait` shielded in a cancelled scope while `free` ends that wait a moment later. Whether the wait
+/// ended the way it does with no cancel about.
+priv fn shielded_wait(wait: || -> bool from {}, free: || -> () from {}) -> bool needs { Tasks } {
+    scope {
+        Tasks.cancel(scope_token())
+        let t = fork { shielded() { let _ = try sleep(std.time.millis(2)) }; free() }
+        let ok = shielded<bool>() { wait() }
+        t.join_ok()
+        ok && scope_cancelled()
+    }
+}
+
+/// Every wait of `std` completes in a shield. A socket and the `_cancel` twins come with patch F2.
+priv fn shield_keeps_every_wait() needs { Tasks, std.sys.Poll, std.test.Asserts } {
+    assert shielded_wait(|| -> bool { (try sleep(std.time.millis(4))) is .Ok }, || -> () { () })
+
+    let items = std.sync.Channel.new<u64>(1)
+    assert shielded_wait(|| -> bool { (try items.recv()) is .Ok(8) }, || -> () { let _ = items.send(8) })
+    let _ = items.send(1)
+    assert shielded_wait(|| -> bool { items.send(2) is .Ok }, || -> () { let _ = items.try_recv() })
+    std.sync.Channel.release(move items)
+
+    let sem = std.sync.Semaphore.new(0)
+    assert shielded_wait(|| -> bool { sem.acquire(1); true }, || -> () { sem.release(1) })
+
+    let latch = std.sync.Latch.new(1)
+    assert shielded_wait(|| -> bool { latch.wait(); true }, || -> () { latch.count_down() })
+
+    let flag = std.sync.WaitFlag.new()
+    assert shielded_wait(|| -> bool { flag.wait_cancel(.Some(60_000_000_000)) }, || -> () { flag.notify_all() })
+    std.sync.WaitFlag.close(move flag)
+
+    let src = CancelSource.new()
+    assert shielded_wait(|| -> bool { src.token().wait(); src.is_cancelled() }, || -> () { src.cancel() })
+    CancelSource.close(move src)
+
+    assert shielded_wait(|| -> bool { joined_in_a_shield() }, || -> () { () })
+    assert shielded_wait(|| -> bool { blocking<u64>() { 6 } == 6 }, || -> () { () })
+    // `free` cannot reach a slot, so the timer ends this one.
+    assert shielded_wait(|| -> bool { any_wait_times_out() }, || -> () { () })
+}
+
+priv fn joined_in_a_shield() -> bool needs { Tasks } {
+    scope {
+        let t = fork { (try sleep(std.time.millis(2))) is .Ok }
+        t.join_ok()
+    }
+}
+
+priv fn any_wait_times_out() -> bool needs { std.sys.Poll } {
+    let slot = std.sync.IoSlot.new()
+    let inbox: std.sync.WaitSource = slot.inbox()
+    let won: Option<Option<u32>> = try std.sync.wait_any(mut slot, [inbox], .Some(from_now(2_000_000)))
+    let _ = try std.sync.IoSlot.close(move slot)
+    won is .Some(.None)
+}
+
+test "every wait completes in a shield inside a cancelled scope, on both layers" {
+    if std.os.target_os() == 3u8 { return }
+    provide { std.sys.Host, Tasks = FiberTasks } { scope {
+        let t = fork { shield_keeps_every_wait() }
+        t.join_ok()
+    } }
+    provide { std.sys.Host, Tasks = PoolTasks } { shield_keeps_every_wait() }
+}
+
+/// A task that only computes and calls [[checkpoint]] lets a ticker run, and ends at the cancel.
+priv fn checkpoint_gives_way() -> bool needs { Tasks } {
+    scope {
+        let tok = scope_token()
+        let ticks = Atomic.new(0u64)
+        let busy = fork {
+            let n = 0u64
+            while (try checkpoint()) is .Ok { n += 1 }
+            n
+        }
+        let ticker = fork {
+            for _ in 0..5u64 { let _ = try sleep(std.time.millis(1)); let _ = ticks.fetch_add(1, std.sync.Ordering.SeqCst) }
+            Tasks.cancel(tok)
+        }
+        ticker.join_ok()
+        busy.join_ok() > 0 && ticks.load(std.sync.Ordering.SeqCst) == 5
+    }
+}
+
+test "a checkpoint gives way and ends at a cancel, on both layers" {
+    if std.os.target_os() == 3u8 { return }
+    provide { Tasks = FiberTasks } { assert checkpoint_gives_way() }
+    provide { Tasks = PoolTasks } { assert checkpoint_gives_way() }
+}
+
+/// An accept and a read in a shield complete in a cancelled scope.
+priv fn shield_keeps_a_socket() -> bool needs { std.sys.Net, Tasks } fails { std.sys.IoError } {
+    let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+    defer std.sys.Net.close_quiet(move l)
+    let port = std.sys.Net.local_port(l)?
+    let read = scope {
+        Tasks.cancel(scope_token())
+        let t = fork { shielded<bool>() { sent_late(port) } }
+        let got = shielded<u64>() { accepted_and_read(l) }
+        if t.join_ok() { got } else { 0 }
+    }
+    read == 3
+}
+
+priv fn sent_late(port: u16) -> bool needs { std.sys.Net, Tasks } {
+    let done: Option<()> = try {
+        sleep(std.time.millis(2))?
+        let a = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move a)
+        sleep(std.time.millis(2))?
+        std.sys.Net.send(a, std.bytes.of_str("abc"))?
+    }
+    done is .Some
+}
+
+priv fn accepted_and_read(l: std.os.Fd) -> u64 needs { std.sys.Net } {
+    let got: Option<u64> = try {
+        let b = std.sys.Net.accept(l)?
+        defer std.sys.Net.close_quiet(move b)
+        let into = std.bytes.Bytes.new()
+        std.sys.Net.recv_upto(b, mut into, 16)?
+    }
+    got ?? 0
+}
+
+test "an accept and a read complete in a shield inside a cancelled scope, on both layers" {
+    if std.os.target_os() == 3u8 { return }
+    provide { std.sys.Host, Tasks = FiberTasks } { assert shield_keeps_a_socket()? }
+    provide { std.sys.Host, Tasks = PoolTasks } { assert shield_keeps_a_socket()? }
+}
+
+test "the waits that report a cancel complete in a shield, on both layers" {
+    provide { std.sys.Host, Tasks = FiberTasks } { assert shield_keeps_the_twins() }
+    provide { std.sys.Host, Tasks = PoolTasks } { assert shield_keeps_the_twins() }
+}
+
+priv fn shield_keeps_the_twins() -> bool needs { Tasks } {
+    let sem = std.sync.Semaphore.new(0)
+    let latch = std.sync.Latch.new(1)
+    shielded_wait(|| -> bool { (try sem.acquire_cancel(1)) is .Ok }, || -> () { sem.release(1) })
+        && shielded_wait(|| -> bool { (try latch.wait_cancel()) is .Ok }, || -> () { latch.count_down() })
+}
+
+/// What came of [[edge_items]]: items received, and calls whose block ran and was cut.
+@derive(std.Eq, std.Show, Copy) priv struct Edge { got: u64, cut: u64, done: bool }
+
+/// Receives `n` items, each call under a deadline a few microseconds away, while another task sends them in small
+/// bursts. So an item often comes at the moment of a deadline. Every item sent has to come out of some call. Now and
+/// then the sender pauses for longer than any of the deadlines, so some blocks are cut however fast the machine is.
+priv fn edge_items(n: u64) -> Edge needs { Tasks } {
+    let ch = std.sync.Channel.new<u64>(4)
+    let edge = scope {
+        let sender = fork {
+            for i in 0..n {
+                if i % 4 == 0 { let _ = try sleep(std.time.nanos(if i % 1_000 == 0 { 2_000_000 } else { (i % 7) * 2_000 })) }
+                let _ = ch.send(i)
+            }
+            let _ = ch.close()
+        }
+        let e = Edge { got: 0, cut: 0, done: false }
+        let round = 0u64
+        while !e.done {
+            // The first of these has passed at the start.
+            let within = [0u64, 500, 5_000, 20_000][round % 4]
+            round += 1
+            // A channel says to a cancelled receive that it is closed, so only a call that was not cut tells the end.
+            let ran = false
+            let r = with_deadline<Option<u64>>(from_now(within)) { ran = true; try ch.recv() }
+            match r {
+                .Some(.Some(_)) => { e.got += 1 },
+                .Some(.None) => { e.done = true },
+                .None => { if ran { e.cut += 1 } },
+            }
+        }
+        sender.join_ok()
+        e
+    }
+    std.sync.Channel.release(move ch)
+    edge
+}
+
+test "with_deadline: 20,000 items received at about the time of a deadline all come out, on stackful tasks" {
+    if std.os.target_os() == 3u8 { return }
+    provide { Tasks = FiberTasks } { scope {
+        let t = fork { edge_items(20_000) }
+        let e = t.join_ok()
+        assert e.got == 20_000
+        assert e.cut >= 10
+    } }
+}
+
+test "with_deadline: 20,000 items received at about the time of a deadline all come out, on the thread layer" {
+    if std.os.target_os() == 3u8 { return }
+    provide { Tasks = PoolTasks } {
+        let e = edge_items(20_000)
+        assert e.got == 20_000
+        assert e.cut >= 10
+    }
+}
+
+/// Blocks that ran out of 100 calls whose deadline had passed: with [[with_deadline]], then with the strict form.
+priv fn starts_when_late() -> (u64, u64) needs { Tasks, std.test.Asserts } {
+    let (ran, ran_strict) = (0u64, 0u64)
+    let past = std.sync.wait_clock_ns()
+    for _ in 0..100u64 {
+        assert with_deadline<()>(past) { ran += 1 } is .None
+        assert with_deadline_strict<()>(past) { ran_strict += 1 } is .None
+    }
+    (ran, ran_strict)
+}
+
+test "with_deadline: a deadline that has passed does not start the block, on both layers" {
+    if std.os.target_os() == 3u8 { return }
+    provide { Tasks = FiberTasks } { scope {
+        let t = fork { starts_when_late() }
+        assert t.join_ok() == (0, 100)
+    } }
+    provide { Tasks = PoolTasks } { assert starts_when_late() == (0, 100) }
+}
+
+/// A task that is always too late still lets another one run.
+priv fn late_calls_give_turns() -> bool needs { Tasks } {
+    scope {
+        let ran = Atomic.new(false)
+        let other = fork { ran.store(true, std.sync.Ordering.SeqCst) }
+        let past = std.sync.wait_clock_ns()
+        while !ran.load(std.sync.Ordering.SeqCst) { let _ = with_deadline<()>(past) { () } }
+        other.join_ok()
+        true
+    }
+}
+
+test "with_deadline: a loop of calls that are too late lets the other tasks run, on both layers" {
+    if std.os.target_os() == 3u8 { return }
+    provide { Tasks = FiberTasks } { scope {
+        let t = fork { late_calls_give_turns() }
+        assert t.join_ok()
+    } }
+    provide { Tasks = PoolTasks } { assert late_calls_give_turns() }
+}
+
+/// The strict form asks the clock alone.
+priv fn strict_answers() needs { Tasks, std.test.Asserts } {
+    assert with_deadline_strict<u64>(from_now(FAR_NS)) { 7 } == .Some(7)
+    assert with_deadline_strict<u64>(from_now(200_000)) { busy_for(1_000_000); 9 } is .None
+    assert with_deadline_strict<bool>(from_now(SOON_NS)) { (try hour()) is .Err } is .None
+    // The wait of a block that started too late is cut.
+    let ended = false
+    assert with_deadline_strict<()>(std.sync.wait_clock_ns()) { ended = (try hour()) is .Err } is .None
+    assert ended
+    let failed = try with_deadline_strict<u64>(from_now(200_000)) { busy_for(1_000_000); if job_id() != 0 { fail Stopped { at: 5 } }; 1 }
+    assert failed is .Err(e) && e == Stopped { at: 5 }
+    assert !scope_cancelled()
+}
+
+test "with_deadline_strict: a value that comes late is dropped, and the block always starts, on both layers" {
+    if std.os.target_os() == 3u8 { return }
+    provide { Tasks = FiberTasks } { scope {
+        let t = fork { strict_answers() }
+        t.join_ok()
+    } }
+    provide { Tasks = PoolTasks } { strict_answers() }
+}
+
+/// A native run of the deterministic layer runs a fork inside the call that makes it, so nothing here waits for a fork.
+/// Its simulated scheduler never runs these: the block of a deadline names the thread pool, and Blood runs such a test
+/// natively.
+priv fn blocks_without_forks() needs { Tasks, std.test.Asserts } {
+    assert with_deadline<u64>(from_now(FAR_NS)) { 7 } == .Some(7)
+    assert with_deadline<bool>(from_now(SOON_NS)) { (try hour()) is .Err } is .None
+    assert !scope_cancelled()
+    assert with_deadline<bool>(from_now(FAR_NS)) { (try sleep(std.time.nanos(1_000))) is .Ok } == .Some(true)
+    assert starts_when_late() == (0, 100)
+    assert with_deadline_strict<bool>(from_now(SOON_NS)) { (try hour()) is .Err } is .None
+    let src = CancelSource.new()
+    assert with_cancel<u64>(src) { 5 } == .Some(5)
+    src.cancel()
+    assert with_cancel_cut<bool>(src) { (try hour()) is .Err } == (true, true)
+    CancelSource.close(move src)
+}
+
+test "with_deadline and with_cancel end a wait and return on the deterministic layer" {
+    provide { Tasks = Tasks.Deterministic } { blocks_without_forks() }
+}
+
+/// The mark says whether the source cut a wait, not that it was cancelled, and not that the scope around the call ended one.
+priv fn source_says_if_it_cut() needs { Tasks, std.test.Asserts } {
+    let src = CancelSource.new()
+    assert with_cancel_cut<u64>(src) { 7 } == (7, false)
+    // The block fires the source itself and answers: `with_cancel` drops that value, the other form keeps it.
+    assert with_cancel_cut<u64>(src) { src.cancel(); 8 } == (8, false)
+    assert with_cancel<u64>(src) { 8 } is .None
+    assert with_cancel_cut<bool>(src) { (try hour()) is .Err } == (true, true)
+    // In a scope of the block's own, and in a second block on the same source.
+    assert with_cancel_cut<bool>(src) { scope { let t = fork { (try hour()) is .Err }; t.join_ok() } } == (true, true)
+    assert with_cancel_cut<bool>(src) { with_cancel<()>(src) { let _ = try hour() } is .None } == (true, false)
+    assert !scope_cancelled()
+    CancelSource.close(move src)
+    let calm = CancelSource.new()
+    scope {
+        Tasks.cancel(scope_token())
+        assert with_cancel_cut<bool>(calm) { (try hour()) is .Err } == (true, false)
+    }
+    CancelSource.close(move calm)
+}
+
+test "with_cancel_cut: says whether the source cut a wait, on both layers" {
+    if std.os.target_os() == 3u8 { return }
+    provide { Tasks = FiberTasks } { scope {
+        let t = fork { source_says_if_it_cut() }
+        t.join_ok()
+    } }
+    provide { Tasks = PoolTasks } { source_says_if_it_cut() }
+}
+
+/// Two sources around one wait: either ends it, and only its own block is cancelled.
+priv fn two_sources() needs { Tasks, std.test.Asserts } {
+    for inner_first in [true, false] {
+        let (a, b) = (CancelSource.new(), CancelSource.new())
+        let seen = scope {
+            let t = fork {
+                with_cancel_cut<(bool, bool)>(a) {
+                    let (_, cut) = with_cancel_cut<()>(b) { let _ = try hour() }
+                    // Alive if only the inner block was cancelled.
+                    (cut, (try sleep(std.time.nanos(1_000))) is .Ok)
+                }
+            }
+            let _ = try sleep(std.time.millis(2))
+            if inner_first { b.cancel() } else { a.cancel() }
+            t.join_ok()
+        }
+        let ((inner_cut, alive), outer_cut) = seen
+        assert (inner_cut, alive, outer_cut) == (inner_first, inner_first, !inner_first)
+        CancelSource.close(move a)
+        CancelSource.close(move b)
+    }
+}
+
+test "with_cancel: of two sources around one block each cancels its own, on both layers" {
+    if std.os.target_os() == 3u8 { return }
+    provide { Tasks = FiberTasks } { scope {
+        let t = fork { two_sources() }
+        t.join_ok()
+    } }
+    provide { Tasks = PoolTasks } { two_sources() }
+}
+
+/// `rounds` sources, each cancelled while `tasks` tasks open and close blocks on it. Blocks end while the cancel is on its
+/// way to them, so a cancel that came to a block that is gone would write into the next one's frame. Counts the
+/// blocks whose wait of an hour was cut: the last of each task.
+priv fn cancel_meets_ends(rounds: u64, tasks: u64) -> u64 needs { Tasks } {
+    let cut = 0u64
+    for round in 0..rounds {
+        let src = CancelSource.new()
+        scope {
+            let ts = Vec.new_linear<Task<u64, NoError>>()
+            for i in 0..tasks {
+                ts.push_linear(fork {
+                    loop (n: u64 = 0) {
+                        // Short blocks until the source is cancelled, some with a wait.
+                        if src.is_cancelled() || n == 200_000 { break }
+                        let _ = with_cancel<()>(src) { if (n + i) % 3 == 0 { let _ = try sleep(std.time.nanos(500)) } }
+                        if n % 16 == 0 { fiber_yield() }
+                        continue(n + 1)
+                    }
+                    let (_, was_cut) = with_cancel_cut<()>(src) { let _ = try hour() }
+                    if was_cut { 1u64 } else { 0u64 }
+                })
+            }
+            let _ = try sleep(std.time.nanos((round % 10) * 20_000))
+            src.cancel()
+            ts.drain_with { move t => cut += t.join_ok() }
+        }
+        CancelSource.close(move src)
+    }
+    cut
+}
+
+test "with_cancel: a cancel that meets blocks at their end reaches none that is gone, on stackful tasks" {
+    if std.os.target_os() == 3u8 { return }
+    provide { Tasks = FiberTasks } { scope {
+        let t = fork { cancel_meets_ends(500, 16) }
+        assert t.join_ok() == 8_000
+    } }
+}
+
+test "with_cancel: a cancel that meets blocks at their end reaches none that is gone, on the thread layer" {
+    if std.os.target_os() == 3u8 { return }
+    provide { Tasks = PoolTasks } { assert cancel_meets_ends(200, 4) == 800 }
+}
+
+test "with_cancel: 10,000 calls start no task" {
+    if !std.rt.fiber_supported() { return }
+    provide { Tasks = FiberTasks } {
+        // With the clock under test every task runs on this scheduler, so a turn shows each task that was started.
+        clock_pause()
+        let src = CancelSource.new()
+        let others = scope {
+            let t = fork {
+                let sum = 0u64
+                for _ in 0..10_000u64 { sum += with_cancel<u64>(src) { fiber_yield(); parked_tasks() } ?? 1 }
+                sum
+            }
+            t.join_ok()
+        }
+        // The task around this scope waits in the join.
+        assert others == 10_000 * parked_beside()
+        CancelSource.close(move src)
+    }
+}
+
+/// Parked tasks that a task of a scope sees when it has started none.
+priv fn parked_beside() -> u64 needs { Tasks } { scope { let t = fork { fiber_yield(); parked_tasks() }; t.join_ok() } }
+
+// fork:fiber
+test "a deadline's record is as long as the scheduler's timer takes it for" {
+    assert std.mem.size_of<DeadlineRecord>() == std.rt.FIBER_DEADLINE_BYTES
+}
+
+priv fn deadline_mix(seed: u64) -> u64 {
+    let x = seed + 1u64
+    for _ in 0u64..seed % 97u64 { x = (x * 31u64 + 7u64) & 0xFFFF_FFFFu64 }
+    x
+}
+
+// fork:fiber
+test "a deadline that comes due while its block ends is over before the next one takes the same place on the stack" {
+    provide { std.sys.Host, PoolTasks } {
+        let odd = std.sync.Atomic.new<u64>(0u64)
+        let on_time = std.sync.Atomic.new<u64>(0u64)
+        scope {
+            let ts = Vec.new_linear<Task<(), NoError>>()
+            for t in 0u64..4u64 {
+                ts.push_linear(fork {
+                    for i in 0u64..5_000u64 {
+                        let r = with_deadline(std.sync.wait_clock_ns() + (i * 7919u64 + t) % 6_000u64) { deadline_mix(i) }
+                        if r is .Some(v) {
+                            let _ = on_time.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                            if v != deadline_mix(i) { let _ = odd.fetch_add(1u64, std.sync.Ordering.Relaxed) }
+                        }
+                    }
+                })
+            }
+            ts.drain_with { move t => t.join_ok() }
+        }
+        assert std.sync.Atomic.into_inner<u64>(move odd) == 0u64
+        assert std.sync.Atomic.into_inner<u64>(move on_time) > 0u64
+    }
+}

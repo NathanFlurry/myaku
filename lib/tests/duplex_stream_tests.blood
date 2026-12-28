@@ -1,0 +1,43 @@
+/// Translated from tests/duplex_stream.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 2 tests, both translated. There is no vectored write, so the two slices are two writes, and no flush,
+/// because a pipe keeps nothing back. `read_to_end` is a `copy` into a buffer.
+namespace myaku_tokio_tests
+
+priv const DUPLEX_HELLO: str = "hello world..."
+
+/// Everything until the end of the stream, and how many bytes `copy` says it was.
+priv fn duplex_to_end(p: myaku.io.PipeEnd) -> (str, u64) needs { std.sys.Poll } {
+    let all_of_it = std.bytes.Bytes.new()
+    let n = myaku.io.copy({ buf, max => p.read(mut buf, max)? }, { data => all_of_it.push_bytes(data) }) catch {
+        std.tasks.Cancelled { .. } => return ("cancelled", 0)
+    }
+    (all_of_it.to_str() catch { std.Malformed { .. } => "not text" }, n)
+}
+
+test "duplex_stream: write_vectored" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (client, server) = myaku.io.pipe(64)
+        assert mem_put(client, DUPLEX_HELLO) == 1
+        assert mem_put(client, DUPLEX_HELLO) == 1
+        client.close()
+        let (got, n) = duplex_to_end(server)
+        assert n == DUPLEX_HELLO.len() * 2
+        assert got == "hello world...hello world..."
+        server.close()
+    }
+}
+
+test "duplex_stream: write_vectored_and_shutdown" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (client, server) = myaku.io.pipe(64)
+        assert mem_put(client, DUPLEX_HELLO) == 1
+        assert mem_put(client, DUPLEX_HELLO) == 1
+        client.finish()
+        client.close()
+        let (got, n) = duplex_to_end(server)
+        assert n == DUPLEX_HELLO.len() * 2
+        assert got == "hello world...hello world..."
+        server.close()
+    }
+}

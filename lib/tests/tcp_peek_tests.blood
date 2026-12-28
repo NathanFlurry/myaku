@@ -1,0 +1,21 @@
+/// Translated from tests/tcp_peek.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 1 test, translated. std has no read that leaves the data in place. `std.sys.Net.readable`, which says how much there
+/// is, stands for it: asking takes nothing away.
+namespace myaku_tokio_tests
+
+test "tcp_peek: peek" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (left, right) = bidi_socketpair()?
+        net_send(right, b"\x01\x02\x03\x04")
+        let came = net_wait(left.borrow(), .Readable)
+        let there = net_queued(left)
+        let still = net_queued(left)
+        let buf = std.bytes.Bytes.new()
+        let n = net_recv(left, mut buf, 16)
+        std.sys.Net.close_quiet(move left)
+        std.sys.Net.close_quiet(move right)
+        assert came && there == 4 && still == 4
+        assert n == 4 && buf.view_of() == b"\x01\x02\x03\x04"
+    }
+}

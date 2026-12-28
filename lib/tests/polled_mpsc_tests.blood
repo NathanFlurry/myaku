@@ -1,0 +1,394 @@
+/// Translated from tests/sync_mpsc.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// The 18 tests of that file that poll a future by hand, all translated. The other 89 are in
+/// sync_mpsc_tests.blood. They all wait for a place, so the queue is `myaku.queue.bounded`. The `polled_*`
+/// helpers are in polled_notify_tests.blood and polled_watch_tests.blood.
+///
+/// A future that is ready holds a place until it is dropped. A task that got its place puts it in a queue for
+/// the same reason, and the test takes it from there. The receiver's `close` is `Rx.close_sending`.
+///
+/// A slot is always owned, so the tests about an owned permit have the same body as those about a borrowed one.
+namespace myaku_tokio_tests
+
+/// `tx.reserve().await.unwrap()`.
+priv fn polled_mpsc_place(tx: myaku.queue.Tx<u64>) -> myaku.queue.Slot<u64> needs { std.sys.Poll } {
+    tx.reserve() catch {
+        // The assert ends the process. The call after it only gives this arm its type.
+        myaku.Closed { .. } => { assert false; polled_mpsc_place(tx) },
+        std.tasks.Cancelled { .. } => { assert false; polled_mpsc_place(tx) },
+    }
+}
+/// `tx.reserve().await`. The place goes to `held`.
+priv fn polled_mpsc_reserve(tx: myaku.queue.Tx<u64>, held: std.sync.Channel<myaku.queue.Slot<u64>>, end: Atomic<u64>) needs { std.sys.Poll } {
+    let slot = tx.reserve() catch {
+        myaku.Closed { .. } => { polled_set(end, POLLED_CLOSED); return },
+        std.tasks.Cancelled { .. } => { polled_set(end, POLLED_CANCELLED); return },
+    }
+    polled_put<myaku.queue.Slot<u64>>(held, move slot)
+    polled_set(end, POLLED_READY)
+}
+/// The same as a future that can be dropped.
+priv fn polled_mpsc_reserve_or_drop(tx: myaku.queue.Tx<u64>, held: std.sync.Channel<myaku.queue.Slot<u64>>, drop: myaku.Cancel, end: Atomic<u64>) needs { std.tasks.Tasks, std.sys.Poll } {
+    let _ = drop.scope() { polled_mpsc_reserve(tx, held, end) }
+    if polled_now(end) == POLLED_PENDING { polled_set(end, POLLED_CANCELLED) }
+}
+/// `drop(tx.reserve_many(n).await.unwrap())`.
+priv fn polled_mpsc_reserve_many(tx: myaku.queue.Tx<u64>, n: u64, end: Atomic<u64>) needs { std.sys.Poll } {
+    let how = sync_mpsc_reserve_many(tx, n)
+    polled_set(end, if how == SyncMpscPlace.Sent { POLLED_READY } else if how == SyncMpscPlace.Cancelled { POLLED_CANCELLED } else { POLLED_CLOSED })
+}
+priv fn polled_mpsc_no_places() -> std.sync.Channel<myaku.queue.Slot<u64>> { std.sync.Channel.unbounded<myaku.queue.Slot<u64>>() }
+priv fn polled_mpsc_drop_places(move held: std.sync.Channel<myaku.queue.Slot<u64>>) {
+    std.sync.Channel.close_drain(move held) { move slot => slot.release() }
+}
+
+// sync_mpsc.rs: reserve_disarm
+test "polled_mpsc: reserve_disarm" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cheap = polled_start()
+        let (tx, rx) = myaku.queue.bounded<u64>(2)
+        let held = polled_mpsc_no_places()
+        let permit1 = polled_mpsc_place(tx)
+        let permit2 = polled_mpsc_place(tx)
+        let three = Atomic.new<u64>(0)
+        let four = Atomic.new<u64>(0)
+        let one = Atomic.new<u64>(0)
+        scope {
+            let r3 = fork { polled_mpsc_reserve(tx, held, three) }
+            assert polled_parked(cheap, 1) && polled_now(three) == POLLED_PENDING
+            let r4 = fork { polled_mpsc_reserve(tx, held, four) }
+            assert polled_parked(cheap, 2) && polled_now(four) == POLLED_PENDING
+            assert permit1.send(1) is .Ok(_)
+            // The item has to be received before its place is free.
+            assert polled_parked(cheap, 2)
+            assert polled_now(three) == POLLED_PENDING && polled_now(four) == POLLED_PENDING
+            assert sync_mpsc_place_next(rx) == .Some(1)
+            assert polled_only_first(cheap, three, four)
+            // A place that is given back is free as well.
+            permit2.release()
+            assert polled_end(cheap, three) == POLLED_READY && polled_end(cheap, four) == POLLED_READY
+            let r1 = fork { polled_mpsc_reserve(tx, held, one) }
+            assert polled_parked(cheap, 1) && polled_now(one) == POLLED_PENDING
+            r3.join_ok()
+            r4.join_ok()
+            r1.cancel()
+        }
+        polled_mpsc_drop_places(move held)
+        tx.close()
+        assert rx.close().is_empty()
+    }
+}
+
+// sync_mpsc.rs: start_send_past_cap
+test "polled_mpsc: start_send_past_cap" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cheap = polled_start()
+        let (tx1, rx) = myaku.queue.bounded<u64>(1)
+        let tx2 = tx1.share()
+        let held = polled_mpsc_no_places()
+        let drop = myaku.Cancel.new()
+        assert sync_mpsc_try_reserve_send(tx1, 7) == SyncMpscPlace.Sent
+        let one = Atomic.new<u64>(0)
+        let two = Atomic.new<u64>(0)
+        scope {
+            let r1 = fork { polled_mpsc_reserve_or_drop(tx1, held, drop, one) }
+            polled_settle(cheap)
+            assert polled_now(one) == POLLED_PENDING
+            let r2 = fork { polled_mpsc_reserve(tx2, held, two) }
+            polled_settle(cheap)
+            assert polled_now(two) == POLLED_PENDING
+            drop.cancel()
+            assert polled_end(cheap, one) == POLLED_CANCELLED
+            assert polled_parked(cheap, 1) && polled_now(two) == POLLED_PENDING
+            assert sync_mpsc_place_next(rx) == .Some(7)
+            assert polled_end(cheap, two) == POLLED_READY
+            assert polled_now(one) == POLLED_CANCELLED
+            r1.join_ok()
+            r2.join_ok()
+        }
+        polled_mpsc_drop_places(move held)
+        tx1.close()
+        tx2.close()
+        assert sync_mpsc_place_next(rx) is .None
+        assert rx.close().is_empty()
+        drop.release()
+    }
+}
+
+// sync_mpsc.rs: send_recv_buffer_limited
+test "polled_mpsc: send_recv_buffer_limited" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cheap = polled_start()
+        let (tx, rx) = myaku.queue.bounded<u64>(1)
+        let held = polled_mpsc_no_places()
+        assert polled_mpsc_place(tx).send(1) is .Ok(_)
+        let end = Atomic.new<u64>(0)
+        scope {
+            let p2 = fork { polled_mpsc_reserve(tx, held, end) }
+            assert polled_parked(cheap, 1) && polled_now(end) == POLLED_PENDING
+            assert sync_mpsc_place_next(rx) == .Some(1)
+            assert polled_end(cheap, end) == POLLED_READY
+            // The place is taken, though nothing is in it yet.
+            assert sync_mpsc_try_reserve_send(tx, 1337) == SyncMpscPlace.Full
+            assert polled_take<myaku.queue.Slot<u64>>(held).send(2) is .Ok(_)
+            assert sync_mpsc_place_next(rx) == .Some(2)
+            p2.join_ok()
+        }
+        polled_mpsc_drop_places(move held)
+        tx.close()
+        assert rx.close().is_empty()
+    }
+}
+
+/// `rx.recv().await` in a task of its own: closed, or an item was there.
+priv fn polled_mpsc_recv(rx: myaku.queue.Rx<u64>, end: Atomic<u64>) needs { std.sys.Poll } {
+    let _ = rx.recv() catch {
+        myaku.Closed { .. } => { polled_set(end, POLLED_CLOSED); return },
+        std.tasks.Cancelled { .. } => { polled_set(end, POLLED_CANCELLED); return },
+    }
+    polled_set(end, POLLED_READY)
+}
+
+// sync_mpsc.rs: recv_close_gets_none_reserved
+test "polled_mpsc: recv_close_gets_none_reserved" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cheap = polled_start()
+        let (tx1, rx) = myaku.queue.bounded<u64>(1)
+        let tx2 = tx1.share()
+        let held = polled_mpsc_no_places()
+        let permit1 = polled_mpsc_place(tx1)
+        let end = Atomic.new<u64>(0)
+        let got = Atomic.new<u64>(0)
+        scope {
+            let permit2 = fork { polled_mpsc_reserve(tx2, held, end) }
+            assert polled_parked(cheap, 1) && polled_now(end) == POLLED_PENDING
+            rx.close_sending()
+            assert polled_end(cheap, end) == POLLED_CLOSED
+            let recv = fork { let v = sync_mpsc_place_next(rx); polled_set(got, v ?? 0) }
+            assert polled_parked(cheap, 1) && polled_now(got) == POLLED_PENDING
+            assert permit1.send(123) is .Ok(_)
+            assert polled_end(cheap, got) == 123
+            assert sync_mpsc_place_next(rx) is .None
+            permit2.join_ok()
+            recv.join_ok()
+        }
+        polled_mpsc_drop_places(move held)
+        tx1.close()
+        tx2.close()
+        assert rx.close().is_empty()
+    }
+}
+
+// sync_mpsc.rs: drop_permit_releases_permit
+test "polled_mpsc: drop_permit_releases_permit" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cheap = polled_start()
+        let (tx1, rx) = myaku.queue.bounded<u64>(1)
+        let tx2 = tx1.share()
+        let held = polled_mpsc_no_places()
+        let permit = polled_mpsc_place(tx1)
+        let end = Atomic.new<u64>(0)
+        scope {
+            let reserve2 = fork { polled_mpsc_reserve(tx2, held, end) }
+            assert polled_parked(cheap, 1) && polled_now(end) == POLLED_PENDING
+            permit.release()
+            assert polled_end(cheap, end) == POLLED_READY
+            reserve2.join_ok()
+        }
+        polled_mpsc_drop_places(move held)
+        tx1.close()
+        tx2.close()
+        assert rx.close().is_empty()
+    }
+}
+
+// sync_mpsc.rs: drop_permit_iterator_releases_permits.
+test "polled_mpsc: drop_permit_iterator_releases_permits" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cheap = polled_start()
+        for n in 1..100 {
+            let (tx1, rx) = myaku.queue.bounded<u64>(n)
+            let tx2 = tx1.share()
+            let permits = sync_mpsc_places(tx1, n)
+            assert permits.len() == n
+            let end = Atomic.new<u64>(0)
+            scope {
+                let reserve2 = fork { polled_mpsc_reserve_many(tx2, n, end) }
+                assert polled_parked(cheap, 1) && polled_now(end) == POLLED_PENDING
+                permits.release()
+                assert polled_end(cheap, end) == POLLED_READY
+                reserve2.join_ok()
+            }
+            assert tx1.capacity() == n
+            tx1.close()
+            tx2.close()
+            assert rx.close().is_empty()
+        }
+    }
+}
+
+// sync_mpsc.rs: permit_available_not_acquired_close
+test "polled_mpsc: permit_available_not_acquired_close" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cheap = polled_start()
+        let (tx1, rx) = myaku.queue.bounded<u64>(1)
+        let tx2 = tx1.share()
+        let held = polled_mpsc_no_places()
+        let permit1 = polled_mpsc_place(tx1)
+        let end = Atomic.new<u64>(0)
+        scope {
+            let permit2 = fork { polled_mpsc_reserve(tx2, held, end) }
+            assert polled_parked(cheap, 1) && polled_now(end) == POLLED_PENDING
+            rx.close_sending()
+            permit1.release()
+            assert polled_end(cheap, end) == POLLED_CLOSED
+            permit2.join_ok()
+        }
+        assert held.len() == 0
+        polled_mpsc_drop_places(move held)
+        tx1.close()
+        tx2.close()
+        assert rx.close().is_empty()
+    }
+}
+
+/// How the last reserved place ends.
+@derive(Copy, Eq) priv enum PolledMpscLast { Drop, Send }
+/// The receiver closes while one place is out, and waits. It wakes when the place ends.
+priv fn polled_mpsc_last_place(how: PolledMpscLast) needs { std.tasks.Tasks, std.sys.Poll } {
+    let cheap = polled_start()
+    let (tx, rx) = myaku.queue.bounded<u64>(100)
+    let permit = sync_mpsc_place(tx)
+    rx.close_sending()
+    let end = Atomic.new<u64>(0)
+    scope {
+        let recv = fork { polled_mpsc_recv(rx, end) }
+        polled_must(polled_parked(cheap, 1) && polled_now(end) == POLLED_PENDING)
+        if how == PolledMpscLast.Send { if move permit.next() is .Some(slot) { polled_must(slot.send(1) is .Ok(_)) } }
+        permit.release()
+        polled_must(polled_end(cheap, end) == (if how == PolledMpscLast.Send { POLLED_READY } else { POLLED_CLOSED }))
+        recv.join_ok()
+    }
+    polled_must(sync_mpsc_place_next(rx) is .None)
+    tx.close()
+    let _ = rx.close()
+}
+
+// sync_mpsc.rs: dropping_last_permit_wakes_closed_receiver
+test "polled_mpsc: dropping_last_permit_wakes_closed_receiver" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { polled_mpsc_last_place(PolledMpscLast.Drop) }
+}
+
+// sync_mpsc.rs: dropping_last_owned_permit_wakes_closed_receiver
+test "polled_mpsc: dropping_last_owned_permit_wakes_closed_receiver" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { polled_mpsc_last_place(PolledMpscLast.Drop) }
+}
+
+// sync_mpsc.rs: dropping_last_permit_iterator_wakes_closed_receiver
+test "polled_mpsc: dropping_last_permit_iterator_wakes_closed_receiver" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { polled_mpsc_last_place(PolledMpscLast.Drop) }
+}
+
+// sync_mpsc.rs: sending_last_permit_wakes_closed_receiver
+test "polled_mpsc: sending_last_permit_wakes_closed_receiver" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { polled_mpsc_last_place(PolledMpscLast.Send) }
+}
+
+// sync_mpsc.rs: sending_last_owned_permit_wakes_closed_receiver
+test "polled_mpsc: sending_last_owned_permit_wakes_closed_receiver" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { polled_mpsc_last_place(PolledMpscLast.Send) }
+}
+
+// sync_mpsc.rs: releasing_last_owned_permit_wakes_closed_receiver. `permit.release()` gives the sender back
+// there. Here the sender was never used up, and is still open.
+test "polled_mpsc: releasing_last_owned_permit_wakes_closed_receiver" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { polled_mpsc_last_place(PolledMpscLast.Drop) }
+}
+
+// sync_mpsc.rs: ready_close_cancel_bounded
+test "polled_mpsc: ready_close_cancel_bounded" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cheap = polled_start()
+        let (tx, rx) = myaku.queue.bounded<u64>(100)
+        let tx2 = tx.share()
+        let permit = polled_mpsc_place(tx)
+        rx.close_sending()
+        let end = Atomic.new<u64>(0)
+        scope {
+            let recv = fork { polled_mpsc_recv(rx, end) }
+            assert polled_parked(cheap, 1) && polled_now(end) == POLLED_PENDING
+            permit.release()
+            assert polled_end(cheap, end) == POLLED_CLOSED
+            recv.join_ok()
+        }
+        tx.close()
+        tx2.close()
+        assert rx.close().is_empty()
+    }
+}
+
+/// A reservation of `n` places that waits when the receiver closes. The receiver must still learn that the queue is
+/// over, whether the reservation fails for the close or is dropped (`cut`). `early` gives the one place that is out
+/// back before the close, so that the reservation has been handed all it wants and has not run yet.
+priv fn polled_mpsc_waiting_reserve(n: u64, cut: bool, early: bool) needs { std.tasks.Tasks, std.sys.Poll } {
+    let cheap = polled_start()
+    let (tx, rx) = myaku.queue.bounded<u64>(n)
+    let drop = myaku.Cancel.new()
+    let permit = sync_mpsc_place(tx)
+    let end = Atomic.new<u64>(0)
+    let over = Atomic.new<u64>(0)
+    scope {
+        let reserve = fork {
+            let _ = drop.scope() { polled_mpsc_reserve_many(tx, n, end) }
+            if polled_now(end) == POLLED_PENDING { polled_set(end, POLLED_CANCELLED) }
+        }
+        polled_settle(cheap)
+        polled_must(polled_now(end) == POLLED_PENDING)
+        if early {
+            permit.release()
+            rx.close_sending()
+            if cut { drop.cancel() }
+            let recv = fork { polled_mpsc_recv(rx, over) }
+            polled_must(polled_end(cheap, over) == POLLED_CLOSED)
+            recv.join_ok()
+        } else {
+            rx.close_sending()
+            let recv = fork { polled_mpsc_recv(rx, over) }
+            polled_settle(cheap)
+            // One place is still out.
+            polled_must(polled_now(over) == POLLED_PENDING)
+            if cut { drop.cancel() }
+            permit.release()
+            polled_must(polled_end(cheap, over) == POLLED_CLOSED)
+            recv.join_ok()
+        }
+        let how = polled_end(cheap, end)
+        // On threads the reservation may have run before the close or the cancel came.
+        polled_must(how == POLLED_CLOSED || (cut && how == POLLED_CANCELLED) || (!cheap && early && how == POLLED_READY))
+        reserve.join_ok()
+    }
+    drop.release()
+    tx.close()
+    let _ = rx.close()
+}
+
+// sync_mpsc.rs: failed_reserve_many_wakes_closed_receiver. The part it had been handed is free again from the close
+// on, so the receiver wakes with the last place that is out. In Tokio it wakes when the reservation is polled.
+test "polled_mpsc: failed_reserve_many_wakes_closed_receiver" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { polled_mpsc_waiting_reserve(2, false, false) }
+}
+
+// sync_mpsc.rs: cancelled_reserve_many_wakes_closed_receiver. As above.
+test "polled_mpsc: cancelled_reserve_many_wakes_closed_receiver" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { polled_mpsc_waiting_reserve(2, true, false) }
+}
+
+// sync_mpsc.rs: failed_reserve_wakes_closed_receiver
+test "polled_mpsc: failed_reserve_wakes_closed_receiver" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { polled_mpsc_waiting_reserve(1, false, true) }
+}
+
+// sync_mpsc.rs: cancelled_reserve_wakes_closed_receiver
+test "polled_mpsc: cancelled_reserve_wakes_closed_receiver" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { polled_mpsc_waiting_reserve(1, true, true) }
+}

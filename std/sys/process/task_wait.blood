@@ -1,0 +1,166 @@
+/// Waits of a cheap task on a child: for its exit and for bytes in its pipes. A thread waits for these in
+/// `waitpid` and `poll`; a cheap task that did would stop every task of its scheduler, so it parks on the
+/// descriptor instead. A child's exit has one too, its pidfd, readable once it ended. (fork:fiber)
+namespace std;
+
+@target(os = "linux")
+priv shareable extern service PidfdSys {
+    fn pidfd_open(nr: i64, ...pid: i64, flags: i64) -> i64 = "syscall";
+}
+
+/// `SYS_pidfd_open` on every Linux architecture.
+priv const PIDFD_OPEN: i64 = 434;
+/// What a wait sleeps when it has nothing to park on.
+priv const TASK_WAIT_NAP_NS: u64 = 1_000_000;
+
+@inline
+priv fn task_wait_here() -> bool { std.os.linux() && std.rt.fiber_sched_here() != 0 }
+
+/// Sleeps `ns`, letting other tasks run.
+priv fn task_nap(ns: u64) { let _ = std.rt.det_sched_dispatch(std.rt.DET_OP_SLEEP, std.rt.det_sched_slot(), ns, 0, 0) }
+
+/// What is left until `end`, `u64.MAX` without one.
+priv fn task_wait_left(end: Option<u64>) -> u64 {
+    if end is .Some(at) { at.saturating_sub(std.rt.monotonic_ns()) } else { std.u64.MAX }
+}
+
+/// A descriptor that is readable once the child `pid` ended; negative when there is none to be had, or a
+/// kernel without the call (Linux before 5.3), where the waits below look every now and then instead.
+priv fn task_pidfd(pid: i32) -> i32 {
+    if !(std.os.target() is .Linux) { return -1 }
+    let fd = provide { PidfdSys } { PidfdSys.pidfd_open(PIDFD_OPEN, pid.to_i64(), 0).to_i32() }
+    // Its number may be one that foreign code closed, which the schedulers would still take for watched.
+    std.rt.fiber_fd_forget(fd)
+    fd
+}
+
+/// Parks until the child `pid` ended (`0`: none), `a` or `b` may be readable (negative: none), `end` passes
+/// or, with `cancel`, the task's scope is cancelled. It reaps nothing, and may return early: the caller looks
+/// again. Rejected for the exit: `SIGCHLD`, which belongs to the program, and a poll of `waitpid`.
+priv fn task_wait_child(pid: i32, a: i32, b: i32, end: Option<u64>, cancel: bool) {
+    let left = task_wait_left(end)
+    if left == 0 { return }
+    let c = if pid > 0 { task_pidfd(pid) } else { -1 }
+    if (pid > 0 && c < 0) || !std.rt.fiber_fd_wait_first(a, b, c, left, cancel) { task_nap(std.num.min<u64>(left, TASK_WAIT_NAP_NS)) }
+    provide { std.os.Libc } { std.sys.close_raw(c) }
+}
+
+/// Parks until a read of `fd` would not block, or `end` passes. Sleeps a little where the kernel refuses to
+/// watch `fd`, so that the caller's loop does not spin.
+priv fn task_wait_read(fd: i32, end: Option<u64>) {
+    let left = task_wait_left(end)
+    if left == 0 { return }
+    let got = std.rt.det_sched_dispatch(std.rt.FIBER_OP_WAIT_FD, std.rt.det_sched_slot(), fd.to_u64(), std.os.POLLIN.to_u64(), left)
+    if (got & std.rt.FIBER_FD_ERRNO) != 0 { task_nap(std.num.min<u64>(left, TASK_WAIT_NAP_NS)) }
+}
+
+/// `ECANCELED`, as a socket wait fails with ([[std.sys.IoError.is_cancelled]]).
+priv const CHILD_ECANCELED: i32 = if std.os.linux() { 125 } else { 89 };
+
+/// Why a wait ended that a cancel of the task's scope cut: [[std.sys.IoError.is_cancelled]] knows it.
+priv fn child_cancelled(program: str) -> std.sys.IoError { std.sys.io_of(CHILD_ECANCELED, program) }
+
+/// Fails once the caller's scope is cancelled, before a child is started: nobody would wait for it.
+priv fn child_start_allowed(program: str) fails { std.sys.IoError } { if io_scope_cancelled() { fail child_cancelled(program) } }
+
+/// One wait for the exit of `pid`, on either task layer: ends when the child ended, `end` passes or the
+/// scope is cancelled, and now and then for nothing, so the caller looks again. `pidfd` is
+/// [[task_pidfd]] of it, or negative. A thread hears of a cancel within `IO_CANCEL_SLICE_NS`.
+priv fn child_exit_step(pid: i32, pidfd: i32, end: Option<u64>, program: str) fails { std.sys.IoError } {
+    if task_wait_here() { task_wait_child(pid, -1, -1, end, true); return }
+    let now = std.rt.monotonic_ns()
+    let slice: u64 = if pidfd < 0 { RUN_EXIT_POLL_NS } else if std.rt.cancel_scope_state() == std.rt.CANCEL_SCOPE_LIVE { IO_CANCEL_SLICE_NS } else { std.u64.MAX }
+    let until: u64 = std.num.min<u64>(pipe_deadline_from(now, slice), end ?? std.u64.MAX)
+    if pidfd < 0 { io_sleep_step(until.saturating_sub(now)); return }
+    let bound: Option<u64> = if until == std.u64.MAX { .None } else { .Some(until) }
+    let ms = if until == std.u64.MAX { -1 } else { std.os.remaining_ms(until, now) }
+    let _ = provide { std.os.Libc } { pipe_poll_read(pidfd, -1, ms, bound, program)? }
+}
+
+/// Waits until `child` ended and reaps it; [[abandon]] then closes what is left and answers its exit. Fails
+/// `TimedOut` once its budget is spent and [[child_cancelled]] once the caller's scope is cancelled; the child
+/// then still runs, and the caller kills it. A child that ended already counts, cancelled or not.
+priv fn await_exit(mut child: std.sys.Child, program: str) needs { std.sys.ProcSys } fails { std.sys.IoError } {
+    let .Spawned { pid } = child.phase else { return }
+    let pidfd = if task_wait_here() { -1 } else { task_pidfd(pid.value) }
+    defer { provide { std.os.Libc } { std.sys.close_raw(pidfd) } }
+    loop {
+        if io_try_wait_posix(mut child)? is .Some(_) { return }
+        let left = poll_wait_ns(child.budget, program)?
+        if io_scope_cancelled() { fail child_cancelled(program) }
+        child_exit_step(pid.value, pidfd, if left is .Some(ns) { .Some(pipe_deadline_from(std.rt.monotonic_ns(), ns)) } else { .None }, program)?
+    }
+}
+
+/// Reaps `child` as [[abandon]] does, but a cancel of the caller's scope or a spent budget ends the wait:
+/// then `child` is killed and reaped first, and this fails.
+priv fn finish_child(mut child: std.sys.Child, program: str) -> std.sys.Exit needs { std.os.Libc, std.sys.ProcSys } fails { std.sys.IoError } {
+    let cut: Option<std.sys.IoError> = try { await_exit(mut child, program)?; .None } catch { std.sys.IoError { kind, path } => .Some(std.sys.io(kind, path)) }
+    if cut is .Some(e) {
+        kill_child_phase(mut child)
+        child.budget.limit_ns = 0u64
+        let _ = abandon(mut child)
+        fail e
+    }
+    abandon(mut child)
+}
+
+/// The thread a child is started for, when another one makes the call: the child gets that thread's mask.
+@derive(Copy)
+priv struct SpawnFor { mask: std.sys.SigSet, tid: u64 }
+
+/// [[spawn_child_here]] on a helper thread when a cheap task asks. `posix_spawn` holds its thread until the child
+/// runs its program, a millisecond and more, and opening a stream's file may wait for a disk or for the reader of
+/// a named pipe. A cancel ends the wait for a free helper; a start that has begun ends first.
+priv fn spawn_child(mut child: std.sys.Child, cmd: std.sys.Command, stdin_mode: SpawnStdin, group: SpawnGroup) needs { std.os.Libc, std.sys.ProcSys } fails { std.sys.IoError } {
+    child_start_allowed(cmd.program)?
+    if !task_wait_here() { return spawn_child_here(mut child, cmd, stdin_mode, group, .None)? }
+    let caller = SpawnFor { mask: thread_mask(), tid: std.sys.WatchedSpawn.caller() }
+    if std.rt.cancel_scope_state() == std.rt.CANCEL_SCOPE_NONE {
+        std.rt.fiber_blocking_io<()>(|| -> Result<(), std.sys.IoError> { spawn_child_tried(mut child, cmd, stdin_mode, group, caller) })?
+        return
+    }
+    let done = std.rt.fiber_blocking_cancel<Result<(), std.sys.IoError>>(|| -> Result<(), std.sys.IoError> { spawn_child_tried(mut child, cmd, stdin_mode, group, caller) })
+    match move done { .Some(r) => r?, .None => fail child_cancelled(cmd.program) }
+}
+
+priv fn spawn_child_tried(mut child: std.sys.Child, cmd: std.sys.Command, stdin_mode: SpawnStdin, group: SpawnGroup, caller: SpawnFor) -> Result<(), std.sys.IoError> {
+    try { provide { std.os.Libc, std.sys.ProcSys } { spawn_child_here(mut child, cmd, stdin_mode, group, .Some(caller))? } }
+}
+
+/// What holds the ending signals back while a batch runs on a cheap task: a watcher, since a mask is a thread's own, and
+/// the kernel hands the signal to another scheduler or a helper that does not block it. Every batch has one of its own.
+priv linear struct BatchGuard { watcher: std.sys.SignalWatcher, signals: Vec<std.sys.Signal> }
+
+/// `.None` holds nothing back.
+priv fn batch_guard_open(prior: std.sys.SigSet) -> Option<BatchGuard> needs { std.sys.Process } {
+    let signals = provide { std.sys.ProcSys } { std.sys.batch_guard_claim(prior.words[0]) }
+    if signals.len() == 0 { return .None }
+    let opened: Option<std.sys.SignalWatcher> = provide { std.sys.Signals.Live } { try { .Some(std.sys.Signals.open(signals)?) } catch { _ => .None } }
+    match move opened {
+        .Some(watcher) => .Some(BatchGuard { watcher, signals }),
+        .None => { std.sys.batch_guard_drop(signals); .None },
+    }
+}
+
+/// The signal that came for `guard`, if one did.
+priv fn batch_guard_told(guard: Option<BatchGuard>) -> Option<std.sys.Signal> needs { std.sys.Process } {
+    let .Some(g) = guard else { return .None }
+    provide { std.sys.Signals.Live } { std.sys.Signals.try_recv(g.watcher) ?? .None }
+}
+
+/// Ends `guard`. The signal that ended the batch, or one that came after its last look, is then sent again, to do
+/// what it does without this batch: end the next batch that holds it back, end the process, or tell a watcher that the
+/// program opened meanwhile.
+priv fn batch_guard_close(move guard: Option<BatchGuard>, told: Option<std.sys.Signal>) needs { std.sys.Process } {
+    let late = if told is .None { batch_guard_told(guard) } else { told }
+    match move guard {
+        .Some(g) => {
+            let BatchGuard { watcher, signals } = move g
+            let _ = provide { std.sys.Signals.Live } { try watcher.close() }
+            std.sys.batch_guard_drop(signals)
+        },
+        .None => (),
+    }
+    if late is .Some(s) { let _ = provide { std.sys.ProcSys } { std.sys.ProcSys.kill(std.os.current_pid().to_i32(), s.number()) } }
+}

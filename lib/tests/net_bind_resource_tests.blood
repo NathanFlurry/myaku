@@ -1,0 +1,7 @@
+/// Translated from tests/net_bind_resource.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 1 test, dropped.
+///
+/// Dropped:
+/// - no_runtime_panics_binding_net_tcp_listener: a socket is not bound to a runtime, it can be opened anywhere.
+namespace myaku_tokio_tests

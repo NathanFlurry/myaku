@@ -274,7 +274,9 @@ pub const DECL_ASSUME: str = "declare void @llvm.assume(i1 noundef)"
 pub const DECL_MEMCPY: str = "declare void @llvm.memcpy.p0.p0.i64(ptr noalias nocapture writeonly, ptr noalias nocapture readonly, i64, i1 immarg)"
 pub const DECL_MEMMOVE: str = "declare void @llvm.memmove.p0.p0.i64(ptr nocapture writeonly, ptr nocapture readonly, i64, i1 immarg)"
 pub const DECL_MEMSET: str = "declare void @llvm.memset.p0.i64(ptr nocapture writeonly, i8, i64, i1 immarg)"
-pub const DECL_TLS_ADDR: str = "declare ptr @llvm.threadlocal.address.p0(ptr nonnull) nounwind readnone"
+/// Without `readnone`, which would be wrong for a task that changes threads. LLVM adds the flag back
+/// from its own table, so this line alone protects nothing: [[tls_addr_call]] does.
+pub const DECL_TLS_ADDR: str = "declare ptr @llvm.threadlocal.address.p0(ptr nonnull) nounwind"
 pub const DECL_UADD_OVF_I64: str = "declare { i64, i1 } @llvm.uadd.with.overflow.i64(i64, i64) nounwind readnone"
 pub const DECL_UMUL_OVF_I64: str = "declare { i64, i1 } @llvm.umul.with.overflow.i64(i64, i64) nounwind readnone"
 pub const DECL_CTLZ_I64: str = "declare i64 @llvm.ctlz.i64(i64, i1 immarg) nounwind readnone"

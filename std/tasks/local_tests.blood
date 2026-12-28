@@ -1,0 +1,336 @@
+/// Task values and job ids on both task layers.
+namespace std.tasks
+
+/// Two keys for the whole file, whose test cases may share a process: all 64 count as taken from here on.
+priv fn key_a() -> LocalKey { key_of(5) }
+priv fn key_b() -> LocalKey { key_of(62) }
+priv fn key_of(slot: u64) -> LocalKey { std.rt.locals_count_least(64); LocalKey { slot } }
+
+priv fn pair() -> (u64, u64) { (local_get(key_a()), local_get(key_b())) }
+
+priv fn grandchild_values() -> bool {
+    let start = pair()
+    local_set(key_b(), 800)
+    fiber_yield()
+    start == (70, 8) && pair() == (70, 800)
+}
+
+priv fn child_values() -> bool needs { Tasks } {
+    let start = pair()
+    local_set(key_a(), 70)
+    let deep = scope { let g = fork { grandchild_values() }; g.join_ok() }
+    start == (7, 8) && deep && pair() == (70, 8)
+}
+
+/// What a child, a grandchild and the parent see once each has set its own values.
+priv fn inherits() -> bool needs { Tasks } {
+    local_set(key_a(), 7)
+    local_set(key_b(), 8)
+    let ok = scope {
+        let child = fork { child_values() }
+        local_set(key_a(), 9)
+        let late = fork { pair() }
+        let first = child.join_ok()
+        let second = late.join_ok()
+        first && second == (9, 8)
+    }
+    let kept = pair() == (9, 8)
+    local_set(key_a(), 0)
+    local_set(key_b(), 0)
+    ok && kept
+}
+
+test "a forked task starts with its parent's values, and neither sees what the other sets later" {
+    if std.os.target_os() == 3u8 { return }
+    provide { Tasks = FiberTasks } { assert inherits() }
+    provide { Tasks = PoolTasks } { for _ in 0..50 { assert inherits() } }
+}
+
+priv struct Odd {}
+priv fn odd(on: bool) fails { Odd } { if on { fail Odd {} } }
+
+test "with_local restores the value from before on every exit" {
+    let key = key_a()
+    local_set(key, 1)
+    let inside = with_local<u64>(key, 2) { with_local<u64>(key, 3) { local_get(key) } * 10 + local_get(key) }
+    assert inside == 32 && local_get(key) == 1
+    let failed = try { with_local<()>(key, 4) { odd(true)? }?; false } catch { Odd {} => true }
+    assert failed && local_get(key) == 1
+    local_set(key, 0)
+}
+
+/// Runs many short tasks with and without values and answers how many saw a value that is not theirs.
+priv fn strangers(n: u64) -> u64 needs { Tasks } {
+    let bad = std.sync.Atomic.new<u64>(0u64)
+    scope {
+        for i in 0..n {
+            if i % 2 == 0 {
+                local_set(key_a(), i + 1)
+                task_forget(fork { fiber_yield(); if local_get(key_a()) != i + 1 { let _ = bad.fetch_add(1u64, std.sync.Ordering.SeqCst) }; local_set(key_b(), 5) })
+                local_set(key_a(), 0)
+            } else {
+                task_forget(fork { fiber_yield(); if pair() != (0, 0) { let _ = bad.fetch_add(1u64, std.sync.Ordering.SeqCst) } })
+            }
+        }
+    }
+    bad.load(std.sync.Ordering.SeqCst)
+}
+
+test "a task never sees the values of one that ran before it on the same thread" {
+    if std.os.target_os() == 3u8 { return }
+    provide { Tasks = FiberTasks } { assert strangers(2_000) == 0 }
+    provide { Tasks = PoolTasks } { assert strangers(2_000) == 0 }
+}
+
+/// A job whose captures do not fit in a queue slot, forked with values set.
+priv fn wide(v: u64) -> u64 needs { Tasks } {
+    let (a, b, c, d, e, f, g) = (v, v + 1, v + 2, v + 3, v + 4, v + 5, v + 6)
+    with_local<u64>(key_b(), 1_000) {
+        scope { let t = fork { a + b + c + d + e + f + g + local_get(key_b()) }; t.join_ok() }
+    }
+}
+
+test "a job with large captures keeps them beside the values" {
+    if std.os.target_os() == 3u8 { return }
+    provide { Tasks = FiberTasks } { for i in 0..100 { assert wide(i) == 7 * i + 1_021 } }
+    provide { Tasks = PoolTasks } { for i in 0..100 { assert wide(i) == 7 * i + 1_021 } }
+}
+
+priv fn job_ids() -> bool needs { Tasks } {
+    scope {
+        let owner = fork {
+            let mine = job_id()
+            let (a, b) = TaskSet.run<u64, u64, (u64, u64)>(SetOpts { keep_results: true }, { move _s => { let id = job_id(); let _ = try sleep(std.time.millis(1)); if job_id() == id { id } else { 0 } } }) { set =>
+                let p = set.spawner()
+                let _ = p.start(1)
+                let _ = p.start(2)
+                p.release()
+                let ended = set.done()
+                let ids: Vec<u64> = []
+                for _ in 0..2 { if (try ended.recv()) is .Ok(d) && d.end is .Finished(id) { ids.push(id) } }
+                std.sync.Receiver.release(move ended)
+                if ids.len() == 2 { (ids[0], ids[1]) } else { (0, 0) }
+            }
+            mine != 0 && a != 0 && b != 0 && a != b && a != mine && b != mine && job_id() == mine
+        }
+        owner.join_ok()
+    }
+}
+
+test "a task and two members it starts have three job ids, and each keeps its own across waits" {
+    if std.os.target_os() == 3u8 { return }
+    provide { Tasks = FiberTasks } { assert job_ids() }
+    provide { Tasks = PoolTasks } { assert job_ids() }
+}
+
+priv fn member_values() -> bool needs { Tasks } {
+    let key = key_a()
+    local_set(key, 3)
+    let sums = TaskSet.run<u64, u64, (u64, u64, u64)>(SetOpts { keep_results: true }, { move _s => { let v = local_get(key); local_set(key, 99); v } }) { set =>
+        let p = set.spawner()
+        let ended = set.done()
+        let one = with_local<u64>(key, 11) { let _ = p.start(1); match (try ended.recv()) { .Ok(d) => if d.end is .Finished(v) { v } else { 0 }, .Err(_) => 0 } }
+        let _ = p.start(1)
+        let two = match (try ended.recv()) { .Ok(d) => if d.end is .Finished(v) { v } else { 0 }, .Err(_) => 0 }
+        let three = scope {
+            let t = fork { local_set(key, 21); let _ = p.start(1) }
+            t.join_ok()
+            match (try ended.recv()) { .Ok(d) => if d.end is .Finished(v) { v } else { 0 }, .Err(_) => 0 }
+        }
+        p.release()
+        std.sync.Receiver.release(move ended)
+        (one, two, three)
+    }
+    let kept = local_get(key) == 3
+    local_set(key, 0)
+    kept && sums == (11, 3, 21)
+}
+
+test "a member of a set starts with the values of the task that starts it" {
+    if std.os.target_os() == 3u8 { return }
+    provide { Tasks = FiberTasks } { assert member_values() }
+    provide { Tasks = PoolTasks } { assert member_values() }
+}
+
+/// Calls that each set a value on their helper thread, then ones that look for it there. Answers how many saw a
+/// value that is not theirs.
+priv fn blocking_strangers(n: u64) -> u64 needs { Tasks } {
+    let seen = 0u64
+    for i in 0..n {
+        let (small, wide) = scope {
+            let a = fork { blocking<u64>() { let v = local_get(key_a()); local_set(key_a(), 77 + i); v } }
+            let small = a.join_ok()
+            let b = fork {
+                let (c, d, e, f, g, h) = (i, i + 1, i + 2, i + 3, i + 4, i + 5)
+                blocking<u64>() { let v = local_get(key_a()); local_set(key_a(), c + d + e + f + g + h + 1); v }
+            }
+            (small, b.join_ok())
+        }
+        if small != 0 || wide != 0 { seen += 1 }
+    }
+    seen
+}
+
+/// The block has its caller's values, with few captures and with many, and what it sets stays with it.
+priv fn blocking_values(n: u64) -> bool needs { Tasks } {
+    scope {
+        let t = fork {
+            let (c, d, e, f, g, h) = (n, n + 1, n + 2, n + 3, n + 4, n + 5)
+            with_local<bool>(key_a(), 5) {
+                let small = blocking<u64>() { let v = local_get(key_a()); local_set(key_a(), 6); v }
+                let wide = blocking<u64>() { c + d + e + f + g + h + local_get(key_a()) }
+                small == 5 && wide == 26 && local_get(key_a()) == 5
+            }
+        }
+        t.join_ok()
+    }
+}
+
+/// More calls at once than there are helper threads, some with a value and some without: a refused one runs on
+/// the caller's thread.
+priv fn blocking_crowd(n: u64) -> u64 needs { Tasks } {
+    let bad = std.sync.Atomic.new<u64>(0u64)
+    scope {
+        for i in 0..n {
+            task_forget(fork {
+                let mine = if i % 2 == 0 { i + 1 } else { 0 }
+                local_set(key_b(), mine)
+                let got = blocking<u64>() { let v = local_get(key_b()); local_set(key_b(), 1_000_000 + i); v }
+                if got != mine || local_get(key_b()) != mine { let _ = bad.fetch_add(1u64, std.sync.Ordering.SeqCst) }
+            })
+        }
+    }
+    bad.load(std.sync.Ordering.SeqCst)
+}
+
+test "a blocking call never sees the values another call left on its helper thread" {
+    if std.os.target_os() == 3u8 { return }
+    provide { Tasks = FiberTasks } { assert blocking_strangers(50) == 0 }
+    provide { Tasks = PoolTasks } { assert blocking_strangers(50) == 0 }
+}
+
+test "a blocking call has its caller's values, and what it sets does not reach the caller" {
+    if std.os.target_os() == 3u8 { return }
+    provide { Tasks = FiberTasks } { assert blocking_values(1) }
+    provide { Tasks = PoolTasks } { assert blocking_values(1) }
+}
+
+test "300 blocking calls at once keep their values apart" {
+    if std.os.target_os() == 3u8 { return }
+    provide { Tasks = FiberTasks } { assert blocking_crowd(300) == 0 }
+    provide { Tasks = PoolTasks } { assert blocking_crowd(300) == 0 }
+}
+
+// ---- All 64 ------------------------------------------------------------------------------------
+
+/// Never inlined: compiled code may keep the address of the values across a wait, and a thread's are elsewhere after it.
+@inline(never)
+priv fn all_set(base: u64) { for i in 0..64u64 { local_set(key_of(i), if base == 0 { 0 } else { base + i }) } }
+/// How many of the 64 are not `base` and their number, or not 0 for `base` 0.
+@inline(never)
+priv fn all_wrong(base: u64) -> u64 {
+    let wrong = 0u64
+    for i in 0..64u64 { if local_get(key_of(i)) != (if base == 0 { 0 } else { base + i }) { wrong += 1 } }
+    wrong
+}
+
+priv fn all_grandchild() -> u64 {
+    let wrong = all_wrong(2_000)
+    all_set(3_000)
+    fiber_yield()
+    wrong + all_wrong(3_000)
+}
+
+priv fn all_child() -> u64 needs { Tasks } {
+    let wrong = all_wrong(1_000)
+    // In a blocking call too, which keeps what it sets to itself.
+    wrong += blocking<u64>() { let w = all_wrong(1_000); all_set(9_000); w + all_wrong(9_000) }
+    wrong += all_wrong(1_000)
+    all_set(2_000)
+    let deep = scope { let g = fork { all_grandchild() }; g.join_ok() }
+    wrong + deep + all_wrong(2_000)
+}
+
+priv fn all_inherited() -> u64 needs { Tasks } {
+    all_set(1_000)
+    let wrong = scope { let c = fork { all_child() }; c.join_ok() }
+    wrong += blocking<u64>() { all_wrong(1_000) }
+    wrong += all_wrong(1_000)
+    all_set(0)
+    wrong + scope { let c = fork { all_wrong(0) }; c.join_ok() }
+}
+
+test "64 values reach a child, a grandchild and a blocking call, and none of them changes another's" {
+    if std.os.target_os() == 3u8 { return }
+    provide { Tasks = FiberTasks } { for _ in 0..50 { assert all_inherited() == 0 } }
+    provide { Tasks = PoolTasks } { for _ in 0..50 { assert all_inherited() == 0 } }
+}
+
+test "the values of the thread that opens a scope are its root task's, and are the thread's again after it" {
+    if std.os.target_os() == 3u8 { return }
+    all_set(500)
+    provide { Tasks = FiberTasks } {
+        assert scope { let c = fork { all_wrong(500) }; all_set(600); c.join_ok() + all_wrong(600) } == 0
+    }
+    assert all_wrong(600) == 0
+    all_set(0)
+}
+
+test "a task of a thread without values has none, also on the stack of one that had 64" {
+    if std.os.target_os() == 3u8 { return }
+    let before = std.rt.locals_read()
+    std.rt.locals_write(std.rt.LOCALS_NONE)
+    provide { Tasks = FiberTasks } {
+        for _ in 0..20 {
+            assert scope { let c = fork { let w = all_wrong(0); all_set(700); w }; c.join_ok() } == 0
+        }
+    }
+    std.rt.locals_write(before)
+}
+
+test "a call the task has to make itself runs under a copy of its values too" {
+    if std.os.target_os() == 3u8 || !std.rt.fiber_supported() { return }
+    provide { Tasks = FiberTasks } {
+        std.rt.fiber_block_refuse(true)
+        defer std.rt.fiber_block_refuse(false)
+        assert scope {
+            let c = fork { all_set(1_000); let w = blocking<u64>() { let w = all_wrong(1_000); all_set(9_000); w }; w + all_wrong(1_000) }
+            c.join_ok()
+        } == 0
+    }
+}
+
+/// `tasks` tasks that park `parks` times each, on a word another one changes, with values of their own.
+priv fn wandering(tasks: u64, parks: u64) -> u64 needs { Tasks } {
+    let wrong = std.sync.Atomic.new<u64>(0u64)
+    scope {
+        for i in 0..tasks {
+            task_forget(fork {
+                all_set(100_000 * (i + 1))
+                for _ in 0..parks { let _ = try sleep(std.time.nanos(1_000)); if all_wrong(100_000 * (i + 1)) != 0 { let _ = wrong.fetch_add(1u64, std.sync.Ordering.SeqCst) } }
+            })
+        }
+    }
+    wrong.load(std.sync.Ordering.SeqCst)
+}
+
+test "64 values follow a task through 10,000 parks, from thread to thread where every wait moves it" {
+    if std.os.target_os() == 3u8 { return }
+    provide { Tasks = FiberTasks } { assert wandering(8, 1_250) == 0 }
+    provide { Tasks = FiberTasks } { assert wandering(1, 10_000) == 0 }
+}
+
+test "a key past the 64th is none" {
+    std.rt.locals_count_least(63)
+    let taken = 0u64
+    while LocalKey.try_new() is .Some(_) { taken += 1 }
+    assert taken <= 1 && std.rt.locals_count() == 64
+    assert LocalKey.try_new().is_none()
+}
+
+test "LocalKey.new traps when all 64 keys are taken" {
+    std.rt.locals_count_least(64)
+    provide { std.os.Libc, std.test.TrapChild } {
+        std.test.expect_trap_msg("all_64_local_keys_are_taken", || { let _ = LocalKey.new() })
+    }
+}

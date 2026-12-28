@@ -133,7 +133,7 @@ priv fn blocker_sig(env: Env, mut s: State, mut bc: BlockerContext, fi: u64, sig
     // A negative field witness needs its path. Such rows (and any with a
     // reference, linear child or open argument) are never installed as shells.
     if bc.frames[fi].row is .Some(row) && env.sigs.shell(row.to_u64()) is .Some(facts) {
-        if bc.active.len() + facts.height().to_u64() > 128 { fail gap(bc.at, blood.Feature.Ownership) }
+        if bc.active.len() + facts.height().to_u64() > 128 { fail over_limit(bc.at, blood.BudgetLimit.TypeNest) }
         if facts.has(blood.SHELL_LINEAR) && !(bc.rule is CallTypeRule.LinearArgument) && !(bc.rule is CallTypeRule.NoReferences) && !(bc.rule is CallTypeRule.NoInteriorMut) {
             return Option.Some(CopyBlocker.Linear)
         }
@@ -185,7 +185,7 @@ priv fn blocker_nominal(env: Env, mut s: State, mut bc: BlockerContext, t: blood
     }
     // Polymorphic recursion (`struct T<A> { next: Vec<T<Vec<A>>> }`) mints a new instance at every
     // level, so no key repeats: it is refused here, never walked forever.
-    if bc.active.len() >= 128 { fail gap(bc.at, blood.Feature.Ownership) }
+    if bc.active.len() >= 128 { fail over_type_limit(env, bc.at, blood.BudgetLimit.TypeNest, slot)? }
     if args.len() != 0 && slot.slots.len() != 0 { row = Option.Some(row_of(env, slot, bc.at)?.to_u32()) }
     let generics = match row { Option.Some(r) => { let sig = env.sigs.sig_view(r.to_u64()); sig.generics.len() }, Option.None => env.own.generics.len() }
     if args.len() != generics { fail gap(bc.at, blood.Feature.Generics) }

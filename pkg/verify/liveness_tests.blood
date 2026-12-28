@@ -230,6 +230,8 @@ impl verify.Model<GateState, GateAct> for GateModel {
             broken.push(verify.FailureId.invariant("at", verify.FailureKind.Custom("out-of-range")))
         }
     }
+    /// The window opens and shuts by itself, so a run never stops at a shut one.
+    fn outside(_m: Self, _a: GateAct) -> bool { false }
 }
 
 impl verify.Temporal<GateState, GateAct, GatePred, GateLaw> for GateModel {
@@ -531,8 +533,10 @@ pub enum GraphPred { P, Q }
 pub enum GraphLaw { Go, A, B }
 
 /// A graph drawn by hand, started at node 0: its arcs, and the nodes `P` and `Q` hold at as bit
-/// masks. Each soundness case is a graph of a few nodes, so the test reads as the picture.
-pub struct GraphModel { pub arcs: Vec<Arc>, pub p: u64, pub q: u64 }
+/// masks. Each soundness case is a graph of a few nodes, so the test reads as the picture. `outside` is
+/// the mask of the tags that come from outside and `refused` of those that are offered but never legal:
+/// none, unless a case says so.
+pub struct GraphModel { pub arcs: Vec<Arc>, pub p: u64, pub q: u64, pub outside: u64 = 0u64, pub refused: u64 = 0u64 }
 
 impl verify.Named<Hop> for GraphModel {
     fn action_name(_m: Self, a: Hop) -> str {
@@ -551,6 +555,7 @@ impl verify.Model<Node, Hop> for GraphModel {
         }
     }
     fn step(m: Self, s: Node, a: Hop) -> Option<Node> {
+        if ((m.refused >> a.tag.to_u64()) & 1u64) != 0u64 { return .None }
         let ok: bool = false
         for i in 0..m.arcs.len() {
             let e: Arc = m.arcs[i]
@@ -558,6 +563,7 @@ impl verify.Model<Node, Hop> for GraphModel {
         }
         if ok { Option.Some { value: Node { at: a.to } } } else { Option.None }
     }
+    fn outside(m: Self, a: Hop) -> bool { ((m.outside >> a.tag.to_u64()) & 1u64) != 0u64 }
 }
 
 /// Every node its own class: a folded walk over it folds nothing, yet proves nothing either.
@@ -1075,4 +1081,209 @@ test "V-3 liveness rejects empty props, defaults empty name to liveness, dedupli
         _ => false,
     }
     gspec.liveness_of(gspace, both_ea, no_fair, .{})
+}
+
+/// A shutdown that waits for the work in flight. `stop` and `finished` come from outside, and only the
+/// timer keeps a promise. The planted bug forgets to arm the timer, a lost wake-up: when the work never
+/// finishes, nothing ends the drain.
+@derive(Eq, Ord, Hash, verify.Statechart, Copy)
+pub enum DrainPhase { Running, Draining, Exited }
+
+@derive(Eq, Ord, Hash, verify.Statechart, Copy)
+pub struct DrainState { pub phase: DrainPhase, pub busy: bool, pub armed: bool }
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum DrainAct { Stop, Finished, Timer }
+
+@derive(Copy)
+pub struct DrainModel { pub forgets_timer: bool, pub work_ends: bool = false }
+
+@derive(Eq, Copy)
+pub enum DrainPred { Running, Draining, Exited }
+
+@derive(Eq, Copy)
+pub enum DrainLaw { Timer, Finished }
+
+impl verify.Model<DrainState, DrainAct> for DrainModel {
+    fn init(_m: Self, mut out: Vec<DrainState>) { out.push(DrainState { phase: .Running, busy: true, armed: false }) }
+    fn actions(_m: Self, s: DrainState, mut out: Vec<DrainAct>) {
+        if s.phase is .Running { out.push(.Stop) }
+        if s.phase is .Draining && s.busy { out.push(.Finished) }
+        if s.armed { out.push(.Timer) }
+    }
+    fn step(m: Self, s: DrainState, a: DrainAct) -> Option<DrainState> {
+        match a {
+            .Stop => .Some(DrainState { phase: .Draining, busy: s.busy, armed: !m.forgets_timer }),
+            .Finished | .Timer => .Some(DrainState { phase: .Exited, busy: false, armed: false }),
+        }
+    }
+    fn outside(m: Self, a: DrainAct) -> bool { !(m.work_ends && a is .Finished) }
+}
+
+impl verify.Named<DrainAct> for DrainModel {
+    fn action_name(_m: Self, a: DrainAct) -> str { match a { .Stop => "stop", .Finished => "finished", .Timer => "timer" } }
+}
+
+impl verify.Temporal<DrainState, DrainAct, DrainPred, DrainLaw> for DrainModel {
+    fn holds(_m: Self, p: DrainPred, s: DrainState) -> bool {
+        match p { .Running => s.phase is .Running, .Draining => s.phase is .Draining, .Exited => s.phase is .Exited }
+    }
+    fn law(_m: Self, a: DrainAct) -> Option<DrainLaw> {
+        match a { .Timer => .Some(.Timer), .Finished => .Some(.Finished), .Stop => .None }
+    }
+    fn law_bit(_m: Self, law: DrainLaw) -> u8 { match law { .Timer => 0u8, .Finished => 1u8 } }
+    fn properties(_m: Self, mut props: Vec<verify.Property<DrainPred>>, mut fair: Vec<verify.Fairness<DrainLaw>>) {
+        props.push(.LeadsTo { trigger: .Draining, response: .Exited })
+        fair.push(.Weak { law: .Timer })
+    }
+}
+
+priv fn drain(m: DrainModel, prop: verify.Property<DrainPred>, fair: Vec<verify.Fairness<DrainLaw>>) -> verify.Proof<DrainAct> {
+    let spec = verify.spec<DrainModel, DrainState, DrainAct>(m)
+    let found = spec.try_explore(.{ name: "drain" })
+    let props: Vec<verify.Property<DrainPred>> = [prop]
+    spec.try_liveness_of(found.space, props, fair, .{ name: "drain" })
+}
+
+test "a lost wake-up is not proved: a run may stop where only the outside could go on" {
+    let good = verify.spec<DrainModel, DrainState, DrainAct>(DrainModel { forgets_timer: false })
+    assert good.try_liveness(good.try_explore(.{ name: "drain" }).space, .{ name: "drain" }) is .Proved { .. }
+
+    let lost = verify.spec<DrainModel, DrainState, DrainAct>(DrainModel { forgets_timer: true })
+    let live: verify.Proof<DrainAct> = lost.try_liveness(lost.try_explore(.{ name: "drain" }).space, .{ name: "drain" })
+    if live is verify.Proof.Violated { id, witness: verify.Witness.Lasso { stem, cycle, .. }, detail, .. } {
+        assert id.kind == verify.FailureKind.Liveness && id.op == "~>"
+        assert stem == [DrainAct.Stop] && cycle.is_empty()
+        assert detail == "drain ~> breaks: a run stops 1 steps in, where every action left comes from outside and may never come"
+        let text: str = lost.format_proof("drain", live, .None)
+        assert text.contains("-- stop --> Draining") && text.contains("  stops at Draining")
+    } else {
+        assert false
+    }
+}
+
+test "an outside action counts as coming only by a law or by the model's word" {
+    let ends: verify.Property<DrainPred> = .LeadsTo { trigger: .Draining, response: .Exited }
+    let timer: verify.Fairness<DrainLaw> = .Weak { law: .Timer }
+    let lost = DrainModel { forgets_timer: true }
+    // A law that is not declared promises nothing, and either kind of a declared one does.
+    assert drain(lost, ends, [timer]) is .Violated { .. }
+    assert drain(lost, ends, [timer, .Weak { law: .Finished }]) is .Proved { .. }
+    assert drain(lost, ends, [timer, .Strong { law: .Finished }]) is .Proved { .. }
+    // The model vouches for the work itself.
+    assert drain(DrainModel { forgets_timer: true, work_ends: true }, ends, [timer]) is .Proved { .. }
+    // The timer's own promise carries the proof of the sound machine.
+    assert drain(DrainModel { forgets_timer: false }, ends, [timer]) is .Proved { .. }
+    assert drain(DrainModel { forgets_timer: false }, ends, []) is .Violated { .. }
+}
+
+test "every kind of property sees a run that stops, and only where it breaks it" {
+    let timer: verify.Fairness<DrainLaw> = .Weak { law: .Timer }
+    let good = DrainModel { forgets_timer: false }
+    // Nobody has to ask for the stop.
+    for prop in [verify.Property<DrainPred>.Eventually { pred: .Exited }, .AlwaysEventually { pred: .Exited }, .EventuallyAlways { pred: .Exited }] {
+        let out = drain(good, prop, [timer])
+        assert out is .Violated { witness: .Lasso { stem, cycle, .. }, .. } && stem.is_empty() && cycle.is_empty()
+    }
+    // Stopped before the stop is asked for, the machine still runs, and that is what these ask.
+    assert drain(good, .Eventually { pred: .Running }, [timer]) is .Proved { .. }
+    assert drain(good, .LeadsTo { trigger: .Draining, response: .Exited }, [timer]) is .Proved { .. }
+}
+
+test "one legal step from inside keeps a run going, wherever it stands among the steps from outside" {
+    let by_itself: Arc = arc(0u8, 1u8, 0u8)
+    let from_outside: Arc = arc(0u8, 1u8, 1u8)
+    let none: Vec<verify.Fairness<GraphLaw>> = []
+    let orders: Vec<Vec<Arc>> = [[by_itself, from_outside], [from_outside, by_itself]]
+    for arcs in orders {
+        let mixed = GraphModel { arcs: arcs.clone(), p: 2u64, q: 0u64, outside: 2u64 }
+        assert decide(mixed, .Eventually { pred: .P }, mut none) is .Proved { .. }
+        // The same graph where nothing moves by itself.
+        let waits = GraphModel { arcs: arcs.clone(), p: 2u64, q: 0u64, outside: 3u64 }
+        let out = decide(waits, .Eventually { pred: .P }, mut none)
+        assert out is .Violated { witness: .Lasso { stem, cycle, .. }, .. } && stem.is_empty() && cycle.is_empty()
+    }
+}
+
+test "a step from inside that is offered but never legal does not keep a run going" {
+    let from_outside: Arc = arc(0u8, 1u8, 1u8)
+    let never: Arc = arc(0u8, 1u8, 2u8)
+    let none: Vec<verify.Fairness<GraphLaw>> = []
+    let orders: Vec<Vec<Arc>> = [[never, from_outside], [from_outside, never]]
+    for arcs in orders {
+        let m = GraphModel { arcs: arcs.clone(), p: 2u64, q: 0u64, outside: 2u64, refused: 4u64 }
+        let out = decide(m, .Eventually { pred: .P }, mut none)
+        assert out is .Violated { witness: .Lasso { stem, cycle, .. }, .. } && stem.is_empty() && cycle.is_empty()
+    }
+}
+
+test "of two states where a run may stop, the one nearest the start is named" {
+    // Node 1 waits for the outside after one step, node 3 after two.
+    let near: Arc = arc(0u8, 1u8, 0u8)
+    let far: Arc = arc(0u8, 2u8, 0u8)
+    let none: Vec<verify.Fairness<GraphLaw>> = []
+    let orders: Vec<Vec<Arc>> = [[near, far], [far, near]]
+    for first in orders {
+        let arcs: Vec<Arc> = first.clone()
+        for next in [arc(2u8, 3u8, 0u8), arc(1u8, 4u8, 1u8), arc(3u8, 4u8, 1u8)] { arcs.push(next) }
+        let out = decide(GraphModel { arcs, p: 16u64, q: 0u64, outside: 2u64 }, .Eventually { pred: .P }, mut none)
+        assert out is .Violated { witness: .Lasso { stem, cycle, .. }, .. } && stem == [Hop { to: 1u8, tag: 0u8 }] && cycle.is_empty()
+    }
+}
+
+/// `m` as the rule before had it, where only a deadlock stops a run, with a step that does nothing and
+/// that no declared law binds at every node no legal arc of its own leaves: what a model had to offer
+/// before a run could stop by itself.
+priv fn with_idle(m: GraphModel) -> GraphModel {
+    let arcs: Vec<Arc> = m.arcs.clone()
+    for at in 0u8..GRAPH_NODES {
+        let waits: bool = true
+        for i in 0..m.arcs.len() {
+            let e: Arc = m.arcs[i]
+            if e.from == at && (((m.outside | m.refused) >> e.tag.to_u64()) & 1u64) == 0u64 { waits = false }
+        }
+        if waits { arcs.push(arc(at, at, IDLE)) }
+    }
+    GraphModel { arcs, p: m.p, q: m.q, refused: m.refused }
+}
+
+/// The tag of the idle step, past those a drawn arc has.
+priv const IDLE: u8 = 3
+
+priv const GRAPH_NODES: u8 = 5
+
+test "a run may stop exactly where an idle step would let it wait, on random graphs" {
+    let proved: u64 = 0
+    let broken: u64 = 0
+    let stopped: u64 = 0
+    let rng = std.rand.seeded(120)
+    for _round in 0..4000 {
+        let m = GraphModel { arcs: [], p: rng.below(32), q: rng.below(32), outside: rng.below(8), refused: rng.below(8) & rng.below(8) }
+        for _arc in 0..rng.below(9) + 1 {
+            let next: Arc = arc(rng.below(5).to_u8(), rng.below(5).to_u8(), rng.below(3).to_u8())
+            if !m.arcs.contains(next) { m.arcs.push(next) }
+        }
+        let prop: verify.Property<GraphPred> = match rng.below(4) {
+            0 => .Eventually { pred: .P },
+            1 => .AlwaysEventually { pred: .P },
+            2 => .EventuallyAlways { pred: .P },
+            _ => .LeadsTo { trigger: .Q, response: .P },
+        }
+        let fair: Vec<verify.Fairness<GraphLaw>> = []
+        match rng.below(3) { 0 => {}, 1 => fair.push(.Weak { law: .A }), _ => fair.push(.Strong { law: .A }) }
+        match rng.below(3) { 0 => {}, 1 => fair.push(.Weak { law: .B }), _ => fair.push(.Strong { law: .B }) }
+        let direct = decide(m, prop, mut fair)
+        let waits = decide(with_idle(m), prop, mut fair)
+        match direct {
+            .Proved { .. } => { proved += 1; assert waits is .Proved { .. } },
+            .Violated { witness: .Lasso { cycle, .. }, .. } => {
+                broken += 1
+                if cycle.is_empty() { stopped += 1 }
+                assert waits is .Violated { .. }
+            },
+            _ => assert false,
+        }
+    }
+    // Neither answer is rare, or the comparison would say little.
+    assert proved > 400 && broken > 400 && stopped > 400
 }

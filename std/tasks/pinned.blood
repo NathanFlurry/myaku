@@ -1,0 +1,19 @@
+/// Keeping a task on its OS thread.
+namespace std.tasks
+
+/// Runs `f` with the calling task kept on the OS thread it is on: every wait inside `f` goes on there. For a C library
+/// that keeps something per thread across calls, such as an error queue, a locale or a current context, when `f` waits
+/// between those calls. `f` stays in the calling task and gets no thread to itself: the tasks beside it run while it
+/// waits, and one of them may call the same library.
+///
+/// A task that is kept waits for its own thread even if another is free, so keep what `f` does short. What `f` forks is
+/// not kept, and what it gives to [[blocking]] runs on a helper thread as always. Calls nest. Outside [[FiberTasks]] a
+/// task has its thread for as long as it lives, and `f` just runs.
+///
+/// The thread that opened a scope and a task inside an `@export` function stay where they are without this. A function
+/// that C calls back through a `CFn` is not seen: if it waits, call the C function that calls it inside `pinned`.
+pub fn pinned<R>(f: || -> R from { f } fails E) -> R fails E {
+    let mine = std.rt.fiber_hold(std.rt.HELD_PIN)
+    defer { if mine { std.rt.fiber_let_go(std.rt.HELD_PIN) } }
+    f()?
+}

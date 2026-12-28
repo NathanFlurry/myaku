@@ -284,7 +284,8 @@ priv fn inbox_close(c: u64) {
 /// Watches `rx`'s channel: ready while an item is queued or handed off, or once it is closed.
 /// The source holds its own receiver reference (`rx.share()`), so the channel block outlives every
 /// registration even if the caller releases `rx`. A wait that wins on it may move the next item
-/// into the source's slot; take items with [[IoSlot.chan_recv]].
+/// into the source's slot; take items with [[IoSlot.chan_recv]]. A [[wait_any]] that fails, or that
+/// answers with another source, has moved no item. (fork:fiber)
 pub fn IoSlot.chan<T: ?Discard + std.Portable>(mut s: IoSlot, rx: Receiver<T>) -> ChanSource<T> {
     // `wait_any` drives the queue as `ChanQueue<u8>` (it never moves an item): same layout required.
     shared_check_live(shared_size_of<ChanQueue<T>>() == shared_size_of<ChanQueue<u8>>() && shared_align_of<ChanQueue<T>>() == shared_align_of<ChanQueue<u8>>());

@@ -425,8 +425,7 @@ test "Semaphore: VM fibers arm a single timer for long timeouts and zero timers 
     if !std.rt.fibers_active() { return }
     std.tasks.fiber_seed(seed);
     provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
-        // A 1-hour virtual timeout for u64.MAX must arm only a single timer fiber (not 72,000
-        // 50 ms slices), completing cleanly without exhausting the VM fiber budget.
+        // A 1-hour virtual timeout for u64.MAX must arm only a single timer fiber, completing cleanly without exhausting the VM fiber budget. (fork:fiber)
         let s_hr = Semaphore.new(0x8000_0000u64);
         let t_hr: u64 = std.tasks.fiber_now();
         assert !s_hr.acquire_timeout(std.u64.MAX, std.time.nanos(3_600_000_000_000u64));
@@ -441,19 +440,20 @@ test "Semaphore: VM fibers arm a single timer for long timeouts and zero timers 
         assert s_z.acquire_timeout(2u64, std.time.nanos(0u64));
         assert std.tasks.fiber_now() == t_z;
 
-        // Under VM fibers, unbounded `sem_park_once` parks with `.None` (0 timers) and does not
-        // return early after the 50 ms native wrap slice; it waits until explicitly woken.
+        // A wake with no permits behind it does not end an unbounded wait. (fork:fiber)
         let spk = Semaphore.new(0u64);
-        let spk_addr: u64 = atomic_addr_of(spk.seq);
+        // fork:fiber: the 50 ms park slice is gone.
         let t_pk: u64 = std.tasks.fiber_now();
         scope {
             let w = fork {
-                std.tasks.fiber_sleep(3_600_000_000_000u64);
+                std.tasks.fiber_sleep(1_000_000_000u64); // fork:fiber
                 let _ = spk.seq.fetch_add(1u32, Ordering.SeqCst);
-                std.rt.wake_all_u32(spk_addr);
+                std.rt.wake_all_u32(atomic_addr_of(spk.seq)); // fork:fiber
+                std.tasks.fiber_sleep(3_600_000_000_000u64);
+                spk.release(1u64);
             };
-            sem_park_once(spk_addr, 0u32, true);
-            assert std.tasks.fiber_now() - t_pk >= 3_600_000_000_000u64;
+            spk.acquire(1u64); // fork:fiber
+            assert std.tasks.fiber_now() - t_pk >= 3_601_000_000_000u64;
             let _ = std.tasks.Task.join(move w);
         }
 
@@ -594,22 +594,7 @@ priv fn sem_t_poisoned_peer_body(s: Semaphore, timed: bool, saved_head: u64) -> 
     0u64
 }
 
-priv fn sem_t_poison_aba_child() {
-    // Waiter observed `expected = 0` before pausing across `2^32 - 1` `seq` bumps, then a
-    // trapping `with_permit` poisons `s` and bumps `seq` `0xFFFF_FFFF -> 0` back onto `expected`.
-    // The bounded native park slice must wake and let the retry trap instead of sleeping forever.
-    let s = Semaphore.new(0u64);
-    let expected: u32 = 0u32;
-    s.seq.store(0xFFFF_FFFFu32, Ordering.Release);
-    sem_t_poison_now(s);
-    assert s.seq.load(Ordering.Acquire) == expected;
-    let t0: u64 = std.rt.monotonic_ns();
-    sem_park_once(atomic_addr_of(s.seq), expected, false);
-    let dt: u64 = std.rt.monotonic_ns() - t0;
-    assert dt >= 25_000_000u64 && dt < 2_000_000_000u64;
-    s.acquire(5u64);
-}
-
+// fork:fiber: the 50 ms park slice is gone.
 priv fn sem_t_poisoned_peer_child(timed: bool, use_try_with: bool) {
     let s = Semaphore.new(1u64);
     let saved_depth: u64 = std.rt.tls_get(TLS_EXPORT_DEPTH);
@@ -642,7 +627,7 @@ priv fn sem_t_poisoned_op_child(op: u64) {
     else { let _ = s.acquire_timeout(1u64, std.time.millis(10)); }
 }
 
-test "Semaphore: seq wraps via fetch_add and native park slice bounds simulated 2^32 wrap" {
+test "Semaphore: seq wraps via fetch_add and the release that wraps it wakes the waiter" { // fork:fiber
     let s = Semaphore.new(0u64);
     // With 0 waiters, `release` does not bump `seq`.
     s.release(1u64);
@@ -666,16 +651,39 @@ test "Semaphore: seq wraps via fetch_add and native park slice bounds simulated 
     }
     assert s.available_permits() == 0u64;
     assert s.seq.load(Ordering.Acquire) == 0u32;
+} // fork:fiber
 
-    // Natively, `sem_park_once` returns within the bounded slice even when `expected` matches
-    // `*seq_addr` (simulating an exact `2^32` wrap while suspended before parking).
-    if !std.rt.fibers_active() {
-        let sa: u64 = atomic_addr_of(s.seq);
-        let t0: u64 = std.rt.monotonic_ns();
-        sem_park_once(sa, 0u32, false);
-        let dt: u64 = std.rt.monotonic_ns() - t0;
-        assert dt >= 25_000_000u64 && dt < 2_000_000_000u64;
-    }
+// fork:fiber
+/// `n` tasks wait for permits nobody releases, half of them under a long deadline. Answers how often a task was
+/// switched to, on every scheduler, while `idle_ns` passed.
+priv fn sem_t_idle_turns(n: u64, idle_ns: u64) -> u64 {
+    let s = Semaphore.new(0u64);
+    let turns: u64 = provide { std.tasks.FiberTasks } {
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>();
+            for i in 0u64..n {
+                tasks.push_linear(fork {
+                    if i % 2u64 == 0u64 { s.acquire(1u64) } else { assert s.acquire_timeout(1u64, std.time.seconds(3600)) }
+                });
+            }
+            while s.waiters.load(Ordering.Acquire) < n { let _ = try std.tasks.sleep(std.time.millis(1)); }
+            let _ = try std.tasks.sleep(std.time.millis(20));
+            let before: u64 = std.rt.fiber_count(std.rt.FS_SWITCHES);
+            let _ = try std.tasks.sleep(std.time.nanos(idle_ns));
+            let after: u64 = std.rt.fiber_count(std.rt.FS_SWITCHES);
+            s.release(n);
+            for t in move tasks { t.join_ok() }
+            after - before
+        }
+    };
+    assert s.available_permits() == 0u64;
+    turns
+}
+
+test "Semaphore: 1,000 idle waiters take no turn, with a deadline or without" {
+    if std.os.target_os() == 3u8 || std.perf.steps() != 0u64 { return }
+    // The caller's own sleep is a switch away and one back.
+    assert sem_t_idle_turns(1_000u64, 300_000_000u64) <= 4u64;
 }
 
 test "Semaphore: with_permit and try_with_permit link unwind nodes LIFO and clean up on exit" {
@@ -750,33 +758,54 @@ test "Semaphore: unwind repair wakes parked waiters and poisons all subsequent o
         std.test.expect_trap_msg("std.sync.mutex_trap_unrecoverable", || -> () { sem_t_poisoned_peer_child(true, false) });
         std.test.expect_trap_msg("std.sync.mutex_trap_unrecoverable", || -> () { sem_t_poisoned_peer_child(false, true) });
         std.test.expect_trap_msg("std.sync.mutex_trap_unrecoverable", || -> () { sem_t_poisoned_peer_child(true, true) });
-        std.test.expect_trap_msg("std.sync.mutex_trap_unrecoverable", || -> () { sem_t_poison_aba_child() });
+        // fork:fiber: the 50 ms park slice is gone.
         for op in 0u64..11u64 {
             std.test.expect_trap_msg("std.sync.mutex_trap_unrecoverable", || -> () { sem_t_poisoned_op_child(op) });
         }
     }
 }
 
-// ---- skipped repros: a blocked `acquire` ignores cancellation ----
+// fork:fiber
+/// Inside an `@export` frame no wait node may be linked, so nothing wakes this waiter: only its own look every 50 ms ends it.
+test "Semaphore: a cancel ends a wait for permits inside an @export frame" {
+    if std.os.target_os() == 3u8 || std.perf.steps() != 0u64 { return }
+    provide { std.tasks.PoolTasks } {
+        let s = Semaphore.new(0u64);
+        let got = scope {
+            let t = fork {
+                let depth: u64 = std.rt.tls_get(TLS_EXPORT_DEPTH);
+                std.rt.tls_set(TLS_EXPORT_DEPTH, 1u64);
+                defer std.rt.tls_set(TLS_EXPORT_DEPTH, depth);
+                std.rt.sem_acquire_or_cancelled(s, 1u64)
+            };
+            // The waiter has to be parked first, or it would see the cancel without the look.
+            std.tasks.shielded() {
+                while s.waiters.load(Ordering.SeqCst) == 0u64 { let _ = try std.tasks.sleep(std.time.millis(1)); }
+                let _ = try std.tasks.sleep(std.time.millis(20));
+            }
+            std.tasks.scope_token().cancel();
+            t.join_ok()
+        };
+        assert !got
+    }
+}
 
-@skip("known concurrency gap: Semaphore.acquire ignores with_timeout cancellation")
-@tag("known-bug", "concurrency-repro")
-@timeout(ms: 2000)
+// ---- a cancel ends a blocked `acquire_cancel`, the form of `acquire` that hears of one ----
+
+@timeout(ms: 2000) // fork:fiber
 test "repro: with_timeout cancels a blocked Semaphore.acquire without hanging" {
     if !std.rt.fibers_active() && std.rt.pool_width() < 2u64 { return }
     let sem = Semaphore.new(0u64);
     let timed_out: bool = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
         try {
-            with_timeout(std.time.millis(50)) { sem.acquire(1u64); }
+            with_timeout(std.time.millis(50)) { let _ = try sem.acquire_cancel(1u64); } // fork:fiber
             false
         } catch { std.tasks.Timeout {} => true }
     };
     assert timed_out && sem.available_permits() == 0u64;
 }
 
-@skip("known concurrency gap: Semaphore.acquire ignores scope cancellation")
-@tag("known-bug", "concurrency-repro")
-@timeout(ms: 2000)
+@timeout(ms: 2000) // fork:fiber
 test "repro: scope cancellation wakes a forked Semaphore.acquire" {
     if !std.rt.fibers_active() && std.rt.pool_width() < 2u64 { return }
     let sem = Semaphore.new(0u64);
@@ -787,13 +816,12 @@ test "repro: scope cancellation wakes a forked Semaphore.acquire" {
             let tok = std.tasks.scope_token();
             let t = fork {
                 ready.notify_all();
-                sem.acquire(1u64);
+                let _ = try sem.acquire_cancel(1u64); // fork:fiber
             };
             let _ = ready.wait_timeout(1_000_000_000u64);
             sem_t_sleep_ms(10u64);
             tok.cancel();
-            // Today the waiter stays parked and this join never returns.
-            let _ = std.tasks.Task.join(move t);
+            let _ = std.tasks.Task.join(move t); // fork:fiber
         }
     }
     assert sem.available_permits() == 0u64;

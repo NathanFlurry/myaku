@@ -1,0 +1,77 @@
+/// That a [[wait_any]] on a socket and a channel sleeps, whoever waits beside it and wherever it is.
+namespace std.sync;
+
+/// Waits `ms` on `raw`, which stays idle, and on a channel nobody sends to; answers what won and the polls.
+priv fn wt_idle(raw: i32, interest: std.sys.Interest, ms: u64) -> (u64, u64) needs { std.sys.Poll } {
+    provide { WtPollCount } { provide { WtCountedPoll } {
+        let fd = std.os.from_raw(raw)
+        let ch = Channel.unbounded<u64>()
+        let r = receiver_clone_at<u64>(ch.ptr)
+        let s = IoSlot.new()
+        let io = try { s.io(fd.borrow(), interest)? } catch { std.sys.IoError { .. } => WaitSource.none() }
+        let c = s.chan(r)
+        let before = WtPolls.count()
+        let w = wt_wait(mut s, [io, c.source()], .Some(wait_clock_ns() + ms * 1_000_000))
+        let polls = WtPolls.count() - before
+        let _ = s.remove_chan(move c)
+        let removed = wt_remove(mut s, io)
+        let ok = wt_close(move s) && removed
+        Receiver.release<u64>(move r)
+        Channel.release<u64>(move ch)
+        let _ = std.os.into_raw(move fd)
+        (if ok { w } else { WT_IOERR }, polls)
+    } }
+}
+
+test "a cheap task waits 200 ms on an idle socket and a channel with next to no polls, alone and as reader beside a writer" {
+    if !std.os.linux() || !std.rt.fiber_supported() || chan_fibers_on() { return }
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.FiberTasks } {
+        let (a, b) = wt_full_pair()?
+        let raw = a.borrow().raw_fd()
+        let one = scope { let t = fork { wt_idle(raw, std.sys.Interest.of(.Readable), 200) }; t.join_ok() }
+        assert one.0 == WT_NONE && one.1 <= 4
+        let (r, w) = scope {
+            let r = fork { wt_idle(raw, std.sys.Interest.of(.Readable), 200) }
+            let w = fork { wt_idle(raw, std.sys.Interest.of(.Writable), 200) }
+            (r.join_ok(), w.join_ok())
+        }
+        assert r.0 == WT_NONE && w.0 == WT_NONE && r.1 + w.1 <= 10
+        std.sys.Net.close_quiet(move a)
+        std.sys.Net.close_quiet(move b)
+    }
+}
+
+test "of three waits on one socket all sleep" {
+    if !std.os.linux() || !std.rt.fiber_supported() || chan_fibers_on() { return }
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.FiberTasks } {
+        let (a, b) = wt_full_pair()?
+        let raw = a.borrow().raw_fd()
+        let (one, two, three) = scope {
+            let one = fork { wt_idle(raw, std.sys.Interest.of(.Readable), 200) }
+            let two = fork { wt_idle(raw, std.sys.Interest.of(.Readable), 200) }
+            let three = fork { wt_idle(raw, std.sys.Interest.of(.Readable), 200) }
+            (one.join_ok(), two.join_ok(), three.join_ok())
+        }
+        assert one.0 == WT_NONE && two.0 == WT_NONE && three.0 == WT_NONE
+        assert one.1 + two.1 + three.1 <= 15
+        std.sys.Net.close_quiet(move a)
+        std.sys.Net.close_quiet(move b)
+    }
+}
+
+test "outside a task scope the same wait sleeps too once there are cheap tasks" {
+    if !std.os.linux() || !std.rt.fiber_supported() || std.rt.fiber_on() || chan_fibers_on() { return }
+    provide { std.sys.Host } {
+        let (a, b) = wt_full_pair()?
+        if std.rt.fiber_sched_head() == 0 {
+            let (won, polls) = wt_idle(a.borrow().raw_fd(), std.sys.Interest.of(.Readable), 200)
+            assert won == WT_NONE && polls > 20 && polls <= 210
+        }
+        provide { std.tasks.Tasks = std.tasks.FiberTasks } { scope { let t = fork { () }; t.join_ok() } }
+        let (won, polls) = wt_idle(a.borrow().raw_fd(), std.sys.Interest.of(.Readable), 200)
+        assert won == WT_NONE && polls <= 4
+        assert !std.rt.fiber_on()
+        std.sys.Net.close_quiet(move a)
+        std.sys.Net.close_quiet(move b)
+    }
+}

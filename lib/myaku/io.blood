@@ -1,0 +1,998 @@
+// The pipe's rules (what closing, finishing, an empty write and a full pipe mean) follow Tokio 1.55.0,
+// tokio/src/io/util/mem.rs; `Copier` follows tokio/src/io/util/copy.rs, `TwoWay` copy_bidirectional.rs beside it,
+// and the frames follow tokio-util 0.7.20, tokio-util/src/codec/length_delimited.rs. Copyright (c) Tokio
+// Contributors, MIT license, see NOTICE.
+/// `io`: an in-memory pipe, and copy, exact reads and frames over any byte stream.
+///
+/// A reader is a block that appends up to `max` bytes to a buffer and returns how many, 0 at the end. A
+/// writer is a block that takes all the bytes it is given, or, for the values that can be cut and go on, one
+/// that takes a first part of them and returns how many. Both are passed to the function that needs them.
+///
+/// A wait that is cut, by a cancel or a deadline, loses no byte: a read takes nothing, and [[Copier]],
+/// [[TwoWay]], [[FrameReader]] and [[FrameWriter]] keep what they hold for the next call. Two calls are for
+/// streams that end when they are cut, and say so: [[PipeEnd.write]] and [[copy]].
+///
+/// Rejected: `Read` and `Write` traits. A trait method cannot ask for a service, so it could not
+/// reach a socket. Code that has to store a stream stores an enum of the kinds it knows.
+///
+/// ```blood
+/// fn forward(from: myaku.io.PipeEnd, to: myaku.io.PipeEnd) -> u64 needs { std.sys.Poll } fails { myaku.Closed, std.tasks.Cancelled } {
+///     myaku.io.copy({ buf, max => from.read(mut buf, max)? }, { data => to.write(data)? })?
+/// }
+/// ```
+namespace myaku.io
+
+/// One end of an in-memory two-way pipe. Must end in [[PipeEnd.close]].
+///
+/// Several tasks may borrow one end: usually one reads and one writes. Two that read share the bytes
+/// out between them, and the pieces of two long writes at once may mix.
+///
+/// A read or write first checks whether its scope is cancelled, also when it would not have to wait,
+/// and now and then lets other tasks run.
+///
+/// ```blood
+/// fn ping() -> u64 needs { std.sys.Poll } {
+///     let (a, b) = myaku.io.pipe(65536)
+///     let sent = try { a.write(b"ping")?; true } catch { myaku.Closed { .. } => false, std.tasks.Cancelled { .. } => false }
+///     a.finish()
+///     let sel = myaku.Select.new()
+///     let first = sel.signal()
+///     b.attach_readable(sel, first)
+///     let _ = b.arm_readable(mut sel)
+///     let buf = std.bytes.Bytes.new()
+///     let n = b.try_read(mut buf, 16) ?? 0
+///     sel.close()
+///     a.close()
+///     b.close()
+///     if sent { n } else { 0 }
+/// }
+/// ```
+pub struct PipeEnd { priv from: PipeWay, priv to: PipeWay }
+
+/// One direction. Both ends hold it: one end's `to` is the other end's `from`.
+priv struct PipeWay {
+    st: Shared<Mutex<PipeBuf>>,
+    /// Woken with `notify_all` when an empty way gets bytes, and at the end.
+    /// Rejected: `notify_one`, whose wake is lost with an arm whose select closes without a detach.
+    filled: myaku.Notify,
+    /// Woken with `notify_all` when a full way gets room, and when nobody will read any more.
+    drained: myaku.Notify,
+}
+
+priv struct PipeBuf {
+    /// The unread bytes are `buf[start..]`. Rejected: a ring, which hands out its bytes in two pieces.
+    buf: std.bytes.Bytes,
+    start: u64,
+    capacity: u64,
+    /// The writing end wrote its last byte.
+    ended: bool,
+    /// The reading end is closed.
+    abandoned: bool,
+    /// The writing end is closed, not only its writes ended. Its arms are quiet then.
+    left: bool,
+    /// Whether there are bytes to read or the end, for the arms of the reading end.
+    filled_word: Option<Shared<Atomic<u32>>>,
+    /// Whether there is room or nobody reads any more, for the arms of the writing end.
+    room_word: Option<Shared<Atomic<u32>>>,
+}
+
+/// The word that says whether a state holds, for the arms that read it. Made with the first arm, so a value that no
+/// select waits on pays nothing for it.
+priv fn pipe_word(mut w: Option<Shared<Atomic<u32>>>, on: bool) -> Shared<Atomic<u32>> {
+    if w is .Some(s) { return s.share() }
+    let own = Shared.new_atomic<u32>(if on { 1 } else { 0 })
+    pipe_word_drop(std.mem.replace(mut w, .Some(own.share())))
+    own
+}
+/// Sets the word. `true` if the state has begun with this, so that sleeping selects have to be woken: the word
+/// goes first and the signals second, or a select that wakes would read the old word and sleep again.
+priv fn pipe_word_set(w: Option<Shared<Atomic<u32>>>, on: bool) -> bool {
+    let .Some(s) = w else { return false }
+    let before = Shared.with(s) { v => v.swap(if on { 1 } else { 0 }, std.sync.Ordering.SeqCst) }
+    on && before == 0
+}
+/// Lets go of the word with the object it belongs to. An arm that is still there is quiet from then on, or a loop
+/// that kept it on would never sleep again.
+priv fn pipe_word_drop(move w: Option<Shared<Atomic<u32>>>) {
+    let _ = pipe_word_set(w, false)
+    if move w is .Some(s) { Shared.release_atomic<u32>(move s) }
+}
+/// Whether a write would not wait.
+priv fn pipe_writable(b: PipeBuf) -> bool { pipe_unread(b) < b.capacity || b.ended || b.abandoned }
+/// Brings the words in line. To be called after every change, before the wake that tells of it.
+priv fn pipe_tell(b: PipeBuf) {
+    let _ = pipe_word_set(b.filled_word, pipe_readable(b) && !b.abandoned)
+    let _ = pipe_word_set(b.room_word, pipe_writable(b) && !b.left)
+}
+
+/// What one look at a way gave: how many bytes moved, `None` if it has to wait; and whom to wake once the
+/// lock is given back.
+@derive(Copy) priv struct PipeMove { n: Option<u64>, wake_readers: bool, wake_writers: bool }
+
+/// The answer when nothing changed for anyone else.
+priv fn pipe_still(n: Option<u64>) -> PipeMove { PipeMove { n, wake_readers: false, wake_writers: false } }
+
+priv fn pipe_unread(b: PipeBuf) -> u64 { b.buf.len() - b.start }
+
+priv fn pipe_readable(b: PipeBuf) -> bool { pipe_unread(b) > 0 || b.ended }
+
+priv fn pipe_way(capacity: u64) -> PipeWay {
+    let b = PipeBuf { buf: std.bytes.Bytes.new(), start: 0, capacity, ended: false, abandoned: false, left: false, filled_word: .None, room_word: .None }
+    PipeWay { st: Shared.new_mutex<PipeBuf>(move b), filled: myaku.Notify.new(), drained: myaku.Notify.new() }
+}
+
+priv fn pipe_share(w: PipeWay) -> PipeWay { PipeWay { st: w.st.share(), filled: w.filled.share(), drained: w.drained.share() } }
+
+priv fn pipe_release(move w: PipeWay) {
+    let PipeWay { st, filled, drained } = w
+    Shared.release_mutex_with<PipeBuf>(move st) { move b => {
+        let PipeBuf { filled_word, room_word, .. } = b
+        pipe_word_drop(move filled_word)
+        pipe_word_drop(move room_word)
+    } }
+    filled.release()
+    drained.release()
+}
+
+priv fn pipe_take_from(mut b: PipeBuf, mut out: std.bytes.Bytes, max: u64) -> PipeMove {
+    // An empty read never waits, as in Tokio.
+    if max == 0 { return pipe_still(.Some(0)) }
+    if !pipe_readable(b) { return pipe_still(.None) }
+    let unread = pipe_unread(b)
+    let n = if unread < max { unread } else { max }
+    out.push_bytes(b.buf.view_range(b.start, b.start + n))
+    b.start += n
+    // The free front is given back once it is as long as what is left, so each byte moves at most once on
+    // average and the buffer stays under twice the capacity.
+    if b.start >= pipe_unread(b) {
+        b.buf.consume(b.start)
+        b.start = 0
+    }
+    pipe_tell(b)
+    // Writers wait only while it is full. Whoever reads next finds what is left without a wake.
+    PipeMove { n: .Some(n), wake_readers: false, wake_writers: unread == b.capacity }
+}
+
+priv fn pipe_put_into(mut b: PipeBuf, data: [u8]) -> PipeMove fails { myaku.Closed } {
+    if b.ended || b.abandoned { fail myaku.Closed {} }
+    if data.len() == 0 { return pipe_still(.Some(0)) }
+    let unread = pipe_unread(b)
+    let room = b.capacity - unread
+    if room == 0 { return pipe_still(.None) }
+    let n = if data.len() < room { data.len() } else { room }
+    b.buf.push_bytes(data[0..n])
+    pipe_tell(b)
+    // Readers wait only while it is empty.
+    PipeMove { n: .Some(n), wake_readers: unread == 0, wake_writers: false }
+}
+
+priv fn pipe_wake(w: PipeWay, m: PipeMove) {
+    if m.wake_readers { w.filled.notify_all() }
+    if m.wake_writers { w.drained.notify_all() }
+}
+
+/// Appends up to `max` unread bytes to `out`. `None` if there is nothing to read yet.
+priv fn pipe_take(w: PipeWay, mut out: std.bytes.Bytes, max: u64) -> Option<u64> {
+    let m = Shared.with_mutex(w.st) { mut b => pipe_take_from(mut b, mut out, max) }
+    pipe_wake(w, m)
+    m.n
+}
+
+/// Appends as much of `data` as there is room for. `None` if the way is full.
+priv fn pipe_put(w: PipeWay, data: [u8]) -> Option<u64> fails { myaku.Closed } {
+    let m = Shared.with_mutex(w.st) { mut b => pipe_put_into(mut b, data)? }
+    pipe_wake(w, m)
+    m.n
+}
+
+/// Fails if the scope is cancelled, and now and then lets other tasks run. Without it a task that reads
+/// what it wrote itself would never park, and no other task of its core would run.
+///
+/// Rejected: a `wait_any` without a source. On threads it does not give the core to a task that waits for one,
+/// so in a process with one core such a loop kept it for good.
+priv fn pipe_turn() fails { std.tasks.Cancelled } { std.tasks.checkpoint()? }
+
+/// Two connected ends. Each direction holds at most `capacity` unread bytes. Traps if that is 0: such a
+/// pipe could never carry a byte. Tokio calls this `duplex`.
+pub fn pipe(capacity: u64) -> (PipeEnd, PipeEnd) {
+    let pipe_capacity_is_not_zero = capacity > 0
+    assert pipe_capacity_is_not_zero
+    let there = pipe_way(capacity)
+    let back = pipe_way(capacity)
+    let a = PipeEnd { from: pipe_share(back), to: pipe_share(there) }
+    (move a, PipeEnd { from: there, to: back })
+}
+/// Waits for bytes, appends up to `max` of them to `buf` and returns how many. 0 means the other end will
+/// write no more, or that `max` is 0. If the scope is cancelled first, nothing was taken.
+pub fn PipeEnd.read(p: PipeEnd, mut buf: std.bytes.Bytes, max: u64) -> u64 needs { std.sys.Poll } fails { std.tasks.Cancelled } {
+    pipe_turn()?
+    if pipe_take(p.from, mut buf, max) is .Some(n) { return n }
+    let w = p.from.filled.waiter()
+    defer myaku.Waiter.close(move w)
+    // Looked at again after the waiter is in line, so a write in between is not missed.
+    loop {
+        if pipe_take(p.from, mut buf, max) is .Some(n) { return n }
+        w.wait()?
+    }
+}
+/// [[PipeEnd.read]] that does not wait: `None` if there is nothing to read yet.
+///
+/// Use it after an arm of [[PipeEnd.arm_readable]] won. An arm says "look": the bytes it fired for may
+/// have been taken by the read before, and a plain read would then wait in the middle of the loop.
+///
+/// ```blood
+/// /// Collects what arrives until the other end is done or `stop` fires.
+/// fn collect(p: myaku.io.PipeEnd, stop: myaku.Cancel, mut got: std.bytes.Bytes) needs { std.sys.Poll } fails { std.tasks.Cancelled } {
+///     let sel = myaku.Select.new()
+///     defer myaku.Select.close(move sel)
+///     let stopped = stop.arm(mut sel)
+///     let _ = p.arm_readable(mut sel)
+///     loop {
+///         if sel.wait()? == stopped { return }
+///         if p.try_read(mut got, 4096) is .Some(0) { return }
+///     }
+/// }
+/// ```
+pub fn PipeEnd.try_read(p: PipeEnd, mut buf: std.bytes.Bytes, max: u64) -> Option<u64> { pipe_take(p.from, mut buf, max) }
+/// Writes all of `data`, waiting while the pipe is full. Fails [[myaku.Closed]] if the other end is
+/// closed, or this end was finished. After a failure of either kind the other end may still read a first
+/// part of `data`; how long that part is, is not known. To go on after a cut, use [[PipeEnd.write_some]].
+pub fn PipeEnd.write(p: PipeEnd, data: [u8]) needs { std.sys.Poll } fails { myaku.Closed, std.tasks.Cancelled } {
+    pipe_turn()?
+    // Also for no bytes at all: that write fails on a closed pipe and never waits, as in Tokio.
+    let at = pipe_put(p.to, data)? ?? 0
+    if at == data.len() { return }
+    let w = p.to.drained.waiter()
+    defer myaku.Waiter.close(move w)
+    loop {
+        match pipe_put(p.to, data[at..data.len()])? {
+            .Some(n) => {
+                at += n
+                if at == data.len() { return }
+            },
+            .None => w.wait()?,
+        }
+    }
+}
+/// Waits for room, writes as much of `data` as fits and returns how many bytes that was: at least one, or 0
+/// for no bytes. If it fails, nothing was written. Tokio's `write`, where [[PipeEnd.write]] is its
+/// `write_all`.
+///
+/// ```blood
+/// /// Sends the rest of `data`. After a failure, call it again with the same `at`.
+/// fn send_rest(p: myaku.io.PipeEnd, data: [u8], mut at: u64) needs { std.sys.Poll } fails { myaku.Closed, std.tasks.Cancelled } {
+///     while at < data.len() { at += p.write_some(data[at..data.len()])? }
+/// }
+/// ```
+pub fn PipeEnd.write_some(p: PipeEnd, data: [u8]) -> u64 needs { std.sys.Poll } fails { myaku.Closed, std.tasks.Cancelled } {
+    pipe_turn()?
+    if pipe_put(p.to, data)? is .Some(n) { return n }
+    let w = p.to.drained.waiter()
+    defer myaku.Waiter.close(move w)
+    loop {
+        if pipe_put(p.to, data)? is .Some(n) { return n }
+        w.wait()?
+    }
+}
+/// [[PipeEnd.write]] that does not wait: writes what there is room for and returns how many bytes that
+/// was, 0 if the pipe is full. Fails [[myaku.Closed]] if the other end is closed, or this end was
+/// finished.
+///
+/// ```blood
+/// /// Sends `data`, unless `stop` fires first. Returns how many bytes went out.
+/// fn send_until(p: myaku.io.PipeEnd, stop: myaku.Cancel, data: [u8]) -> u64 needs { std.sys.Poll } fails { myaku.Closed, std.tasks.Cancelled } {
+///     let sel = myaku.Select.new()
+///     defer myaku.Select.close(move sel)
+///     let stopped = stop.arm(mut sel)
+///     let _ = p.arm_writable(mut sel)
+///     let sent: u64 = 0
+///     loop {
+///         sent += p.try_write(data[sent..data.len()])?
+///         if sent == data.len() { return sent }
+///         if sel.wait()? == stopped { return sent }
+///     }
+/// }
+/// /// `attach_writable` binds an arm that was made earlier, to fix its priority.
+/// fn bind(p: myaku.io.PipeEnd, sel: myaku.Select, room: myaku.Arm) { p.attach_writable(sel, room) }
+/// ```
+pub fn PipeEnd.try_write(p: PipeEnd, data: [u8]) -> u64 fails { myaku.Closed } { pipe_put(p.to, data)? ?? 0 }
+/// Ends this end's writes. The other end reads what is left, then 0. This end can still read.
+pub fn PipeEnd.finish(p: PipeEnd) {
+    Shared.with_mutex(p.to.st) { mut b => { b.ended = true; pipe_tell(b) } }
+    p.to.filled.notify_all()
+    // Another task may be writing on this same end, and it has to stop too.
+    p.to.drained.notify_all()
+}
+/// Closes this end. The other end can still read what was written, then gets 0; its writes fail
+/// [[myaku.Closed]], one that waits for room included. Bytes this end did not read are dropped.
+pub fn PipeEnd.close(move p: PipeEnd) {
+    p.finish()
+    Shared.with_mutex(p.to.st) { mut b => { b.left = true; pipe_tell(b) } }
+    Shared.with_mutex(p.from.st) { mut b => {
+        b.abandoned = true
+        b.buf = std.bytes.Bytes.new()
+        b.start = 0
+        pipe_tell(b)
+    } }
+    p.from.drained.notify_all()
+    let PipeEnd { from, to } = p
+    pipe_release(move from)
+    pipe_release(move to)
+}
+/// Binds "bytes to read, or the end" to a signal arm made earlier. It is ready on every wait for as long as
+/// that holds, so always once the other end has finished: turn it off then, or leave the loop. Bind it once,
+/// before the loop, and read with [[PipeEnd.try_read]] when it wins; it may win once more after the last byte
+/// was read, and the read is then `None`. It ends with its select, or with
+/// [[myaku.Select.remove]]; nothing else has to be undone. Ignored if `a` is not a signal arm or was
+/// removed.
+pub fn PipeEnd.attach_readable(p: PipeEnd, sel: myaku.Select, a: myaku.Arm) {
+    let filled = pipe_filled_word(p.from)
+    sel.add_state(a, filled)
+    Shared.release_atomic<u32>(move filled)
+    // The select reads the word after this, so what holds already needs no signal.
+    p.from.filled.attach(sel, a)
+}
+priv fn pipe_filled_word(w: PipeWay) -> Shared<Atomic<u32>> {
+    Shared.with_mutex(w.st) { mut b => { let on = pipe_readable(b); pipe_word(mut b.filled_word, on) } }
+}
+priv fn pipe_room_word(w: PipeWay) -> Shared<Atomic<u32>> {
+    Shared.with_mutex(w.st) { mut b => { let on = pipe_writable(b); pipe_word(mut b.room_word, on) } }
+}
+/// Makes an arm for "bytes to read, or the end" and binds it, as [[PipeEnd.attach_readable]] does. This one stops
+/// at the next look once every byte was read.
+pub fn PipeEnd.arm_readable(p: PipeEnd, mut sel: myaku.Select) -> myaku.Arm {
+    let filled = pipe_filled_word(p.from)
+    let a = sel.state_by(filled, p.from.filled)
+    Shared.release_atomic<u32>(move filled)
+    a
+}
+/// Binds "room to write, or nobody reads any more" to a signal arm made earlier. It is ready on every wait for as
+/// long as that holds, as a socket is. So turn it off ([[myaku.Select.enable]]) while there is nothing to
+/// write, or the loop never sleeps. Write with [[PipeEnd.try_write]] when it wins; it may win once more after
+/// the pipe is full. Bind it once, before the loop. It ends with its select, or with
+/// [[myaku.Select.remove]]. Ignored if `a` is not a signal arm or was removed.
+///
+/// Rejected: firing only when a full pipe gets room. A loop that waits without having filled the pipe would sleep
+/// beside free room, and nothing would tell it.
+pub fn PipeEnd.attach_writable(p: PipeEnd, sel: myaku.Select, a: myaku.Arm) {
+    let room = pipe_room_word(p.to)
+    sel.add_state(a, room)
+    Shared.release_atomic<u32>(move room)
+    p.to.drained.attach(sel, a)
+}
+/// Makes an arm for "room to write, or nobody reads any more" and binds it, as [[PipeEnd.attach_writable]] does.
+/// This one stops at the next look once the pipe is full.
+pub fn PipeEnd.arm_writable(p: PipeEnd, mut sel: myaku.Select) -> myaku.Arm {
+    let room = pipe_room_word(p.to)
+    let a = sel.state_by(room, p.to.drained)
+    Shared.release_atomic<u32>(move room)
+    a
+}
+
+/// The most one step of a copy reads: Tokio's size. Rejected: more, which would make a socket copy cheaper
+/// per byte but costs that much memory for as long as each copy waits.
+priv const COPY_STEP: u64 = 8192
+/// After this many steps a copy gives other tasks a turn, in case its blocks never wait. Tokio's waits
+/// spend a budget of the same size.
+priv const COPY_TURN: u64 = 128
+/// Lets other tasks run. On threads a process with one core runs one task at a time, and the checkpoint gives
+/// that place up. A copy leaves cancels to its blocks, so this must not notice one, and code in a `defer` does not.
+priv fn copy_give_way() {
+    std.tasks.fiber_yield()
+    if true { defer { let _ = try std.tasks.checkpoint() } }
+}
+
+/// Copies until `read` returns 0. Returns how many bytes. It does not finish or close the side it writes
+/// to. For both directions at once there is [[TwoWay]].
+///
+/// After every step, and once at the end, `write` is called with no bytes. A writer that keeps bytes back
+/// hands them on then; any other has nothing to do. If an empty write means something else to your writer, as the
+/// last chunk of a chunked HTTP body does, skip it in the block.
+///
+/// It is for a copy that ends with its stream. If `write` is cut, the bytes of that step are gone and nobody
+/// knows how many arrived. [[Copier]] keeps them.
+///
+/// ```blood
+/// fn forward_all(from: myaku.io.PipeEnd, to: myaku.io.PipeEnd) -> u64 needs { std.sys.Poll } fails { myaku.Closed, std.tasks.Cancelled } {
+///     let n = myaku.io.copy({ buf, max => from.read(mut buf, max)? }, { data => to.write(data)? })?
+///     to.finish()
+///     n
+/// }
+/// ```
+pub fn copy(read: (mut std.bytes.Bytes, u64) -> u64 fails E, write: [u8] -> () fails E) -> u64 fails E {
+    let buf = std.bytes.Bytes.new()
+    let total: u64 = 0
+    let steps: u64 = 0
+    loop {
+        buf.clear()
+        let more = read(mut buf, COPY_STEP)? > 0
+        if more { write(buf.view_of())? }
+        write(b"")?
+        if !more { return total }
+        total += buf.len()
+        steps += 1
+        if steps % COPY_TURN == 0 { copy_give_way() }
+    }
+}
+
+/// A copy that can be cut and go on. It holds the bytes that were read and not written yet, so after a
+/// failure or a cancel the next [[Copier.run]] continues where the last one stopped, and no byte is lost or
+/// written twice.
+///
+/// ```blood
+/// /// Copies for at most `each` at a time, and looks after something else in between.
+/// fn copy_in_turns(from: myaku.io.PipeEnd, to: myaku.io.PipeEnd, each: std.time.Duration) -> u64 needs { std.sys.Poll, std.tasks.Tasks } fails { myaku.Closed, std.tasks.Cancelled } {
+///     let c = myaku.io.Copier.new()
+///     while !c.is_done() {
+///         let _ = myaku.time.timeout(each) {
+///             c.run({ buf, max => from.read(mut buf, max)? }, { data => to.write_some(data)? }) catch {
+///                 std.tasks.Cancelled { .. } => 0,
+///                 myaku.Closed { .. } => fail myaku.Closed {},
+///             }
+///         }?
+///         if std.tasks.scope_cancelled() { fail std.tasks.Cancelled {} }
+///     }
+///     c.copied()
+/// }
+/// ```
+pub struct Copier {
+    /// `buf[at..]` was read and is not written yet.
+    priv buf: std.bytes.Bytes,
+    priv at: u64,
+    priv total: u64,
+    /// Bytes were written since the last flush.
+    priv unflushed: bool,
+    /// `read` returned 0.
+    priv ended: bool,
+    /// The end was passed on: flushed by [[Copier.run]], or finished by [[TwoWay.run]].
+    priv done: bool,
+}
+
+/// A copy that has not started.
+pub fn Copier.new() -> Copier { Copier { buf: std.bytes.Bytes.new(), at: 0, total: 0, unflushed: false, ended: false, done: false } }
+/// How many bytes were written so far.
+pub fn Copier.copied(c: Copier) -> u64 { c.total }
+/// How many bytes were read and are not written yet. They go first in the next [[Copier.run]].
+pub fn Copier.held(c: Copier) -> u64 { c.buf.len() - c.at }
+/// Whether the copy came to its end: `read` returned 0, and everything is written and flushed.
+pub fn Copier.is_done(c: Copier) -> bool { c.done }
+/// Copies until `read` returns 0, and returns how many bytes were written since the copier was made. Call it
+/// again after a failure to go on.
+///
+/// `write` writes a first part of its bytes, at least one, and returns how many; if it fails it must have
+/// written none. [[PipeEnd.write_some]] and a single send of a socket do that. Fails [[myaku.Closed]] if it
+/// returns 0, since asking again could go on forever.
+///
+/// After every step, and once at the end, `write` is called with no bytes, and what it returns then does not
+/// matter. A writer that keeps bytes back hands them on then. If an empty write means something else to your
+/// writer, as the last chunk of a chunked HTTP body does, skip it in the block. Rejected: a block of its own for that. It would
+/// have to change the same writer, and Blood lets only one block of a call do so. Rejected: flushing only when
+/// the reader has to wait, as Tokio does. A block cannot say that it is about to wait, and a copy whose source
+/// answers what it writes would then wait for bytes that the writer still holds.
+pub fn Copier.run(mut c: Copier, read: (mut std.bytes.Bytes, u64) -> u64 fails E, write: [u8] -> u64 fails E) -> u64 fails { myaku.Closed, E } {
+    let steps: u64 = 0
+    while !c.done {
+        while c.at < c.buf.len() {
+            let n = write(c.buf.view_range(c.at, c.buf.len()))?
+            if n == 0 { fail myaku.Closed {} }
+            copier_wrote(mut c, n)
+        }
+        if c.unflushed || c.ended {
+            let _ = write(b"")?
+            c.unflushed = false
+        }
+        if c.ended { c.done = true } else {
+            copier_empty(mut c)
+            if read(mut c.buf, COPY_STEP)? == 0 { c.ended = true }
+        }
+        steps += 1
+        if steps % COPY_TURN == 0 { copy_give_way() }
+    }
+    c.total
+}
+priv fn copier_wrote(mut c: Copier, n: u64) {
+    c.at += n
+    c.total += n
+    c.unflushed = true
+}
+/// Makes room for the next read. Everything in the buffer was written.
+priv fn copier_empty(mut c: Copier) {
+    c.buf.clear()
+    c.at = 0
+}
+
+/// What one direction of a [[TwoWay]] stopped at.
+@derive(Copy, std.Eq) priv enum CopyStop { Read, Write, Turn, Done }
+/// How many steps one direction makes before the other one gets its turn.
+priv const TWO_WAY_STEPS: u64 = 16
+
+/// One direction, as far as it goes without waiting.
+priv fn copier_step(mut c: Copier, read: (mut std.bytes.Bytes, u64) -> Option<u64> fails E, write: [u8] -> u64 fails E, finish: () -> () fails E) -> CopyStop fails E {
+    if c.done { return CopyStop.Done }
+    for _ in 0..TWO_WAY_STEPS {
+        while c.at < c.buf.len() {
+            let n = write(c.buf.view_range(c.at, c.buf.len()))?
+            if n == 0 { return CopyStop.Write }
+            copier_wrote(mut c, n)
+        }
+        if c.ended {
+            finish()?
+            c.done = true
+            return CopyStop.Done
+        }
+        copier_empty(mut c)
+        match read(mut c.buf, COPY_STEP)? {
+            .None => return CopyStop.Read,
+            .Some(n) => { if n == 0 { c.ended = true } },
+        }
+    }
+    CopyStop.Turn
+}
+
+/// What a [[TwoWay]] copy between streams `a` and `b` waits for.
+///
+/// ```blood
+/// /// What to watch the socket of `a` for.
+/// fn interest_of_a(w: myaku.io.TwoWayWait) -> Option<std.sys.Interest> {
+///     let read = std.sys.Interest.of(.Readable)
+///     let write = std.sys.Interest.of(.Writable)
+///     if w.read_a && w.write_a { .Some(read.with(.Writable)) } else if w.read_a { .Some(read) } else if w.write_a { .Some(write) } else { .None }
+/// }
+/// ```
+@derive(Copy) pub struct TwoWayWait {
+    /// Bytes from `a`, or its end.
+    pub read_a: bool,
+    /// Room to write to `a`.
+    pub write_a: bool,
+    /// Bytes from `b`, or its end.
+    pub read_b: bool,
+    /// Room to write to `b`.
+    pub write_b: bool,
+    /// There is more to copy now: only give other tasks a turn and look whether the scope is cancelled.
+    pub ready: bool,
+}
+
+/// A copy in both directions at once, between two streams `a` and `b`. When one stream ends, the other one is
+/// told, and the opposite direction goes on. Tokio's `copy_bidirectional`.
+///
+/// Both directions run in the calling task. So a failure is always the one that happened, and it stops both
+/// directions at once. After a failure or a cancel the next call goes on where the last one stopped, and no
+/// byte is lost. Rejected: two copies in `all { }`, which starts two tasks and can report the `Cancelled` of
+/// the copy it cut short in place of the failure that ended the other.
+///
+/// ```blood
+/// /// Joins a socket to a socket, and two pipes to each other.
+/// fn tunnel(near: std.os.Fd, far: std.os.Fd, up: myaku.io.PipeEnd, down: myaku.io.PipeEnd) -> u64 needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, myaku.Closed, std.tasks.Cancelled } {
+///     let sockets = myaku.io.TwoWay.new()
+///     let (sent, received) = sockets.copy_sockets(near, far)?
+///     let pipes = myaku.io.TwoWay.new()
+///     let (_, _) = pipes.copy_pipes(up, down)?
+///     let (there, back) = pipes.copied()
+///     sent + received + there + back
+/// }
+/// ```
+pub struct TwoWay { priv there: Copier, priv back: Copier }
+
+/// A copy that has not started.
+pub fn TwoWay.new() -> TwoWay { TwoWay { there: Copier.new(), back: Copier.new() } }
+/// How many bytes were written so far: from `a` to `b`, and from `b` to `a`.
+pub fn TwoWay.copied(w: TwoWay) -> (u64, u64) { (w.there.total, w.back.total) }
+/// Whether both directions came to their end.
+pub fn TwoWay.is_done(w: TwoWay) -> bool { w.there.done && w.back.done }
+/// Copies between any two streams until both have ended. Returns what [[TwoWay.copied]] does.
+///
+/// Two blocks of one call may not change the same value. A stream that is changed by its reads and its writes
+/// has to be shared, in a `Shared<Mutex<..>>` for example.
+///
+/// None of the first six blocks may wait. A read returns `None` if there is nothing now, and 0 at the end. A
+/// write returns how many bytes it took, 0 if there is no room now. `finish_b` runs once, after the last byte
+/// of `a` was written to `b`, and `finish_a` the other way round. A write must not keep bytes back: nothing
+/// asks it to hand them on before `finish_b`.
+///
+/// `wait` is the only place that waits: until one of the things it is given holds. It may return early. It is
+/// also called first of all, and while there is more to copy, with `ready` set, so that a copy that never has to
+/// wait still lets others run and ends when its scope is cancelled. Answer it with `std.tasks.checkpoint()?`. A
+/// wait of no time does the same, except on threads in a process with one core, where it lets nobody run.
+///
+/// ```blood
+/// /// A pipe on one side and a script on the other, which never makes anyone wait.
+/// fn serve(a: myaku.io.PipeEnd, mut asked: std.bytes.Bytes, mut answer: std.bytes.Bytes) -> (u64, u64) needs { std.sys.Poll } fails { myaku.Closed, std.tasks.Cancelled } {
+///     let sel = myaku.Select.new()
+///     defer myaku.Select.close(move sel)
+///     let _ = a.arm_readable(mut sel)
+///     let _ = a.arm_writable(mut sel)
+///     let w = myaku.io.TwoWay.new()
+///     w.run(
+///         { buf, max => a.try_read(mut buf, max) }, { data => a.try_write(data)? }, { => a.finish() },
+///         { buf, _ => { let n = answer.len(); buf.push_bytes(answer.view_of()); answer.clear(); .Some(n) } }, { data => { asked.push_bytes(data); data.len() } }, { => () },
+///         { on => if on.ready { std.tasks.checkpoint()? } else { let _ = sel.wait()? } },
+///     )?
+/// }
+/// ```
+pub fn TwoWay.run(
+    mut w: TwoWay,
+    read_a: (mut std.bytes.Bytes, u64) -> Option<u64> fails E, write_a: [u8] -> u64 fails E, finish_a: () -> () fails E,
+    read_b: (mut std.bytes.Bytes, u64) -> Option<u64> fails E, write_b: [u8] -> u64 fails E, finish_b: () -> () fails E,
+    wait: TwoWayWait -> () fails E,
+) -> (u64, u64) fails E {
+    wait(TwoWayWait { read_a: false, write_a: false, read_b: false, write_b: false, ready: true })?
+    loop {
+        let there = copier_step(mut w.there, read_a, write_b, finish_b)?
+        let back = copier_step(mut w.back, read_b, write_a, finish_a)?
+        if w.there.done && w.back.done { return (w.there.total, w.back.total) }
+        wait(TwoWayWait {
+            read_a: there == CopyStop.Read, write_b: there == CopyStop.Write,
+            read_b: back == CopyStop.Read, write_a: back == CopyStop.Write,
+            ready: there == CopyStop.Turn || back == CopyStop.Turn,
+        })?
+    }
+}
+/// [[TwoWay.run]] between two pipe ends: what comes out of `a` goes into `b`, and the other way round. It
+/// finishes each end, and closes neither.
+pub fn TwoWay.copy_pipes(mut w: TwoWay, a: PipeEnd, b: PipeEnd) -> (u64, u64) needs { std.sys.Poll } fails { myaku.Closed, std.tasks.Cancelled } {
+    let sel = myaku.Select.new()
+    defer myaku.Select.close(move sel)
+    let _ = a.arm_readable(mut sel)
+    let _ = a.arm_writable(mut sel)
+    let _ = b.arm_readable(mut sel)
+    let _ = b.arm_writable(mut sel)
+    w.run(
+        { buf, max => a.try_read(mut buf, max) }, { data => a.try_write(data)? }, { => a.finish() },
+        { buf, max => b.try_read(mut buf, max) }, { data => b.try_write(data)? }, { => b.finish() },
+        // The arms fire on a change, so it does not matter which of them is waited for.
+        { on => if on.ready { std.tasks.checkpoint()? } else { let _ = sel.wait()? } },
+    )?
+}
+/// [[TwoWay.run]] between two connected sockets. It shuts down the write side of each when the other one has
+/// ended, and closes neither. `a` and `b` must be two descriptors.
+///
+/// While it runs the sockets are in non-blocking mode. Afterwards, also after a failure, they are in blocking
+/// mode, the one std makes them in.
+pub fn TwoWay.copy_sockets(mut w: TwoWay, a: std.os.Fd, b: std.os.Fd) -> (u64, u64) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, std.tasks.Cancelled } {
+    std.sys.Net.set_nonblocking(a, true)?
+    defer two_way_blocking(a)
+    std.sys.Net.set_nonblocking(b, true)?
+    defer two_way_blocking(b)
+    let sel = myaku.Select.new()
+    defer myaku.Select.close(move sel)
+    let on_a = sel.io(a.borrow(), std.sys.Interest.of(.Readable))?
+    let on_b = sel.io(b.borrow(), std.sys.Interest.of(.Readable))?
+    w.run(
+        { buf, max => two_way_recv(a, mut buf, max)? }, { data => two_way_send(a, data)? }, { => std.sys.Net.shutdown_write(a)? },
+        { buf, max => two_way_recv(b, mut buf, max)? }, { data => two_way_send(b, data)? }, { => std.sys.Net.shutdown_write(b)? },
+        { on => if on.ready { std.tasks.checkpoint()? } else {
+            // A socket stays ready, so only what this copy waits for may be watched, or it would never sleep.
+            sel.set_interest(on_a, a.borrow(), two_way_interest(on.read_a, on.write_a))?
+            sel.set_interest(on_b, b.borrow(), two_way_interest(on.read_b, on.write_b))?
+            let _ = sel.wait()?
+        } },
+    )?
+}
+priv fn two_way_blocking(fd: std.os.Fd) needs { std.sys.Net } {
+    // Fails only for a descriptor that is not one, and then the copy has failed before.
+    std.sys.Net.set_nonblocking(fd, false) catch { std.sys.IoError { .. } => () }
+}
+priv fn two_way_interest(read: bool, write: bool) -> Option<std.sys.Interest> {
+    let reads = std.sys.Interest.of(.Readable)
+    if read && write { .Some(reads.with(.Writable)) } else if read { .Some(reads) } else if write { .Some(std.sys.Interest.of(.Writable)) } else { .None }
+}
+priv fn two_way_recv(fd: std.os.Fd, mut buf: std.bytes.Bytes, max: u64) -> Option<u64> needs { std.sys.Net } fails { std.sys.IoError } {
+    let n = std.sys.Net.recv_upto(fd, mut buf, max) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => return .None,
+        e => fail e,
+    }
+    .Some(n)
+}
+priv fn two_way_send(fd: std.os.Fd, data: [u8]) -> u64 needs { std.sys.Net } fails { std.sys.IoError } {
+    let none: [u8] = b""
+    std.sys.Net.send_vectored2(fd, data, none) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => 0,
+        e => fail e,
+    }
+}
+
+/// Reads until `buf` holds `n` more bytes. Fails [[myaku.Closed]] if the stream ends first. After any
+/// failure `buf` holds what was read, so a read that was cut goes on with a call for the bytes that are
+/// still missing.
+///
+/// ```blood
+/// fn header(p: myaku.io.PipeEnd) -> std.bytes.Bytes needs { std.sys.Poll } fails { myaku.Closed, std.tasks.Cancelled } {
+///     let buf = std.bytes.Bytes.new()
+///     myaku.io.read_exact({ b, max => p.read(mut b, max)? }, mut buf, 8)?
+///     buf
+/// }
+/// ```
+pub fn read_exact(read: (mut std.bytes.Bytes, u64) -> u64 fails E, mut buf: std.bytes.Bytes, n: u64) fails { myaku.Closed, E } {
+    let got: u64 = 0
+    while got < n {
+        let k = read(mut buf, n - got)?
+        if k == 0 { fail myaku.Closed {} }
+        got += k
+    }
+}
+
+/// How the frames of a stream are laid out: a length somewhere in a header, then the bytes. What is not
+/// named has Tokio's default: four bytes, the highest first, that count what comes after them, and frames
+/// of up to 8 MiB.
+///
+/// ```blood
+/// /// Two bytes of a tag, then a length of two bytes, lowest first, that counts the header too.
+/// fn tagged() -> myaku.io.FrameFormat {
+///     myaku.io.FrameFormat { length_offset: 2, length_bytes: 2, little_endian: true, adjust: -4, max_len: 1024 }
+/// }
+/// ```
+@derive(Copy) pub struct FrameFormat {
+    /// How many bytes of the header come before the length.
+    pub length_offset: u64 = 0,
+    /// How many bytes the length has, 1 to 8.
+    pub length_bytes: u64 = 4,
+    /// The lowest byte of the length comes first.
+    pub little_endian: bool = false,
+    /// Added to the length that was read, to get the length of the frame. -4 for a length that counts its
+    /// own four bytes as well.
+    pub adjust: i64 = 0,
+    /// How many bytes to drop before the frame starts. `None` drops the header up to the end of the length.
+    /// 0 keeps the header in the frame; `adjust` must then add its size.
+    pub skip: Option<u64> = .None,
+    /// The longest frame that is read or written.
+    pub max_len: u64 = 8_388_608,
+}
+
+/// The length of a frame does not fit its format: it is above the longest one allowed, or the header claims
+/// fewer bytes than the header itself has. `len` is the length that was asked for or claimed.
+///
+/// ```blood
+/// fn told(w: myaku.io.FrameWriter) -> str { let b = myaku.io.BadFrame { len: w.held() }; "a frame of ${b.len} bytes" }
+/// ```
+@derive(std.Eq, std.Show, Copy) pub struct BadFrame { pub len: u64 }
+
+/// The longest frame the format can carry: `max_len`, or less if the length has too few bytes to say so.
+///
+/// ```blood
+/// fn longest() -> u64 { myaku.io.FrameFormat { length_bytes: 1 }.longest() }
+/// ```
+pub fn FrameFormat.longest(f: FrameFormat) -> u64 {
+    let field = frame_field_max(f)
+    let most = if f.adjust < 0 { field.saturating_sub(frame_shift(f)) } else { field.saturating_add(frame_shift(f)) }
+    std.num.min(f.max_len, most)
+}
+/// The largest number the length can hold.
+priv fn frame_field_max(f: FrameFormat) -> u64 { if f.length_bytes >= 8 { std.u64.MAX } else { (1u64 << (8 * f.length_bytes)) - 1 } }
+/// `adjust` without its sign. Not `-f.adjust`, which overflows for the smallest number.
+priv fn frame_shift(f: FrameFormat) -> u64 { if f.adjust < 0 { (-(f.adjust + 1)).to_u64() + 1 } else { f.adjust.to_u64() } }
+priv fn frame_skip(f: FrameFormat) -> u64 { f.skip ?? (f.length_offset + f.length_bytes) }
+/// How many bytes must be there to know the length and to drop the header.
+priv fn frame_head(f: FrameFormat) -> u64 { std.num.max(f.length_offset + f.length_bytes, frame_skip(f)) }
+priv fn frame_format_is_good(f: FrameFormat) -> bool { f.length_bytes >= 1 && f.length_bytes <= 8 }
+
+/// The length of the frame whose header is at the front of `head`.
+priv fn frame_len(f: FrameFormat, head: [u8]) -> u64 fails { BadFrame } {
+    let n: u64 = 0
+    for i in 0..f.length_bytes {
+        let at = if f.little_endian { f.length_bytes - 1 - i } else { i }
+        n = n << 8 | head[f.length_offset + at].to_u64()
+    }
+    let shift = frame_shift(f)
+    if f.adjust < 0 && n < shift { fail BadFrame { len: n } }
+    let len = if f.adjust < 0 { n - shift } else { n.saturating_add(shift) }
+    // The frame itself is measured, so whatever a `FrameWriter` of the same format sends is accepted. Tokio
+    // compares the number in the header, before it is adjusted.
+    if len > f.longest() { fail BadFrame { len } }
+    // Where the frame keeps its header, a frame that ends inside the header would hand the same bytes out again,
+    // without end for a length of 0. Tokio accepts it.
+    if frame_skip(f).saturating_add(len) < f.length_offset + f.length_bytes { fail BadFrame { len } }
+    len
+}
+/// Appends the length and the bytes of one frame.
+priv fn frame_put(f: FrameFormat, data: [u8], mut out: std.bytes.Bytes) fails { BadFrame } {
+    let len = data.len()
+    let shift = frame_shift(f)
+    if len > f.longest() || (f.adjust > 0 && len < shift) { fail BadFrame { len } }
+    let n = if f.adjust < 0 { len + shift } else { len - shift }
+    for i in 0..f.length_bytes {
+        let at = if f.little_endian { i } else { f.length_bytes - 1 - i }
+        out.push_byte((n >> (8 * at) & 255).to_u8())
+    }
+    out.push_bytes(data)
+}
+
+/// The least and the most that one read of a [[FrameReader]] asks for. The most keeps a peer that claims a
+/// long frame from making the buffer grow before the bytes are there.
+priv const FRAME_ASK_MIN: u64 = 8192
+priv const FRAME_ASK_MAX: u64 = 65536
+
+/// Reads frames, and keeps the bytes it has read. A read that is cut in the middle of a frame loses nothing:
+/// the next call goes on with it. So a reader can be used under a timeout, or in a select.
+///
+/// It reads ahead, and so takes fewer reads than frames when they are small. What it read too far is what
+/// [[FrameReader.into_unread]] gives back. Rejected: a function without a value of its own, which has nowhere
+/// to keep the part of a frame it has when it is cut.
+///
+/// ```blood
+/// /// Takes frames until none comes for `idle`. The frame that is on its way then stays in `r`.
+/// fn take_burst(mut r: myaku.io.FrameReader, p: myaku.io.PipeEnd, idle: std.time.Duration, mut got: Vec<std.bytes.Bytes>) needs { std.sys.Poll } fails { myaku.Closed, myaku.io.BadFrame } {
+///     loop {
+///         let before = got.len()
+///         let _ = myaku.time.timeout(idle) {
+///             let frame = std.bytes.Bytes.new()
+///             let more = r.read_frame({ buf, max => p.read(mut buf, max)? }, mut frame) catch {
+///                 std.tasks.Cancelled { .. } => false,
+///                 myaku.Closed { .. } => fail myaku.Closed {},
+///                 myaku.io.BadFrame { len } => fail myaku.io.BadFrame { len },
+///             }
+///             // Put away inside the block: what the block took counts, also if the time is up just then.
+///             if more { got.push(move frame) }
+///         }?
+///         if got.len() == before { return }
+///     }
+/// }
+/// ```
+pub struct FrameReader {
+    priv format: FrameFormat,
+    /// `buf[start..]` was read and not handed out yet. It starts at the header of the next frame.
+    priv buf: std.bytes.Bytes,
+    priv start: u64,
+    /// The length of the next frame, once its header was looked at.
+    priv next: Option<u64>,
+}
+
+/// A reader for a stream of such frames. Traps if the length has no bytes, or more than 8.
+pub fn FrameReader.new(format: FrameFormat) -> FrameReader requires frame_format_is_good(format) {
+    FrameReader { format, buf: std.bytes.Bytes.new(), start: 0, next: .None }
+}
+/// Reads one frame into `frame`, in place of what it holds. `false` at a clean end of the stream.
+///
+/// Fails [[myaku.Closed]] if the stream ends inside a frame, and [[BadFrame]] if the length does not fit the
+/// format. Nothing after such a length can be read, so every later call fails the same way. After any other
+/// failure, a cancel included, call it again to go on. `frame` is only touched when a frame is returned.
+///
+/// If a deadline can end the block this runs in, use the frame inside the block: a deadline may pass between
+/// the last read and the end of the block, and the frame is out of the reader by then.
+pub fn FrameReader.read_frame(mut r: FrameReader, read: (mut std.bytes.Bytes, u64) -> u64 fails E, mut frame: std.bytes.Bytes) -> bool fails { myaku.Closed, BadFrame, E } {
+    loop {
+        if r.take_frame(mut frame)? { return true }
+        // Straight into the reader's own buffer, so bytes that a block took before it failed are kept too.
+        if read(mut r.buf, frame_ask(r))? == 0 {
+            if frame_unread(r) == 0 { return false }
+            fail myaku.Closed {}
+        }
+    }
+}
+/// Takes the next frame if all of it was read already. `false` if not. For a select loop: bytes that a
+/// socket or pipe gave without waiting go in with [[FrameReader.feed]], and the frames come out here.
+///
+/// ```blood
+/// /// Handles every frame that is there now. `false` once the other end is done.
+/// fn drain(mut r: myaku.io.FrameReader, p: myaku.io.PipeEnd, mut bytes: u64) -> bool fails { myaku.io.BadFrame } {
+///     let some = std.bytes.Bytes.new()
+///     let frame = std.bytes.Bytes.new()
+///     let got = p.try_read(mut some, 4096)
+///     r.feed(some.view_of())
+///     while r.take_frame(mut frame)? { bytes += frame.len() }
+///     got is .Some(0)
+/// }
+/// ```
+pub fn FrameReader.take_frame(mut r: FrameReader, mut frame: std.bytes.Bytes) -> bool fails { BadFrame } {
+    let have = frame_unread(r)
+    if r.next is .None {
+        if have < frame_head(r.format) { return false }
+        r.next = .Some(frame_len(r.format, r.buf.view_range(r.start, r.buf.len()))?)
+    }
+    let len = r.next ?? 0
+    let skip = frame_skip(r.format)
+    // Not `have < skip + len`, which could overflow.
+    if have - skip < len { return false }
+    let from = r.start + skip
+    frame.clear()
+    frame.push_bytes(r.buf.view_range(from, from + len))
+    r.start = from + len
+    r.next = .None
+    // As in a pipe: each byte moves at most once on average.
+    if r.start >= frame_unread(r) {
+        r.buf.consume(r.start)
+        r.start = 0
+    }
+    true
+}
+/// Adds bytes that were read elsewhere, such as the first bytes of a connection that another reader took.
+pub fn FrameReader.feed(mut r: FrameReader, data: [u8]) { r.buf.push_bytes(data) }
+/// The longest frame from now on. A frame whose header was read before keeps the old limit.
+///
+/// ```blood
+/// /// After the handshake the other side may send more.
+/// fn trust(mut r: myaku.io.FrameReader, mut w: myaku.io.FrameWriter) { r.set_max_len(1 << 24); w.set_max_len(1 << 24) }
+/// ```
+pub fn FrameReader.set_max_len(mut r: FrameReader, max_len: u64) { r.format.max_len = max_len }
+/// How many bytes were read and not handed out yet. 0 between frames, unless it read ahead.
+pub fn FrameReader.unread(r: FrameReader) -> u64 { frame_unread(r) }
+/// Gives up the reader and returns the bytes it read and did not hand out, the header of an unfinished frame
+/// included. For a stream that changes its protocol.
+///
+/// ```blood
+/// fn upgrade(move r: myaku.io.FrameReader) -> std.bytes.Bytes {
+///     let n = r.unread()
+///     let rest = r.into_unread()
+///     assert rest.len() == n
+///     rest
+/// }
+/// ```
+pub fn FrameReader.into_unread(move r: FrameReader) -> std.bytes.Bytes {
+    let FrameReader { format, buf, start, next } = r
+    let _ = (format, next)
+    buf.consume(start)
+    buf
+}
+priv fn frame_unread(r: FrameReader) -> u64 { r.buf.len() - r.start }
+/// How much to read next.
+priv fn frame_ask(r: FrameReader) -> u64 {
+    let missing = if r.next is .Some(len) { len.saturating_sub(frame_unread(r)) } else { 0 }
+    std.num.clamp(missing, FRAME_ASK_MIN, FRAME_ASK_MAX)
+}
+
+/// Writes frames, and keeps the bytes that are not written yet. A write that is cut in the middle of a frame
+/// loses nothing: [[FrameWriter.flush]] goes on with it.
+///
+/// ```blood
+/// /// Sends what is queued as one write, for as long as `patience` lasts. The rest stays in `w`.
+/// fn send_queued(mut w: myaku.io.FrameWriter, p: myaku.io.PipeEnd, queued: [str], patience: std.time.Duration) -> bool needs { std.sys.Poll } fails { myaku.Closed, myaku.io.BadFrame } {
+///     for s in queued { w.push_frame(s)? }
+///     let _ = myaku.time.timeout(patience) {
+///         w.flush { data => p.write_some(data)? } catch { std.tasks.Cancelled { .. } => (), myaku.Closed { .. } => fail myaku.Closed {} }
+///     }?
+///     w.held() == 0
+/// }
+/// ```
+pub struct FrameWriter {
+    priv format: FrameFormat,
+    /// `buf[at..]` is not written yet.
+    priv buf: std.bytes.Bytes,
+    priv at: u64,
+}
+
+/// A writer of such frames. It writes the length and the bytes, so it traps for a format with anything
+/// before the length, or with a `skip`: it could not know what to put there. It also traps if the length has
+/// no bytes, or more than 8.
+pub fn FrameWriter.new(format: FrameFormat) -> FrameWriter requires frame_format_is_good(format) && format.length_offset == 0 && format.skip is .None {
+    FrameWriter { format, buf: std.bytes.Bytes.new(), at: 0 }
+}
+/// Writes one frame, after whatever is still held. `write` is the block that [[Copier.run]] takes: it writes
+/// at least one byte and says how many, and nothing if it fails.
+///
+/// Fails [[BadFrame]] if the frame does not fit the format; then nothing changed. After any other failure the
+/// frame belongs to the writer: go on with [[FrameWriter.flush]], and do not hand the frame in again. Fails
+/// [[myaku.Closed]] if `write` took no byte.
+///
+/// ```blood
+/// fn say(p: myaku.io.PipeEnd, word: str) needs { std.sys.Poll } fails { myaku.Closed, myaku.io.BadFrame, std.tasks.Cancelled } {
+///     let w = myaku.io.FrameWriter.new(myaku.io.FrameFormat {})
+///     w.write_frame({ data => p.write_some(data)? }, word)?
+/// }
+/// ```
+pub fn FrameWriter.write_frame(mut w: FrameWriter, write: [u8] -> u64 fails E, data: [u8]) fails { myaku.Closed, BadFrame, E } {
+    w.push_frame(data)?
+    w.flush(write)?
+}
+/// Adds one frame to what is held, and writes nothing yet. Several frames then go out in one write.
+pub fn FrameWriter.push_frame(mut w: FrameWriter, data: [u8]) fails { BadFrame } {
+    // Flushes that are cut each time never empty the buffer, so what was written has to go here, or it would
+    // stay for as long as the stream lasts. As in a pipe: each byte moves at most once on average.
+    if w.at >= w.held() {
+        w.buf.consume(w.at)
+        w.at = 0
+    }
+    frame_put(w.format, data, mut w.buf)?
+}
+/// Writes what is held. After a failure, call it again to go on where it stopped.
+pub fn FrameWriter.flush(mut w: FrameWriter, write: [u8] -> u64 fails E) fails { myaku.Closed, E } {
+    while w.at < w.buf.len() {
+        let n = write(w.buf.view_range(w.at, w.buf.len()))?
+        if n == 0 { fail myaku.Closed {} }
+        w.at += n
+    }
+    w.buf.clear()
+    w.at = 0
+}
+/// How many bytes are not written yet.
+pub fn FrameWriter.held(w: FrameWriter) -> u64 { w.buf.len() - w.at }
+/// The longest frame from now on. Frames that are held already are still written.
+pub fn FrameWriter.set_max_len(mut w: FrameWriter, max_len: u64) { w.format.max_len = max_len }

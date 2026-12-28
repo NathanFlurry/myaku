@@ -23,10 +23,12 @@ priv fn read_fd_until(
     if std.os.target() is .Windows { fail std.sys.io_of(std.os.ENOSYS, program) }
     if std.os.target() is .Wasm { fail std.sys.io_of(std.os.ENOSYS, program) }
     let fds = std.os.poll_batch(fd, std.os.POLLIN)
-    let blocks = deadline > now
+    let parks = task_wait_here() // fork:fiber
+    let blocks = deadline > now && !parks // fork:fiber
     let tok = if blocks { std.rt.enter_blocking(.Syscall) } else { std.rt.block_token_none() }
     defer std.rt.exit_blocking(tok)
     loop {
+        if parks { task_wait_read(fd, .Some(deadline)) } // fork:fiber
         // While the pool has no confirmed-running rescue thread each poll is cut to a bounded
         // slice ([[std.rt.pool_host_wait_slice_ns]]) and an empty slice re-runs the scheduler
         // handoff, so a carrier lost mid-wait is replaced without waiting out the whole timeout.

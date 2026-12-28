@@ -416,6 +416,7 @@ test "Clang C11 round-trip executes qsort_r, nested reentrant callbacks, mut Vec
         shard_test_write("$dir/cb.ll", ir)?
         let h = "#define _GNU_SOURCE\n#include <stdint.h>\n#include <stddef.h>\n#include <stdlib.h>\n#include <string.h>\n#include <unistd.h>\n"
         h.push("__attribute__((visibility(\"hidden\"))) _Alignas(16) _Thread_local uint64_t __blood_rt_tls[64] = { ${std.rt.TLS_FLAG_EXT_512}ULL };\n")
+        h.push("__attribute__((visibility(\"hidden\"))) _Thread_local void *__blood_export_jmp;\n") // fork:fiber
         h.push("void __blood_trap_utf8_boundary(const void *s) { (void)s; _exit(43); }\n")
         h.push("void __blood_trap_callback_off_thread(const void *s) { (void)s; _exit(44); }\n")
         h.push("void __blood_trap_assertion_failed(const void *s) { (void)s; _exit(45); }\n")
@@ -626,7 +627,7 @@ test "c_call hands each ffi.Ctx to its own callback by ordinal, nulls one no clo
         BirCallArg.ByPlace { place: BirPlace { root: 0, projections: [] }, convention: ParamConvention.Read },
     ])?
     assert unclaimed.contains("ptr @__blood_cb_$h_tls, ptr null)")
-    assert unclaimed.contains("call ptr @llvm.threadlocal.address.p0(ptr @__blood_cbctx_$h_tls)") && unclaimed.contains(", ptr %cbslot_")
+    assert unclaimed.contains("${tls_addr_call(RtMode.Program, LlvmTarget.X86_64Linux, "@__blood_cbctx_$h_tls")}") && unclaimed.contains(", ptr %cbslot_")
     assert !unclaimed.contains(", ptr @__blood_cbctx_")
 
     let (_, fe_r): (FnCtx, FnEmitter) = cb_caller_ctx(m, mut memo.abi)
@@ -809,6 +810,7 @@ test "a C string call with errno joins its NUL path as false for a bool and as t
             let h = "#include <errno.h>\n#include <stdint.h>\n#include <string.h>\n#include <unistd.h>\n"
             h.push("typedef struct { const char *p; uint64_t len; uint64_t cap; } BStr;\n")
             h.push("__attribute__((visibility(\"hidden\"))) _Alignas(16) _Thread_local uint64_t __blood_rt_tls[64] = { ${std.rt.TLS_FLAG_EXT_512}ULL };\n")
+            h.push("__attribute__((visibility(\"hidden\"))) _Thread_local void *__blood_export_jmp;\n") // fork:fiber
             h.push("void __blood_trap_arena_out_of_memory(const void *s) { (void)s; _exit(41); }\n")
             h.push("void __blood_trap_callback_off_thread(const void *s) { (void)s; _exit(44); }\n")
             h.push("extern int32_t blood_flag_s(const BStr *path, uint8_t *ok);\n")
@@ -946,7 +948,7 @@ test "a trampoline on a foreign pthread frees the arena it adopted, and clang-23
     let cb = CCallback { params: [CParam.Int { scalar: BirScalar.I64 }, CParam.Int { scalar: BirScalar.I64 }, CParam.Handle { nullable: false }], ret: CRet.Int { scalar: BirScalar.I32 }, target: Option.Some(2), captures: 2, ctx_param: Option.Some(2u8) }
     let ir: str = ""
     trampoline_ir(mut ir, m, mut memo, mut traps, LlvmTarget.X86_64Linux, unit_flags(), 2, cb)?
-    assert ir.contains("%cb_base_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_base)") && ir.contains("%cb_base_in = load ptr, ptr %cb_base_p") && ir.contains("%cb_arena_owned = icmp eq ptr %cb_base_in, null")
+    assert ir.contains("%cb_base_p = ${tls_addr_call(RtMode.Program, LlvmTarget.X86_64Linux, "@__blood_arena_base")}") && ir.contains("%cb_base_in = load ptr, ptr %cb_base_p") && ir.contains("%cb_arena_owned = icmp eq ptr %cb_base_in, null")
     assert ir.contains("br i1 %cb_arena_owned, label %cb_arena_out") && ir.contains("call void @__blood_cb_arena_exit()")
     assert ir.contains("cb_arena_out:") && ir.contains("cb_ret:")
     assert tracked_meta(memo).tls.contains("@__blood_arena_base") && tracked_meta(memo).tls.contains("@__blood_arena_wm")
@@ -994,6 +996,9 @@ test "a C call publishing callback TLS links a jump-keyed restore node in every 
     let prog = ""
     c_call(mut prog, mut fe, c, m, mut memo, 1, Option.None, sig.clone(), args.clone())?
     assert prog.contains("ptr @__blood_cbctx_$h_tls)") && !prog.contains("@__blood_ctx_restore_head") && !prog.contains("%cbnode_")
+    // The callback may wait, so the slot goes back at an address that is taken behind the call.
+    let back: str = "%cbsb_NN = ${tls_addr_call(RtMode.Program, c.target, "@__blood_cbctx_$h_tls")}\n  store ptr %cbold_NN, ptr %cbsb_NN, align 8\n"
+    assert (for k in 0..16 { if prog.contains(back.replace("NN", "$k")) { break true } } else { false })
     assert !cbctx_chain(c)
 
     cb_assert_ctx_chain(m, mut memo, RtMode.Library, sig.clone(), args.clone())?
@@ -1013,12 +1018,12 @@ priv fn cb_assert_ctx_chain(m: BirModule, mut memo: EmitMemo, mode: RtMode, sig:
     assert n != 99
     let link: u64 = try { lib.find("store ptr %cbnode_$n, ptr %cbhp_$n, align 8\n")? } catch { NotFound {} => 0 }
     let call: u64 = try { lib.find("@c_one_ctx(")? } catch { NotFound {} => 0 }
-    let slot_back: u64 = try { lib.find("store ptr %cbold_$n, ptr %cbslot_$n, align 8\n")? } catch { NotFound {} => 0 }
-    let unlink: u64 = try { lib.find("store ptr %cbhd_$n, ptr %cbhp_$n, align 8\n")? } catch { NotFound {} => 0 }
+    let slot_back: u64 = try { lib.find("store ptr %cbold_$n, ptr %cbsb_$n, align 8\n")? } catch { NotFound {} => 0 }
+    let unlink: u64 = try { lib.find("%cbhb_$n = ${tls_addr_call(mode, lc.target, "@__blood_ctx_restore_head")}\n  store ptr %cbhd_$n, ptr %cbhb_$n, align 8\n")? } catch { NotFound {} => 0 }
     assert link > 0 && link < call && call < slot_back && slot_back < unlink
-    assert lib.contains("%cbhp_$n = call ptr @llvm.threadlocal.address.p0(ptr @__blood_ctx_restore_head)\n  %cbhd_$n = load ptr, ptr %cbhp_$n, align 8\n  store ptr %cbhd_$n, ptr %cbnode_$n, align 8\n")
+    assert lib.contains("%cbhp_$n = ${tls_addr_call(mode, lc.target, "@__blood_ctx_restore_head")}\n  %cbhd_$n = load ptr, ptr %cbhp_$n, align 8\n  store ptr %cbhd_$n, ptr %cbnode_$n, align 8\n")
     assert lib.contains("store ptr %cbslot_$n, ptr %cbns_$n, align 8\n") && lib.contains("store ptr %cbold_$n, ptr %cbno_$n, align 8\n")
-    assert lib.contains("%cbja_$n = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_jmp)\n  %cbjp_$n = load ptr, ptr %cbja_$n, align 8\n  %cbnj_$n = getelementptr inbounds [4 x ptr], ptr %cbnode_$n, i64 0, i64 3\n  store ptr %cbjp_$n, ptr %cbnj_$n, align 8\n  store ptr %cbnode_$n, ptr %cbhp_$n, align 8\n")
+    assert lib.contains("%cbja_$n = ${tls_addr_call(mode, lc.target, "@__blood_export_jmp")}\n  %cbjp_$n = load ptr, ptr %cbja_$n, align 8\n  %cbnj_$n = getelementptr inbounds [4 x ptr], ptr %cbnode_$n, i64 0, i64 3\n  store ptr %cbjp_$n, ptr %cbnj_$n, align 8\n  store ptr %cbnode_$n, ptr %cbhp_$n, align 8\n")
     let has_node = for a in lfe.allocas { if a.name == "%cbnode_$n" && a.ty == "[4 x ptr]" { break true } } else { false }
     assert has_node
     let vis: str = if mode is RtMode.Library { "hidden " } else { "" }
@@ -1704,15 +1709,16 @@ test "tramp_alloca validates type ids, exact C aggregate carrier sizes, Wasm32 w
     assert try { push_cb_mask_node(mut pb, mut t_pal, mut trw, RtMode.Program, LlvmTarget.X86_64Linux, 0u64)?; false } catch { BodyGap { reason } => reason.contains("invalid pointer alignment") }
 
     // 7. Export wrapper fixed-alloca charges (bare vs framed vs guarded-leaf) and no record_export_sym on failure.
+    // The plain wrappers are looked at for Aarch64: on x86-64 Linux a program's also keep the hidden catch point. // fork:fiber
     let f6 = m.functions[6].function
     let e_bare = Emit { memo: emit_memo(m), md: module_metadata(false), traps: trap_table(), glue: [], flags: unit_flags(), bounds: BoundsPolicy.Checked }
-    begin_tracking(mut e_bare.memo, LlvmTarget.X86_64Linux)
+    begin_tracking(mut e_bare.memo, LlvmTarget.Aarch64Linux)
     let abi6 = for_function(m, mut e_bare.memo.abi, f6)
-    let _ = emit_export_wrapper_frame_at(m, mut e_bare, LlvmTarget.X86_64Linux, f6, abi6, "@f6", "u", "ex_bare", StepCount.Off, [], RtMode.Program, ExportFrameNeed.Lean, false)?
+    let _ = emit_export_wrapper_frame_at(m, mut e_bare, LlvmTarget.Aarch64Linux, f6, abi6, "@f6", "u", "ex_bare", StepCount.Off, [], RtMode.Program, ExportFrameNeed.Lean, false)?
     assert e_bare.memo.tracking.meta.shared.len() == 1u64
     let e_fr = Emit { memo: emit_memo(m), md: module_metadata(false), traps: trap_table(), glue: [], flags: unit_flags(), bounds: BoundsPolicy.Checked }
-    begin_tracking(mut e_fr.memo, LlvmTarget.X86_64Linux)
-    assert try { let _ = emit_export_wrapper_frame_at(m, mut e_fr, LlvmTarget.X86_64Linux, f6, abi6, "@f6", "u", "ex_fr", StepCount.Off, [], RtMode.Program, ExportFrameNeed.Full, false)?; false } catch { BodyGap { reason } => reason.contains("trampoline: stack frame size") }
+    begin_tracking(mut e_fr.memo, LlvmTarget.Aarch64Linux)
+    assert try { let _ = emit_export_wrapper_frame_at(m, mut e_fr, LlvmTarget.Aarch64Linux, f6, abi6, "@f6", "u", "ex_fr", StepCount.Off, [], RtMode.Program, ExportFrameNeed.Full, false)?; false } catch { BodyGap { reason } => reason.contains("trampoline: stack frame size") }
     assert e_fr.memo.tracking.meta.shared.len() == 0u64
     let f7 = m.functions[7].function
     let e_gl = Emit { memo: emit_memo(m), md: module_metadata(false), traps: trap_table(), glue: [], flags: unit_flags(), bounds: BoundsPolicy.Checked }
@@ -1759,10 +1765,10 @@ test "tramp_alloca validates type ids, exact C aggregate carrier sizes, Wasm32 w
     assert e_go.memo.tracking.meta.shared.len() == 0u64
     let e_ok = Emit { memo: emit_memo(mo), md: module_metadata(false), traps: trap_table(), glue: [], flags: unit_flags(), bounds: BoundsPolicy.Checked }
     let abi_ok = for_function(mo, mut e_ok.memo.abi, fo_ok)
-    let _ = emit_export_wrapper_frame_at(mo, mut e_ok, LlvmTarget.X86_64Linux, fo_ok, abi_ok, "@ok", "u", "ex_ok", StepCount.Off, [], RtMode.Program, ExportFrameNeed.Full, false)?
+    let _ = emit_export_wrapper_frame_at(mo, mut e_ok, LlvmTarget.Aarch64Linux, fo_ok, abi_ok, "@ok", "u", "ex_ok", StepCount.Off, [], RtMode.Program, ExportFrameNeed.Full, false)?
     let e_bd = Emit { memo: emit_memo(mo), md: module_metadata(false), traps: trap_table(), glue: [], flags: unit_flags(), bounds: BoundsPolicy.Checked }
     let abi_bd = for_function(mo, mut e_bd.memo.abi, fo_bad)
-    assert try { let _ = emit_export_wrapper_frame_at(mo, mut e_bd, LlvmTarget.X86_64Linux, fo_bad, abi_bd, "@bd", "u", "ex_bd", StepCount.Off, [], RtMode.Program, ExportFrameNeed.Full, false)?; false } catch { BodyGap { reason } => reason.contains("trampoline: stack frame size") }
+    assert try { let _ = emit_export_wrapper_frame_at(mo, mut e_bd, LlvmTarget.Aarch64Linux, fo_bad, abi_bd, "@bd", "u", "ex_bd", StepCount.Off, [], RtMode.Program, ExportFrameNeed.Full, false)?; false } catch { BodyGap { reason } => reason.contains("trampoline: stack frame size") }
 
     // 8. Mismatched CCallback CRet/CParam StructVal (struct & enum) with OOB nested View elem fail closed
     //    in both trampoline_for and emit_objc_block_helpers, and Str32 reflects 24 B on B32 vs 32 B on B64.

@@ -29,7 +29,7 @@ priv fn run_child(cmd: std.sys.Command) -> std.sys.Output needs { std.os.Libc, s
             fail value
         }
         Option.None => {
-            let status: std.sys.Exit = abandon(mut child);
+            let status: std.sys.Exit = finish_child(mut child, cmd.program)?; // fork:fiber
             if child.spent {
                 fail std.sys.io(std.sys.IoKind.TimedOut, cmd.program)
             };
@@ -116,7 +116,7 @@ priv fn run_child_bytes(cmd: std.sys.Command, limit: u64) -> std.sys.BytesOutput
             std.sys.BytesOutput { status, stdout: out_bytes, stderr: err_bytes, truncated: true, timed_out: child.spent }
         },
         Option.None => {
-            let status: std.sys.Exit = abandon(mut child);
+            let status: std.sys.Exit = finish_child(mut child, cmd.program)?; // fork:fiber
             if child.spent {
                 fail std.sys.io(std.sys.IoKind.TimedOut, cmd.program)
             };
@@ -215,7 +215,7 @@ priv fn drain_window(
     let moved: u64 = 0;
     let failed: Option<std.sys.IoError> = provide { std.sys.Poll.Live } {
         let outcome: Option<std.sys.IoError> = try {
-            if open_streams(active) > 0 {
+            if open_streams(active) > 0 || exits_watched(active) > 0 { // fork:fiber
                 let _ = std.sys.Poll.wait(mut poller, mut events, wait_ns)?;
                 moved = read_events(mut active, events)?
             };
@@ -245,6 +245,29 @@ priv fn open_streams(active: Vec<std.sys.BatchSlot>) -> u64 {
         }
     };
     open
+}
+
+/// How many children of `active` the batch's queue tells it the exit of. (fork:fiber)
+priv fn exits_watched(active: Vec<std.sys.BatchSlot>) -> u64 {
+    let n: u64 = 0;
+    for i in 0..active.len() { if active[i].exit_fd >= 0 { n = n + 1 } };
+    n
+}
+
+/// Watches the exit of the child at batch entry `index` with the batch's queue and answers the descriptor for it,
+/// `-1` on a host without one. Its token names no entry, so [[read_events]] reads nothing for it: the event only
+/// ends the wait, and [[reap_window]] looks at every child. (fork:fiber)
+priv fn register_exit(mut poller: std.sys.Poller, index: u64, child: std.sys.Child) -> i32 needs { std.os.Libc } {
+    let std.sys.ChildPhase.Spawned { pid } = child.phase else { return -1 };
+    let fd: i32 = task_pidfd(pid.value);
+    if fd < 0 { return -1 };
+    let watched: bool = try {
+        provide { std.sys.Poll.Live } { std.sys.Poll.register(mut poller, fd, stream_token((1u64 << 62) + index, false), std.sys.Interest.of(.Readable))? };
+        true
+    } catch { std.sys.IoError { .. } => false };
+    if watched { return fd };
+    std.sys.close_raw(fd);
+    -1
 }
 
 /// Registers the open streams of the child at batch entry `index` with the batch's queue, under
@@ -384,6 +407,7 @@ priv fn reap_window(
         match ended(mut active, i)? {
             Option.Some(status) => {
                 let slot: std.sys.BatchSlot = active.swap_remove(i) ?? break;
+                std.sys.close_raw(slot.exit_fd); // fork:fiber
                 results[slot.index] = std.sys.BytesOutput {
                     status,
                     stdout: slot.out,
@@ -485,6 +509,8 @@ priv fn abandon_window(mut active: Vec<std.sys.BatchSlot>) needs { std.os.Libc, 
             kill_tree(pid, active[i].child.grouped)
         };
         let _ = abandon(mut active[i].child);
+        std.sys.close_raw(active[i].exit_fd); // fork:fiber
+        active[i].exit_fd = -1
     }
 }
 
@@ -586,7 +612,7 @@ priv fn truncate_regular_stream(ends: std.sys.PipeEnds, s: std.sys.Stream) needs
 /// relocated above stdio), truncated only once all stream/pipe/action setup succeeds (if regular),
 /// and duplicated into the child, sharing one descriptor when `stdout` and `stderr` name the same
 /// path. Every failure leaves `child` owning what it opened, for `abandon`.
-priv fn spawn_child(mut child: std.sys.Child, cmd: std.sys.Command, stdin_mode: SpawnStdin, group: SpawnGroup) needs { std.os.Libc, std.sys.ProcSys } fails { std.sys.IoError } {
+priv fn spawn_child_here(mut child: std.sys.Child, cmd: std.sys.Command, stdin_mode: SpawnStdin, group: SpawnGroup, caller: Option<SpawnFor>) needs { std.os.Libc, std.sys.ProcSys } fails { std.sys.IoError } { // fork:fiber
     if std.os.target() is .Windows { fail std.sys.io_of(std.os.ENOSYS, cmd.program) };
     if std.os.target() is .Wasm { fail std.sys.io_of(std.os.ENOSYS, cmd.program) };
     let share_file: bool = is_file(cmd.stdout) && cmd.stdout.eq(cmd.stderr);
@@ -656,7 +682,7 @@ priv fn spawn_child(mut child: std.sys.Child, cmd: std.sys.Command, stdin_mode: 
         truncate_regular_stream(child.err, cmd.stderr)?
     };
     let actions: std.sys.SpawnActions = child.actions;
-    let rc: i32 = spawn_in(mut pid, cmd.program, actions, group, argv, envp);
+    let rc: i32 = spawn_in(mut pid, cmd.program, actions, group, argv, envp, caller); // fork:fiber
     close_actions(mut child);
     if rc != 0 {
         fail std.sys.io_of(rc, cmd.program)
@@ -677,20 +703,25 @@ priv fn spawn_child(mut child: std.sys.Child, cmd: std.sys.Command, stdin_mode: 
 /// (Darwin watchers and Linux/Darwin owning `SigpipeGuard`), which `exec` keeps, and on Linux
 /// `POSIX_SPAWN_SETSIGMASK` clears the signals a watcher blocked from the child's mask. The signal
 /// table stays locked across the spawn, so no watcher or guard opens or closes in between.
-priv fn spawn_in(mut pid: std.sys.SpawnPid, path: str, actions: std.sys.SpawnActions, group: SpawnGroup, argv: Vec<str>, envp: Vec<str>) -> i32 needs { std.sys.ProcSys } {
+priv fn spawn_in(mut pid: std.sys.SpawnPid, path: str, actions: std.sys.SpawnActions, group: SpawnGroup, argv: Vec<str>, envp: Vec<str>, caller: Option<SpawnFor>) -> i32 needs { std.sys.ProcSys } { // fork:fiber
     if std.os.target() is .Windows { return std.os.ENOSYS };
     if std.os.target() is .Wasm { return std.os.ENOSYS };
     let acts: Option<std.sys.SpawnActions> = Option.Some(actions);
     let held: std.sys.WatchedSpawn = std.sys.WatchedSpawn.hold();
     defer std.sys.WatchedSpawn.release(move held);
+    // fork:fiber What the watchers blocked on the caller's thread, not on the helper that makes the call.
+    let unblock: u64 = if caller is Option.Some(c) { std.sys.WatchedSpawn.unblock_for(held, c.tid) } else { held.unblock };
     let child_mask: Option<std.sys.SigSet> = if group is SpawnGroup.Masked { mask } {
         Option.Some(mask)
+    } else if caller is Option.Some(c) { // fork:fiber
+        Option.Some(c.mask)
     } else if held.unblock != 0u64 {
         Option.Some(thread_mask())
     } else {
         Option.None
     };
-    let extra_sigdef: u64 = if spawn_group_reset_sigpipe(group) { 1u64 << (std.sys.SIGPIPE - 1).to_u64() } else { 0u64 };
+    let extra_sigdef: u64 = if spawn_group_reset_sigpipe(group) || std.rt.stream_sigpipe() == std.rt.STREAM_SIGPIPE_OURS { // fork:fiber
+        1u64 << (std.sys.SIGPIPE - 1).to_u64() } else { 0u64 };
     let sigdef_bits: u64 = held.sigdef | extra_sigdef;
     let setsid_flag: i16 = if spawn_group_is_detached(group) { std.sys.SPAWN_SETSID } else { 0i16 };
     let pgroup_flag: i16 = if setsid_flag == 0i16 && spawn_group_is_grouped(group) { std.sys.SPAWN_SETPGROUP } else { 0i16 };
@@ -711,7 +742,7 @@ priv fn spawn_in(mut pid: std.sys.SpawnPid, path: str, actions: std.sys.SpawnAct
         pgroup
     } else if child_mask is Option.Some(mask) {
         let m: std.sys.SigSet = mask;
-        m.words[0] = m.words[0] & (~held.unblock);
+        m.words[0] = m.words[0] & (~unblock); // fork:fiber
         std.sys.ProcSys.attrs_sigmask(mut attrs, mut m)
     } else {
         0

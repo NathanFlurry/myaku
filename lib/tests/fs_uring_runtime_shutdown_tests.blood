@@ -1,0 +1,32 @@
+/// Translated from tests/fs_uring_runtime_shutdown.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 1 test: 1 translated, 0 dropped. A runtime that is shut down
+/// is a scope that is cancelled while its tasks call; it has to end soon. The head of `fs_helpers_tests.blood` says what
+/// stands for Tokio's calls.
+namespace myaku_tokio_tests
+
+/// 128 opens one after the other, each in a scope of its own that is cancelled while it is at it.
+priv fn files_cut_opens(path: str) needs { std.tasks.Tasks, std.sys.Fs } {
+    for _ in 0u64..128 {
+        scope {
+            let t = fork { files_do(.Open, path) }
+            std.tasks.scope_token().cancel()
+            let _ = t.join_ok()
+        }
+    }
+}
+
+test "fs_uring_runtime_shutdown: shutdown_runtime_while_performing_io_uring_ops" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = files_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("f")?
+        scope {
+            files_put(path, Vec.filled<u8>(1023, 20u8))?
+            let before = files_open_count()
+            assert before > 0
+            files_cut_opens(path)
+            assert files_none_leak(before, 128)
+        }
+    }
+}

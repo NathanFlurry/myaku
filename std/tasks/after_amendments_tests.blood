@@ -1,0 +1,438 @@
+/// The public waits that fail `Cancelled`, a mutex of `std.sync` held across a wait, and the lists a scope's waiters are on.
+/// `CANCEL_STRESS=1` in the environment runs the last ones with all the sleepers and rounds they are meant for.
+namespace std.tasks
+
+priv fn public_twins() -> bool needs { Tasks } {
+    let sem = std.sync.Semaphore.new(0)
+    let latch = std.sync.Latch.new(1)
+    scope {
+        let a = fork { (try sem.acquire_cancel(1)) is .Err(_) }
+        let b = fork { (try latch.wait_cancel()) is .Err(_) }
+        shielded() { let _ = try sleep(std.time.millis(2)) }
+        scope_token().cancel()
+        let first = a.join_ok()
+        b.join_ok() && first
+    }
+}
+
+test "acquire_cancel and wait_cancel fail Cancelled" {
+    if std.os.target_os() == 3u8 { return }
+    provide { Tasks = FiberTasks } { assert public_twins() }
+    provide { Tasks = PoolTasks } { assert public_twins() }
+}
+
+priv fn hold_long(m: std.sync.Mutex<u64>, ch: std.sync.Channel<u64>) {
+    m.with() { mut v => for _ in 0..500 { let _ = ch.send(1); v += ch.recv() ?? 0 } }
+}
+
+test "a task that holds a std mutex keeps its turn" {
+    if std.os.target_os() == 3u8 || !std.rt.fiber_supported() { return }
+    let ch = std.sync.Channel.new<u64>(4)
+    let m = std.sync.Mutex.new<u64>(0)
+    let ran = provide { Tasks = FiberTasks } {
+        let one = one_scheduler()
+        if one {
+            let made = turns_given(20, |_i| -> () { hold_long(m, ch) })
+            // One turn after each hold at the most, there and back.
+            assert made <= 42
+        }
+        one
+    }
+    std.sync.Channel.release(move ch)
+    assert std.sync.Mutex.into_inner(move m) == (if ran { 10_000 } else { 0 })
+}
+
+// ---- The lists of a scope's waiters ------------------------------------------------------------
+
+/// `full` under `CANCEL_STRESS=1`, else `few`.
+priv fn stress(few: u64, full: u64) -> u64 {
+    provide { std.sys.Host } { if std.sys.Env.var("CANCEL_STRESS") is .Some(_) { full } else { few } }
+}
+
+/// Sleeps for longer than the test may take. Every third sleeper does it in a scope of its own below the caller's. Answers
+/// whether the cancel ended the sleep.
+priv fn sleeps_until_cancelled(i: u64) -> bool needs { Tasks } {
+    let long = std.time.seconds(100)
+    if i % 3 != 0 { return (try sleep(long)) is .Err(_) }
+    let inner = scope { let t = fork { (try sleep(long)) is .Err(_) }; t.join_ok() }
+    inner
+}
+
+/// Forks `n` tasks that sleep and cancels their scope: how many sleeps the cancel ended. The cancel comes right after fork
+/// number `at`, while other schedulers link the sleepers before it, or at `n` once every sleeper waits.
+priv fn cancel_sleepers(n: u64, at: u64) -> u64 needs { Tasks } {
+    let begun = std.sync.Atomic.new<u64>(0)
+    let ended = std.sync.Atomic.new<u64>(0)
+    scope {
+        let tasks: Vec<Task<(), NoError>> = Vec.new_linear<Task<(), NoError>>()
+        for i in 0..n {
+            let t: Task<(), NoError> = fork {
+                let _ = begun.fetch_add(1, .AcqRel)
+                if sleeps_until_cancelled(i) { let _ = ended.fetch_add(1, .AcqRel) }
+            }
+            tasks.push_linear(move t)
+            // On one scheduler too some of them have linked by then.
+            if i % 64 == 0 { fiber_yield() }
+            if i == at { scope_token().cancel() }
+        }
+        if at >= n {
+            while begun.load(.Acquire) < n { shielded() { let _ = try sleep(std.time.millis(1)) } }
+            shielded() { let _ = try sleep(std.time.millis(20)) }
+            scope_token().cancel()
+        }
+        for t in move tasks { Task.join_ok<()>(move t) }
+    }
+    ended.load(.Acquire)
+}
+
+test "a cancel wakes every sleeper of its scope" {
+    if std.os.target_os() == 3u8 || !std.rt.fiber_supported() { return }
+    let n = stress(5_000, 100_000)
+    let woken = provide { Tasks = FiberTasks } { cancel_sleepers(n, n) }
+    assert woken == n
+}
+
+test "a sleep that begins while its scope is cancelled fails or is woken" {
+    if std.os.target_os() == 3u8 || !std.rt.fiber_supported() { return }
+    let n = stress(1_000, 10_000)
+    for round in 0..stress(30, 1_000) {
+        // The cancel comes at another point of the rush each time.
+        let woken = provide { Tasks = FiberTasks } { cancel_sleepers(n, (round * 7919) % n) }
+        assert woken == n
+    }
+}
+
+/// Whether somebody waits for the lock of the list at `list_a`, which the caller holds, within 5 s.
+priv fn list_wanted(list_a: u64) -> bool {
+    let until = std.sync.wait_clock_ns() + 5_000_000_000
+    loop {
+        if std.rt.atomic_load_at<u32>(list_a, std.sync.Ordering.SeqCst) == std.sync.MUTEX_LOCKED_CONTENDED { break true }
+        if std.sync.wait_clock_ns() > until { break false }
+    }
+}
+
+// The next two stop a thread at a list's lock, so they show the rule of `cancel_waits.blood` in one order of events and
+// need no luck. `OffPoolTasks` are threads on every layer: a scheduler that waited for the lock would stop its tasks.
+
+test "a cancel sets fired before it visits the lists, and a node that links after that is refused" {
+    if std.os.target_os() == 3u8 { return }
+    let f = det_scope_enter(make_cancel_token(0, 0), .None, 1)
+    let tok = ScopeFrame.token(f)
+    let hub_a = cancel_hub_slot_addr(f.hub)
+    let (early, late) = (std.rt.cancel_wait_futex_node(0), std.rt.cancel_wait_futex_node(0))
+    let (early_a, late_a) = (cancel_wait_node_addr(early), cancel_wait_node_addr(late))
+    let (held, other) = (cancel_list_at(hub_a, 3), cancel_list_at(hub_a, 0))
+    cell_store(early.inner.linked_hub, hub_a, .Release)
+    cell_store(early.inner.list, held, .Relaxed)
+    assert cancel_list_link(tok, early_a, hub_a, held) == CANCEL_LINK_LINKED
+    std.rt.mutex_lock_raw(held)
+    provide { Tasks = std.rt.OffPoolTasks } {
+        scope {
+            let cancel = fork { cancel_hub_detach_tree(hub_a, 0, 0, false) }
+            let stopped = list_wanted(held)
+            // The cancel has passed list 0 and has not reached the end of list 3. The token's own word is not set, so only
+            // `fired` can tell the late node.
+            cell_store(late.inner.linked_hub, hub_a, .Release)
+            cell_store(late.inner.list, other, .Relaxed)
+            let answer = cancel_list_link(tok, late_a, hub_a, other)
+            std.rt.mutex_unlock_raw(held)
+            let chain = cancel.join_ok()
+            assert stopped
+            assert answer == CANCEL_LINK_CANCELLED
+            assert chain == early_a
+            assert cell_load(early.inner.next, .Relaxed) == 0
+        }
+    }
+    assert cancel_lists_empty(hub_a)
+    assert cell_load(late.inner.linked_hub, .Relaxed) == 0
+    // What the wake does last.
+    cell32_store(early.inner.firing, 0, .Release)
+    cancel_wait_detach(early_a, 0)
+    assert cell_load(early.inner.linked_hub, .Relaxed) == 0
+    det_scope_exit(f)
+}
+
+test "a node takes the lock of the list it is on to leave it" {
+    if std.os.target_os() == 3u8 { return }
+    let f = det_scope_enter(make_cancel_token(0, 0), .None, 1)
+    let tok = ScopeFrame.token(f)
+    let hub_a = cancel_hub_slot_addr(f.hub)
+    let node = std.rt.cancel_wait_futex_node(0)
+    let node_a = cancel_wait_node_addr(node)
+    let list_a = cancel_list_at(hub_a, CANCEL_LISTS - 1)
+    cell_store(node.inner.linked_hub, hub_a, .Release)
+    cell_store(node.inner.list, list_a, .Relaxed)
+    assert cancel_list_link(tok, node_a, hub_a, list_a) == CANCEL_LINK_LINKED
+    std.rt.mutex_lock_raw(list_a)
+    provide { Tasks = std.rt.OffPoolTasks } {
+        scope {
+            let leave = fork { cancel_wait_detach(node_a, 0) }
+            let stopped = list_wanted(list_a)
+            std.rt.mutex_unlock_raw(list_a)
+            leave.join_ok()
+            assert stopped
+        }
+    }
+    assert cancel_lists_empty(hub_a)
+    det_scope_exit(f)
+}
+
+/// Links the node at `node_a` on the list at `list_a`, as a wait of a cheap task does.
+priv fn link_on(f: ScopeFrame, node_a: u64, hub_a: u64, list_a: u64) {
+    let wn = cancel_wait_node_addrs(node_a)
+    std.rt.atomic_store_at<u64>(wn.linked_hub_a, hub_a, .Release)
+    std.rt.atomic_store_at<u64>(wn.list_a, list_a, .Relaxed)
+    assert cancel_list_link(ScopeFrame.token(f), node_a, hub_a, list_a) == CANCEL_LINK_LINKED
+}
+
+/// Nodes on the chain that begins at `head`.
+priv fn chain_len(head: u64) -> u64 {
+    loop (cur: u64 = head, seen: u64 = 0) {
+        if cur == 0 { break seen }
+        continue(std.rt.atomic_load_at<u64>(cancel_wait_node_addrs(cur).next_a, .Relaxed), seen + 1)
+    }
+}
+
+test "a cancel takes the nodes off every list" {
+    if std.os.target_os() == 3u8 { return }
+    // On a thread, or this would run in the VM, which has no lists. One node a list, whatever number of schedulers runs.
+    let found = provide { Tasks = std.rt.OffPoolTasks } { scope { let t = fork {
+        let f = det_scope_enter(make_cancel_token(0, 0), .None, 1)
+        let hub_a = cancel_hub_slot_addr(f.hub)
+        let nodes: Vec<CancelWaitNode> = [std.rt.cancel_wait_futex_node(0) for _ in 0..CANCEL_LISTS]
+        let slots: [CancelWaitNode] = nodes.view_of()
+        for i in 0..CANCEL_LISTS { link_on(f, cancel_wait_node_addr(slots[i]), hub_a, cancel_list_at(hub_a, i)) }
+        let len = chain_len(cancel_hub_detach_tree(hub_a, 0, 0, false))
+        assert cancel_lists_empty(hub_a)
+        assert nodes.len() == CANCEL_LISTS
+        det_scope_exit(f)
+        len
+    }; t.join_ok() } }
+    assert found == CANCEL_LISTS
+}
+
+test "a node that a cancel took off while its waiter wanted the lock stays on the cancel's chain" {
+    if std.os.target_os() == 3u8 { return }
+    let f = det_scope_enter(make_cancel_token(0, 0), .None, 1)
+    let hub_a = cancel_hub_slot_addr(f.hub)
+    let list_a = cancel_list_at(hub_a, 2)
+    let (one, two, three) = (std.rt.cancel_wait_futex_node(0), std.rt.cancel_wait_futex_node(0), std.rt.cancel_wait_futex_node(0))
+    let (one_a, two_a, three_a) = (cancel_wait_node_addr(one), cancel_wait_node_addr(two), cancel_wait_node_addr(three))
+    link_on(f, one_a, hub_a, list_a); link_on(f, two_a, hub_a, list_a); link_on(f, three_a, hub_a, list_a)
+    std.rt.mutex_lock_raw(list_a)
+    provide { Tasks = std.rt.OffPoolTasks } {
+        scope {
+            // Its wait timed out: it has seen that no cancel took the node and now wants the lock.
+            let leave = fork { cancel_list_unlink(cancel_wait_node_addrs(two_a), two_a, list_a) }
+            let stopped = list_wanted(list_a)
+            let chain = cancel_list_detach_locked(hub_a, list_a, 0)
+            std.rt.mutex_unlock_raw(list_a)
+            leave.join_ok()
+            assert stopped
+            // The cancel wakes along `next`: cut at `two`, one of the others would sleep on.
+            assert chain_len(chain) == 3
+        }
+    }
+    assert cancel_lists_empty(hub_a)
+    // What the wake does last.
+    for a in [one_a, two_a, three_a] {
+        std.rt.atomic_store_at<u32>(cancel_wait_node_addrs(a).firing_a, 0, .Release)
+        cancel_wait_detach(a, 0)
+    }
+    assert cell_load(one.inner.linked_hub, .Relaxed) == 0 && cell_load(three.inner.linked_hub, .Relaxed) == 0
+    det_scope_exit(f)
+}
+
+priv fn word_addr(a: std.sync.Atomic<u32>) -> u64 = @intrinsic("atomic_addr")
+
+@overflow(wrap)
+priv fn next_rand(x: u64) -> u64 { let a = x ^ (x << 13u64); let b = a ^ (a >> 7u64); b ^ (b << 17u64) }
+
+/// Waits on `tok` again and again, each time for less than 0.3 ms, until the token refuses it or its cancel wakes it.
+/// Answers whether it was woken.
+priv fn waits_with_timeouts(tok: CancelToken, seed: u64) -> bool {
+    let word = std.sync.Atomic.new<u32>(0)
+    let at = word_addr(word)
+    loop (r: u64 = next_rand(seed + 1)) {
+        let node = std.rt.cancel_wait_futex_node(at)
+        if !std.rt.cancel_wait_register(tok, node) { break false }
+        std.rt.park_u32_timeout(at, 0, r % 300_000)
+        std.rt.cancel_wait_unregister(node)
+        let woken = word.load(.Acquire)
+        assert woken <= 1
+        if woken == 1 { break true }
+        continue(next_rand(r))
+    }
+}
+
+test "waits that time out while a source is cancelled from another thread all end" {
+    if std.os.target_os() == 3u8 || !std.rt.fiber_supported() { return }
+    let woken = std.sync.Atomic.new<u64>(0)
+    for round in 0..stress(5, 200) {
+        let src = CancelSource.new()
+        provide { Tasks = FiberTasks } {
+            scope {
+                let tasks: Vec<Task<(), NoError>> = Vec.new_linear<Task<(), NoError>>()
+                for i in 0..stress(1_000, 3_000) {
+                    let t: Task<(), NoError> = fork {
+                        if waits_with_timeouts(src.token(), round * 1_000_003 + i) { let _ = woken.fetch_add(1, .AcqRel) }
+                    }
+                    tasks.push_linear(move t)
+                    if i % 64 == 0 { fiber_yield() }
+                }
+                let c: Task<(), NoError> = fork { blocking() { src.cancel() } }
+                for t in move tasks { Task.join_ok<()>(move t) }
+                c.join_ok()
+            }
+        }
+        // Traps if a node is still on a list.
+        CancelSource.close(move src)
+    }
+    assert woken.load(.Acquire) > 0
+}
+
+test "a wait inside an @export frame is on the scope's own list, where a trap finds it" {
+    if std.os.target_os() == 3u8 || !std.rt.fiber_supported() { return }
+    provide { Tasks = FiberTasks } {
+        scope {
+            let tok = scope_token()
+            let t = fork {
+                let hub_a = cancel_token_hub(tok)
+                let node = std.rt.cancel_wait_futex_node(0)
+                let depth = std.rt.task_tls_read(std.sync.TLS_EXPORT_DEPTH)
+                std.rt.task_tls_write(std.sync.TLS_EXPORT_DEPTH, depth + 1)
+                let linked = std.rt.cancel_wait_register(tok, node)
+                let in_lists = !cancel_lists_empty(hub_a)
+                // A trap in the frame: its depth is lowered, its defers are skipped, and what it left is taken off.
+                std.rt.task_tls_write(std.sync.TLS_EXPORT_DEPTH, depth)
+                std.rt.cancel_wait_unwind()
+                let left = cell_load(node.inner.linked_hub, .Acquire)
+                // Before the checks, which may leave this frame.
+                std.rt.cancel_wait_unregister(node)
+                assert linked && !in_lists
+                assert left == 0
+            }
+            t.join_ok()
+        }
+    }
+}
+
+priv fn long_list_in_turns() -> bool {
+    let f = det_scope_enter(make_cancel_token(0, 0), .None, 1)
+    let hub_a = cancel_hub_slot_addr(f.hub)
+    let n = 2 * CANCEL_LIST_CHUNK + 10
+    let nodes: Vec<CancelWaitNode> = [std.rt.cancel_wait_futex_node(0) for _ in 0..n]
+    let list_a = cancel_list_at(hub_a, 1)
+    let slots: [CancelWaitNode] = nodes.view_of()
+    for i in 0..n { link_on(f, cancel_wait_node_addr(slots[i]), hub_a, list_a) }
+    // One turn, then the rest is still a list that a node can leave.
+    let part = cancel_list_detach_some(hub_a, list_a, 0)
+    let first = std.rt.atomic_load_at<u64>(list_a + CANCEL_LIST_HEAD, .Relaxed)
+    assert std.rt.atomic_load_at<u64>(cancel_wait_node_addrs(first).prev_a, .Relaxed) == 0
+    cancel_wait_detach(first, 0)
+    let chain = cancel_hub_detach_tree(hub_a, 0, part, false)
+    let ok = chain_len(chain) == n - 1 && cancel_lists_empty(hub_a)
+    // The lists hold addresses only: this keeps the nodes until here.
+    assert nodes.len() == n
+    det_scope_exit(f)
+    ok
+}
+
+priv fn close_under_a_waiter() {
+    provide { Tasks = FiberTasks } {
+        scope {
+            let t = fork {
+                let src = CancelSource.new()
+                let node = std.rt.cancel_wait_futex_node(0)
+                let _ = std.rt.cancel_wait_register(src.token(), node)
+                CancelSource.close(move src)
+                std.rt.cancel_wait_unregister(node)
+            }
+            t.join_ok()
+        }
+    }
+}
+
+test "a source that a cheap task still waits on cannot be closed" {
+    if std.os.target_os() == 3u8 || !std.rt.fiber_supported() { return }
+    provide { std.os.Libc, std.test.TrapChild } { std.test.expect_trap_msg("cancel_source_check", close_under_a_waiter) }
+}
+
+/// Whether a hub counts as left only when no list has a node and nobody holds a list's lock.
+priv fn list_lock_counts() -> bool needs { Tasks } {
+    scope {
+        let hub_a = cancel_token_hub(scope_token())
+        let list_a = cancel_list_at(hub_a, 3)
+        let before = cancel_lists_idle(hub_a)
+        std.rt.mutex_lock_raw(list_a)
+        let held = cancel_lists_empty(hub_a) && !cancel_lists_idle(hub_a)
+        std.rt.mutex_unlock_raw(list_a)
+        before && held && cancel_lists_idle(hub_a)
+    }
+}
+
+test "a list whose last waiter still holds its lock is not left yet" {
+    if std.os.target_os() == 3u8 { return }
+    let ok = provide { Tasks = std.rt.OffPoolTasks } { scope { let t = fork { list_lock_counts() }; t.join_ok() } }
+    assert ok
+}
+
+test "a cancel takes a long list off in several turns of its lock" {
+    if std.os.target_os() == 3u8 { return }
+    // On a thread, or this would run in the VM, which has no lists.
+    let ok = provide { Tasks = std.rt.OffPoolTasks } { scope { let t = fork { long_list_in_turns() }; t.join_ok() } }
+    assert ok
+}
+
+test "a wait node leaves the list it is on from any scheduler" {
+    if std.os.target_os() == 3u8 || !std.rt.fiber_supported() { return }
+    provide { Tasks = FiberTasks } {
+        // Schedulers start with the first scope, so the count is read inside one.
+        let far = std.sync.Atomic.new<u64>(0)
+        for _ in 0..200 {
+            scope {
+                let tok = scope_token()
+                let hub_a = cancel_token_hub(tok)
+                let (first, mine, last) = (std.rt.cancel_wait_futex_node(0), std.rt.cancel_wait_futex_node(0), std.rt.cancel_wait_futex_node(0))
+                assert std.rt.cancel_wait_register(tok, first) && std.rt.cancel_wait_register(tok, mine) && std.rt.cancel_wait_register(tok, last)
+                assert !cancel_lists_empty(hub_a)
+                let home = std.rt.fiber_sched_here()
+                let mine_a = cancel_wait_node_addr(mine)
+                let t = fork {
+                    if std.rt.fiber_sched_here() != home { let _ = far.fetch_add(1, .AcqRel) }
+                    cancel_wait_detach(mine_a, 0)
+                }
+                // Leaves the task to another scheduler for a moment.
+                let until = std.sync.wait_clock_ns() + 50_000
+                while std.sync.wait_clock_ns() < until {}
+                t.join_ok()
+                std.rt.cancel_wait_unregister(mine)
+                std.rt.cancel_wait_unregister(last)
+                std.rt.cancel_wait_unregister(first)
+                assert cancel_lists_empty(hub_a)
+            }
+        }
+        if std.rt.fiber_workers() > 1 { assert far.load(.Acquire) > 0 }
+    }
+}
+
+priv fn hold_and_sleep(m: std.sync.Mutex<u64>, times: u64) needs { Tasks } {
+    for _ in 0..times { m.with() { mut v => { let _ = try sleep(std.time.Duration { ns: 1_000 }); v += 1 } } }
+}
+
+test "a mutex taken before a sleep is given back after it" {
+    if std.os.target_os() == 3u8 || !std.rt.fiber_supported() { return }
+    let m = std.sync.Mutex.new<u64>(0)
+    provide { Tasks = FiberTasks } {
+        scope {
+            let tasks: Vec<Task<(), NoError>> = Vec.new_linear<Task<(), NoError>>()
+            for _ in 0..20 {
+                let t: Task<(), NoError> = fork { hold_and_sleep(m, 500) }
+                tasks.push_linear(move t)
+            }
+            for t in move tasks { Task.join_ok<()>(move t) }
+        }
+    }
+    assert !m.is_locked()
+    assert std.sync.Mutex.into_inner(move m) == 10_000
+}

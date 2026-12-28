@@ -1,0 +1,44 @@
+/// A task that opened a ring and goes on on another thread uses the ring there.
+namespace std.sys;
+
+priv fn um_thread() -> u64 = @intrinsic("current_tid");
+
+@inline(never)
+priv fn um_tid() -> u64 { um_thread() }
+
+/// Opens a ring, waits for a timeout in it, yields, and does so again: the answers of `submit_and_wait` and whether the
+/// thread changed in between.
+priv fn um_twice(l: std.os.Fd) -> (i32, i32, bool) needs { std.sys.Net } {
+    let .Some(n) = std.sys.Net.native_fd(l) else { return (0, 0, false) }
+    let .Some(ring) = std.sys.Uring.open(n) else { return (0, 0, false) }
+    defer { std.sys.Uring.close(move ring) }
+    let _ = ring.push_timeout(1_000_000u64, 7u64)
+    let first = ring.submit_and_wait(1u32)
+    let tid = um_tid()
+    std.tasks.fiber_yield()
+    let moved = um_tid() != tid
+    let _ = ring.push_timeout(1_000_000u64, 8u64)
+    (first, ring.submit_and_wait(2u32), moved)
+}
+
+test "a ring takes calls from the task that opened it after the task has moved" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+        // Every wait and every yield moves the task, where there is another scheduler.
+        scope { let t = fork { () }; t.join_ok(); std.rt.fiber_handoff_test(true, 0u64, false) }
+        defer std.rt.fiber_handoff_test(false, 0u64, false)
+        let moves: u64 = 0
+        let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move l)
+        let may_move = std.rt.fiber_gate() && std.rt.fiber_workers() >= 2u64
+        let start = std.rt.monotonic_ns()
+        let rounds: u64 = 0
+        // On a busy machine the other schedulers may get no processor for a while: go on until a task has moved.
+        while rounds < 20 || (may_move && moves == 0 && std.rt.monotonic_ns() - start < 8_000_000_000u64) {
+            let (first, second, moved) = scope { let t = fork { um_twice(l) }; t.join_ok() }
+            assert first >= 0i32 && second >= 0i32
+            if moved { moves += 1 }
+            rounds += 1
+        }
+        assert moves > 0 || !may_move
+    }
+}

@@ -1339,7 +1339,7 @@ priv fn rt_wal_writer_tail_close_case(
     provide { std.sys.SimFs } {
         let wp: str = "/rb_wal_writer.log"
         let init_ok: bool = (try std.sys.Fs.write_durable(
-            wp, wal_encode_seg_header(1u32, 1u64).view_of(), std.os.SyncMode.Stable,
+            wp, wal_encode_seg_header_kind(1u32, 1u64, WAL_SEG_PLAIN).view_of(), std.os.SyncMode.Stable,
         )).is_ok()
         if init_ok {
             match (try kv.internal.wal_open(wp, 1u32, ChecksumKind.Xxh64, WAL_SEG_HEADER_LEN)) {
@@ -1411,7 +1411,7 @@ priv fn rt_wal_writer_pending_tail_close_case(
     provide { std.sys.SimFs } {
         let wp: str = "/rb_wal_pending_tail.log"
         let init_ok: bool = (try std.sys.Fs.write_durable(
-            wp, wal_encode_seg_header(1u32, 1u64).view_of(), std.os.SyncMode.Stable,
+            wp, wal_encode_seg_header_kind(1u32, 1u64, WAL_SEG_PLAIN).view_of(), std.os.SyncMode.Stable,
         )).is_ok()
         if init_ok {
             match (try kv.internal.wal_open(wp, 1u32, ChecksumKind.Xxh64, WAL_SEG_HEADER_LEN)) {

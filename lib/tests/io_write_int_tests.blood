@@ -1,0 +1,191 @@
+/// Translated from tests/io_write_int.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 23 tests: 19 translated, 4 dropped. All but one come from one macro. Writing a number is a push into
+/// `std.bytes.Bytes`, and a `Copier` that brings its bytes to the writer. The script fails twice before the first byte and
+/// once after each, and the caller goes on.
+///
+/// write_int_should_err_if_write_count_0: also with `FrameWriter`, the other one that writes until all is taken.
+///
+/// Dropped:
+/// - u128, i128, u128_le, i128_le: the language has no numbers of 128 bits.
+namespace myaku_tokio_tests
+
+/// Whether writing `n` bytes to a writer that takes none fails as closed.
+priv fn io_int_refused(n: u64) -> bool {
+    let left = n
+    let c = myaku.io.Copier.new()
+    let copied = try c.run({ buf, _max => { let k = left; for _ in 0u64..k { buf.push_byte(0) }; left = 0; k } }, { _data => 0 })
+    let w = myaku.io.FrameWriter.new(myaku.io.FrameFormat {})
+    let framed = try { w.write_frame({ _data => 0 }, std.bytes.Bytes.zeroed(n))?; false } catch { myaku.Closed { .. } => true, myaku.io.BadFrame { .. } => false }
+    copied is .Err(_) && c.held() == n && framed
+}
+test "io_write_int: write_int_should_err_if_write_count_0" {
+    assert io_int_refused(1)
+    assert io_int_refused(4)
+}
+
+/// Whether the bytes of one number, `want`, get through a writer that fails around each of them.
+priv fn io_int_write(number: std.bytes.Bytes, want: [u8]) -> bool needs { std.tasks.Tasks } {
+    let s = myaku.testkit.Script.new()
+    s.fail()
+    s.fail()
+    for i in 0u64..want.len() { s.write(want[i..i + 1]); s.fail() }
+    let c = myaku.io.Copier.new()
+    let failures = io_copy_through(mut c, number.view_of(), mut s, 1)
+    // The last failure belongs to the next write.
+    let next: Option<()> = try s.play_write(b"\x00")
+
+    let bad = myaku.testkit.Script.new()
+    bad.fail()
+    bad.fail()
+    let left = std.bytes.Bytes.new()
+    left.push_bytes(number.view_of())
+    let d = myaku.io.Copier.new()
+    let refused = !io_copy_into(mut d, mut left, mut bad, 1) && !io_copy_into(mut d, mut left, mut bad, 1)
+    assert refused && bad.is_done() && d.copied() == 0 && d.held() == want.len()
+    failures == want.len() + 1 && c.copied() == want.len() && next is .None && s.is_done()
+}
+
+test "io_write_int: u8" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let b = std.bytes.Bytes.new()
+        b.push_byte(42)
+        assert io_int_write(b, b"\x2a")
+    }
+}
+
+test "io_write_int: i8" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let b = std.bytes.Bytes.new()
+        b.push_byte(42i8.to_u8())
+        assert io_int_write(b, b"\x2a")
+    }
+}
+
+test "io_write_int: u16" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let b = std.bytes.Bytes.new()
+        b.push_u16_be(42)
+        assert io_int_write(b, b"\x00\x2a")
+    }
+}
+
+test "io_write_int: u16_le" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let b = std.bytes.Bytes.new()
+        b.push_u16_le(42)
+        assert io_int_write(b, b"\x2a\x00")
+    }
+}
+
+test "io_write_int: i16" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let b = std.bytes.Bytes.new()
+        b.push_u16_be(42i16.to_u16())
+        assert io_int_write(b, b"\x00\x2a")
+    }
+}
+
+test "io_write_int: i16_le" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let b = std.bytes.Bytes.new()
+        b.push_u16_le(42i16.to_u16())
+        assert io_int_write(b, b"\x2a\x00")
+    }
+}
+
+test "io_write_int: u32" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let b = std.bytes.Bytes.new()
+        b.push_u32_be(42)
+        assert io_int_write(b, b"\x00\x00\x00\x2a")
+    }
+}
+
+test "io_write_int: u32_le" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let b = std.bytes.Bytes.new()
+        b.push_u32_le(42)
+        assert io_int_write(b, b"\x2a\x00\x00\x00")
+    }
+}
+
+test "io_write_int: i32" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let b = std.bytes.Bytes.new()
+        b.push_u32_be(42i32.to_u32())
+        assert io_int_write(b, b"\x00\x00\x00\x2a")
+    }
+}
+
+test "io_write_int: i32_le" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let b = std.bytes.Bytes.new()
+        b.push_u32_le(42i32.to_u32())
+        assert io_int_write(b, b"\x2a\x00\x00\x00")
+    }
+}
+
+test "io_write_int: u64" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let b = std.bytes.Bytes.new()
+        b.push_u64_be(42)
+        assert io_int_write(b, b"\x00\x00\x00\x00\x00\x00\x00\x2a")
+    }
+}
+
+test "io_write_int: u64_le" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let b = std.bytes.Bytes.new()
+        b.push_u64_le(42)
+        assert io_int_write(b, b"\x2a\x00\x00\x00\x00\x00\x00\x00")
+    }
+}
+
+test "io_write_int: i64" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let b = std.bytes.Bytes.new()
+        b.push_u64_be(42i64.to_u64())
+        assert io_int_write(b, b"\x00\x00\x00\x00\x00\x00\x00\x2a")
+    }
+}
+
+test "io_write_int: i64_le" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let b = std.bytes.Bytes.new()
+        b.push_u64_le(42i64.to_u64())
+        assert io_int_write(b, b"\x2a\x00\x00\x00\x00\x00\x00\x00")
+    }
+}
+
+test "io_write_int: f32" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let b = std.bytes.Bytes.new()
+        b.push_u32_be(std.f32.to_bits(1.25))
+        assert io_int_write(b, b"\x3f\xa0\x00\x00")
+    }
+}
+
+test "io_write_int: f32_le" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let b = std.bytes.Bytes.new()
+        b.push_u32_le(std.f32.to_bits(1.25))
+        assert io_int_write(b, b"\x00\x00\xa0\x3f")
+    }
+}
+
+test "io_write_int: f64" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let b = std.bytes.Bytes.new()
+        b.push_u64_be(std.f64.to_bits(1.25))
+        assert io_int_write(b, b"\x3f\xf4\x00\x00\x00\x00\x00\x00")
+    }
+}
+
+test "io_write_int: f64_le" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let b = std.bytes.Bytes.new()
+        b.push_u64_le(std.f64.to_bits(1.25))
+        assert io_int_write(b, b"\x00\x00\x00\x00\x00\x00\xf4\x3f")
+    }
+}

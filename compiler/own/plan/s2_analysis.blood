@@ -66,6 +66,10 @@ priv fn plan_s2_lenders(source: blood.cfg.Cfg, env: blood.cfg.WriteEnv, domains:
 }
 
 priv const S2_CAP_UNK: u64 = 1u64 << 63
+/// Captures one mask can name. Those past the first 63 get a window of masks of their own, as in `vb_cap_map_with_defs`.
+priv const S2_CAP_WINDOW: u64 = 63u64
+/// Masks of the captures `S2_CAP_WINDOW * window ..`. `S2_CAP_UNK` is set in all windows or in none.
+priv struct S2CapWindow { priv regs: Vec<u64>, priv slots: Vec<u64> }
 
 @derive(Copy)
 priv struct S2StackCap { priv slot: u32, priv mutates: bool, priv is_target: bool, priv keep_plain: bool, priv block: u32 }
@@ -344,7 +348,6 @@ priv struct S2CapCtx {
     priv slot_hold: view Vec<bool>
     priv caps: view Vec<S2StackCap>
     priv mut_hold_slots: view Vec<u32>
-    priv mut_hold_mask: u64
 }
 
 @inline
@@ -486,7 +489,7 @@ priv fn s2_cap_step_intrinsic(ctx: S2CapCtx, dst: blood.cfg.TempId, row: blood.i
 }
 
 /// Propagates stack-closure capability bits across one `Op.Call`, returning whether any bit changed.
-priv fn s2_cap_step_call(ctx: S2CapCtx, dst: blood.cfg.TempId, callee: blood.Callee, args: Vec<blood.cfg.Arg>, conventions: Vec<blood.Binder>, oe: blood.cfg.OpEmit, mut reg_cap: Vec<u64>, mut slot_cap: Vec<u64>) -> bool {
+priv fn s2_cap_step_call(ctx: S2CapCtx, dst: blood.cfg.TempId, callee: blood.Callee, args: Vec<blood.cfg.Arg>, conventions: Vec<blood.Binder>, oe: blood.cfg.OpEmit, base: u64, mut reg_cap: Vec<u64>, mut slot_cap: Vec<u64>) -> bool {
     let nt = ctx.reg_hold.len()
     let ns = ctx.slot_hold.len()
     let ch = false
@@ -517,11 +520,13 @@ priv fn s2_cap_step_call(ctx: S2CapCtx, dst: blood.cfg.TempId, callee: blood.Cal
                     if s2_cap_or(mut slot_cap, ctx.mut_hold_slots[mi].to_u64(), S2_CAP_UNK) { ch = true }
                 }
             } else {
-                let bits = cm & ctx.mut_hold_mask
+                let bits = cm
                 while bits != 0u64 {
-                    let ci = bits.trailing_zeros()
+                    let ci = base + bits.trailing_zeros()
                     bits = bits & (bits - 1u64)
-                    if s2_cap_or(mut slot_cap, ctx.caps[ci].slot.to_u64(), S2_CAP_UNK) { ch = true }
+                    if ci >= ctx.caps.len() { break }
+                    let r = ctx.caps[ci].slot.to_u64()
+                    if ctx.caps[ci].mutates && r < ns && ctx.slot_hold[r] && s2_cap_or(mut slot_cap, ctx.caps[ci].slot.to_u64(), S2_CAP_UNK) { ch = true }
                 }
             }
         }
@@ -534,8 +539,8 @@ priv fn s2_cap_step_call(ctx: S2CapCtx, dst: blood.cfg.TempId, callee: blood.Cal
     ch
 }
 
-/// Iterates register and slot stack-closure capability bits to a fixpoint over `order`.
-priv fn s2_solve_cap_bits(ctx: S2CapCtx, order: Vec<u64>, mut reg_cap: Vec<u64>, mut slot_cap: Vec<u64>) {
+/// Iterates the capability bits of the window that starts at capture `base` to a fixpoint over `order`.
+priv fn s2_solve_cap_bits(ctx: S2CapCtx, order: Vec<u64>, base: u64, mut reg_cap: Vec<u64>, mut slot_cap: Vec<u64>) {
     let nt = ctx.reg_hold.len()
     loop {
         let ch = false
@@ -549,7 +554,7 @@ priv fn s2_solve_cap_bits(ctx: S2CapCtx, order: Vec<u64>, mut reg_cap: Vec<u64>,
                         let bits: u64 = 0
                         for cs in captures {
                             let u = ctx.g.use_site(cs)
-                            bits = bits | (if next_cap < 63 { 1u64 << next_cap } else { S2_CAP_UNK })
+                            if next_cap >= base && next_cap - base < S2_CAP_WINDOW { bits = bits | (1u64 << (next_cap - base)) }
                             if plan_place_slot(ctx.g, ctx.env, u.place) is .Some(s) { bits = bits | s2_cap_get(slot_cap, s) }
                             next_cap += 1
                         }
@@ -580,7 +585,7 @@ priv fn s2_solve_cap_bits(ctx: S2CapCtx, order: Vec<u64>, mut reg_cap: Vec<u64>,
                         if s2_cap_or(mut reg_cap, blood.Ordinal.index(dst), bits) { ch = true }
                     }
                     blood.cfg.Op.Intrinsic { dst, row, args } => if s2_cap_step_intrinsic(ctx, dst, row, args, mut reg_cap, mut slot_cap) { ch = true }
-                    blood.cfg.Op.Call { dst, callee, args, conventions } => { let oe = ctx.env.op_at(oi); if s2_cap_step_call(ctx, dst, callee, args, conventions, oe, mut reg_cap, mut slot_cap) { ch = true } }
+                    blood.cfg.Op.Call { dst, callee, args, conventions } => { let oe = ctx.env.op_at(oi); if s2_cap_step_call(ctx, dst, callee, args, conventions, oe, base, mut reg_cap, mut slot_cap) { ch = true } }
                     _ => if ctx.g.ops.rows[idx].defined_temp() is .Some(dst) {
                         let di = blood.Ordinal.index(dst)
                         if di < nt && ctx.reg_hold[di] && s2_cap_or(mut reg_cap, di, S2_CAP_UNK) { ch = true }
@@ -592,11 +597,39 @@ priv fn s2_solve_cap_bits(ctx: S2CapCtx, order: Vec<u64>, mut reg_cap: Vec<u64>,
     }
 }
 
+/// Copies every `S2_CAP_UNK` of `from` into `to`, returning whether `to` changed.
+priv fn s2_cap_share_unk(from: Vec<u64>, mut to: Vec<u64>) -> bool {
+    let ch = false
+    for i in 0..from.len() { if s2_cap_or(mut to, i, from[i] & S2_CAP_UNK) { ch = true } }
+    ch
+}
+
+/// Solves every window. Only `S2_CAP_UNK` passes between them, until none learns of a new one.
+priv fn s2_solve_cap_windows(ctx: S2CapCtx, order: Vec<u64>, reg_cap: Vec<u64>, slot_cap: Vec<u64>) -> Vec<S2CapWindow> {
+    let wins: Vec<S2CapWindow> = []
+    let unk_regs = reg_cap.clone()
+    let unk_slots = slot_cap.clone()
+    let base: u64 = 0
+    while base < ctx.caps.len() { wins.push(S2CapWindow { regs: reg_cap.clone(), slots: slot_cap.clone() }); base += S2_CAP_WINDOW }
+    loop {
+        let news = false
+        for w in 0..wins.len() {
+            let S2CapWindow { regs, slots } = wins[w].clone()
+            let _ = s2_cap_share_unk(unk_regs, mut regs)
+            let _ = s2_cap_share_unk(unk_slots, mut slots)
+            s2_solve_cap_bits(ctx, order, w * S2_CAP_WINDOW, mut regs, mut slots)
+            if s2_cap_share_unk(regs, mut unk_regs) { news = true }
+            if s2_cap_share_unk(slots, mut unk_slots) { news = true }
+            wins[w] = S2CapWindow { regs, slots }
+        }
+        if !news || wins.len() == 1 { break }
+    }
+    wins
+}
+
 /// Flattens reachable stack-closure capture touches for each `Op.Call` into CSR `(off, flat)`.
-priv fn s2_collect_call_touches(ctx: S2CapCtx, order: Vec<u64>, reg_cap: Vec<u64>, slot_cap: Vec<u64>, mut entry_made: std.BitMatrix) -> (Vec<u32>, Vec<S2CapTouch>) {
+priv fn s2_collect_call_touches(ctx: S2CapCtx, order: Vec<u64>, wins: Vec<S2CapWindow>, mut entry_made: std.BitMatrix) -> (Vec<u32>, Vec<S2CapTouch>) {
     let ncaps = ctx.caps.len()
-    let low_n = if ncaps < 63 { ncaps } else { 63u64 }
-    let cap_mask: u64 = (1u64 << low_n) - 1u64
     let no = ctx.g.ops.rows.len()
     let per_op: Vec<Vec<S2CapTouch>> = Vec.filled(no, Vec.new<S2CapTouch>())
     let next_cap: u64 = 0
@@ -607,18 +640,17 @@ priv fn s2_collect_call_touches(ctx: S2CapCtx, order: Vec<u64>, reg_cap: Vec<u64
             let idx = blood.Ordinal.index(oi)
             match ctx.g.ops.rows[idx] {
                 blood.cfg.Op.Call { callee, args } => {
-                    let cm: u64 = s2_callee_cap_bits(slot_cap, callee)
-                    for a in args { cm = cm | s2_arg_cap_bits(ctx.g, ctx.env, reg_cap, slot_cap, a) }
-                    if cm != 0u64 {
+                    for w in 0..wins.len() {
+                        let cm: u64 = s2_callee_cap_bits(wins[w].slots, callee)
+                        for a in args { cm = cm | s2_arg_cap_bits(ctx.g, ctx.env, wins[w].regs, wins[w].slots, a) }
                         if (cm & S2_CAP_UNK) != 0u64 {
                             entry_made.row_for_each_set(bi, |ci| { s2_push_cap_touch(mut per_op[idx], ctx.caps[ci]) })
-                        } else {
-                            let bits = cm & cap_mask
-                            while bits != 0u64 {
-                                let ci = bits.trailing_zeros()
-                                bits = bits & (bits - 1u64)
-                                if entry_made.get(bi, ci) { s2_push_cap_touch(mut per_op[idx], ctx.caps[ci]) }
-                            }
+                            break
+                        }
+                        while cm != 0u64 {
+                            let ci = w * S2_CAP_WINDOW + cm.trailing_zeros()
+                            cm = cm & (cm - 1u64)
+                            if ci < ncaps && entry_made.get(bi, ci) { s2_push_cap_touch(mut per_op[idx], ctx.caps[ci]) }
                         }
                     }
                 }
@@ -674,15 +706,11 @@ priv fn s2_stack_closure_call_touches(g: blood.cfg.Cfg, env: blood.cfg.WriteEnv,
         }
     }
     let mut_hold_slots: Vec<u32> = []
-    let mut_hold_mask: u64 = 0u64
     if has_mut {
         for ci in 0..ncaps {
             if caps[ci].mutates {
                 let r = caps[ci].slot.to_u64()
-                if r < ns && slot_hold[r] {
-                    mut_hold_slots.push(caps[ci].slot)
-                    if ci < 63 { mut_hold_mask = mut_hold_mask | (1u64 << ci) }
-                }
+                if r < ns && slot_hold[r] { mut_hold_slots.push(caps[ci].slot) }
             }
         }
     }
@@ -695,9 +723,9 @@ priv fn s2_stack_closure_call_touches(g: blood.cfg.Cfg, env: blood.cfg.WriteEnv,
         }
         for si in 0..ns
     ]
-    let ctx = S2CapCtx { g, env, p, reg_hold, slot_hold, caps, mut_hold_slots, mut_hold_mask }
-    s2_solve_cap_bits(ctx, order, mut reg_cap, mut slot_cap)
-    s2_collect_call_touches(ctx, order, reg_cap, slot_cap, mut entry_made)
+    let ctx = S2CapCtx { g, env, p, reg_hold, slot_hold, caps, mut_hold_slots }
+    let wins = s2_solve_cap_windows(ctx, order, reg_cap, slot_cap)
+    s2_collect_call_touches(ctx, order, wins, mut entry_made)
 }
 
 priv fn s2_push_place_reg_reads(g: blood.cfg.Cfg, env: blood.cfg.WriteEnv, pid: blood.cfg.PlaceId, mut out: Vec<u32>) {

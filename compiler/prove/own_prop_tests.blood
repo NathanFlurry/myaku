@@ -998,7 +998,7 @@ test "OwnRule wire codes and names match blood.bir_own_rule_text (b2151)" {
         let code = own_rule_code(r)
         assert code == blood.BIR_OWN_RULE_BASE + expected_offset
         let text = blood.bir_own_rule_text(code)
-        assert text.starts_with("BIR ownership rule ${title}: ")
+        assert text != "" && !text.contains("BIR") && !text.contains(title) && !text.contains(blood.Name.name(r))
         assert blood.Name.name(r) == std.text.camel_case(title, '_')
     }
     assert blood.bir_own_rule_text(0u32) == ""

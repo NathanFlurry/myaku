@@ -666,7 +666,10 @@ pub fn dispatch_test_plan_k2(inv: CliInvocation, identity: blood.emit.BinaryIden
     let failed_replays = Map.new<str, K2FailedReplay>()
     if failed_only {
         match resolve_test_failed_targets(inv.db, inv.format) {
-            FailedTargetsOutcome.Done { rendered } => return rendered
+            FailedTargetsOutcome.Done { rendered } => {
+                if base_req.require_run && rendered.code == 0u8 { return k2_render(k2_rejected(inv, "--require-run: no failed test to run"), inv.format) }
+                return rendered
+            }
             FailedTargetsOutcome.Targets { targets, replays } => {
                 if base_req.cases is .Default && !base_req.list && !base_req.update && !base_req.trace {
                     failed_replays = k2_decode_failed_replays(targets, replays)
@@ -678,6 +681,11 @@ pub fn dispatch_test_plan_k2(inv: CliInvocation, identity: blood.emit.BinaryIden
     }
     let receipt = try {
         let (lib, root) = qv2_library(mut disk, run_inv, identity.image, mut prof)?
+        // A store names the checkout it was made for, and a run on it tests that checkout. Started
+        // in another workspace, it would call this one's broken code ok.
+        if query_v2_cwd_root_from(mut disk, ".") is .Some(here) && !query_v2_same_root(disk, root, here) {
+            fail HostRefusal { text: "store '${inv.db}' belongs to workspace '$root', not to '$here' where this ran; leave out --db and BLOOD_DB to use the store of '$here'" }
+        }
         provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
             let cwd = blood.drive_core.call_cwd() ?? "."
             // Non-empty `exact_targets` already bypasses whole-run/list caches (`k2_run_request` /
@@ -694,13 +702,14 @@ pub fn dispatch_test_plan_k2(inv: CliInvocation, identity: blood.emit.BinaryIden
             r
         }
     } catch {
-        blood.drive_core.BackingRefused { dir, .. } => k2_rejected(inv, "standard library backing refused at $dir")
+        blood.drive_core.BackingRefused { dir, fault } => k2_rejected(inv, blood.drive_core.backing_refused_summary(blood.drive_core.BackingRefused { dir, fault }))
         blood.drive_core.IoFailed { path, code } => k2_rejected(inv, "$path: I/O error $code")
         HostRefusal { text, .. } => k2_rejected(inv, text)
     }
     if base_req.slowest > 0u64 && receipt.replayed && receipt.slowest is .None {
         receipt.slowest = .Some([])
     }
+    if base_req.require_run { k2_require_run(mut receipt) }
     k2_finalize_and_record_receipt(mut receipt, disk, inv.db, inv.frozen, base_req.list, failed_only, k2_request_filter_label(base_req))
     let render = blood.drive_core.start_span(mut prof, .Render)
     let rendered = k2_render(receipt, inv.format)

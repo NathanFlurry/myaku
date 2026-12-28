@@ -1,0 +1,8 @@
+/// Translated from tests/io_fill_buf.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 1 test, dropped.
+///
+/// Dropped:
+/// - fill_buf_file: it looks into the buffer of a buffered reader. That needs a reader trait, and a trait method cannot
+///   name the services a stream needs.
+namespace myaku_tokio_tests

@@ -1,0 +1,8 @@
+/// The unit between [[std.time.millis]] and [[std.time.nanos]].
+namespace std;
+
+/// A `Duration` of `n` microseconds (`n * 1_000` nanoseconds).
+@inline
+pub fn std.time.micros(n: i64) -> std.time.Duration {
+    std.time.Duration { ns: n * 1_000 }
+}

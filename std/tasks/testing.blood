@@ -1,0 +1,79 @@
+/// Control over the clock and the scheduler for tests that run on [[FiberTasks]].
+///
+/// The thread that calls [[clock_pause]] or [[fiber_seed]] runs its tasks on one scheduler from then on, so
+/// call it before the first fork; later it traps. So does a seed, a recording or a replay over a forked task
+/// that has not ended, or inside an open deadline. Both need cheap tasks: a seed does nothing until a scope
+/// of them opens. In test mode a scope of real threads traps. What is given to [[blocking]] or [[blocking_cancel]] runs
+/// on this thread, after one turn for the other tasks, so it must not wait for one of them.
+///
+/// Two mistakes that would hang the test trap instead. One is a deadlock: every task waits and no deadline is left. The
+/// trap comes after a line for each task on standard error, with what it waits on and where it stands, as
+/// [[dump_tasks]] writes them. After a seed it comes at once, on a paused clock after 0.3 s of real time without a wake
+/// from another thread. A task that waits on a descriptor counts as one that will be woken, so two that wait for each
+/// other over a socket still hang; and while a real thread runs tasks, the lines are written without the trap.
+///
+/// The other: a cancelled task goes on waiting for ever. Its waits fail at once, so the clock cannot move;
+/// after some 8 million of them at one time it traps, and the backtrace shows its loop.
+namespace std.tasks
+
+/// Stops the clock every `std` wait and [[std.sync.wait_clock_ns]] read. While it is stopped and every
+/// task waits, it jumps to the next deadline. After [[fiber_seed]] the clock stops when the next scope opens;
+/// call this too if the code before that scope reads the clock.
+pub fn clock_pause() { std.rt.fiber_clock_pause() }
+
+/// Moves a paused clock forward by `d` and lets the other tasks run until each one waits or has ended, as
+/// [[run_until_idle]] does: what came due has run by then, a block that a deadline cut included. The clock
+/// jumps once: a task due earlier than the new time sees the new time. Traps if the clock is not paused.
+pub fn clock_advance(d: std.time.Duration) { std.rt.fiber_clock_advance(if d.ns > 0 { d.ns.to_u64() } else { 0u64 }) }
+
+/// Lets the other tasks run until each one waits or has ended. Does not move the clock. Inside a scope it
+/// traps unless [[clock_pause]] or [[fiber_seed]] came first; so does [[parked_tasks]].
+pub fn run_until_idle() { std.rt.fiber_run_until_idle() }
+
+/// How many forked tasks are waiting. One that has not run yet is not.
+pub fn parked_tasks() -> u64 { std.rt.fiber_parked() }
+
+/// A digest of the order in which the tasks of this thread started, waited, woke, ran and ended since
+/// [[fiber_seed]]: equal for two runs that took the same turns. `0` without a seed.
+pub fn schedule_digest() -> u64 { std.rt.fiber_det_digest() }
+
+/// The order one run of the tasks took, to run them in again.
+pub struct Schedule { priv choices: Vec<std.rt.DetChoice> }
+
+/// [[fiber_seed]], then [[clock_pause]], keeping each choice for [[recorded_schedule]].
+pub fn record_schedule(seed: u64) { std.rt.fiber_det_start(std.rt.fiber_seed_config(seed), [], true) }
+
+/// The choices since [[record_schedule]].
+pub fn recorded_schedule() -> Schedule { Schedule { choices: std.rt.fiber_det_choices().0 } }
+
+/// Runs the tasks of this thread from now on in the order of `s` in place of a seed's, with a clock that
+/// starts where the recorded one did. Past its end, or once it does not fit, the oldest task goes first.
+pub fn replay_schedule(s: Schedule) { std.rt.fiber_det_start(std.rt.fiber_seed_config(0), s.choices, false) }
+
+/// Whether a replay met a choice it could not follow: the program is not the one recorded.
+pub fn schedule_diverged() -> bool { std.rt.fiber_det_choices().1 }
+
+/// A clock of its own for some of the tasks, to stand for one node of a cluster whose clocks disagree. Needs a stopped
+/// clock, and moves with it: [[clock_advance]] and the jump to the next deadline move all clocks but those that stand.
+///
+/// What a task waits for by time, and what it reads as the time of a wait, go by the clock of that task. The wall clock,
+/// [[std.sys.Clock.wall]], is no part of it.
+@derive(Copy)
+pub struct TreeClock { priv at: u64 }
+
+/// A clock `ahead` of the caller's, or behind it if that is negative. It shows at least 1 ns, so it cannot be further
+/// behind a seeded clock than that has gone: a seeded clock starts at one second. Traps if the clock is not stopped.
+pub fn TreeClock.new(ahead: std.time.Duration) -> TreeClock { TreeClock { at: std.rt.fiber_clock_new(ahead.ns) } }
+
+/// Runs `body` by the clock `c`, and so every task forked in it and by those tasks.
+pub fn TreeClock.run<R>(c: TreeClock, body: || -> R from { body } fails E) -> R fails E {
+    let was = std.rt.fiber_clock_enter(c.at)
+    defer { let _ = std.rt.fiber_clock_enter(was) }
+    body()?
+}
+
+/// Stops `c` where it is. Its tasks run on, but none of their sleeps, deadlines and timeouts ends until [[TreeClock.thaw]].
+pub fn TreeClock.freeze(c: TreeClock) { std.rt.fiber_clock_stand(c.at, true) }
+
+/// Lets `c` go on from where it stands: a sleep that had 3 s left has 3 s left.
+pub fn TreeClock.thaw(c: TreeClock) { std.rt.fiber_clock_stand(c.at, false) }

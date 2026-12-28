@@ -1,0 +1,7 @@
+/// Translated from tests/process_arg0.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 1 test: 0 translated, 1 dropped.
+///
+/// Dropped:
+/// - arg0: std has no way to give a program another name for itself than the one it is started by.
+namespace myaku_tokio_tests

@@ -185,7 +185,8 @@ test "unit_rt_ir exports hidden runtime globals and helpers without internal def
     assert !ir.contains("@__blood_unwind_end")
     assert ir.contains("define hidden void @__blood_arena_restore(")
     assert ir.contains("define hidden void @__blood_rt_trap(")
-    assert !ir.contains("define internal ")
+    // Its catch point for tasks brings internal parts, so this looks at a program without one. // fork:fiber
+    assert !unit_rt_ir(RtInput { target: "aarch64-unknown-linux-gnu", arena_capacity_bytes: 65536, unchecked_bounds: false })?.contains("define internal ")
     for line in std.text.lines(ir) {
         if line.starts_with("define ") { assert line.contains("#0 {") }
     }
@@ -458,6 +459,12 @@ test "typed runtime declarations preserve named types and aligns and cover every
         else if l.starts_with("@") && l.contains(" = hidden ") { glob_count = glob_count + 1 }
         else if l.starts_with("%") && l.contains(" = type ") { ty_count = ty_count + 1 }
     }
+    // What a catch point for tasks brings is used inside the runtime unit alone, so no unit declares it. // fork:fiber
+    let own = ["@__blood_export_err ", "@__blood_export_jmp ", "@__blood_export_empty ", "@__blood_trap_code ", "@__blood_export_frame ", "@__blood_ctx_restore_head ", "@__blood_stack_cap_head "]
+    for sym in own { if rt.contains("\n$sym= hidden ") { glob_count = glob_count - 1 } }
+    for sym in ["export_unwind", "scope_unwind", "hot_unwind", "mutex_unwind", "task_frame_enter", "task_frame_leave", "arena_scratch_reset"] { if rt.contains("define hidden void @__blood_$sym(") { def_count = def_count - 1 } }
+    for sym in ["@blood_rt_task_catch(", "@blood_rt_task_words("] { if rt.contains("define hidden i64 $sym") { def_count = def_count - 1 } }
+    def_count = def_count - std.text.count(rt, "\ndefine internal ")
     assert table.len() == def_count + glob_count + ty_count
 }
 
@@ -699,7 +706,7 @@ test "emit_fn_unit_tracked emits external ccc wrapper, TLS arena state, and dupl
     assert try { let _ = check_unit_input(bad_move)?; false } catch { BodyGap { .. } => true, Malformed { .. } => false }
 }
 
-test "clang-23 parses lazy @export arena teardown and runs pure, non-arena, arena-adopting, reentrant, and unwind paths on foreign pthreads" {
+test "clang-23 parses lazy @export arena teardown" {
     provide { std.os.Libc } {
         let cc = ir_judge_cc()
         assert cc != ""
@@ -708,14 +715,24 @@ test "clang-23 parses lazy @export arena teardown and runs pure, non-arena, aren
         assert !ir.contains("call i32 @posix_memalign") && !ir.contains("call void @free(")
         assert ir.contains("%arena_owned = icmp eq ptr %base_in, null")
         assert ir.contains("%owned_arena = select i1 %arena_owned, ptr inttoptr (i64 1 to ptr), ptr null")
-        assert ir.contains("%base_out = load ptr, ptr %base_ptr, align 8")
+        // The body may be a task that went on on another thread, so the base is read at an address taken behind it.
+        let base_now: str = "%base_now = ${tls_addr_call(RtMode.Program, LlvmTarget.X86_64Linux, "@__blood_arena_base")}\n  %base_out = load ptr, ptr %base_now, align 8\n"
+        assert ir.find("call fastcc i64 ")? < ir.find(base_now)?
+        assert !ir.contains("%base_out = load ptr, ptr %base_ptr")
         assert ir.contains("br i1 %has_arena, label %arena_exit, label %done")
         assert ir.contains("arena_exit:\n  call void @__blood_arena_restore(i64 %wm_in)\n  br i1 %arena_owned, label %do_free, label %done")
         assert ir.contains("do_free:\n  call void @__blood_arena_foreign_exit()\n  br label %done")
         assert em.meta.tls.contains("@__blood_arena_base") && em.meta.tls.contains("@__blood_arena_wm")
         ir_judge(cc, "export_arena", ir)?
+    }
+}
 
-        if !std.os.linux() { return }
+// Apart from the test above because that one needs the whole unit emitter and this one only the wrapper's.
+test "lazy @export wrappers run pure, non-arena, arena-adopting, reentrant, and unwind paths on foreign pthreads" {
+    if !std.os.linux() { return }
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
         // Build 3 wrappers into one LLVM module:
         //  1) pure_leaf() -> u64 (no calls, no arena): zero TLS / frame / alloc / exit
         //  2) call_no_arena() -> u64 (non-leaf, never adopts arena): zero alloc / restore / exit
@@ -745,10 +762,16 @@ test "clang-23 parses lazy @export arena teardown and runs pure, non-arena, aren
         let w_use = emit_export_wrapper(m, mut e, LlvmTarget.X86_64Linux, fa, abi_a, "@impl_uses_arena", "u", "exp_uses_arena")?
         assert !w_pure.contains("posix_memalign") && !w_pure.contains("__blood_arena_foreign_exit") && !w_pure.contains("__blood_export_enter")
         assert !w_noa.contains("posix_memalign") && !w_use.contains("posix_memalign")
+        // The form a program ships. The body may be a task that went on on another thread, so the base is read at an address taken behind it.
+        tls_text_fresh(mut w_use, RtMode.Program, LlvmTarget.X86_64Linux)
+        let base_now: str = "%base_now = ${tls_addr_call(RtMode.Program, LlvmTarget.X86_64Linux, "@__blood_arena_base")}\n  %base_out = load ptr, ptr %base_now, align 8\n"
+        assert w_use.find("call fastcc i64 @impl_uses_arena(")? < w_use.find(base_now)?
+        assert !w_use.contains("%base_out = load ptr, ptr %base_ptr")
 
         let mod_ir = "source_filename = \"export_lazy_native\"\n"
         mod_ir.push("@__blood_arena_base = thread_local global ptr null, align 8\n@__blood_arena_wm = thread_local global i64 0, align 8\n@__blood_arena_cap = global i64 4096, align 8\n")
         mod_ir.push("@__blood_rt_tls = thread_local global { i64, [63 x i64] } { i64 4294967296, [63 x i64] zeroinitializer }, align 16\n")
+        mod_ir.push("@__blood_export_jmp = thread_local global ptr null, align 8\n") // fork:fiber
         mod_ir.push("declare ptr @llvm.threadlocal.address.p0(ptr)\ndeclare void @c_adopt_and_chain()\ndeclare void @c_on_restore(i64)\ndeclare void @c_on_foreign_exit()\ndeclare void @c_on_arena_release()\ndeclare void @free(ptr)\n")
         mod_ir.push("define internal fastcc i8 @test_arena_release() #0 {\nentry:\n  call void @c_on_arena_release()\n  ret i8 0\n}\n")
         write_arena_scratch_reset(mut mod_ir, "internal ", Option<UnitSym>.Some { value: unit_sym("@test_arena_release")? })
@@ -847,6 +870,7 @@ test "an embedded @export never calls pthread_setspecific in wrappers, binds onc
             ],
         },
         key: tsym(2), traps: trap_table(), glue: [], states: [], moved: [], at: Option.None,
+        rt_mode: RtMode.Library, target,
     }
     let adopt_body: str = ""
     state_set_op_for(mut adopt_body, mut adopt_fe, 0, 1, RtMode.Library, target)
@@ -1133,9 +1157,14 @@ test "Plan 2 P1b: native library foreign exit flushes buf_flush after arena tear
     }
 }
 priv fn assert_rt_arena_release_case(triple: str, mode: RtMode, vis: str, rel: UnitSym) fails { BodyGap } {
-    let ir = unit_rt_ir(RtInput { target: triple.clone(), arena_capacity_bytes: 65536, unchecked_bounds: false, mode, arena_release_sym: Option<UnitSym>.Some { value: rel.clone() } })?
+    let input = RtInput { target: triple.clone(), arena_capacity_bytes: 65536, unchecked_bounds: false, mode, arena_release_sym: Option<UnitSym>.Some { value: rel.clone() } }
+    let target = rt_input_target(input.clone())?
+    // The release may run a drop that waits, so the mark's address is taken behind it.
+    let base_read = tls_addr_call(mode, target, "@__blood_arena_base")
+    let wm_read = tls_addr_call(mode, target, "@__blood_arena_wm")
+    let ir = unit_rt_ir(input)?
     assert std.text.count(ir, "declare hidden fastcc i8 @b2_test_arena_release() #0\n") == 1
-    assert ir.contains("define ${vis}void @__blood_arena_scratch_reset() noinline #0 {\nentry:\n  %base_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_base)\n  %wm_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_wm)\n  %base = load ptr, ptr %base_p, align 8\n  %none = icmp eq ptr %base, null\n  br i1 %none, label %done, label %live\nlive:\n  call fastcc i8 @b2_test_arena_release()\n  store i64 0, ptr %wm_p, align 8\n  br label %done\ndone:\n  ret void\n}")
+    assert ir.contains("define ${vis}void @__blood_arena_scratch_reset() noinline #0 {\nentry:\n  %base_p = $base_read\n  %base = load ptr, ptr %base_p, align 8\n  %none = icmp eq ptr %base, null\n  br i1 %none, label %done, label %live\nlive:\n  call fastcc i8 @b2_test_arena_release()\n  %wm_p = $wm_read\n  store i64 0, ptr %wm_p, align 8\n  br label %done\ndone:\n  ret void\n}")
     assert !ir.contains("chain_loop") && !ir.contains("spare_loop")
 }
 
@@ -1157,13 +1186,13 @@ test "unit_rt_ir routes arena scratch reset through arena_release with no inline
     let rel_opt: Option<UnitSym> = Option<UnitSym>.Some { value: rel.clone() }
     let ir_zero = unit_rt_ir(RtInput { target: "x86_64-unknown-linux-gnu", arena_capacity_bytes: 0u64, unchecked_bounds: false, mode: RtMode.Library, arena_release_sym: rel_opt.clone() })?
     assert !ir_zero.contains("@b2_test_arena_release") && !ir_zero.contains("chain_loop") && !ir_zero.contains("spare_loop")
-    assert ir_zero.contains("live:\n  store i64 0, ptr %wm_p, align 8\n  br label %done\n")
+    assert ir_zero.contains("live:\n  %wm_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_wm)\n  store i64 0, ptr %wm_p, align 8\n  br label %done\n")
     let ir_small = unit_rt_ir(RtInput { target: "x86_64-unknown-linux-gnu", arena_capacity_bytes: std.rt.ARENA_TAIL_BYTES - 1u64, unchecked_bounds: false, mode: RtMode.Library, arena_release_sym: rel_opt })?
     assert !ir_small.contains("@b2_test_arena_release") && !ir_small.contains("chain_loop") && !ir_small.contains("spare_loop")
-    assert ir_small.contains("live:\n  store i64 0, ptr %wm_p, align 8\n  br label %done\n")
+    assert ir_small.contains("live:\n  %wm_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_wm)\n  store i64 0, ptr %wm_p, align 8\n  br label %done\n")
     let ir_none = unit_rt_ir(base)?
     assert !ir_none.contains("@b2_test_arena_release") && !ir_none.contains("chain_loop") && !ir_none.contains("spare_loop")
-    assert ir_none.contains("live:\n  store i64 0, ptr %wm_p, align 8\n  br label %done\n")
+    assert ir_none.contains("live:\n  %wm_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_wm)\n  store i64 0, ptr %wm_p, align 8\n  br label %done\n")
 
     if std.os.linux() {
         provide { std.os.Libc } {
@@ -1565,6 +1594,7 @@ test "full @export emits C-ABI wrappers for handles, @repr(C) structs (reg & sre
         let h = "#include <stdint.h>\n#include <stdbool.h>\n#include <stddef.h>\n#include <stdlib.h>\n#include <unistd.h>\n#include <sys/wait.h>\n"
         h.push("_Thread_local void *__blood_arena_base = NULL;\n_Thread_local uint64_t __blood_arena_wm = 0;\nuint64_t __blood_arena_cap = 0;\n")
         h.push("__attribute__((visibility(\"hidden\"))) _Alignas(16) _Thread_local uint64_t __blood_rt_tls[64] = { 1ULL << 32 };\n")
+        h.push("__attribute__((visibility(\"hidden\"))) _Thread_local void *__blood_export_jmp;\n") // fork:fiber
         h.push("void __blood_export_enter(void *f, void *o, uint64_t w) { (void)f; (void)o; (void)w; }\nvoid __blood_export_leave(void *f) { (void)f; }\nvoid __blood_arena_restore(uint64_t wm) { __blood_arena_wm = wm; }\nvoid __blood_arena_foreign_exit(void) { free(__blood_arena_base); __blood_arena_base = NULL; __blood_arena_wm = 0; }\n")
         h.push("void __blood_trap_arena_out_of_memory(const void *s) { (void)s; _exit(41); }\n")
         h.push("void __blood_trap_assertion_failed(const void *s) { (void)s; _exit(42); }\n")
@@ -1623,6 +1653,7 @@ test "@export traps C pointers that overlap a mut parameter's noalias region and
         let h = "#include <stdint.h>\n#include <stdlib.h>\n#include <unistd.h>\n#include <sys/wait.h>\n"
         h.push("_Thread_local void *__blood_arena_base = NULL;\n_Thread_local uint64_t __blood_arena_wm = 0;\nuint64_t __blood_arena_cap = 0;\n")
         h.push("__attribute__((visibility(\"hidden\"))) _Alignas(16) _Thread_local uint64_t __blood_rt_tls[64] = { 1ULL << 32 };\n")
+        h.push("__attribute__((visibility(\"hidden\"))) _Thread_local void *__blood_export_jmp;\n") // fork:fiber
         h.push("void __blood_export_enter(void *f, void *o, uint64_t w) { (void)f; (void)o; (void)w; }\nvoid __blood_export_leave(void *f) { (void)f; }\nvoid __blood_arena_restore(uint64_t wm) { __blood_arena_wm = wm; }\nvoid __blood_arena_foreign_exit(void) { free(__blood_arena_base); __blood_arena_base = NULL; __blood_arena_wm = 0; }\nvoid __blood_trap_arena_out_of_memory(const void *s) { (void)s; _exit(41); }\n")
         h.push("void __blood_trap_assertion_failed(const void *s) { (void)s; _exit(42); }\ntypedef struct { uint64_t x, y; } XY;\n")
         h.push("extern uint64_t blood_two_mut(uint64_t *, uint64_t *); extern uint64_t blood_mut_view(uint64_t *, const XY *); extern uint64_t blood_two_views(const XY *, const XY *);\n")
@@ -1700,6 +1731,7 @@ test "@export read-only slice/struct with unrelated-global extern callback under
         let h = "#include <stddef.h>\n#include <stdint.h>\n#include <stdlib.h>\n#include <unistd.h>\n#include <sys/wait.h>\n"
         h.push("_Thread_local void *__blood_arena_base = NULL;\n_Thread_local uint64_t __blood_arena_wm = 0;\nuint64_t __blood_arena_cap = 0;\n")
         h.push("__attribute__((visibility(\"hidden\"))) _Alignas(16) _Thread_local uint64_t __blood_rt_tls[64] = { 1ULL << 32 };\n")
+        h.push("__attribute__((visibility(\"hidden\"))) _Thread_local void *__blood_export_jmp;\n") // fork:fiber
         h.push("void __blood_export_enter(void *f, void *o, uint64_t w) { (void)f; (void)o; (void)w; }\nvoid __blood_export_leave(void *f) { (void)f; }\nvoid __blood_arena_restore(uint64_t wm) { __blood_arena_wm = wm; }\nvoid __blood_arena_foreign_exit(void) { free(__blood_arena_base); __blood_arena_base = NULL; __blood_arena_wm = 0; }\nvoid __blood_trap_arena_out_of_memory(const void *s) { (void)s; _exit(41); }\n")
         h.push("void __blood_trap_assertion_failed(const void *s) { (void)s; _exit(42); }\n")
         h.push("typedef struct { uint64_t x, y; } XY;\nstatic uint64_t unrelated = 0;\nvoid blood_ro_cb_bump(void) { unrelated += 1; }\n")
@@ -1874,6 +1906,7 @@ test "@export traps a C %sret buffer that overlaps a mut parameter, live under c
         let h = "#include <stdint.h>\n#include <stdlib.h>\n#include <unistd.h>\n#include <sys/wait.h>\n"
         h.push("_Thread_local void *__blood_arena_base = NULL;\n_Thread_local uint64_t __blood_arena_wm = 0;\nuint64_t __blood_arena_cap = 0;\n")
         h.push("__attribute__((visibility(\"hidden\"))) _Alignas(16) _Thread_local uint64_t __blood_rt_tls[64] = { 1ULL << 32 };\n")
+        h.push("__attribute__((visibility(\"hidden\"))) _Thread_local void *__blood_export_jmp;\n") // fork:fiber
         h.push("void __blood_export_enter(void *f, void *o, uint64_t w) { (void)f; (void)o; (void)w; }\nvoid __blood_export_leave(void *f) { (void)f; }\nvoid __blood_arena_restore(uint64_t wm) { __blood_arena_wm = wm; }\nvoid __blood_arena_foreign_exit(void) { free(__blood_arena_base); __blood_arena_base = NULL; __blood_arena_wm = 0; }\nvoid __blood_trap_arena_out_of_memory(const void *s) { (void)s; _exit(41); }\n")
         h.push("void __blood_trap_assertion_failed(const void *s) { (void)s; _exit(42); }\ntypedef struct { uint64_t x, y, z; } Big;\n")
         h.push("extern Big blood_big(uint64_t *); extern void blood_big_raw(Big *, uint64_t *) __asm__(\"blood_big\");\n")
@@ -1919,6 +1952,7 @@ test "@export checks the bools inside a nullable record parameter and traps a ba
         let h = "#include <stdint.h>\n#include <stddef.h>\n#include <stdlib.h>\n#include <unistd.h>\n#include <sys/wait.h>\n"
         h.push("_Thread_local void *__blood_arena_base = NULL;\n_Thread_local uint64_t __blood_arena_wm = 0;\nuint64_t __blood_arena_cap = 0;\n")
         h.push("__attribute__((visibility(\"hidden\"))) _Alignas(16) _Thread_local uint64_t __blood_rt_tls[64] = { 1ULL << 32 };\n")
+        h.push("__attribute__((visibility(\"hidden\"))) _Thread_local void *__blood_export_jmp;\n") // fork:fiber
         h.push("void __blood_export_enter(void *f, void *o, uint64_t w) { (void)f; (void)o; (void)w; }\nvoid __blood_export_leave(void *f) { (void)f; }\nvoid __blood_arena_restore(uint64_t wm) { __blood_arena_wm = wm; }\nvoid __blood_arena_foreign_exit(void) { free(__blood_arena_base); __blood_arena_base = NULL; __blood_arena_wm = 0; }\nvoid __blood_trap_arena_out_of_memory(const void *s) { (void)s; _exit(41); }\n")
         h.push("void __blood_trap_assertion_failed(const void *s) { (void)s; _exit(42); }\ntypedef struct { uint8_t flag; uint8_t flags[4]; } S;\nextern uint64_t blood_opt_rec(const S *);\n")
         h.push("static void t0(void) { S s = {2, {0, 0, 0, 0}}; (void)blood_opt_rec(&s); }\nstatic void t1(void) { S s = {1, {0, 0, 0, 5}}; (void)blood_opt_rec(&s); }\n")
@@ -2512,7 +2546,10 @@ test "a library trap unwinds the @export frames entered under its jump buffer be
         assert ir.contains("%ra") && ir.contains("call ptr @llvm.threadlocal.address.p0(ptr $sym)")
     }
     let prog = unit_rt_ir(test_rt_input())?
-    assert !prog.contains("@__blood_export_unwind(ptr %jp)")
+    // A program unwinds only to a catch point of a task, which x86-64 Linux alone has. // fork:fiber
+    assert std.text.count(prog, "@_longjmp(") == bodies + 1 && prog.contains("@blood_rt_task_catch(")
+    let other = unit_rt_ir(RtInput { target: "aarch64-unknown-linux-gnu", arena_capacity_bytes: 65536, unchecked_bounds: false })?
+    assert !other.contains("@__blood_export_unwind(ptr %jp)")
     if std.os.linux() { provide { std.os.Libc } { ir_judge(ir_judge_cc(), "export_unwind_rt", ir)? } }
 }
 
@@ -2742,6 +2779,7 @@ test "@export direct @repr(C) small/HFA/sret struct returns, mut struct out-para
         shard_test_write("$dir/blame.ll", blame)?
         let h = "#include <stdint.h>\n#include <stdbool.h>\n#include <stddef.h>\n#include <string.h>\n#include <unistd.h>\n#include <sys/wait.h>\n"
         h.push("void __blood_trap_assertion_failed(const void *s) { (void)s; _exit(42); }\n")
+        h.push("__attribute__((visibility(\"hidden\"))) _Thread_local void *__blood_export_jmp;\n") // fork:fiber
         h.push("typedef struct { float peak, rms; } Levels;\n")
         h.push("typedef struct { float a, b, c; } Hfa3f;\n")
         h.push("typedef struct { float mean, peak, rms, level_db; } Chunk4f;\n")
@@ -3834,6 +3872,7 @@ test "@export lowers nested CLong/CSize structs by value, view, and mut under cl
         let h = "#include <stdint.h>\n#include <stddef.h>\n#include <stdlib.h>\n#include <unistd.h>\n"
         h.push("_Thread_local void *__blood_arena_base = NULL;\n_Thread_local uint64_t __blood_arena_wm = 0;\nuint64_t __blood_arena_cap = 0;\n")
         h.push("__attribute__((visibility(\"hidden\"))) _Alignas(16) _Thread_local uint64_t __blood_rt_tls[64] = { 1ULL << 32 };\n")
+        h.push("__attribute__((visibility(\"hidden\"))) _Thread_local void *__blood_export_jmp;\n") // fork:fiber
         h.push("void __blood_export_enter(void *f, void *o, uint64_t w) { (void)f; (void)o; (void)w; }\nvoid __blood_export_leave(void *f) { (void)f; }\nvoid __blood_arena_restore(uint64_t wm) { __blood_arena_wm = wm; }\nvoid __blood_arena_foreign_exit(void) { free(__blood_arena_base); __blood_arena_base = NULL; __blood_arena_wm = 0; }\n")
         h.push("void __blood_trap_arena_out_of_memory(const void *s) { (void)s; _exit(41); }\nvoid __blood_trap_assertion_failed(const void *s) { (void)s; _exit(42); }\n")
         h.push("typedef struct { size_t len; long off; } Inner;\ntypedef struct { Inner inner; uint32_t tag; } Outer;\n")

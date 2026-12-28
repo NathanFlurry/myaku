@@ -1,0 +1,9 @@
+/// Contracts of the public names whose body comes with a later patch of the fork. Each is a call that
+/// can only fail, so the trap names the patch: the names exist first, with the signatures they keep,
+/// and code written against them compiles from the first build on.
+namespace std.tasks
+
+/// Task sets, cancel sources around a block.
+priv fn comes_with_fork_patch_f4(ok: bool) requires ok {}
+/// The test clock and seeded order.
+priv fn comes_with_fork_patch_f3(ok: bool) requires ok {}

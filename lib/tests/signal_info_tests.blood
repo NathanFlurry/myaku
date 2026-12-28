@@ -1,0 +1,7 @@
+/// Translated from tests/signal_info.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 1 test: 0 translated, 1 dropped.
+///
+/// Dropped:
+/// - siginfo: Linux has no such signal. BSD, macOS and illumos do.
+namespace myaku_tokio_tests

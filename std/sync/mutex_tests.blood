@@ -509,6 +509,238 @@ test "Mutex traps deterministically on same-thread re-entry" {
     }
 }
 
+/// Makes `body` as a helper thread makes a blocking call for the caller: on another thread, which knows whose call it is.
+priv fn as_helper(body: || -> () from {}) { // fork:fiber
+    let caller = mutex_self_tid();
+    provide { std.tasks.Tasks = std.rt.OffPoolTasks } {
+        scope {
+            let call = fork {
+                let before = std.rt.mutex_caller_swap(caller);
+                body();
+                let _ = std.rt.mutex_caller_swap(before);
+            };
+            call.join_ok()
+        }
+    }
+}
+
+priv fn mutex_helper_reentry_trap_body() {
+    let m = Mutex.new<u64>(1u64);
+    m.with(|mut v: u64| {
+        as_helper(|| -> () { m.with(|mut inner: u64| { inner = inner + 1u64 }) });
+        v = v + 1u64;
+    });
+    let _ = Mutex.into_inner<u64>(move m);
+}
+
+test "a helper thread that locks what its caller holds traps, and one that locks something else does not" {
+    if std.os.target_os() == 3u8 || !std.os.linux() { return }
+    provide { std.os.Libc, std.test.TrapChild } {
+        std.test.expect_trap_msg("std.sync.mutex_lock_inside_blocking_is_held_by_its_caller", mutex_helper_reentry_trap_body);
+    }
+    let held = Mutex.new<u64>(1u64);
+    let other = Mutex.new<u64>(1u64);
+    held.with(|mut v: u64| {
+        as_helper(|| -> () {
+            other.with(|mut o: u64| { o = o + 1u64 });
+            assert held.try_with(|mut o: u64| { o = 0u64 }) is .None;
+        });
+        v = v + 1u64;
+    });
+    assert Mutex.into_inner<u64>(move held) == 2u64;
+    assert Mutex.into_inner<u64>(move other) == 2u64;
+}
+
+// ---- A lock held over `std.tasks.blocking`, whichever thread makes the call ----
+
+priv fn mutex_nap(ms: i64) needs { std.tasks.Tasks } { let _ = try std.tasks.sleep(std.time.millis(ms)) }
+/// Whether a task or thread waits for `m`, which somebody holds.
+priv fn mutex_wanted(m: Mutex<u64>) -> bool { mutex_state_load<u64>(m) == MUTEX_LOCKED_CONTENDED }
+priv fn mutex_calls_in_place() -> u64 { std.rt.fiber_block_count(std.rt.FG_BLOCK_STUCK) }
+
+/// Runs `body` while the thread pool's line reads as full: no helper thread can be had, so after about a second
+/// a task's own scheduler makes its blocking call.
+priv fn without_helpers(body: || -> () from {}) {
+    // Maps the pool's page.
+    provide { std.tasks.Tasks = std.rt.OffPoolTasks } { scope { let t = fork { () }; t.join_ok() } }
+    let queued_a = std.rt.atomic_load_at<u64>(std.rt.root_at(std.rt.ROOT_POOL_PAGE), Ordering.Acquire) + std.rt.BLK_QUEUED_OFF;
+    let before = std.rt.atomic_swap_at<u64>(queued_a, std.rt.BLOCKING_QUEUE_CAP, Ordering.SeqCst);
+    body();
+    std.rt.atomic_store_at<u64>(queued_a, before, Ordering.SeqCst);
+}
+
+/// Holds `m` over a blocking call that locks `inner`.
+priv fn mutex_over_call(m: Mutex<u64>, inner: Mutex<u64>) needs { std.tasks.Tasks } {
+    m.with(|mut v: u64| {
+        std.tasks.blocking(|| -> () { inner.with(|mut o: u64| { o = o + 1u64 }) });
+        v = v + 1u64;
+    })
+}
+
+priv fn mutex_plus_one(m: Mutex<u64>) { m.with(|mut v: u64| { v = v + 1u64 }) }
+
+/// Holds `m` until `n` tasks have said in `asking` that they are about to lock `wanted`, and one waits for it.
+priv fn mutex_keep_until(m: Mutex<u64>, asking: Atomic<u64>, n: u64, wanted: Mutex<u64>) needs { std.tasks.Tasks } {
+    m.with(|mut v: u64| {
+        while asking.load(Ordering.Acquire) != n || !mutex_wanted(wanted) { mutex_nap(1) }
+        mutex_nap(20);
+        v = v + 1u64;
+    })
+}
+
+test "a task may wait for a mutex held over a blocking call that the holder's own scheduler makes" {
+    if std.os.target_os() == 3u8 || !std.rt.fiber_supported() { return }
+    let m = Mutex.new<u64>(0u64);
+    let other = Mutex.new<u64>(0u64);
+    let asking = Atomic.new<u64>(0u64);
+    let before = mutex_calls_in_place();
+    // Enough that some run on the scheduler that makes the call.
+    let waiters: u64 = 32u64;
+    without_helpers(|| -> () { provide { std.tasks.Tasks = std.tasks.FiberTasks } {
+        scope {
+            // The call parks on `other` until every waiter has asked for `m`.
+            let keep = fork { mutex_keep_until(other, asking, waiters, m) };
+            while !other.is_locked() { mutex_nap(1) }
+            let call = fork { mutex_over_call(m, other) };
+            let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>();
+            for _ in 0u64..waiters {
+                let t: std.tasks.Task<(), std.tasks.NoError> = fork {
+                    while mutex_calls_in_place() == before || !mutex_wanted(other) { mutex_nap(1) }
+                    let _ = asking.fetch_add(1u64, Ordering.AcqRel);
+                    mutex_plus_one(m)
+                };
+                tasks.push_linear(move t);
+            }
+            for t in move tasks { std.tasks.Task.join_ok<()>(move t) }
+            call.join_ok();
+            keep.join_ok()
+        }
+    } });
+    assert mutex_calls_in_place() == before + 1u64;
+    assert Mutex.into_inner<u64>(move m) == waiters + 1u64;
+    assert Mutex.into_inner<u64>(move other) == 2u64;
+}
+
+priv fn mutex_in_place_reentry_trap_body() {
+    let m = Mutex.new<u64>(1u64);
+    without_helpers(|| -> () { provide { std.tasks.Tasks = std.tasks.FiberTasks } {
+        scope { let t = fork { mutex_over_call(m, m) }; t.join_ok() }
+    } });
+    let _ = Mutex.into_inner<u64>(move m);
+}
+
+test "a blocking call that the task's own scheduler makes traps when it locks what the task holds" {
+    if std.os.target_os() == 3u8 || !std.rt.fiber_supported() { return }
+    provide { std.os.Libc, std.test.TrapChild } {
+        std.test.expect_trap_msg("std.sync.mutex_trap_deadlock", mutex_in_place_reentry_trap_body);
+    }
+}
+
+priv fn mutex_note_helper(helper: Atomic<u64>) needs { std.tasks.Tasks } {
+    std.tasks.blocking(|| -> () { helper.store(mutex_thread_tid(), Ordering.Release) })
+}
+/// Holds `m`, says so in `held`, and gives it back once `n` threads have asked for it.
+priv fn mutex_hold_and_tell(m: Mutex<u64>, held: Atomic<u64>, asking: Atomic<u64>, n: u64) needs { std.tasks.Tasks } {
+    m.with(|mut v: u64| {
+        held.store(1u64, Ordering.Release);
+        while asking.load(Ordering.Acquire) != n || !mutex_wanted(m) { mutex_nap(1) }
+        mutex_nap(5);
+        v = v + 1u64;
+    })
+}
+
+/// The task of [[mutex_ask_from_old_helper]].
+priv fn mutex_holder(m: Mutex<u64>, helper: Atomic<u64>, held: Atomic<u64>, asking: Atomic<u64>, n: u64) {
+    provide { std.tasks.Tasks = std.tasks.FiberTasks } {
+        scope {
+            let t = fork {
+                mutex_note_helper(helper);
+                // The helper gives its thread back to the pool.
+                mutex_nap(60);
+                mutex_hold_and_tell(m, held, asking, n)
+            };
+            t.join_ok()
+        }
+    }
+}
+
+/// One try: a task has a blocking call made and then holds a mutex, for which threads of the same pool ask as themselves.
+/// Answers whether the thread that made the call was one of them.
+priv fn mutex_ask_from_old_helper() -> bool {
+    let m = Mutex.new<u64>(0u64);
+    let helper = Atomic.new<u64>(0u64);
+    let held = Atomic.new<u64>(0u64);
+    let met = Atomic.new<u64>(0u64);
+    let asking = Atomic.new<u64>(0u64);
+    let threads: u64 = 8u64;
+    provide { std.tasks.Tasks = std.rt.OffPoolTasks } {
+        scope {
+            let asks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>();
+            let holder = fork { mutex_holder(m, helper, held, asking, threads) };
+            while held.load(Ordering.Acquire) == 0u64 { mutex_nap(1) }
+            for _ in 0u64..threads {
+                let t: std.tasks.Task<(), std.tasks.NoError> = fork {
+                    if mutex_thread_tid() == helper.load(Ordering.Acquire) { met.store(1u64, Ordering.Release) }
+                    let _ = asking.fetch_add(1u64, Ordering.AcqRel);
+                    mutex_plus_one(m)
+                };
+                asks.push_linear(move t);
+            }
+            for t in move asks { std.tasks.Task.join_ok<()>(move t) }
+            holder.join_ok()
+        }
+    }
+    assert Mutex.into_inner<u64>(move m) == threads + 1u64;
+    met.load(Ordering.Acquire) == 1u64
+}
+
+test "a thread that has made a blocking call may wait for a mutex of that call's task later" {
+    if std.os.target_os() == 3u8 || !std.rt.fiber_supported() { return }
+    let met = loop (tries: u64 = 0u64) {
+        if mutex_ask_from_old_helper() { break true }
+        if tries == 20u64 { break false }
+        continue(tries + 1u64)
+    };
+    assert met;
+}
+
+priv fn mutex_add_one(m: Mutex<u64>) { m.with(|mut v: u64| { v = v + 1u64 }) }
+/// Holds `m` over a blocking call that locks `inner`.
+priv fn mutex_hold_over_blocking(m: Mutex<u64>, inner: Mutex<u64>) needs { std.tasks.Tasks } {
+    m.with(|mut v: u64| {
+        std.tasks.blocking(|| -> () { mutex_add_one(inner) });
+        v = v + 1u64;
+    })
+}
+
+priv fn mutex_blocking_reentry_trap_body() {
+    let m = Mutex.new<u64>(1u64);
+    provide { std.tasks.Tasks = std.tasks.FiberTasks } {
+        scope {
+            let t = fork { mutex_hold_over_blocking(m, m) };
+            t.join_ok()
+        }
+    }
+    let _ = Mutex.into_inner<u64>(move m);
+}
+
+test "a mutex held across std.tasks.blocking traps when the call locks it" {
+    if std.os.target_os() == 3u8 || !std.rt.fiber_supported() { return }
+    provide { std.os.Libc, std.test.TrapChild } {
+        std.test.expect_trap_msg("std.sync.mutex_lock_inside_blocking_is_held_by_its_caller", mutex_blocking_reentry_trap_body);
+    }
+    let m = Mutex.new<u64>(1u64);
+    let other = Mutex.new<u64>(1u64);
+    provide { std.tasks.Tasks = std.tasks.FiberTasks } {
+        scope {
+            let t = fork { mutex_hold_over_blocking(m, other) };
+            t.join_ok()
+        }
+    }
+    assert Mutex.into_inner<u64>(move m) == 2u64;
+    assert Mutex.into_inner<u64>(move other) == 2u64;
+}
+
 priv fn fiber_bump_mutex(m: Mutex<u64>, delta: u64) -> u64 {
     m.with(|mut v: u64| -> u64 {
         let before = v;

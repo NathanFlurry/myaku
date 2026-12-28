@@ -1,0 +1,454 @@
+/// Translated from tests/time_sleep.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 27 tests: 24 translated, 3 dropped. One more test is not in the source. A `Sleep` that is only awaited is `myaku.time.sleep_until` or
+/// `std.tasks.sleep`. A `Sleep` that is polled by hand or reset is a `Select` with one timer arm.
+///
+/// Differs from Tokio:
+/// - Its timers count whole milliseconds and end at the next one. These count nanoseconds and end at the
+///   deadline itself, so the tests ask for the exact time where Tokio's allow one millisecond more.
+/// - A deadline that is exactly now has passed. There a sleep has not elapsed before its first poll.
+///
+/// The helpers at the top are shared by all the `time_*` files.
+///
+/// **What runs on which layer.** A test with one task runs on a stopped clock on both task layers. The
+/// standard library cannot stop the clock beside a second OS thread, so on the thread layer a test with
+/// more tasks runs on the real clock. There it checks that nothing ends early, not that it ends on time.
+///
+/// `blood test` runs a test that only sleeps on its own virtual machine, with a simulated clock and none of
+/// the task layers. A test here that is about the real clock and would end up there calls
+/// `time_run_natively`.
+///
+/// Dropped:
+/// - creating_sleep_outside_of_context: a sleep without a runtime panics. Here a function without
+///   `needs { std.tasks.Tasks }` cannot call one, and the compiler says so.
+/// - drop_from_wake, drop_from_waker_drop: a waker that drops timers. A wake here runs no code of the caller.
+namespace myaku_tokio_tests
+
+/// One millisecond on the wait clock.
+priv const TIME_MS: u64 = 1_000_000
+/// One microsecond.
+priv const TIME_US: u64 = 1_000
+/// Ten years of 365 days, in seconds.
+priv const TIME_TEN_YEARS_S: i64 = 315_360_000
+
+priv fn time_now() -> u64 { std.sync.wait_clock_ns() }
+
+/// Makes the test that calls it run natively, so its sleeps take real time on the task layer it names.
+///
+/// It closes a descriptor that does not exist, which does nothing. `blood test` runs a test that only sleeps
+/// on its own virtual machine, and one that calls C natively. Rejected: a second task in the test, which has
+/// the same effect but takes the place of the case with a single task.
+priv fn time_run_natively() needs { PipeSys } { pipe_shut(-1) }
+
+/// For a test with more than one task: stops the clock if the tasks are cheap ones, and says whether it did.
+///
+/// A seed does nothing on threads, where `clock_pause` would make the next fork trap. Rejected: a different
+/// test for each layer.
+priv fn time_stop() -> bool needs { std.tasks.Tasks } {
+    std.tasks.fiber_seed(1)
+    scope { std.tasks.fiber_now() != 0 }
+}
+/// `time::advance` for such a test. A running clock moves by itself, so there this only gives the other
+/// tasks some time.
+priv fn time_advance(stopped: bool, d: std.time.Duration) needs { std.tasks.Tasks } {
+    if stopped { std.tasks.clock_advance(d) } else { let _ = try std.tasks.sleep(std.num.min(d, std.time.millis(5))) }
+}
+/// Sleeps until `at`, then writes the time into `woke`.
+priv fn time_sleeper(at: u64, woke: Atomic<u64>) needs { std.tasks.Tasks } {
+    if (try myaku.time.sleep_until(myaku.time.Deadline.at_ns(at))) is .Ok(_) { woke.store(time_now(), std.sync.Ordering.SeqCst) }
+}
+/// Whether the sleeper that is due at `at` still sleeps. On a running clock it may be done, but not early.
+priv fn time_asleep(stopped: bool, at: u64, woke: Atomic<u64>) -> bool {
+    let w = woke.load(std.sync.Ordering.SeqCst)
+    w == 0 || (!stopped && w >= at)
+}
+/// Whether the sleeper that is due at `at` woke at `seen`, or on a running clock at any time from `at` on.
+priv fn time_woke(stopped: bool, at: u64, seen: u64, woke: Atomic<u64>) -> bool {
+    let w = woke.load(std.sync.Ordering.SeqCst)
+    if stopped { w == seen } else { w >= at }
+}
+
+/// A `Sleep`: it can be polled and reset. Public because the other `time_*` files use it, and Blood hides a
+/// private method of a type from other files.
+pub linear struct TimeSleep { priv sel: myaku.Select, priv timer: myaku.Arm }
+/// A sleep that elapses at `at_ns`.
+pub fn TimeSleep.until(at_ns: u64) -> TimeSleep {
+    let sel = myaku.Select.new()
+    let timer = sel.timer()
+    sel.set_timer(timer, at_ns)
+    TimeSleep { sel, timer }
+}
+/// Elapses at `at_ns` instead, also after it has elapsed.
+pub fn TimeSleep.reset(mut s: TimeSleep, at_ns: u64) { s.sel.set_timer(s.timer, at_ns) }
+/// `poll`: whether it has elapsed. Does not wait.
+pub fn TimeSleep.ready(mut s: TimeSleep) -> bool needs { std.sys.Poll } {
+    (s.sel.wait_until(.Some(0)) catch { std.tasks.Cancelled { .. } => .None }) == .Some(s.timer)
+}
+/// `.await`
+pub fn TimeSleep.wait(mut s: TimeSleep) needs { std.sys.Poll } {
+    let hit = s.sel.wait() catch { std.tasks.Cancelled { .. } => { assert false; return } }
+    assert hit == s.timer
+}
+/// `drop`
+pub fn TimeSleep.close(move s: TimeSleep) needs { std.sys.Poll } {
+    let TimeSleep { sel, timer } = s
+    let _ = timer
+    sel.close()
+}
+
+// time_sleep.rs: immediate_sleep
+test "time_sleep: immediate_sleep" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.tasks.clock_pause()
+        let now = time_now()
+        let d = myaku.time.Deadline.at_ns(now)
+        myaku.time.sleep_until(d)?
+        assert time_now() == now
+        assert d.passed()
+    }
+}
+
+// time_sleep.rs: is_elapsed
+test "time_sleep: is_elapsed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.tasks.clock_pause()
+        let d = myaku.time.Deadline.after(std.time.millis(10))
+        let sleep = TimeSleep.until(d.ns())
+        assert !d.passed()
+        assert !sleep.ready()
+        assert !d.passed()
+        sleep.wait()
+        assert d.passed()
+        sleep.close()
+    }
+}
+
+// time_sleep.rs: delayed_sleep_level_0
+test "time_sleep: delayed_sleep_level_0" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.tasks.clock_pause()
+        for i in [1u64, 10, 60] {
+            let now = time_now()
+            myaku.time.sleep_until(myaku.time.Deadline.at_ns(now + i * TIME_MS))?
+            assert time_now() == now + i * TIME_MS
+        }
+    }
+}
+
+// time_sleep.rs: sub_ms_delayed_sleep
+test "time_sleep: sub_ms_delayed_sleep" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.tasks.clock_pause()
+        for _ in 0..5 {
+            let now = time_now()
+            myaku.time.sleep_until(myaku.time.Deadline.at_ns(now + TIME_MS + 1))?
+            assert time_now() == now + TIME_MS + 1
+        }
+    }
+}
+
+// time_sleep.rs: sleep_auto_advance_from_fractional_time. There the sleep ends at the next whole millisecond.
+test "time_sleep: sleep_auto_advance_from_fractional_time" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.tasks.clock_pause()
+        for phase_us in [0u64, 100, 500, 900, 999] {
+            for deadline_us in [1_000u64, 1_001, 10_500, 17_000, 17_001, 17_999] {
+                let start = time_now()
+                std.tasks.clock_advance(std.time.nanos(phase_us * TIME_US))
+                let sleep = TimeSleep.until(start + deadline_us * TIME_US)
+                assert !sleep.ready()
+                sleep.wait()
+                assert time_now() == start + deadline_us * TIME_US
+                sleep.close()
+            }
+        }
+    }
+}
+
+// time_sleep.rs: sub_ms_deadline_elapses_at_next_ms_tick. Here it elapses at the deadline.
+test "time_sleep: sub_ms_deadline_elapses_at_next_ms_tick" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let stopped = time_stop()
+        let at = time_now() + 10_500 * TIME_US
+        let woke = Atomic.new<u64>(0)
+        scope {
+            let sleep = fork { time_sleeper(at, woke) }
+            time_advance(stopped, std.time.nanos(0))
+            assert time_asleep(stopped, at, woke)
+            time_advance(stopped, std.time.nanos(10_499 * TIME_US))
+            assert time_asleep(stopped, at, woke)
+            time_advance(stopped, std.time.nanos(TIME_US - 1))
+            assert time_asleep(stopped, at, woke)
+            time_advance(stopped, std.time.nanos(1))
+            assert !stopped || time_woke(stopped, at, at, woke)
+            sleep.join_ok()
+        }
+        assert time_woke(stopped, at, at, woke)
+    }
+}
+
+// time_sleep.rs: delayed_sleep_wrapping_level_0
+test "time_sleep: delayed_sleep_wrapping_level_0" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.tasks.clock_pause()
+        std.tasks.sleep(std.time.millis(5))?
+        let now = time_now()
+        myaku.time.sleep_until(myaku.time.Deadline.at_ns(now + 60 * TIME_MS))?
+        assert time_now() == now + 60 * TIME_MS
+    }
+}
+
+// time_sleep.rs: reset_future_sleep_before_fire
+test "time_sleep: reset_future_sleep_before_fire" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.tasks.clock_pause()
+        let now = time_now()
+        let sleep = TimeSleep.until(now + 100 * TIME_MS)
+        assert !sleep.ready()
+        sleep.reset(time_now() + 200 * TIME_MS)
+        sleep.wait()
+        assert time_now() == now + 200 * TIME_MS
+        sleep.close()
+    }
+}
+
+// time_sleep.rs: reset_past_sleep_before_turn
+test "time_sleep: reset_past_sleep_before_turn" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.tasks.clock_pause()
+        let now = time_now()
+        let sleep = TimeSleep.until(now + 100 * TIME_MS)
+        assert !sleep.ready()
+        sleep.reset(now + 80 * TIME_MS)
+        sleep.wait()
+        assert time_now() == now + 80 * TIME_MS
+        sleep.close()
+    }
+}
+
+// time_sleep.rs: reset_past_sleep_before_fire
+test "time_sleep: reset_past_sleep_before_fire" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.tasks.clock_pause()
+        let now = time_now()
+        let sleep = TimeSleep.until(now + 100 * TIME_MS)
+        assert !sleep.ready()
+        let _ = try std.tasks.sleep(std.time.millis(10))
+        sleep.reset(now + 80 * TIME_MS)
+        sleep.wait()
+        assert time_now() == now + 80 * TIME_MS
+        sleep.close()
+    }
+}
+
+// time_sleep.rs: reset_future_sleep_after_fire
+test "time_sleep: reset_future_sleep_after_fire" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.tasks.clock_pause()
+        let now = time_now()
+        let sleep = TimeSleep.until(now + 100 * TIME_MS)
+        sleep.wait()
+        assert time_now() == now + 100 * TIME_MS
+        sleep.reset(now + 110 * TIME_MS)
+        sleep.wait()
+        assert time_now() == now + 110 * TIME_MS
+        sleep.close()
+    }
+}
+
+// time_sleep.rs: reset_sleep_to_past
+test "time_sleep: reset_sleep_to_past" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.tasks.clock_pause()
+        let now = time_now()
+        let sleep = TimeSleep.until(now + 100 * TIME_MS)
+        assert !sleep.ready()
+        let _ = try std.tasks.sleep(std.time.millis(50))
+        assert !sleep.ready()
+        sleep.reset(now + 40 * TIME_MS)
+        assert sleep.ready()
+        assert time_now() == now + 50 * TIME_MS
+        sleep.close()
+    }
+}
+
+// time_sleep.rs: greater_than_max
+test "time_sleep: greater_than_max" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.tasks.clock_pause()
+        let now = time_now()
+        let five_years = 157_680_000_000 * TIME_MS
+        myaku.time.sleep_until(myaku.time.Deadline.at_ns(now + five_years))?
+        assert time_now() == now + five_years
+    }
+}
+
+// time_sleep.rs: short_sleeps. On the real clock, as there.
+test "time_sleep: short_sleeps" {
+    provide { std.sys.Host, std.tasks.PoolTasks, PipeSys } {
+        time_run_natively()
+        for _ in 0..1000 { std.tasks.sleep(std.time.millis(0))? }
+    }
+}
+
+// time_sleep.rs: multi_long_sleeps
+test "time_sleep: multi_long_sleeps" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.tasks.clock_pause()
+        let start = time_now()
+        for _ in 0..5 { std.tasks.sleep(std.time.seconds(TIME_TEN_YEARS_S / 10))? }
+        let d = myaku.time.Deadline.after(std.time.seconds(TIME_TEN_YEARS_S))
+        myaku.time.sleep_until(d)?
+        assert time_now() == d.ns()
+        assert d.ns() == start + (TIME_TEN_YEARS_S / 2 + TIME_TEN_YEARS_S).to_u64() * 1000 * TIME_MS
+    }
+}
+
+// time_sleep.rs: long_sleeps
+test "time_sleep: long_sleeps" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.tasks.clock_pause()
+        let d = myaku.time.Deadline.after(std.time.seconds(TIME_TEN_YEARS_S))
+        myaku.time.sleep_until(d)?
+        assert time_now() == d.ns()
+    }
+}
+
+// time_sleep.rs: reset_after_firing. On the real clock, as there.
+test "time_sleep: reset_after_firing" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let sleep = TimeSleep.until(time_now() + TIME_MS)
+        sleep.wait()
+        assert sleep.ready()
+        sleep.reset(time_now() + 600_000 * TIME_MS)
+        assert !sleep.ready()
+        assert !sleep.ready()
+        sleep.close()
+    }
+}
+
+// time_sleep.rs: poll_after_completion
+test "time_sleep: poll_after_completion" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.tasks.clock_pause()
+        let now = time_now()
+        let sleep = TimeSleep.until(now + TIME_MS)
+        for _ in 0..1024 { sleep.wait() }
+        assert time_now() == now + TIME_MS
+        sleep.close()
+    }
+}
+
+// time_sleep.rs: exactly_max. The longest duration is about 292 years here.
+test "time_sleep: exactly_max" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.tasks.clock_pause()
+        let now = time_now()
+        std.tasks.sleep(std.time.nanos(std.u64.MAX))?
+        assert time_now() == now + std.i64.MAX.to_u64()
+    }
+}
+
+// Not in time_sleep.rs: a point further away than the longest duration takes more than one sleep.
+test "time_sleep: a deadline beyond the longest duration" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.tasks.clock_pause()
+        let at = time_now() + std.i64.MAX.to_u64() + 1000 * TIME_MS
+        myaku.time.sleep_until(myaku.time.Deadline.at_ns(at))?
+        assert time_now() == at
+    }
+}
+
+// time_sleep.rs: issue_5183
+test "time_sleep: issue_5183" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.tasks.clock_pause()
+        let now = time_now()
+        let sel = myaku.Select.new()
+        let big = sel.timer()
+        let small = sel.timer()
+        sel.set_timer(big, std.u64.MAX / 10)
+        sel.set_timer(small, now + 1)
+        assert (sel.wait() catch { std.tasks.Cancelled { .. } => big }) == small
+        assert time_now() == now + 1
+        sel.close()
+    }
+}
+
+// time_sleep.rs: no_out_of_bounds_close_to_max
+test "time_sleep: no_out_of_bounds_close_to_max" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.tasks.clock_pause()
+        let now = time_now()
+        let d = std.time.nanos(std.i64.MAX.to_u64() - TIME_MS)
+        std.tasks.sleep(d)?
+        assert time_now() == now + std.i64.MAX.to_u64() - TIME_MS
+    }
+}
+
+// time_sleep.rs: long_wait_sleep_does_not_break_other_timers
+test "time_sleep: long_wait_sleep_does_not_break_other_timers" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let stopped = time_stop()
+        let far = time_now() + (10u64 << 36) * TIME_MS
+        let woke = Atomic.new<u64>(0)
+        scope {
+            let long = fork { time_sleeper(far, woke) }
+            time_advance(stopped, std.time.nanos(0))
+            time_advance(stopped, std.time.nanos(((1u64 << 30) - 1) * TIME_MS))
+            let start = time_now()
+            let _ = try std.tasks.sleep(std.time.millis(10))
+            assert if stopped { time_now() == start + 10 * TIME_MS } else { time_now() >= start + 10 * TIME_MS }
+            // There the runtime is dropped with the sleep in it.
+            long.cancel()
+        }
+        assert woke.load(std.sync.Ordering.SeqCst) == 0
+    }
+}
+
+// time_sleep.rs: long_wait_sleep_does_not_corrupt_wheel
+test "time_sleep: long_wait_sleep_does_not_corrupt_wheel" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let stopped = time_stop()
+        let far = time_now() + (10u64 << 36) * TIME_MS
+        let woke = Atomic.new<u64>(0)
+        scope {
+            let long = fork { time_sleeper(far, woke) }
+            time_advance(stopped, std.time.nanos(0))
+            time_advance(stopped, std.time.nanos(((1u64 << 30) - 1) * TIME_MS))
+            let first = TimeSleep.until(time_now() + 10_000 * TIME_MS)
+            assert !first.ready()
+            let second = TimeSleep.until(time_now() + 20_000 * TIME_MS)
+            assert !second.ready()
+            time_advance(stopped, std.time.seconds(30))
+            assert first.ready() == stopped
+            first.close()
+            time_advance(stopped, std.time.nanos((1u64 << 31) * TIME_MS))
+            assert second.ready() == stopped
+            second.close()
+            long.cancel()
+        }
+        assert woke.load(std.sync.Ordering.SeqCst) == 0
+    }
+}
+
+// time_sleep.rs: drop_after_reschedule_at_new_scheduled_time
+test "time_sleep: drop_after_reschedule_at_new_scheduled_time" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.tasks.clock_pause()
+        let start = time_now()
+        let a = TimeSleep.until(start + 5 * TIME_MS)
+        let b = TimeSleep.until(start + 5 * TIME_MS)
+        let c = TimeSleep.until(start + 10 * TIME_MS)
+        assert !a.ready() && !b.ready() && !c.ready()
+        b.reset(start + 10 * TIME_MS)
+        a.wait()
+        assert time_now() == start + 5 * TIME_MS
+        assert !b.ready()
+        b.close()
+        c.wait()
+        assert time_now() == start + 10 * TIME_MS
+        c.close()
+        a.close()
+    }
+}

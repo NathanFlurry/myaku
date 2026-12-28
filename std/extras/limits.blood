@@ -1,0 +1,6 @@
+/// The largest `u8` and `u16` as `u64`, beside [[std.u32.MAX_U64]]: a length or a count is a `u64`,
+/// and the check before it is narrowed (`n <= std.u16.MAX_U64`) then needs no conversion.
+namespace std;
+
+pub const std.u8.MAX_U64: u64 = 255;
+pub const std.u16.MAX_U64: u64 = 65535;

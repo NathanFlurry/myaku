@@ -885,6 +885,25 @@ test "R13.2b: a collapsed nested struct-in-array write reads its folded slot" {
     assert p0("${P0_W}${box1}fn ok(mut items: [u64]) { let x: ${t} = [([Box { v: items }], 0u64)]\n put(mut x[0].0[0].v) }", ".ok")? == "accepted"
 }
 
+test "R13.2c: a mut parameter copied to a local keeps writes through a field behind two elements" {
+    let held = "struct Held { xs: [u64] }\nstruct Wrap { w: [Held; 1], n: u64 }\n"
+    let ro = "const RO: [u64] = [1u64, 2u64]\n"
+    let shapes: [(str, str, str)] = [
+        ("[[Held; 1]; 1]", "[[Held { xs: items }]]", "put(mut y[0][0].xs)"),
+        ("[[Held; 1]; 1]", "[[Held { xs: items }]]", "y[0][0].xs[0] = 1u64"),
+        ("[[[Held; 1]; 1]; 1]", "[[[Held { xs: items }]]]", "put(mut y[0][0][0].xs)"),
+        ("[Wrap; 1]", "[Wrap { w: [Held { xs: items }], n: 0u64 }]", "put(mut y[0].w[0].xs)"),
+        ("[([(Held, u64); 1], u64); 1]", "[([(Held { xs: items }, 0u64)], 0u64)]", "put(mut y[0].0[0].0.xs)"),
+    ]
+    for shape in shapes {
+        let (t, init, write) = shape
+        let relay = "fn relay_mut(mut x: ${t}) { let y = x\n ${write} }\n"
+        assert p0("${P0_W}${held}${relay}${ro}fn bad() { let items: [u64] = RO\n let x: ${t} = ${init}\n relay_mut(mut x) }", ".bad")? == "cannot_mutate_immutable_borrow"
+        assert p0("${P0_W}${held}${relay}fn bad(items: [u64]) { let x: ${t} = ${init}\n relay_mut(mut x) }", ".bad")? == "cannot_mutate_immutable_borrow"
+        assert p0("${P0_W}${held}${relay}fn ok(mut items: [u64]) { let x: ${t} = ${init}\n relay_mut(mut x) }", ".ok")? == "accepted"
+    }
+}
+
 test "R13.3: mut nested arrays of slices stay writable while read-only views stay refused" {
     let ro = "const RO: [u64] = [1u64, 2u64]\n"
     let box1 = "struct Box<T> { v: T }\n"

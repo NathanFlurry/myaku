@@ -1,0 +1,470 @@
+/// Test mode of the stackful tasks in `std/rt/fiber.blood`: a clock that stands still, an order drawn from
+/// a seed, and a wait for every other task to come to rest.
+///
+/// - **One scheduler.** A thread in test mode runs its tasks on its own scheduler, which nobody steals from,
+///   however many workers the process has. It must enter before its open scope has forked. It stays in test
+///   mode until it ends, and its scheduler stays open: a wait outside every scope must move the clock too.
+/// - **The clock** is the word `FS_NOW`. It moves by [[fiber_clock_advance]], and to the next deadline when no
+///   task can run. Tokio's `time::pause` has the same two rules.
+/// - **The order** comes from upstream's [[DetSchedCore]]. It is told of each task that starts, waits, wakes,
+///   yields and ends, and answers who runs next; its seeds, recorded choices and trace digest are used as they
+///   are. The wait table and the timer heap stay in charge of who is woken: the oldest waiter, as in live
+///   mode. The core knows a waiting task by a key of its own, never an address, so a digest is the same in
+///   every process. Its own clock is not used: it looks at every timer at each step, the heap at one.
+///
+/// What nothing here can repeat: sockets, and wakes from other OS threads.
+///
+/// `fiber.blood` calls [[fiber_det_fresh]], [[fiber_det_leave]], [[fiber_det_ready]], [[fiber_det_end]], [[fiber_det_next]] and [[fiber_det_deaf]].
+namespace std.rt;
+
+// Bits of `FS_TEST`, `0` in live mode.
+/// `FS_NOW` is the time.
+priv const TEST_CLOCK: u64 = 1u64;
+/// The core at `FS_DET` picks who runs.
+priv const TEST_SEEDED: u64 = 2u64;
+/// A task waits in [[fiber_run_until_idle]].
+priv const TEST_SETTLING: u64 = 4u64;
+
+// Scheduler words, after the root task's block: 1536 to 1791.
+priv const FS_NOW: u64 = 1536u64;
+/// The [[FiberDet]] cell.
+priv const FS_DET: u64 = 1544u64;
+/// Tasks waiting in [[fiber_run_until_idle]], linked by `FB_QNEXT`.
+priv const FS_SETTLING: u64 = 1552u64;
+/// Set at a fork; cleared when the outermost scope opens.
+priv const FS_FORKED: u64 = 1560u64;
+/// The time at which [[fiber_det_deaf]] last counted a turn, and the turns it has counted at that time.
+priv const FS_DEAF_AT: u64 = 1000u64;
+priv const FS_DEAF: u64 = 1008u64;
+
+// Task words.
+/// The core's id of the task plus one, `0` before the core knows it.
+priv const FB_DET: u64 = 120u64;
+/// `1` once a forked task has run. Never set for the root or the deadline task.
+priv const FB_STARTED: u64 = 360u64;
+/// `1` while the core counts the task as runnable and it does not run.
+priv const FB_QUEUED: u64 = 368u64;
+
+/// Where a seeded clock starts: not at 0, which `std` reads as "no clock".
+priv const FIBER_SEED_START_NS: u64 = 1_000_000_000u64;
+/// Turns before a seeded run counts as stuck: about a minute of switches.
+priv const FIBER_SEED_TURNS: u64 = 1_000_000_000u64;
+/// Turns of [[FIBER_BUDGET]] waits, 8,388,608 waits in all, that cancelled tasks may use up while a stopped clock
+/// stands at one time. A task that ends after its cancel makes a few waits and uses up no turn.
+priv const FIBER_DEAF_TURNS: u64 = 65_536u64;
+
+/// The seed that waits for this thread's next outermost fiber scope, and whether there is one (words 41, 42).
+priv const TLS_FIBER_SEED: u64 = 328u64;
+priv const TLS_FIBER_SEEDED: u64 = 336u64;
+
+/// Extra operation on the [[det_sched_dispatch]] hook: [[fiber_det_seed]]`(a0)` in an open scope.
+pub const FIBER_OP_SEED: u64 = 48u64;
+
+priv struct FiberDet {
+    core: DetSchedCore,
+    /// The task in each slot of the core.
+    tasks: Vec<u64>,
+}
+
+// Contracts, so that a trap says what was wrong.
+priv fn test_mode_needs_cheap_tasks(ok: bool) requires ok {}
+priv fn test_mode_must_start_before_the_first_fork(ok: bool) requires ok {}
+priv fn a_seeded_run_must_start_outside_every_deadline(ok: bool) requires ok {}
+priv fn test_mode_refuses_other_threads(ok: bool) requires ok {}
+priv fn the_clock_is_not_paused(paused: bool) requires paused {}
+priv fn run_until_idle_needs_test_mode(ok: bool) requires ok {}
+priv fn every_task_waits_and_no_deadline_is_left(ok: bool) requires ok {}
+priv fn seeded_run_used_up_its_turns(ok: bool) requires ok {}
+priv fn a_cancelled_task_goes_on_waiting_and_the_clock_stands_still(ok: bool) requires ok {}
+
+// ---- Entering ----------------------------------------------------------------------------------
+
+/// This thread's scheduler, cut off from the others. Starts one, and no workers, if the thread has none.
+@cold
+@overflow(wrap)
+priv fn fiber_test_sched() -> u64 {
+    test_mode_needs_cheap_tasks(fiber_supported())
+    let open = tls_get(TLS_DET_SCHED)
+    let s = if open != 0u64 { open } else { tls_get(TLS_FIBER_CACHE) }
+    if s == 0u64 {
+        s = fiber_sched_map()
+        fb_set(s, FS_OUTSIDE, 1u64)
+        fb_set(s + FS_ROOT, FB_TREE, s)
+        fiber_sched_adopt(s)
+    }
+    // Refused with one worker too, where it would work, so that a test does not start to trap on more cores.
+    if fb_get(s, FS_TEST) == 0u64 { test_mode_must_start_before_the_first_fork(open == 0u64 || fb_get(s, FS_FORKED) == 0u64) }
+    if fiber_many(s) {
+        test_mode_must_start_before_the_first_fork(fb_get(s, FS_OUTSIDE) != 0u64)
+        fb_set(s, FS_MANY, 0u64)
+        fiber_slot_give(s)
+    }
+    fiber_keep_stop(s)
+    if fb_get(s, FS_TEST) == 0u64 {
+        // A scope that never closes. The callers set `FS_TEST`.
+        fb_set(s, FS_DEPTH, fb_get(s, FS_DEPTH) + 1u64)
+        tls_set(TLS_DET_SCHED, s)
+    }
+    s
+}
+
+/// Keeps `seed` for the next fiber scope this thread opens, or applies it now inside one. Does nothing for a
+/// thread that never opens one, so a test that seeds may run on any layer.
+pub fn fiber_seed_next(seed: u64) {
+    if std.perf.steps() != 0u64 || std.os.target_os() != 0u8 || !rt_tls_has_ext512() { return }
+    let s = det_sched_slot()
+    if s == 0u64 {
+        tls_set(TLS_FIBER_SEED, seed)
+        tls_set(TLS_FIBER_SEEDED, 1u64)
+    } else if fb_get(s, DET_TLS_TURN_ADDR) == 0u64 { let _ = det_sched_dispatch(FIBER_OP_SEED, s, seed, 0u64, 0u64) }
+}
+
+/// The scheduler for a scope that opens after [[fiber_seed_next]].
+@cold
+priv fn fiber_seeded_sched() -> u64 {
+    tls_set(TLS_FIBER_SEEDED, 0u64)
+    fiber_det_seed(tls_get(TLS_FIBER_SEED))
+    tls_get(TLS_FIBER_CACHE)
+}
+
+/// Starts a seeded run on this thread: the calling task is the only one yet.
+@cold
+priv fn fiber_det_seed(seed: u64) { fiber_det_start(fiber_seed_config(seed), [], false) }
+
+/// The core's options for `seed`, with room for as many tasks as it can hold.
+pub fn fiber_seed_config(seed: u64) -> DetSchedConfig { DetSchedConfig { seed, max_tasks: DET_HARD_MAX_TASKS, max_turns: FIBER_SEED_TURNS } }
+
+/// [[fiber_det_seed]] with every option of the core. `replay`, if not empty, are the choices to follow in
+/// place of the seed's; `record` keeps them for [[fiber_det_choices]].
+@cold
+@overflow(wrap)
+pub fn fiber_det_start(config: DetSchedConfig, replay: Vec<DetChoice>, record: bool) {
+    let s = fiber_test_sched()
+    test_mode_must_start_before_the_first_fork(fb_get(s, FS_LIVE) == 0u64 && !fiber_det_fork_queued(s))
+    // A deadline keeps its time on the clock it was set by, so when it came due would not follow from the seed.
+    a_seeded_run_must_start_outside_every_deadline(fb_get(s, FS_TIMERS_LEN) == 0u64)
+    // At most the deadline task, which goes to the core below.
+    fb_set(s, FS_READY_HEAD, 0u64)
+    fb_set(s, FS_READY_TAIL, 0u64)
+    let core = DetSchedCore.new(config)
+    if record { core.set_recording(true) }
+    if replay.len() != 0u64 { core.set_guided(replay) }
+    let at = fb_get(s, FS_DET)
+    if at == 0u64 {
+        at = cell_alloc_aligned(std.mem.size_of<FiberDet>(), std.mem.align_of<FiberDet>())
+        fiber_check(at != 0u64)
+        fb_set(s, FS_DET, at)
+    } else {
+        let _ = std.rt.cell_load_at<FiberDet>(at)
+    }
+    std.rt.cell_store_at<FiberDet>(at, FiberDet { core: move core, tasks: [] })
+    fb_set(s, FS_NOW, FIBER_SEED_START_NS)
+    // What the thread did before must not decide where a turn ends.
+    fb_set(s, FS_TICK, 0u64)
+    fb_set(s, FS_SPENT, 0u64)
+    // A second run on this thread starts at the same time as the first.
+    fb_set(s, FS_DEAF, 0u64)
+    fb_set(s, FS_TEST, TEST_CLOCK | TEST_SEEDED)
+    // The running task, then the one that runs deadlines: always there, so that a second run with the seed
+    // on this thread takes the same turns as the first.
+    let cur = fb_get(s, FS_CUR)
+    fb_set(cur, FB_DET, 0u64)
+    fiber_det_ready(s, cur)
+    fb_set(cur, FB_QUEUED, 0u64)
+    if fb_get(s, FS_DUE_TASK) == 0u64 { fiber_deadlines_start(s) }
+    let due = fb_get(s, FS_DUE_TASK)
+    fb_set(due, FB_DET, 0u64)
+    fb_set(s, FS_DUE_IDLE, 0u64)
+    fiber_det_ready(s, due)
+}
+
+/// Whether a forked task that has not run yet stands in a queue: `FS_LIVE` does not count it, and a new core
+/// would not know it.
+@overflow(wrap)
+priv fn fiber_det_fork_queued(s: u64) -> bool {
+    let cur = fb_get(s, FS_CUR)
+    let due = fb_get(s, FS_DUE_TASK)
+    if fiber_seeded(s) && fiber_det_with(s, |mut d: FiberDet| -> bool {
+        for slot in d.core.ready_slots_sorted() {
+            let f = d.tasks[slot.to_u64()]
+            if f != cur && f != due { return true }
+        }
+        false
+    }) { return true }
+    loop (f: u64 = fb_get(s, FS_READY_HEAD)) {
+        if f == 0u64 { break false }
+        if f != due { break true }
+        continue(fb_get(f, FB_QNEXT))
+    }
+}
+
+/// Called before work goes to a thread that has no part in test mode: one of the thread pool. Its time and its order
+/// cannot be repeated. A blocking call does not come here: its task makes it itself ([[fiber_blocking]]).
+pub fn fiber_other_threads_ok() { test_mode_refuses_other_threads(fiber_clock() == 0u64) }
+
+/// Whether the caller's tasks all run on one scheduler because of test mode. `par_map` must then not cut its
+/// work by the number of cores, or a seed would give another order on another machine.
+pub fn fiber_test_mode() -> bool { fiber_clock() != 0u64 }
+
+// ---- The core ----------------------------------------------------------------------------------
+
+/// Runs `body` on the seeded run of `s`. What the core allocates is not charged to the running task's budget.
+@overflow(wrap)
+priv fn fiber_det_with<R>(s: u64, body: |mut FiberDet| -> R) -> R {
+    let heap = rt_state_get(STATE_HEAP_DEADLINE)
+    let copies = rt_state_get(STATE_COPY_DEADLINE)
+    rt_state_set(STATE_HEAP_DEADLINE, 0xFFFF_FFFF_FFFF_FFFFu64)
+    rt_state_set(STATE_COPY_DEADLINE, 0xFFFF_FFFF_FFFF_FFFFu64)
+    let at = fb_get(s, FS_DET)
+    let d: FiberDet = std.rt.cell_load_at<FiberDet>(at)
+    let answer = body(mut d)
+    std.rt.cell_store_at<FiberDet>(at, move d)
+    rt_state_set(STATE_HEAP_DEADLINE, heap)
+    rt_state_set(STATE_COPY_DEADLINE, copies)
+    answer
+}
+
+@inline
+@overflow(wrap)
+priv fn fiber_det_id(f: u64) -> DetTaskId { DetTaskId.from_raw(fb_get(f, FB_DET) - 1u64) }
+
+@inline
+priv fn fiber_seeded(s: u64) -> bool { (fb_get(s, FS_TEST) & TEST_SEEDED) != 0u64 }
+
+/// Clears the test mode words of a task on a stack that an ended task may have used.
+@inline
+@overflow(wrap)
+priv fn fiber_det_fresh(f: u64) {
+    fb_set(f, FB_DET, 0u64)
+    fb_set(f, FB_STARTED, 0u64)
+    fb_set(f, FB_QUEUED, 0u64)
+}
+
+/// Tells the core that `f` can run: it is new, or woken, or gives up its turn.
+@cold
+@overflow(wrap)
+priv fn fiber_det_ready(s: u64, f: u64) {
+    fb_set(f, FB_QUEUED, 1u64)
+    let known = fb_get(f, FB_DET) != 0u64
+    let raw = fiber_det_with(s, |mut d: FiberDet| -> u64 {
+        if known {
+            let id = fiber_det_id(f)
+            if !d.core.yield_now(id) { let _ = d.core.wake_one_at(id.slot_index(), 0u64) }
+            return id.raw()
+        }
+        let .Some(id) = d.core.spawn() else { return std.u64.MAX }
+        let slot = id.slot_index()
+        if slot == d.tasks.len() { d.tasks.push(f) } else { d.tasks[slot] = f }
+        id.raw()
+    })
+    fiber_check(raw != std.u64.MAX)
+    fb_set(f, FB_DET, raw + 1u64)
+}
+
+/// `cur` leaves the thread: unless it queued itself or has ended, it waits.
+@cold
+@overflow(wrap)
+priv fn fiber_det_leave(s: u64, cur: u64) {
+    if !fiber_seeded(s) || fb_get(cur, FB_DET) == 0u64 || fb_get(cur, FB_QUEUED) != 0u64 { return }
+    let id = fiber_det_id(cur)
+    let _ = fiber_det_with(s, |mut d: FiberDet| -> u64 {
+        let _ = d.core.park(id, id.slot_index(), .None)
+        0u64
+    })
+}
+
+@cold
+@overflow(wrap)
+priv fn fiber_det_end(s: u64, f: u64) {
+    if !fiber_seeded(s) { return }
+    let id = fiber_det_id(f)
+    let _ = fiber_det_with(s, |mut d: FiberDet| -> u64 {
+        let _ = d.core.finish(id)
+        0u64
+    })
+    fb_set(f, FB_DET, 0u64)
+}
+
+/// The core's pick among the tasks that can run, `0` for none.
+@overflow(wrap)
+priv fn fiber_det_pick(s: u64) -> u64 {
+    if !fiber_seeded(s) { return 0u64 }
+    let f = fiber_det_with(s, |mut d: FiberDet| -> u64 {
+        if d.core.runnable_count() == 0u64 { return 0u64 }
+        match d.core.next_runnable() {
+            .Run(id) => d.tasks[id.slot_index()],
+            _ => std.u64.MAX,
+        }
+    })
+    seeded_run_used_up_its_turns(f != std.u64.MAX)
+    if f != 0u64 { fb_set(f, FB_QUEUED, 0u64) }
+    f
+}
+
+/// Finds the next task in test mode once the ready queue is empty and due timers have run; `next_ns` is the
+/// time to the next deadline, `0` for none. `0`: something changed, look again.
+@cold
+@overflow(wrap)
+priv fn fiber_det_next(s: u64, next_ns: u64) -> u64 {
+    let f = fiber_det_pick(s)
+    if f != 0u64 { return f }
+    if fiber_io_waiting(s) { fiber_io_poll(s, false, 0u64) }
+    if fb_get(s, FS_READY_HEAD) != 0u64 || fiber_inbox_waiting(s) { return 0u64 }
+    f = fiber_det_pick(s)
+    if f != 0u64 { return f }
+    let settled = fb_get(s, FS_SETTLING)
+    if settled != 0u64 {
+        let rest = fb_get(settled, FB_QNEXT)
+        fb_set(s, FS_SETTLING, rest)
+        if rest == 0u64 { fb_set(s, FS_TEST, fb_get(s, FS_TEST) & ~TEST_SETTLING) }
+        fiber_ready_push(s, settled)
+        return 0u64
+    }
+    if next_ns != 0u64 && (fb_get(s, FS_TEST) & TEST_CLOCK) != 0u64 {
+        fb_set(s, FS_NOW, fb_get(s, FS_NOW) + next_ns)
+        return 0u64
+    }
+    fiber_det_stuck(s)
+    0u64
+}
+
+/// Called when the running task has used up a turn with waits that did not park. If the task is cancelled and the
+/// clock is stopped, this may never end: a cancelled wait fails at once, so the task can always run and the clock
+/// never gets to the next deadline. Traps after [[FIBER_DEAF_TURNS]] such turns at one time.
+///
+/// It traps here, on the task's own stack, and not in the scheduler, so that the backtrace shows which loop it is.
+/// Only cancelled tasks count: any other may have millions of items to take from a queue at one time.
+@cold
+@overflow(wrap)
+priv fn fiber_det_deaf(s: u64) {
+    if (fb_get(s, FS_TEST) & TEST_CLOCK) == 0u64 || std.rt.cancel_scope_state() != std.rt.CANCEL_SCOPE_CANCELLED { return }
+    let now = fb_get(s, FS_NOW)
+    let turns = if fb_get(s, FS_DEAF_AT) == now { fb_get(s, FS_DEAF) + 1u64 } else { 1u64 }
+    a_cancelled_task_goes_on_waiting_and_the_clock_stands_still(turns <= FIBER_DEAF_TURNS)
+    fb_set(s, FS_DEAF_AT, now)
+    fb_set(s, FS_DEAF, turns)
+}
+
+/// The digest of every start, wait, wake, turn and end since [[fiber_seed_next]], `0` outside a seeded run.
+pub fn fiber_det_digest() -> u64 {
+    let s = tls_get(TLS_FIBER_CACHE)
+    if s == 0u64 || !fiber_seeded(s) { return 0u64 }
+    fiber_det_with(s, |mut d: FiberDet| -> u64 { d.core.trace_digest() })
+}
+
+/// The choices of a recorded run so far, for the `replay` of [[fiber_det_start]], and whether a replay could
+/// not follow its own.
+pub fn fiber_det_choices() -> (Vec<DetChoice>, bool) {
+    let s = tls_get(TLS_FIBER_CACHE)
+    if s == 0u64 || !fiber_seeded(s) { return ([], false) }
+    fiber_det_with(s, |mut d: FiberDet| -> (Vec<DetChoice>, bool) { (d.core.recorded_choices(), d.core.guided_diverged()) })
+}
+
+// ---- The clock ---------------------------------------------------------------------------------
+
+/// The time of a thread in test mode, on the clock of its running task ([[fiber_clock_enter]]); `0` in live mode. Every reader of the monotonic clock asks here first.
+@inline
+@overflow(wrap)
+pub fn fiber_clock() -> u64 {
+    if std.perf.steps() != 0u64 { return 0u64 }
+    let base = rt_tls_addr<RtTls>()
+    if !rt_tls_has_ext512_at(base) { return 0u64 }
+    let s = rt_load_u64(base, TLS_FIBER_CACHE)
+    if s == 0u64 || (fb_get(s, FS_TEST) & TEST_CLOCK) == 0u64 { return 0u64 }
+    fiber_clock_reads(s, fb_get(fb_get(s, FS_CUR), FB_CLOCK))
+}
+
+/// Linux's `CLOCK_BOOTTIME`: `CLOCK_MONOTONIC` and the time the machine slept.
+priv const CLOCK_BOOTTIME: i32 = 7i32;
+
+// Word of the shared mapping, 7040 to 7103.
+/// For tests: what [[fiber_live_ns]] adds to the clock.
+priv const FG_BOOT_AHEAD: u64 = 7040u64;
+
+/// What `monotonic_ns` reads on Linux in live mode: the clock that goes on while the machine sleeps, so that a deadline
+/// comes at its time and not later by a night in which a laptop was shut. One reading for all of std, since a deadline is
+/// often made in one file and compared in another: on two clocks it would be wrong by all the time the machine ever
+/// slept. A kernel without that clock says so at every call, so the answer is always from the same one.
+@inline
+@overflow(wrap)
+pub fn fiber_live_ns() -> u64 {
+    let boot = rt_clock_ns(CLOCK_BOOTTIME).to_u64()
+    let g = rt_atomic_load_u64(root_at(ROOT_FIBER_SHARED), 0u64)
+    let ahead = if g == 0u64 { 0u64 } else { rt_atomic_load_u64(g, FG_BOOT_AHEAD) }
+    (if boot != 0u64 { boot } else { rt_clock_ns(std.rt.CLOCK_MONOTONIC).to_u64() }) + ahead
+}
+
+/// For tests: sets the boot clock `ns` ahead of the monotonic one, as `ns` of sleep of the machine would. Before anything
+/// waits: every deadline that is running gets nearer by it.
+pub fn fiber_boot_ahead(ns: u64) { std.rt.atomic_store_at<u64>(fiber_shared() + FG_BOOT_AHEAD, ns, std.sync.Ordering.SeqCst) }
+
+/// The time the timers of `s` run by.
+@inline
+@overflow(wrap)
+priv fn fiber_now_ns(s: u64) -> u64 { if (fb_get(s, FS_TEST) & TEST_CLOCK) != 0u64 { fb_get(s, FS_NOW) } else { std.rt.monotonic_ns() } }
+
+/// Stops this thread's clock where it is. A second call does nothing. After [[fiber_seed_next]] it starts the
+/// seeded run, whose clock is stopped, without waiting for a scope. Refused in a job of the thread pool: the
+/// pool keeps the thread, so its clock would stay stopped for every job that runs there later.
+@cold
+pub fn fiber_clock_pause() {
+    test_mode_must_start_before_the_first_fork(tls_get(TLS_DET_SCHED) != 0u64 || tls_get(TLS_POOL_RUN_HEAD) == 0u64)
+    if tls_get(TLS_FIBER_SEEDED) != 0u64 { let _ = fiber_seeded_sched() }
+    let s = fiber_test_sched()
+    let mode = fb_get(s, FS_TEST)
+    if (mode & TEST_CLOCK) != 0u64 { return }
+    fb_set(s, FS_NOW, std.rt.monotonic_ns())
+    fb_set(s, FS_TEST, mode | TEST_CLOCK)
+}
+
+/// Moves a paused clock by `ns` at once and lets the other tasks run until each one waits. One turn would not
+/// do: a deadline that comes due runs in a task of its own, and only then is the task it cuts ready.
+@overflow(wrap)
+pub fn fiber_clock_advance(ns: u64) {
+    the_clock_is_not_paused(fiber_test_mode())
+    let s = tls_get(TLS_FIBER_CACHE)
+    fb_set(s, FS_NOW, fb_get(s, FS_NOW).saturating_add(ns))
+    fiber_run_until_idle()
+}
+
+// ---- Coming to rest ----------------------------------------------------------------------------
+
+/// Lets the other tasks run until none can without a wake from outside or a later clock. Test mode only: it
+/// holds every task on this scheduler.
+@overflow(wrap)
+pub fn fiber_run_until_idle() {
+    let s = tls_get(TLS_DET_SCHED)
+    if s == 0u64 { return }
+    run_until_idle_needs_test_mode(fiber_on() && fb_get(s, FS_TEST) != 0u64)
+    let cur = fb_get(s, FS_CUR)
+    fb_set(cur, FB_QNEXT, fb_get(s, FS_SETTLING))
+    fb_set(s, FS_SETTLING, cur)
+    fb_set(s, FS_TEST, fb_get(s, FS_TEST) | TEST_SETTLING)
+    fiber_switch(s, cur)
+}
+
+/// How many forked tasks of this thread have started and wait.
+@overflow(wrap)
+pub fn fiber_parked() -> u64 {
+    let s = tls_get(TLS_DET_SCHED)
+    if s == 0u64 { return 0u64 }
+    run_until_idle_needs_test_mode(fiber_on() && fb_get(s, FS_TEST) != 0u64)
+    let cur = fb_get(s, FS_CUR)
+    let awake = fb_get(cur, FB_STARTED)
+    if fiber_seeded(s) {
+        awake += fiber_det_with(s, |mut d: FiberDet| -> u64 {
+            let n: u64 = 0u64
+            for slot in d.core.ready_slots_sorted() {
+                let f = d.tasks[slot.to_u64()]
+                if f != cur { n += fb_get(f, FB_STARTED) }
+            }
+            n
+        })
+    }
+    let f = fb_get(s, FS_READY_HEAD)
+    while f != 0u64 {
+        awake += fb_get(f, FB_STARTED)
+        f = fb_get(f, FB_QNEXT)
+    }
+    fb_get(s, FS_LIVE) - awake
+}

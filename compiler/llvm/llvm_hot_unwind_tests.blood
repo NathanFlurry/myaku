@@ -119,6 +119,23 @@ priv fn hot_unwind_driver_c() -> str {
         "  __blood_export_unwind(&jbr);",
         "  if (s_reuse.words[0] != mk_word(40, ST_BUSY) || s_reuse.words[OWNER_WORD] != 0x7777) return 15;",
         "  if (c_hot_get_tls(OFF_HOT) != 0 || c_hot_get_tls(OFF_DEPTH) != 0) return 16;",
+        // The owner is the running cheap task where the thread has a scheduler of them, else the thread. // fork:fiber
+        "  for (int turns = 0; turns < 2; turns++) {",
+        "    uint64_t sched[8] = {0}, ft[${EXPORT_FRAME_WORDS}] = {0};",
+        "    int jbt = 4;",
+        "    HotSlot s_task = {{0}};",
+        "    HotNode n_task;",
+        "    sched[${std.rt.DET_TLS_TASK_GEN / 8u64}] = 0x7A5C; sched[${std.rt.DET_TLS_TURN_ADDR / 8u64}] = (uint64_t)turns;",
+        "    s_task.words[0] = mk_word(50, ST_BUSY);",
+        "    c_hot_set_tls(${std.rt.TLS_DET_SCHED}, (uint64_t)(uintptr_t)sched);",
+        "    c_hot_set_jmp(&jbt);",
+        "    __blood_export_enter(ft, NULL, 0);",
+        "    push_node(&n_task, &s_task, 50, c_hot_get_tls(OFF_DEPTH));",
+        "    __blood_hot_unwind(c_hot_get_tls(OFF_DEPTH));",
+        "    __blood_export_leave(ft);",
+        "    c_hot_set_tls(${std.rt.TLS_DET_SCHED}, 0);",
+        "    if (s_task.words[0] != mk_word(50, ST_TAKEN) || s_task.words[OWNER_WORD] != (turns ? tid : 0x7A5C)) return 22 + turns;",
+        "  }",
         "  uint64_t saved_flags = c_hot_get_tls(0);",
         "  uint64_t f_leg[${EXPORT_FRAME_WORDS}] = {0};",
         "  c_hot_set_tls(OFF_ABI, 0);",
@@ -158,7 +175,7 @@ test "the emitted unwind releases held hot leases before mutex unwind, only in e
     assert !ir.contains("[32 x i64]")
     assert ir.contains("  %ndp = getelementptr inbounds [${nw} x i64], ptr %n, i64 0, i64 ${std.hot.HOT_LEASE_NODE_DEPTH / 8u64}\n")
     assert ir.contains("  %cur = load atomic i64, ptr %ep acquire, align 8\n  %match = icmp eq i64 %cur, %exp\n  br i1 %match, label %take, label %next\n")
-    assert ir.contains("  %op = getelementptr inbounds i8, ptr %ep, i64 ${std.hot.HOT_SLOT_OWNER_OFF}\n  store atomic i64 %tid, ptr %op monotonic, align 8\n  %cx = cmpxchg ptr %ep, i64 %exp, i64 %tak release monotonic, align 8\n")
+    assert ir.contains("  %op = getelementptr inbounds i8, ptr %ep, i64 ${std.hot.HOT_SLOT_OWNER_OFF}\n  store atomic i64 %owner, ptr %op monotonic, align 8\n  %cx = cmpxchg ptr %ep, i64 %exp, i64 %tak release monotonic, align 8\n")
     assert ir.contains("  %mdc_v = load i64, ptr %mdc, align 8\n  call void @__blood_hot_unwind(i64 %mdc_v)\n  call void @__blood_mutex_unwind(i64 %mdc_v)\n  %mdc_n = sub i64 %mdc_v, 1\n")
 
     let host_rt = test_rt_input()
@@ -174,7 +191,10 @@ test "the emitted unwind releases held hot leases before mutex unwind, only in e
     let dl_marked = ltf_extract_fn(darwin_lib, "define internal void @__blood_export_unwind_marked(")
     assert dl_marked.contains("  call void @__blood_hot_unwind(i64 %mdc_v)\n  call void @__blood_mutex_unwind(i64 %mdc_v)\n")
 
-    let prog_ir = unit_rt_ir(test_rt_input())?
+    // On x86-64 Linux a program unwinds to the catch point of a task. // fork:fiber
+    let caught_ir = unit_rt_ir(test_rt_input())?
+    assert caught_ir.contains("  call void @__blood_hot_unwind(i64 %mdc_v)\n  call void @__blood_mutex_unwind(i64 %mdc_v)\n") && caught_ir.contains(abi_stamp)
+    let prog_ir = unit_rt_ir(RtInput { target: "aarch64-unknown-linux-gnu", arena_capacity_bytes: 65536, unchecked_bounds: false })?
     assert !prog_ir.contains("@__blood_hot_unwind")
     assert !prog_ir.contains(abi_stamp)
 

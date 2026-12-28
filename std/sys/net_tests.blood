@@ -2616,3 +2616,17 @@ test "net_wait_slice_deadline skips SO_RCVTIMEO only for macOS accept (b2184)" {
         net_b2184_check_preconnected(listener, raw, port, true)?;
     }
 }
+
+// fork:fiber
+/// What a socket call is told of a cheap task's wait, an `errno` as a negative number.
+priv fn net_fiber_told(got: u64) -> i32 { try { net_fiber_answer(got)? } catch { std.os.Errno { code } => -code } }
+
+// fork:fiber
+test "a socket wait the kernel refused fails with its errno and is not taken for ready" {
+    assert net_fiber_told(0u64) == 0i32
+    assert net_fiber_told(1u64) == 1i32
+    assert net_fiber_told(std.os.POLLHUP.to_u64()) == 1i32
+    assert net_fiber_told(std.rt.FIBER_FD_ERRNO | std.os.EMFILE.to_u64()) == -std.os.EMFILE
+    assert net_fiber_told(std.rt.FIBER_FD_ERRNO | std.os.ENOSPC.to_u64()) == -std.os.ENOSPC
+    assert net_fiber_told(std.rt.FIBER_FD_CANCELLED) == -NET_ECANCELED
+}

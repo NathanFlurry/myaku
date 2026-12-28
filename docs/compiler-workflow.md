@@ -14,6 +14,7 @@ blood load --stage-only .
 - `--stage-only` skips checking, so it's quick. `blood load .` checks the whole workspace.
 - The store is in `.blood/`; `--db DIR` puts it somewhere else. Keep it between runs: a warm store is
   what makes the next check fast.
+  `blood test` run inside one workspace refuses the store of another and exits `2`.
 - In this repository, Blood uses the `std/` you're editing, not the copy that ships with your compiler.
 - Every command picks up your edits. `--frozen` turns that off, and refuses if a file has changed.
 - `blood --version` names the compiler you are running.
@@ -111,3 +112,6 @@ To try a `std/` change in another project, build it into an empty folder with
 `blood build --std-store DIR`, then run that same `blood` there with `BLOOD_STD_STORE=DIR`.
 
 `blood cache prune --max-gb N` trims the shared cache and the parts of this store that can be rebuilt.
+`blood cache prune --store --max-gb N` trims this store alone, until all of it fits in N GB: first the
+checked test cohorts, then the saved closures and objects used longest ago. What the last build used stays,
+also above N GB, so the next build is warm. Prefer it to deleting `.blood`.

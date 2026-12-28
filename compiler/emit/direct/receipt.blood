@@ -271,6 +271,23 @@ priv fn emit_receipt_materialize_host_hit(
     Option.Some { value: local_obj }
 }
 
+/// Marks what one round of receipt answers took from the store, for `blood cache prune --store`: each
+/// object, its receipt and the glue bundle the receipt names. `asks` and `got` match slot by slot.
+priv fn emit_mark_receipts_used(objs_dir: str, receipts: ObjectReceipts, scope: blood.Hash, asks: Vec<(ShardKind, blood.Hash)>, got: Vec<Option<(ObjReceipt, str)>>) needs { std.os.Libc } {
+    provide { std.sys.SystemFs } { blood.store_v2.last_use_stamp(objs_dir) }
+    let objs: Vec<str> = []
+    let evidence: Vec<str> = []
+    for i: u64 in 0..got.len() {
+        let .Some((r, _)) = got[i] else { continue }
+        let (kind, spec) = asks[i]
+        objs.push(r.obj_name.clone())
+        evidence.push("${obj_receipt_key(scope, kind, spec).hex()}.k2r")
+        if r.glue_blob is .Some(glue) { evidence.push("${glue.hex()}.k2g") }
+    }
+    blood.store_v2.last_use_mark(objs_dir, objs)
+    blood.store_v2.last_use_mark(receipts.dir, evidence)
+}
+
 /// [[ObjectReceipts.ask_many]] for `asks`, answering local hits first and, for each local miss,
 /// asking the host-tier receipt store and materializing its verified object, glue bundle and
 /// receipt into `objs_dir` so a hit answers the local path. A host miss or failed
@@ -315,6 +332,7 @@ priv fn emit_receipt_ask_many_tiered(
             }
         }
     }
+    emit_mark_receipts_used(objs_dir, local, scope, asks, got)
     if host is Option.None { return got }
     let miss_idx: Vec<u64> = []
     let miss_asks: Vec<(ShardKind, blood.Hash)> = []

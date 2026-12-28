@@ -240,8 +240,8 @@ Other ownership and clone traps:
   pass by value unless `mut`).
 - **Heap counters are cumulative, not live RSS:** `std.perf.heap_allocs()`,
   `std.perf.heap_bytes()`, and `std.perf.buffer_copies()` (backed by `STATE_HEAP_ALLOCS`,
-  `STATE_HEAP_BYTES`, and `STATE_BUFFER_COPIES`) are monotonic per-thread counters that never
-  decrement or reset on flush; always compare deltas across a window.
+  `STATE_HEAP_BYTES`, and `STATE_BUFFER_COPIES`) are monotonic per-thread counters
+  (on cheap tasks the allocations and copies are per task) that never decrement or reset on flush; always compare deltas across a window.
 - **`@target` pruning is per function:** mismatched OS branches are pruned during LLVM emission,
   an `@export`/`@c_fn` outside the current target's mask is replaced with a trap, and a `@target`
   foreign call that remains reachable on the wrong OS is refused at emit (`BodyGap`).

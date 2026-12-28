@@ -1,0 +1,7 @@
+/// Translated from tests/fs_symlink_file_windows.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 1 test: 0 translated, 1 dropped.
+///
+/// Dropped:
+/// - symlink_file_windows: Windows only.
+namespace myaku_tokio_tests

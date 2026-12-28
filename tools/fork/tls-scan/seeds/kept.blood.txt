@@ -1,0 +1,227 @@
+// Functions that keep a thread address across a call that can wait. tls-src-check.sh must name each one; a line
+// `// finds <function>` says so, and with `--ids` also those of the lines `// finds id <function>`.
+// Not named .blood: this is no code of any package.
+namespace std.rt;
+
+priv fn rt_tls_addr<T>() -> u64 = @intrinsic("rt_tls_addr");
+priv fn seed_tid() -> u64 = @intrinsic("current_tid");
+priv fn seed_base() -> u64 { rt_tls_addr<RtTls>() }
+priv fn seed_waits() { provide { FiberSys } { FiberSys.switch_to(0u64, 0u64, 0u64) } }
+priv fn seed_middle(n: u64) -> u64 { seed_waits(); n }
+
+// finds std.rt.seed_plain
+fn seed_plain() {
+    let tls: u64 = rt_tls_addr<RtTls>()
+    seed_middle(1u64)
+    rt_store_u64(tls, 0u64, 1u64)
+}
+
+// finds std.rt.seed_wrapper
+fn seed_wrapper() -> u64 {
+    let base = seed_base() + 8u64
+    let n = seed_middle(1u64)
+    rt_load_u64(base, 0u64) + n
+}
+
+// finds std.rt.seed_derived
+fn seed_derived() -> u64 {
+    let base = rt_tls_addr<RtTls>()
+    let word = base + 64u64
+    seed_waits()
+    rt_load_u64(word, 0u64)
+}
+
+// Read before the wait, but in a loop around both.
+// finds std.rt.seed_loop
+fn seed_loop() {
+    let tls = rt_tls_addr<RtTls>()
+    while rt_load_u64(tls, 0u64) != 0u64 {
+        seed_waits()
+    }
+}
+
+// Set in a branch, used behind it.
+// finds std.rt.seed_assigned
+fn seed_assigned(on: bool) {
+    let tls: u64 = 0u64
+    if on { tls = rt_tls_addr<RtTls>() }
+    seed_waits()
+    if tls != 0u64 { rt_store_u64(tls, 0u64, 1u64) }
+}
+
+// The use is written before the wait and runs after it.
+// finds std.rt.seed_defer
+fn seed_defer() {
+    let tls = rt_tls_addr<RtTls>()
+    defer { rt_store_u64(tls, 0u64, 0u64) }
+    seed_waits()
+}
+
+// The callee keeps what it was given.
+// finds std.rt.seed_callee
+fn seed_caller() { seed_callee(3u64, rt_tls_addr<RtTls>()) }
+fn seed_callee(n: u64, tls: u64) {
+    seed_middle(n)
+    rt_store_u64(tls, 0u64, n)
+}
+
+// finds id std.rt.seed_id
+fn seed_id() -> bool {
+    let me = seed_tid()
+    seed_waits()
+    rt_load_u64(8u64, 0u64) == me
+}
+
+// The wait and the use are in two branches: the next round of the loop uses it after the wait.
+// finds std.rt.seed_loop_branches
+fn seed_loop_branches(n: u64) {
+    let tls = rt_tls_addr<RtTls>()
+    let i: u64 = 0u64
+    while i < n {
+        if i % 2u64 == 0u64 { seed_waits() } else { rt_store_u64(tls, 0u64, 1u64) }
+        i = i + 1u64
+    }
+}
+
+// The same with the loop two braces further out.
+// finds std.rt.seed_loop_outer
+fn seed_loop_outer(n: u64) {
+    let tls = rt_tls_addr<RtTls>()
+    while n > 0u64 {
+        if n == 1u64 { while seed_middle(1u64) == 0u64 { seed_waits(); break } } else { rt_store_u64(tls, 0u64, 1u64) }
+    }
+}
+
+// Made in the loop, once.
+// finds std.rt.seed_loop_lazy
+fn seed_loop_lazy(n: u64) {
+    let tls: u64 = 0u64
+    while n > 0u64 {
+        seed_waits()
+        if tls == 0u64 { tls = rt_tls_addr<RtTls>() }
+        rt_store_u64(tls, 0u64, 1u64)
+    }
+}
+
+// Ways that end only sometimes: an `??`, another arm of a `match`.
+// finds std.rt.seed_maybe_ends
+fn seed_maybe_ends(on: bool, n: Option<u64>) {
+    let tls = rt_tls_addr<RtTls>()
+    if on {
+        seed_waits()
+        let k: u64 = n ?? return
+    }
+    rt_store_u64(tls, 0u64, 1u64)
+}
+// finds std.rt.seed_arm_ends
+fn seed_arm_ends(n: u64) {
+    let tls = rt_tls_addr<RtTls>()
+    match n {
+        0u64 => seed_waits(),
+        _ => return,
+    }
+    rt_store_u64(tls, 0u64, 1u64)
+}
+
+// The use is an argument of the call that waits, and the loop calls again.
+// finds std.rt.seed_loop_argument
+fn seed_loop_argument(n: u64) {
+    let tls = rt_tls_addr<RtTls>()
+    loop { seed_middle(rt_load_u64(tls, 0u64)) }
+}
+
+// The wait is in the head of the loop.
+// finds std.rt.seed_loop_head
+fn seed_loop_head(n: u64) {
+    let tls = rt_tls_addr<RtTls>()
+    while rt_load_u64(tls, 0u64) != seed_middle(n) { seed_leaf(n) }
+}
+
+// The wait is followed by a `continue`: a next round comes, though the loop body ends in a `return` or a `break`.
+// finds std.rt.seed_retry_return
+fn seed_retry_return(n: u64) -> u64 {
+    let tls = rt_tls_addr<RtTls>()
+    loop {
+        let v = rt_load_u64(tls, 0u64)
+        if v == 0u64 {
+            seed_waits()
+            continue
+        }
+        return v
+    }
+}
+// finds std.rt.seed_retry_break
+fn seed_retry_break(n: u64) {
+    let tls = rt_tls_addr<RtTls>()
+    while n > 0u64 {
+        rt_store_u64(tls, 0u64, 1u64)
+        if n == 1u64 { seed_waits(); continue }
+        break
+    }
+}
+
+// The `continue` stands in a branch behind the wait, or behind a `??`.
+// finds std.rt.seed_retry_nested
+fn seed_retry_nested(n: u64) {
+    let tls = rt_tls_addr<RtTls>()
+    loop {
+        rt_store_u64(tls, 0u64, 1u64)
+        seed_waits()
+        if n == 1u64 { continue }
+        return
+    }
+}
+// finds std.rt.seed_retry_maybe
+fn seed_retry_maybe(n: Option<u64>) {
+    let tls = rt_tls_addr<RtTls>()
+    loop {
+        rt_store_u64(tls, 0u64, 1u64)
+        seed_waits()
+        let k: u64 = n ?? continue
+        break
+    }
+}
+
+// The `continue` passes by the line that reads the address again.
+// finds std.rt.seed_retry_passes_by
+fn seed_retry_passes_by(n: u64) {
+    let tls = rt_tls_addr<RtTls>()
+    loop {
+        rt_store_u64(tls, 0u64, 1u64)
+        if n == 1u64 { seed_waits(); continue }
+        tls = rt_tls_addr<RtTls>()
+    }
+}
+
+// The wait is in an inner loop, the `continue` belongs to the outer one.
+// finds std.rt.seed_retry_outer
+fn seed_retry_outer(n: u64) {
+    let tls = rt_tls_addr<RtTls>()
+    loop {
+        rt_store_u64(tls, 0u64, 1u64)
+        while n > 1u64 { seed_waits() }
+        if n == 1u64 { continue }
+        return
+    }
+}
+
+// The use is behind the loop. A `break`, or a next round that ends the loop, brings the address there.
+// finds std.rt.seed_retry_behind
+fn seed_retry_behind(n: u64) {
+    let tls = rt_tls_addr<RtTls>()
+    while n > 0u64 {
+        if n == 1u64 { seed_waits(); continue }
+        return
+    }
+    rt_store_u64(tls, 0u64, 1u64)
+}
+// finds std.rt.seed_break_behind
+fn seed_break_behind(n: u64) {
+    let tls = rt_tls_addr<RtTls>()
+    loop {
+        seed_waits()
+        if n == 1u64 { break }
+        return
+    }
+    rt_store_u64(tls, 0u64, 1u64)
+}

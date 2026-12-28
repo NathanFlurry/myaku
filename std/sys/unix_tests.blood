@@ -255,3 +255,20 @@ test "std.sys.Unix.Live fails ENOSYS off Linux and macOS" {
         }
     }
 }
+
+priv fn pair_end_is_open(_set: std.tasks.TaskSet<u64, u64>) -> bool needs { std.sys.Unix, std.sys.Net } {
+    try {
+        let (a, b) = std.sys.Unix.pair()?
+        std.sys.Net.close_quiet(move a)
+        std.sys.Net.close_quiet(move b)
+        true
+    } catch { _ => false }
+}
+
+// fork:fiber
+test "the owner of a task set uses Unix sockets, as it uses TCP ones" {
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert std.tasks.TaskSet.run<u64, u64, bool>(std.tasks.SetOpts {}, { move x => x }) { set => pair_end_is_open(set) }
+    }
+}

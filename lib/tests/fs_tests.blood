@@ -1,0 +1,21 @@
+/// Translated from tests/fs.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 2 tests: 1 translated, 1 dropped. The head of `fs_helpers_tests.blood` says what
+/// stands for Tokio's calls.
+///
+/// Dropped:
+/// - try_clone_should_preserve_max_buf_size: std cannot make a second descriptor for an open file, and a read has its limit
+///   in the call.
+namespace myaku_tokio_tests
+
+test "fs: path_read_write" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = files_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        scope {
+            let path = dir.join("bar")?
+            files_put(path, "bytes")?
+            assert files_hold(path, "bytes")
+        }
+    }
+}

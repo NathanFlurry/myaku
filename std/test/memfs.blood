@@ -212,6 +212,10 @@ pub layer std.sys.MemFs(): std.sys.Fs, std.sys.VolumeSwap {
         let k: str = std.sys.os_path_vkey(eff)?;
         try { memfs_locked_sync_dir(fs, k)? } catch { e => fail e.with_path(dir.display_safe()) }
     }
+    fn list_lossless_os(dir: std.path.OsPath) -> std.os.DirListing fails { std.sys.IoError } { // fork:fiber
+        let k: str = std.sys.os_path_vkey(dir)?; // fork:fiber
+        try { std.os.DirListing { entries: memfs_locked_list(fs, k)?, invalid: Vec.new() } } catch { e => fail e.with_path(dir.display_safe()) } // fork:fiber
+    } // fork:fiber
     fn mmap_ro_os(path: std.path.OsPath) -> std.ReadMap fails { std.sys.IoError } {
         let k: str = std.sys.os_path_vkey(path)?;
         let bytes: Vec<u8> = try { memfs_locked_mmap_bytes(fs, k)? } catch { e => fail e.with_path(path.display_safe()) };

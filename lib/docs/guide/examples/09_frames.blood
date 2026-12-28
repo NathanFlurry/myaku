@@ -1,0 +1,89 @@
+/// Frames over a byte stream: a read that is cut in the middle of a frame loses nothing, and a relay copies both ways.
+namespace guide09
+
+/// Waits up to `limit` for a frame. The part of a frame that has arrived stays in `frames`.
+fn frame_within(mut frames: myaku.io.FrameReader, from: myaku.io.PipeEnd, limit: std.time.Duration) -> str needs { std.sys.Poll } {
+    let frame = std.bytes.Bytes.new()
+    let got = myaku.time.timeout(limit) {
+        frames.read_frame({ buf, max => from.read(mut buf, max)? }, mut frame) catch { _ => false }
+    }
+    if got == .Some(true) { frame.to_str() catch { std.Malformed { .. } => "not text" } } else { "no whole frame, ${frames.unread()} bytes kept" }
+}
+
+/// Reads one frame that arrives in two halves, under a limit that is too short for the first try.
+fn in_two_halves(a: myaku.io.PipeEnd, b: myaku.io.PipeEnd) -> Vec<str> needs { std.sys.Poll } fails { myaku.Closed, std.tasks.Cancelled } {
+    let frames = myaku.io.FrameReader.new(myaku.io.FrameFormat {})
+    // Four bytes of length, then the text: the default format.
+    a.write([0, 0, 0, 5])?
+    a.write(b"he")?
+    let first = frame_within(mut frames, b, std.time.millis(100))
+    a.write(b"llo")?
+    let second = frame_within(mut frames, b, std.time.seconds(5))
+    [first, second]
+}
+
+/// Answers each frame with its length, until the other side is done.
+fn serve(client: myaku.io.PipeEnd) needs { std.sys.Poll } fails { myaku.Closed, myaku.io.BadFrame, std.tasks.Cancelled } {
+    let frames = myaku.io.FrameReader.new(myaku.io.FrameFormat { max_len: 1024 })
+    let answers = myaku.io.FrameWriter.new(myaku.io.FrameFormat {})
+    let frame = std.bytes.Bytes.new()
+    while frames.read_frame({ buf, max => client.read(mut buf, max)? }, mut frame)? {
+        answers.write_frame({ data => client.write_some(data)? }, "got ${frame.len()} bytes")?
+    }
+    client.finish()
+}
+
+/// Sends every line and says that no more will come.
+fn send_lines(server: myaku.io.PipeEnd, lines: Vec<str>) needs { std.sys.Poll } fails { myaku.Closed, myaku.io.BadFrame, std.tasks.Cancelled } {
+    let out = myaku.io.FrameWriter.new(myaku.io.FrameFormat {})
+    for line in lines { out.write_frame({ data => server.write_some(data)? }, line)? }
+    server.finish()
+}
+
+fn read_answers(server: myaku.io.PipeEnd) -> Vec<str> needs { std.sys.Poll } fails { myaku.Closed, myaku.io.BadFrame, std.tasks.Cancelled } {
+    let frames = myaku.io.FrameReader.new(myaku.io.FrameFormat {})
+    let frame = std.bytes.Bytes.new()
+    let answers: Vec<str> = []
+    while frames.read_frame({ buf, max => server.read(mut buf, max)? }, mut frame)? {
+        answers.push(frame.to_str() catch { std.Malformed { .. } => "not text" })
+    }
+    answers
+}
+
+/// Copies both ways until both streams have ended.
+fn relay(a: myaku.io.PipeEnd, b: myaku.io.PipeEnd) needs { std.sys.Poll } fails { myaku.Closed, std.tasks.Cancelled } {
+    let both_ways = myaku.io.TwoWay.new()
+    let _ = both_ways.copy_pipes(a, b)?
+}
+
+/// Client, relay and server at the same time. The client sends and reads at the same time too: with pipes this small,
+/// sending everything first would fill the way back and hang. If one of them fails, `all` cancels the others.
+fn all_four(client: myaku.io.PipeEnd, near: myaku.io.PipeEnd, far: myaku.io.PipeEnd, server: myaku.io.PipeEnd, lines: Vec<str>) -> Vec<str> needs { std.tasks.Tasks, std.sys.Poll } fails { myaku.Closed, myaku.io.BadFrame, std.tasks.Cancelled } {
+    let (_, _, _, answers) = all { serve(server)?, relay(near, far)?, send_lines(client, lines)?, read_answers(client)? }
+    answers
+}
+
+fn through_a_relay(lines: Vec<str>) -> Vec<str> needs { std.tasks.Tasks, std.sys.Poll } {
+    let (client, near) = myaku.io.pipe(16)
+    let (far, server) = myaku.io.pipe(16)
+    let got = all_four(client, near, far, server, lines) catch { _ => ["the connection failed"] }
+    client.close()
+    near.close()
+    far.close()
+    server.close()
+    got
+}
+
+fn say(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$line\n") }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.FiberTasks } {
+        let (a, b) = myaku.io.pipe(64)
+        let halves = in_two_halves(a, b) catch { _ => Vec.new<str>() }
+        for line in halves { say(line) }
+        a.close()
+        b.close()
+        for line in through_a_relay(["hi", "a line longer than the pipe is wide"]) { say(line) }
+        0
+    }
+}

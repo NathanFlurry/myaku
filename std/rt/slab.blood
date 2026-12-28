@@ -111,8 +111,8 @@ pub const SLAB_BITS_WORDS: u64 = 8u64;
 /// word, the whole word: a second free of the same block finds its bit set and traps `double_free`
 /// before it can count the slab empty under a block still in use. [[slab_mark_remote]] sets the bit
 /// with a compare-and-set, so a second free leaves the word exactly as it found it and no bit ever
-/// carries into its neighbour. A block a peer freed is never handed out again (its free counts in
-/// `SLAB_REMOTE`), so a set bit always means freed. Eight words, the header's last 64 bytes; a
+/// carries into its neighbour. A set bit always means freed: the owner moves it to `SLAB_BITS` when it
+/// takes the block back ([[slab_collect]]), before the block is handed out again. fork:fiber. Eight words, the header's last 64 bytes; a
 /// class-0 slab's 504 blocks fill seven of them and 56 bits of the last.
 pub const SLAB_RFREED: u64 = 192u64;
 pub const SLAB_RFREED_PER: u64 = 64u64;
@@ -729,7 +729,7 @@ priv fn slab_pop(s: u64, k: u64, scrub: bool) -> u64 {
 }
 
 /// The first of class `k`'s filled slabs, among the next [[SLAB_SCAN]], every block of which came
-/// back; zero when none did, and the ring then starts the next look where this one stopped.
+/// back, or enough of them ([[slab_collect]], fork:fiber); zero when none did, and the ring then starts the next look where this one stopped.
 @overflow(trap)
 priv fn slab_find_empty(table: u64, k: u64) -> u64 {
     let cell: u64 = slab_cell(k, SLAB_FULL)
@@ -737,7 +737,7 @@ priv fn slab_find_empty(table: u64, k: u64) -> u64 {
     if head == 0u64 { 0u64 } else {
         loop (s: u64 = head, left: u64 = SLAB_SCAN) {
             if left == 0u64 { rt_store_u64(table, cell, s); break 0u64 }
-            else if slab_empty(s) { break s }
+            else if slab_empty(s) || (slab_collect_due(s, k) && slab_collect(s, k)) { break s } // fork:fiber
             else {
                 let next: u64 = rt_load_u64(s, SLAB_NEXT)
                 if next == head { break 0u64 } else { continue(next, left - 1u64) }
@@ -756,15 +756,19 @@ priv fn slab_next(table: u64, k: u64, scrub: bool) -> u64 {
     if avail != 0u64 {
         ring_unlink(table, k, SLAB_AVAIL, avail)
         if slab_empty(avail) { slab_check_listed(avail, k, scrub); slab_clear(avail) }
+        else if slab_collect_due(avail, k) { let _ = slab_collect(avail, k) } // fork:fiber
         avail
     } else {
         let empty: u64 = slab_find_empty(table, k)
         if empty != 0u64 {
             ring_unlink(table, k, SLAB_FULL, empty)
-            slab_check_listed(empty, k, scrub)
-            slab_clear(empty)
+            if slab_empty(empty) { slab_check_listed(empty, k, scrub); slab_clear(empty) } // fork:fiber
             empty
-        } else { slab_fresh(table, k, scrub) }
+        } else {
+            // One the thread kept first, then one another thread gave up, then a new one. fork:fiber
+            let shared: u64 = if rt_load_u64(table, SLAB_KEPT_AT) == 0u64 { slab_adopt(table, k) } else { 0u64 }
+            if shared != 0u64 { shared } else { slab_fresh(table, k, scrub) }
+        }
     }
 }
 
@@ -844,8 +848,9 @@ priv fn slab_give(k: u64, addr: u64, scrub: bool) {
         std.sync.fence(std.sync.Ordering.SeqCst)
         if slab_listed(s, addr, k) { rt_trap(TRAP_DOUBLE_FREE, 0u64) }
         if scrub { rt_scrub_fill(addr, alloc_size(k)) }
+        if slab_share_due(s, k) { slab_give_share(s); return () } // fork:fiber
         let prev: i64 = rt_atomic_add_i64(s, SLAB_REMOTE, 1)
-        if prev == -1 { slab_release(s) }
+        if prev == -1 { slab_give_last(s) } // fork:fiber
     }
 }
 
@@ -918,6 +923,7 @@ priv fn slab_abandon(s: u64) {
     slab_check_listed(s, slab_class(s), rt_scrub_enabled())
     let out: u64 = rt_load_u64(s, SLAB_OUT)
     rt_atomic_store_u64(s, SLAB_OWNER, 0u64)
+    if slab_share_abandoned(s, slab_class(s), out) { return () } // fork:fiber
     if rt_atomic_add_i64(s, SLAB_REMOTE, 0 - out.to_i64()) == out.to_i64() {
         slab_release(s)
     } else {

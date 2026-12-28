@@ -353,6 +353,8 @@ priv fn uring_fake_cq_state(u: std.sys.Uring) -> (u32, u32, u16, bool) {
 priv fn uring_drain_leading_wake(mut u: std.sys.Uring) -> (bool, bool) { u.drain_leading_wake_cqes() }
 priv fn uring_scan_wake(mut u: std.sys.Uring) -> (u32, bool) { u.scan_wake_cqes() }
 priv fn uring_rewind_cancel_poll(mut u: std.sys.Uring) { u.rewind_unsubmitted_cancel_poll() }
+/// Gives the ring the wake cell a thread's wait would make, with its cancel poll queued if `poll`. fork:fiber
+priv fn uring_make_wake_cell(mut u: std.sys.Uring, poll: bool) -> u64 { let cell = u.ensure_cancel_wake_cell(); if !poll || u.ensure_cancel_poll_queued(cell) { cell } else { 0u64 } } // fork:fiber
 priv fn uring_fake_insert_send(mut u: std.sys.Uring, move tx: std.bytes.Bytes, user_data: u64) -> u32 {
     let (slot, _, _): (u32, u64, u32) = u.sends.insert(move tx, 0u64, user_data);
     slot
@@ -530,6 +532,19 @@ priv fn uring_try_setup(params_addr: u64, sq_entries: u32, flags: u32) -> i32 {
     }
 }
 
+// fork:fiber
+/// A ring that takes calls from any thread, one at a time, for a task that may move. The first ring only asks whether
+/// the kernel knows `SINGLE_ISSUER`, as [[uring_open_with_entries]] requires, and is closed at once.
+///
+/// Without `COOP_TASKRUN` too: with it a completion waits until the thread that submitted enters the kernel again,
+/// which may be long after the task has left that thread, if another task computes there.
+priv fn uring_setup_any_thread(scratch: u64, requested_sq: u32, flags: u32) -> i32 {
+    let probe: i32 = uring_try_setup(scratch, requested_sq, flags)
+    if probe < 0 { return probe }
+    uring_close_raw_fd(probe)
+    uring_try_setup(scratch, requested_sq, flags & ~URING_SETUP_SINGLE_ISSUER)
+}
+
 priv fn uring_unmap_if(addr: u64, sz: u64) {
     if !std.os.linux() { return }
     if addr != 0u64 && addr != std.rt.MAP_FAILED && sz > 0u64 {
@@ -557,8 +572,11 @@ priv fn uring_open_with_entries(listener: std.sys.NativeSocketFd, requested_sq: 
     // (plus PBUF_RING registration below) ensures older kernels (e.g. 5.19) fall back to epoll.
     let base_flags: u32 = URING_SETUP_SINGLE_ISSUER | URING_SETUP_SUBMIT_ALL | URING_SETUP_CQSIZE;
     let defer_taskrun: bool = true;
-    let fd: i32 = uring_try_setup(scratch, requested_sq, base_flags | URING_SETUP_DEFER_TASKRUN);
-    if fd == -std.os.EINVAL {
+    // Not on cheap tasks: epoll hears of such a ring's completions late ([[std.sys.Uring.submit_and_wait_fiber]]). fork:fiber
+    let cheap: bool = std.rt.fiber_sched_here() != 0u64 || std.rt.fiber_gate(); // fork:fiber
+    let fd: i32 = if cheap { uring_setup_any_thread(scratch, requested_sq, base_flags) } else { uring_try_setup(scratch, requested_sq, base_flags | URING_SETUP_DEFER_TASKRUN) }; // fork:fiber
+    if cheap { defer_taskrun = false } // fork:fiber
+    if fd == -std.os.EINVAL && !cheap { // fork:fiber
         defer_taskrun = false;
         fd = uring_try_setup(scratch, requested_sq, base_flags | URING_SETUP_COOP_TASKRUN | URING_SETUP_TASKRUN_FLAG);
     }
@@ -1679,6 +1697,7 @@ priv fn std.sys.Uring.submit_and_wait_loop(
         let cur_state: u8 = std.rt.cancel_scope_state();
         let cancelled_once: bool = cur_state == std.rt.CANCEL_SCOPE_CANCELLED;
         if cancelled_once && entered {
+            std.rt.cancel_notice(); // fork:fiber
             break -std.os.EINTR
         }
         let wait_min: u32 = if wake_cqes == 0u32 {
@@ -1728,7 +1747,8 @@ priv fn std.sys.Uring.submit_and_wait_loop(
         if got == -std.os.EINTR {
             break -std.os.EINTR
         }
-        let timed_out: bool = slice_ns > 0u64 && got == -URING_LINUX_ETIME;
+        // fork:fiber Linux answers 0 and not ETIME when the slice ends with some completions there but fewer than asked for.
+        let timed_out: bool = slice_ns > 0u64 && (got == -URING_LINUX_ETIME || (got == 0 && to_submit == 0u32)); // fork:fiber
         if got < 0 && !timed_out {
             break got
         }
@@ -1752,6 +1772,7 @@ priv fn std.sys.Uring.submit_and_wait_loop(
             if slice_expired && pool_slice > 0u64 {
                 std.rt.pool_block_hint();
             }
+            std.rt.cancel_notice(); // fork:fiber
             break -std.os.EINTR
         }
         if non_wake_ready >= eff_min || cq_full {
@@ -1806,6 +1827,50 @@ priv fn std.sys.Uring.submit_and_wait_blocking(mut u: std.sys.Uring, min_complet
     u.submit_and_wait_loop(min_complete, caller_to_submit, flags, 0u64, init_wake_cqes)
 }
 
+// fork:fiber
+/// The wait of [[std.sys.Uring.submit_and_wait]] on a cheap task: enters the kernel without waiting and parks on the
+/// ring's descriptor, so the other tasks of the scheduler run. A cancel answers `-EINTR` unless enough completions
+/// have come. In a scope that was cancelled before, it waits one slice at most, as the wait of a thread does. What
+/// the kernel refuses at the wait is the answer too.
+///
+/// A ring with `DEFER_TASKRUN` tells epoll of a socket's completion only 24 to 60 ms after it (Linux 6.12, with an
+/// `eventfd` as well), so [[std.sys.Uring.open]] leaves that flag out on cheap tasks. A ring that was opened outside
+/// them has it: its wait looks again after each slice.
+///
+/// A task may go on under another scheduler, so a ring that is opened on cheap tasks takes calls from any thread
+/// ([[uring_setup_any_thread]]). One that was opened outside them takes calls from that thread alone: open the ring in
+/// the task that uses it.
+///
+/// Rejected: a helper thread for the wait, which costs a switch of threads for each.
+@overflow(wrap)
+priv fn std.sys.Uring.submit_and_wait_fiber(mut u: std.sys.Uring, min_complete: u32, flags: u32) -> i32 {
+    // A thread that waited in this ring may have left its own cancel poll in it. Its late completion must be out
+    // of the way before a caller's timeout is submitted, which any completion ends.
+    if u.cancel_poll_armed && uring_wake_cell_has_cancel(u.cancel_wake_cell) { let _ = u.flush_cq_events() }
+    let cap: u32 = u.cq_mask + 1u32
+    let want: u32 = if min_complete > cap { cap } else { min_complete }
+    let late: bool = std.rt.cancel_scope_state() == std.rt.CANCEL_SCOPE_CANCELLED
+    let until: u64 = if late { std.rt.monotonic_ns() + CANCEL_POLL_SLICE_NS } else { std.u64.MAX }
+    loop (submitted: u32 = 0u32, last: bool = false) {
+        if u.sq_pending > 0u32 { std.rt.atomic_store_at<u32>(u.sq_tail_ptr, u.sq_tail_local, std.sync.Ordering.Release) }
+        let (got, consumed): (i32, u32) = u.enter_once(u.sq_pending, 0u32, flags, 0u64)
+        let sum: u32 = submitted + consumed
+        if got == -std.os.EINTR { continue(sum, last) }
+        u.cq_tail_cached = std.rt.atomic_load_at<u32>(u.cq_tail_ptr, std.sync.Ordering.Acquire)
+        if got < 0 { break got }
+        let own: u32 = if u.cancel_wake_cell != 0u64 { let _ = u.drain_leading_wake_cqes(); let (n, _) = u.scan_wake_cqes(); n } else { 0u32 }
+        let ready: u32 = u.cq_tail_cached - u.cq_head_local
+        if ready - own >= want || ready >= cap || u.sq_pending > 0u32 { break sum.to_i32() }
+        if last { std.rt.cancel_notice(); break -std.os.EINTR }
+        let left: u64 = if late { until.saturating_sub(std.rt.monotonic_ns()) } else if u.defer_taskrun { CANCEL_POLL_SLICE_NS } else { std.u64.MAX }
+        if left == 0u64 { continue(sum, true) }
+        let events: u64 = 1u64 | std.rt.FIBER_FD_TRIED | (if late { 0u64 } else { std.rt.FIBER_FD_CANCEL })
+        let end: u64 = std.rt.det_sched_dispatch(std.rt.FIBER_OP_WAIT_FD, std.rt.det_sched_slot(), u.fd.to_u64(), events, left)
+        if (end & std.rt.FIBER_FD_ERRNO) != 0u64 { break -(end & 0xFFFF_FFFFu64).to_i32() }
+        continue(sum, end == std.rt.FIBER_FD_CANCELLED)
+    }
+}
+
 /// Publishes all recycled provided buffers and queued SQEs, calls `io_uring_enter` waiting for at
 /// least `min_complete` CQEs, and refreshes the cached CQ tail.
 ///
@@ -1830,6 +1895,8 @@ priv fn std.sys.Uring.submit_and_wait_blocking(mut u: std.sys.Uring, min_complet
 @overflow(wrap)
 pub fn std.sys.Uring.submit_and_wait(mut u: std.sys.Uring, min_complete: u32) -> i32 {
     if !std.os.linux() || u.fd < 0 { return -std.os.EBADF }
+    // A call that waits for nothing, or finds its completions there, never parks: a loop of them must give way. fork:fiber
+    std.rt.fiber_budget_tick() // fork:fiber
     std.rt.atomic_store_at<u32>(u.cq_head_ptr, u.cq_head_local, std.sync.Ordering.Release);
     u.publish_pbuf();
     let to_submit: u32 = u.sq_pending;
@@ -1859,6 +1926,7 @@ pub fn std.sys.Uring.submit_and_wait(mut u: std.sys.Uring, min_complete: u32) ->
         u.cq_tail_cached = std.rt.atomic_load_at<u32>(u.cq_tail_ptr, std.sync.Ordering.Acquire);
         return rc
     }
+    if std.rt.fiber_sched_here() != 0u64 { return u.submit_and_wait_fiber(min_complete, flags) } // fork:fiber
     let init_state: u8 = std.rt.cancel_scope_state();
     let tok: std.rt.BlockToken = std.rt.enter_blocking(.Syscall);
     defer std.rt.exit_blocking(tok);

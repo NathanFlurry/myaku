@@ -1,0 +1,180 @@
+/// The lists a scope's waiters are on, and the waits of `std.sync` and errors of `std.sys` that tell a cancelled
+/// scope apart.
+///
+/// A cancel must reach every wait of its scope, so each wait links a node where the cancel finds it. With one list
+/// behind one lock, all the tasks that sleep in a scope took that lock twice a sleep. So a scope has
+/// [[CANCEL_LISTS]] lists, each with a lock of its own, and a task links on the list of the scheduler it runs on. The rule
+/// that keeps a wake from being lost:
+///
+/// 1. A node remembers which list it is on, because its task may run on another scheduler when it unlinks.
+/// 2. A cancel sets the scope's `fired` before it visits the lists.
+/// 3. A new node checks `fired` after it has linked.
+///
+/// So either the cancel finds the node, or the node sees the cancel and fails at once. Both write first and read
+/// after, all four `SeqCst`: of a node's `head` and the cancel's `fired` at least one is seen by the other side, and
+/// a cancel may pass by a list whose head is 0 without taking its lock.
+///
+/// Threads, the BIR VM and a wait inside an `@export` frame use the scope's own `waiters` under the scope's lock, as
+/// upstream does: a trap in such a frame has to find the lock it held, and a lock here names no owner. A task below a
+/// catch point ([[std.rt.trap_catch]]) uses the lists like any other, and its node is on the chain that a trap unwinds.
+///
+/// Locks are taken from the scope's own down to a list's, never the other way round. Nothing parks or traps while it holds a
+/// list's lock, so a scheduler that finds it taken waits for a few memory accesses of another.
+namespace std.tasks
+
+/// Lists of a scope. They lie in the scope's frame, so a sleep allocates nothing, and each takes 16 bytes of it. With more
+/// schedulers than this, some share a list.
+priv const CANCEL_LISTS: u64 = 8u64
+priv const CANCEL_LIST_BYTES: u64 = 16u64
+/// In a list: a `u32` lock, then the first node.
+priv const CANCEL_LIST_HEAD: u64 = 8u64
+/// Most nodes a cancel takes off a list before it lets another scheduler have the lock.
+priv const CANCEL_LIST_CHUNK: u64 = 256u64
+
+/// `@interior_mut`: written through its address.
+@interior_mut
+priv struct CancelLists { words: [u64; 16] = [0u64; 16] }
+priv fn cancel_lists_addr(l: CancelLists) -> u64 = @intrinsic("atomic_addr")
+
+/// In a scheduler's page: 1 more than its number, `0` before its first wait. And the count they are taken from, in the
+/// page the schedulers share. A number and not the page's address: two addresses may fall on one list.
+pub const std.rt.FS_CANCEL_NUMBER: u64 = 1760u64
+pub const std.rt.FG_CANCEL_NUMBERS: u64 = 6848u64
+
+priv fn cancel_list_at(hub_a: u64, i: u64) -> u64 {
+    let hs: view CancelHubSlot = cancel_hub_slot_view_at(hub_a)
+    cancel_hub_lists(hs.inner) + i * CANCEL_LIST_BYTES
+}
+priv fn cancel_hub_lists(h: CancelHub) -> u64 { cancel_lists_addr(h.lists) }
+
+/// The list of the hub at `hub_a` that the running stackful task links on; `0` for the hub's own.
+priv fn cancel_list_here(hub_a: u64) -> u64 {
+    let s = std.rt.fiber_sched_here()
+    if s == 0u64 || std.rt.task_tls_read(std.sync.TLS_EXPORT_DEPTH) & 0xFFFF_FFFFu64 != 0u64 { return 0u64 }
+    let mine = std.rt.atomic_load_at<u64>(s + std.rt.FS_CANCEL_NUMBER, std.sync.Ordering.Relaxed)
+    let number = if mine != 0u64 { mine - 1u64 } else { cancel_list_number(s) }
+    cancel_list_at(hub_a, number % CANCEL_LISTS)
+}
+
+@cold
+priv fn cancel_list_number(s: u64) -> u64 {
+    let shared = std.rt.atomic_load_at<u64>(std.rt.root_at(std.rt.ROOT_FIBER_SHARED), std.sync.Ordering.Acquire)
+    let number = std.rt.atomic_fetch_add_at<u64>(shared + std.rt.FG_CANCEL_NUMBERS, 1u64, std.sync.Ordering.Relaxed)
+    std.rt.atomic_store_at<u64>(s + std.rt.FS_CANCEL_NUMBER, number + 1u64, std.sync.Ordering.Relaxed)
+    number
+}
+
+/// The end of [[cancel_wait_link]] for a node on a list, whose words are set.
+priv fn cancel_list_link(tok: CancelToken, node_a: u64, hub_a: u64, list_a: u64) -> u8 {
+    cancel_hub_ensure_linked(hub_a)
+    let ha = cancel_hub_addrs(hub_a)
+    let wn = cancel_wait_node_addrs(node_a)
+    let head_a = list_a + CANCEL_LIST_HEAD
+    std.rt.mutex_lock_raw(list_a)
+    let first = std.rt.atomic_load_at<u64>(head_a, std.sync.Ordering.Relaxed)
+    std.rt.atomic_store_at<u64>(wn.next_a, first, std.sync.Ordering.Relaxed)
+    if first != 0u64 { std.rt.atomic_store_at<u64>(cancel_wait_node_addrs(first).prev_a, node_a, std.sync.Ordering.Relaxed) }
+    std.rt.atomic_store_at<u64>(head_a, node_a, std.sync.Ordering.SeqCst)
+    // Rule 3. Under the lock, so a cancel that comes now has not touched the node and nothing of it needs to be undone.
+    let late = std.rt.atomic_load_at<u32>(ha.fired_a, std.sync.Ordering.SeqCst) != 0u32 || det_is_cancelled(tok)
+    if late { cancel_wait_unlink_from(head_a, wn, node_a) }
+    std.rt.mutex_unlock_raw(list_a)
+    if !late { return CANCEL_LINK_LINKED }
+    std.rt.atomic_store_at<u64>(wn.linked_hub_a, 0u64, std.sync.Ordering.Release)
+    CANCEL_LINK_CANCELLED
+}
+
+/// Takes the node at `node_a` off its list unless a cancel already has. The caller then waits for that cancel's wake.
+priv fn cancel_list_unlink(wn: CancelWaitNodeAddrs, node_a: u64, list_a: u64) {
+    if (std.rt.atomic_load_at<u64>(wn.linked_hub_a, std.sync.Ordering.Acquire) & CANCEL_WAIT_DETACHED_BIT) == 0u64 {
+        std.rt.mutex_lock_raw(list_a)
+        // Asked again under the lock, where a cancel sets it.
+        if (std.rt.atomic_load_at<u64>(wn.linked_hub_a, std.sync.Ordering.Relaxed) & CANCEL_WAIT_DETACHED_BIT) == 0u64 {
+            cancel_wait_unlink_from(list_a + CANCEL_LIST_HEAD, wn, node_a)
+        }
+        std.rt.mutex_unlock_raw(list_a)
+    }
+    std.rt.atomic_store_at<u64>(wn.linked_hub_a, 0u64, std.sync.Ordering.Release)
+}
+
+/// The part of [[cancel_hub_detach_tree]] for the lists: moves their nodes onto the chain `acc` and answers its new
+/// head. The hub's lock is held and its `fired` is set. Between two chunks a waiter may take its node off itself.
+priv fn cancel_lists_detach(hub_a: u64, acc: u64) -> u64 {
+    // No list has a node there, and an address is no number to count from.
+    if std.perf.steps() != 0u64 { return acc }
+    let out = acc
+    for i in 0u64..CANCEL_LISTS {
+        let list_a = cancel_list_at(hub_a, i)
+        while std.rt.atomic_load_at<u64>(list_a + CANCEL_LIST_HEAD, std.sync.Ordering.SeqCst) != 0u64 {
+            out = cancel_list_detach_some(hub_a, list_a, out)
+        }
+    }
+    out
+}
+
+/// Whether no node is on a list of the hub at `hub_a`.
+priv fn cancel_lists_empty(hub_a: u64) -> bool {
+    if std.perf.steps() != 0u64 { return true }
+    loop (i: u64 = 0u64) {
+        if i == CANCEL_LISTS { break true }
+        if std.rt.atomic_load_at<u64>(cancel_list_at(hub_a, i) + CANCEL_LIST_HEAD, std.sync.Ordering.Acquire) != 0u64 { break false }
+        continue(i + 1u64)
+    }
+}
+
+/// Whether nobody is on a list of the hub at `hub_a` or still holds its lock. The head is read first: a waiter clears it and
+/// then gives the lock back, so a free lock after an empty head means that nobody writes to the list any more.
+priv fn cancel_lists_idle(hub_a: u64) -> bool {
+    if !cancel_lists_empty(hub_a) { return false }
+    if std.perf.steps() != 0u64 { return true }
+    loop (i: u64 = 0u64) {
+        if i == CANCEL_LISTS { break true }
+        if std.rt.atomic_load_at<u32>(cancel_list_at(hub_a, i), std.sync.Ordering.Acquire) != 0u32 { break false }
+        continue(i + 1u64)
+    }
+}
+
+priv fn cancel_list_detach_some(hub_a: u64, list_a: u64, acc: u64) -> u64 {
+    std.rt.mutex_lock_raw(list_a)
+    let out = cancel_list_detach_locked(hub_a, list_a, acc)
+    std.rt.mutex_unlock_raw(list_a)
+    out
+}
+
+/// One chunk of [[cancel_lists_detach]] off the list at `list_a`, whose lock is held.
+priv fn cancel_list_detach_locked(hub_a: u64, list_a: u64, acc: u64) -> u64 {
+    let head_a = list_a + CANCEL_LIST_HEAD
+    loop (cur: u64 = std.rt.atomic_load_at<u64>(head_a, std.sync.Ordering.Relaxed), out: u64 = acc, taken: u64 = 0u64) {
+        if cur == 0u64 || taken == CANCEL_LIST_CHUNK {
+            if cur != 0u64 { std.rt.atomic_store_at<u64>(cancel_wait_node_addrs(cur).prev_a, 0u64, std.sync.Ordering.Relaxed) }
+            std.rt.atomic_store_at<u64>(head_a, cur, std.sync.Ordering.SeqCst)
+            break out
+        }
+        let wn = cancel_wait_node_addrs(cur)
+        let next = std.rt.atomic_load_at<u64>(wn.next_a, std.sync.Ordering.Relaxed)
+        std.rt.atomic_store_at<u32>(wn.firing_a, 1u32, std.sync.Ordering.Relaxed)
+        std.rt.atomic_store_at<u64>(wn.prev_a, 0u64, std.sync.Ordering.Relaxed)
+        std.rt.atomic_store_at<u64>(wn.next_a, out, std.sync.Ordering.Relaxed)
+        std.rt.atomic_store_at<u64>(wn.linked_hub_a, hub_a | CANCEL_WAIT_DETACHED_BIT, std.sync.Ordering.Release)
+        continue(next, cur, taken + 1u64)
+    }
+}
+
+/// `ECANCELED`: 125 on Linux, 89 on macOS.
+priv const CANCELED_LINUX: i32 = 125
+priv const CANCELED_MACOS: i32 = 89
+
+/// [[std.sync.Semaphore.acquire]], failing without the permits once the calling task's scope is cancelled.
+pub fn std.sync.Semaphore.acquire_cancel(s: std.sync.Semaphore, n: u64) fails { Cancelled } {
+    if !std.rt.sem_acquire_or_cancelled(s, n) { fail Cancelled {} }
+}
+
+/// [[std.sync.Latch.wait]], failing once the calling task's scope is cancelled.
+pub fn std.sync.Latch.wait_cancel(l: std.sync.Latch) fails { Cancelled } {
+    if !std.rt.latch_wait_or_cancelled(l) { fail Cancelled {} }
+}
+
+/// Whether the operation ended because the scope around it was cancelled, not because it failed.
+pub fn std.sys.IoError.is_cancelled(e: std.sys.IoError) -> bool {
+    e.kind is .Other { code } && (code == CANCELED_LINUX || code == CANCELED_MACOS)
+}

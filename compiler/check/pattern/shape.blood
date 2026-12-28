@@ -63,7 +63,7 @@ priv fn pat_peel_nominal_at(env: Env, mut s: State, peeled: blood.TyId, slot: bl
             return false
         }
     }
-    if n >= 128 { fail gap(at, blood.Feature.Ownership) }
+    if n >= 128 { fail over_type_limit(env, at, blood.BudgetLimit.TypeNest, slot)? }
     let sig = nominal_sig_view(env, slot, at)?
     pat_peel_nominal(env, mut s, sig, peeled, slot, args, only_variant, at, mut peel)?
 }

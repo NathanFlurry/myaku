@@ -60,7 +60,7 @@ test "a mutable slice crosses a trampoline without readonly, a record slot takes
     assert ir.contains("store i64 %p1, ptr %pa1, align 4")
     assert ir.contains("ptr nonnull align 4 %pa1") && !ir.contains("readonly align 4 %pa1")
     assert !ir.contains("@__blood_cbctx_")
-    assert ir.contains("%cb_base_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_base)") && ir.contains("%cb_base_in = load ptr, ptr %cb_base_p") && ir.contains("%cb_arena_owned = icmp eq ptr %cb_base_in, null")
+    assert ir.contains("%cb_base_p = ${tls_addr_call(RtMode.Program, LlvmTarget.X86_64Linux, "@__blood_arena_base")}") && ir.contains("%cb_base_in = load ptr, ptr %cb_base_p") && ir.contains("%cb_arena_owned = icmp eq ptr %cb_base_in, null")
     assert ir.contains("call void @__blood_cb_arena_exit()")
     assert tracked_meta(memo).tls.contains("@__blood_arena_wm") && tracked_meta(memo).tls.contains("@__blood_arena_base")
 }
@@ -330,9 +330,10 @@ test "a trampoline checks mut slices and %sret for overlap, traps a length or po
         push_unit_typedefs(mut full, m, mut memo, [3u32], [], [])?
         full.push("$DECL_TLS_ADDR\n$DECL_UMUL_OVF_I64\n$DECL_UADD_OVF_I64\ndeclare void @__blood_trap_assertion_failed(ptr) cold noreturn nounwind\n")
         full.push("@__blood_rt_tls = dso_local thread_local(initialexec) global { i64, [63 x i64] } { i64 ${std.rt.TLS_FLAG_EXT_512}, [63 x i64] zeroinitializer }, align 16\n")
+        full.push("@__blood_export_jmp = dso_local thread_local(initialexec) global ptr null, align 8\n") // fork:fiber
         full.push("${memo_blame_symbol(m, memo, 1)?} = private constant [2 x i8] c\"f\\00\"\n")
         let seen: Vec<str> = []
-        for s in traps.sites { if !seen.contains(s.key) { seen.push(s.key.clone()); if s.key != "@__blood_rt_tls" { full.push(s.text) } } }
+        for s in traps.sites { if !seen.contains(s.key) { seen.push(s.key.clone()); if s.key != "@__blood_rt_tls" && s.key != "@__blood_export_jmp" { full.push(s.text) } } }
         let sig = llvm_signature(for_function(m, mut memo.abi, m.functions[0].function))
         full.push("define internal fastcc void ${memo_fn_symbol(m, memo, 1)?}(${c_join(sig.params)}) #0 {\nentry:\n  ret void\n}\n$ir")
         full.push("define void @w06c_cb(ptr %s, ptr %a, i64 %al, ptr %b, i64 %bl) #0 {\nentry:\n  call void @__blood_cb_${memo_cb_tag(m, memo, 1)?}(ptr sret(${c_agg_type_name(m, mut memo, 0)?}) %s, ptr %a, i64 %al, ptr %b, i64 %bl)\n  ret void\n}\n$UNIT_ATTRS")
@@ -457,9 +458,10 @@ test "a C callback's lone slice traps a bool byte past 1, a length whose bytes o
         assert cc != ""
         let full: str = "$DECL_TLS_ADDR\n$DECL_UMUL_OVF_I64\n$DECL_UADD_OVF_I64\ndeclare void @__blood_trap_assertion_failed(ptr) cold noreturn nounwind\n"
         full.push("@__blood_rt_tls = dso_local thread_local(initialexec) global { i64, [63 x i64] } { i64 ${std.rt.TLS_FLAG_EXT_512}, [63 x i64] zeroinitializer }, align 16\n")
+        full.push("@__blood_export_jmp = dso_local thread_local(initialexec) global ptr null, align 8\n") // fork:fiber
         for d in [1u32, 2u32] { full.push("${memo_blame_symbol(m, memo, d)?} = private constant [2 x i8] c\"f\\00\"\n") }
         let seen: Vec<str> = []
-        for s in traps.sites { if !seen.contains(s.key) { seen.push(s.key.clone()); if s.key != "@__blood_rt_tls" { full.push(s.text) } } }
+        for s in traps.sites { if !seen.contains(s.key) { seen.push(s.key.clone()); if s.key != "@__blood_rt_tls" && s.key != "@__blood_export_jmp" { full.push(s.text) } } }
         for d in [1u32, 2u32] {
             let sig = llvm_signature(for_function(m, mut memo.abi, m.functions[(d - 1u32).to_u64()].function))
             full.push("define internal fastcc void ${memo_fn_symbol(m, memo, d)?}(${c_join(sig.params)}) #0 {\nentry:\n  ret void\n}\n")

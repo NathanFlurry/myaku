@@ -455,8 +455,8 @@ test "short-body and short-tag tails with an interior lost sector fail Corrupt, 
 
 test "WalWriter.take_over discards outgoing staged Async bytes and keeps the larger WAL scratch buffers" {
     provide { std.sim.SimDisk, std.sys.SimFs } {
-        std.sys.Fs.write("/to_w1", wal_encode_seg_header(1u32, 1u64))?
-        std.sys.Fs.write("/to_w2", wal_encode_seg_header(2u32, 1u64))?
+        std.sys.Fs.write("/to_w1", wal_encode_seg_header_kind(1u32, 1u64, WAL_SEG_PLAIN))?
+        std.sys.Fs.write("/to_w2", wal_encode_seg_header_kind(2u32, 1u64, WAL_SEG_PLAIN))?
         let w1: WalWriter = kv.internal.wal_open("/to_w1", 1u32, ChecksumKind.Xxh64, WAL_SEG_HEADER_LEN)?
         let big: Vec<u8> = Vec.filled<u8>(70_000u64, 0x5au8)
         let work: Result<(), Error> = try {
@@ -486,8 +486,8 @@ test "WalWriter.take_over discards outgoing staged Async bytes and keeps the lar
 
 test "WalWriter.take_over preserves incoming staged Async frames across sync_stable and recovery" {
     provide { std.sim.SimDisk, std.sys.SimFs } {
-        std.sys.Fs.write("/to_keep_w1", wal_encode_seg_header(1u32, 1u64))?
-        std.sys.Fs.write("/to_keep_w2", wal_encode_seg_header(2u32, 1u64))?
+        std.sys.Fs.write("/to_keep_w1", wal_encode_seg_header_kind(1u32, 1u64, WAL_SEG_PLAIN))?
+        std.sys.Fs.write("/to_keep_w2", wal_encode_seg_header_kind(2u32, 1u64, WAL_SEG_PLAIN))?
         let w1: WalWriter = kv.internal.wal_open("/to_keep_w1", 1u32, ChecksumKind.Xxh64, WAL_SEG_HEADER_LEN)?
         let old_val: Vec<u8> = Vec.filled<u8>(4096u64, 0x33u8)
         let work: Result<(), Error> = try {
@@ -518,7 +518,7 @@ test "WalWriter.take_over preserves incoming staged Async frames across sync_sta
         let old_bytes: Vec<u8> = std.sys.Fs.read("/to_keep_w1")?
         assert old_bytes.len() == WAL_SEG_HEADER_LEN
         let new_bytes: Vec<u8> = std.sys.Fs.read("/to_keep_w2")?
-        let (scan, frames, body) = wal_scan_and_collect(new_bytes.view_of()[WAL_SEG_HEADER_LEN..new_bytes.len()], 0u64)?
+        let (scan, frames, body) = wal_scan_and_collect(new_bytes.view_of()[WAL_SEG_HEADER_LEN..new_bytes.len()], 0u64, false)?
         assert scan.frame_count == 3u64 && scan.last_seq == 3u64 && !scan.had_torn_tail
         let mem: MemTable = MemTable.new()
         let bslice: [u8] = body.view_of()
@@ -558,10 +558,10 @@ test "WalWriter.take_over drops scratch buffers past WAL_SCRATCH_RETAIN_CAP" {
     assert over_a.cap() == 0u64
 
     provide { std.sim.SimDisk, std.sys.SimFs } {
-        std.sys.Fs.write("/to_cap_1", wal_encode_seg_header(1u32, 1u64))?
-        std.sys.Fs.write("/to_cap_2", wal_encode_seg_header(2u32, 1u64))?
-        std.sys.Fs.write("/to_cap_3", wal_encode_seg_header(3u32, 1u64))?
-        std.sys.Fs.write("/to_cap_4", wal_encode_seg_header(4u32, 1u64))?
+        std.sys.Fs.write("/to_cap_1", wal_encode_seg_header_kind(1u32, 1u64, WAL_SEG_PLAIN))?
+        std.sys.Fs.write("/to_cap_2", wal_encode_seg_header_kind(2u32, 1u64, WAL_SEG_PLAIN))?
+        std.sys.Fs.write("/to_cap_3", wal_encode_seg_header_kind(3u32, 1u64, WAL_SEG_PLAIN))?
+        std.sys.Fs.write("/to_cap_4", wal_encode_seg_header_kind(4u32, 1u64, WAL_SEG_PLAIN))?
         let w1: WalWriter = kv.internal.wal_open("/to_cap_1", 1u32, ChecksumKind.Xxh64, WAL_SEG_HEADER_LEN)?
         let huge: Vec<u8> = Vec.filled<u8>(WAL_SCRATCH_RETAIN_CAP + 1024u64, 0x77u8)
         let med: Vec<u8> = Vec.filled<u8>(4096u64, 0x22u8)
@@ -614,7 +614,7 @@ test "WalWriter retains pending_buf on sync EIO and marks durability_uncertain f
     for cut: u64 in 1u64..16u64 {
         provide { std.sim.SimDisk, std.sys.SimFs } {
             let p: str = "/wal_drop_small"
-            std.sys.Fs.write_durable(p, wal_encode_seg_header(1u32, 1u64).view_of(), std.os.SyncMode.Stable)?
+            std.sys.Fs.write_durable(p, wal_encode_seg_header_kind(1u32, 1u64, WAL_SEG_PLAIN).view_of(), std.os.SyncMode.Stable)?
             let w: WalWriter = kv.internal.wal_open(p, 1u32, ChecksumKind.Xxh64, WAL_SEG_HEADER_LEN)?
             let work: Result<(), Error> = try {
                 wal_append_one(mut w, ValueKind.Put, b"k", b"v", 1u64, Durability.Async)?
@@ -650,7 +650,7 @@ test "WalWriter retains pending_buf on sync EIO and marks durability_uncertain f
     for cut: u64 in 1u64..16u64 {
         provide { std.sim.SimDisk, std.sys.SimFs } {
             let p: str = "/wal_drop_big"
-            std.sys.Fs.write_durable(p, wal_encode_seg_header(1u32, 1u64).view_of(), std.os.SyncMode.Stable)?
+            std.sys.Fs.write_durable(p, wal_encode_seg_header_kind(1u32, 1u64, WAL_SEG_PLAIN).view_of(), std.os.SyncMode.Stable)?
             let w: WalWriter = kv.internal.wal_open(p, 1u32, ChecksumKind.Xxh64, WAL_SEG_HEADER_LEN)?
             let hit_uncertain: bool = false
             let work: Result<(), Error> = try {
@@ -682,7 +682,7 @@ test "WalWriter retains pending_buf on sync EIO and marks durability_uncertain f
 test "WalWriter.append_body and wal_append_one reject invalid headers, bodies, tags, and bounds without poisoning" {
     provide { std.sim.SimDisk, std.sys.SimFs } {
         let p: str = "/wal_h2c_validate.log"
-        std.sys.Fs.write_durable(p, wal_encode_seg_header(1u32, 1u64).view_of(), std.os.SyncMode.Stable)?
+        std.sys.Fs.write_durable(p, wal_encode_seg_header_kind(1u32, 1u64, WAL_SEG_PLAIN).view_of(), std.os.SyncMode.Stable)?
         let w: WalWriter = kv.internal.wal_open(p, 1u32, ChecksumKind.Xxh64, WAL_SEG_HEADER_LEN)?
         let valid_batch: WriteBatch = WriteBatch.new()
         valid_batch.put(b"k1", b"v1")
@@ -742,14 +742,14 @@ test "WalWriter.append_body and wal_append_one reject invalid headers, bodies, t
 }
 
 priv fn wt_make_wal_file(wal_id: u32, start_seq: u64, log_bytes: [u8]) -> Vec<u8> {
-    let out: Vec<u8> = wal_encode_seg_header(wal_id, start_seq)
+    let out: Vec<u8> = wal_encode_seg_header_kind(wal_id, start_seq, WAL_SEG_PLAIN)
     let phys: Vec<u8> = wt_phys(log_bytes)
     out.push_bytes(phys.view_of())
     out
 }
 
 priv fn wt_make_wal_raw_phys(wal_id: u32, start_seq: u64, phys: [u8]) -> Vec<u8> {
-    let out: Vec<u8> = wal_encode_seg_header(wal_id, start_seq)
+    let out: Vec<u8> = wal_encode_seg_header_kind(wal_id, start_seq, WAL_SEG_PLAIN)
     out.push_bytes(phys)
     out
 }
@@ -1030,7 +1030,7 @@ test "streaming WAL replay handles empty, truncated, zero-suffix, and corrupt ta
         let st_m: ManifestState = wt_manifest_for(1u32, 0u64, 1u64)
         assert (try replay_active_wal("/wt_miss", mut st_m)) is .Err(Error.Corrupt)
 
-        let hdr_only: Vec<u8> = wal_encode_seg_header(1u32, 1u64)
+        let hdr_only: Vec<u8> = wal_encode_seg_header_kind(1u32, 1u64, WAL_SEG_PLAIN)
         for cs: u64 in [1u64, 3u64, 7u64, 16u64, 64u64] {
             // Empty 0-byte WAL and truncated segment headers.
             wt_assert_stream_parity("/wt_e", 1u32, 0u64, 1u64, b"", cs, 64u64, keys)?
@@ -1125,7 +1125,14 @@ test "streaming WAL replay handles empty, truncated, zero-suffix, and corrupt ta
         db.close()?
         if e1 is .Some(e) { fail e }
         let good_raw: Vec<u8> = std.sys.Fs.read(rwp)?
-        let torn_part: Vec<u8> = owned_vec(two_phys.view_of()[f1.len()..f1.len() + 200u64])
+        // The next append of this log, cut short: it knows its place in the file.
+        let torn_at: u64 = good_raw.len() - WAL_SEG_HEADER_LEN
+        let torn_frame: std.bytes.Bytes = std.bytes.Bytes.new()
+        wal_encode_frame_at(b2.view_of(), b2.len(), 2u64, ChecksumKind.Xxh64, 0u8,
+            WalPlace { marked: true, start: wal_logical_before(torn_at) }, mut torn_frame)
+        let torn_phys: std.bytes.Bytes = std.bytes.Bytes.new()
+        wal_mark_into(torn_frame.view_of(), torn_at, mut torn_phys)
+        let torn_part: Vec<u8> = owned_vec(torn_phys.view_of()[0u64..200u64])
         let appended: Vec<u8> = owned_vec(good_raw.view_of())
         appended.push_bytes(torn_part.view_of())
         std.sys.Fs.write(rwp, appended)?
@@ -1253,7 +1260,7 @@ test "streaming WAL replay bounds read buffer, verifies Pass-2 TOCTOU, and propa
 }
 
 test "streaming WAL replay rejects tail and backup mutations on reread" {
-    let seg: Vec<u8> = wal_encode_seg_header(1u32, 1u64)
+    let seg: Vec<u8> = wal_encode_seg_header_kind(1u32, 1u64, WAL_SEG_PLAIN)
     let junk_raw: Vec<u8> = owned_vec(seg.view_of())
     junk_raw.push_bytes(b"JUNK")
     let torn_raw: Vec<u8> = owned_vec(seg.view_of())
@@ -1347,7 +1354,7 @@ priv layer WtFakeStatLenFs(fake_len: u64): std.sys.Fs needs { std.sys.Fs } {
 test "WalWriter keeps untruncated_tail until Stable sync succeeds" {
     provide { std.sim.SimDisk, std.sys.SimFs } {
         let p: str = "/wt_sync_tail.log"
-        std.sys.Fs.write_durable(p, wal_encode_seg_header(1u32, 1u64).view_of(), std.os.SyncMode.Stable)?
+        std.sys.Fs.write_durable(p, wal_encode_seg_header_kind(1u32, 1u64, WAL_SEG_PLAIN).view_of(), std.os.SyncMode.Stable)?
         let w: WalWriter = kv.internal.wal_open(p, 1u32, ChecksumKind.Xxh64, WAL_SEG_HEADER_LEN)?
         // Append a durable rejected trailing byte and flag it as an untruncated tail.
         let appended: bool = match w.fd {
@@ -1413,7 +1420,7 @@ test "WalWriter keeps untruncated_tail until Stable sync succeeds" {
             ("/wt_close_pend_ok.log", true, false, 0x2222u64),
         ]
         for (cpath, stage_pending, fail_close, crash_seed) in cases {
-            let hdr: Vec<u8> = wal_encode_seg_header(1u32, 1u64)
+            let hdr: Vec<u8> = wal_encode_seg_header_kind(1u32, 1u64, WAL_SEG_PLAIN)
             std.sys.Fs.write_durable(cpath, hdr.view_of(), std.os.SyncMode.Stable)?
             let wc: WalWriter = kv.internal.wal_open(cpath, 1u32, ChecksumKind.Xxh64, WAL_SEG_HEADER_LEN)?
             // Make the rejected trailing byte durable first so crash verification proves the truncate survived.

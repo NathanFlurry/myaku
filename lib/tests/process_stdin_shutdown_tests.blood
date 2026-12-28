@@ -1,0 +1,31 @@
+/// Translated from tests/process_stdin_shutdown.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 6 tests: 1 translated, 5 dropped. `stdin.shutdown` is `close_stdin`. The head of `process_helpers_tests.blood` says what
+/// stands for Tokio's calls.
+///
+/// Dropped:
+/// - shutdown_stdin_cannot_be_converted_to_stdio, as_fd_panics_after_stdin_shutdown: the descriptor of a child's stdin
+///   stays inside `IoChild`, nobody can ask for it before or after the shutdown.
+/// - as_handle_panics_after_stdin_shutdown, shutdown_waits_for_pending_write: Windows only.
+/// - stdin_reader: not a test of its own, it is the program that the others start. Here that is `wc -c`.
+namespace myaku_tokio_tests
+
+test "process_stdin_shutdown: shutdown_sends_eof_without_dropping_stdin" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        scope {
+            let c = std.sys.spawn_io(proc_cmd("wc", ["-c"]), proc_streams(true, true, false))?
+            defer std.sys.IoChild.abort(move c)
+            c.write_all("xxxx")?
+            c.close_stdin()
+            let count = std.bytes.Bytes.new()
+            while c.read_stdout_within(mut count, 5_000_000_000)? > 0 {}
+            assert count.to_str()?.trim() == "4"
+            assert proc_ended_well(mut c)
+            // Again is fine, and a write says that the pipe is closed.
+            c.close_stdin()
+            assert proc_write_fails(mut c, "x") is .Some(std.sys.IoKind.BrokenPipe)
+            let some = try { let _ = c.write_some("x")?; false } catch { std.sys.IoError { kind, .. } => kind is .BrokenPipe }
+            assert some
+        }
+    }
+}

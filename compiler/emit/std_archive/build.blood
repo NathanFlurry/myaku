@@ -675,10 +675,12 @@ pub fn prepare_std_archive_ir(
     }
 
     // Inline conservative export-cone promotion without calling fenced `selection_full_export_cones`.
+    // `elide_heap_deadline` stays as the plan proved it: a `std` unit calls only `std` units, so a program's plan proves the
+    // same, and `std_archive_unit_stamp` folds it. Cleared here, every unit under `@budget(max_heap_allocs)` missed, and
+    // through the member graph one miss kept the whole archive out of the link. (fork:fiber)
     inp.fn_units.for_each_mut(|_node: blood.query.CloseNode, mut u: DirectFnUnit| -> () {
         u.uses_arena_cone = true
         u.uses_frame_cone = true
-        u.elide_heap_deadline = false
         u.counted = false
     })
 

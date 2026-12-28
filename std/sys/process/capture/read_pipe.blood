@@ -97,6 +97,7 @@ pub fn std.sys.ReadPipeChild.read_some(mut c: std.sys.ReadPipeChild, mut into: s
         return 0u64
     };
     let fd: std.os.Fd = std.os.from_raw(raw);
+    if task_wait_here() { task_wait_read(raw, .None) }; // fork:fiber
     let got: std.Result<u64, i32> = {
         let tok: std.rt.BlockToken = std.rt.enter_blocking(.Syscall);
         defer std.rt.exit_blocking(tok);
@@ -148,7 +149,7 @@ pub fn std.sys.ReadPipeChild.close(move c: std.sys.ReadPipeChild) -> std.sys.Exi
     };
     provide { std.os.Libc, std.sys.ProcSys } {
         close_end(stdout);
-        abandon(mut child)
+        finish_child(mut child, program)? // fork:fiber
     }
 }
 
@@ -221,6 +222,6 @@ pub fn std.sys.run_raw_inherit(cmd: std.sys.RawCommand, opts: std.sys.SpawnOptio
                 fail std.sys.slot_spawn_error(e)
             },
         };
-        abandon(mut child)
+        finish_child(mut child, label)? // fork:fiber
     }
 }

@@ -1,0 +1,452 @@
+/// How a wait for a child ends and what it holds up: a cancel ends it on both task layers and the child is
+/// reaped, and on cheap tasks neither the wait nor the start stops the tasks beside it.
+namespace std;
+
+/// How long a cancelled wait may take to end. A thread looks every 20 ms; the rest is for a busy machine.
+priv const END_TEST_PROMPT_NS: u64 = 100_000_000
+
+@derive(Copy, Eq, std.Show)
+priv enum EndTestWait { Captured, ClosedStreams, NoStreams, Bytes, Budget, Batch, BatchClosed, IoClose, PipeClose, NoReap, ReadClose, RunRaw, WriteCaptured }
+
+priv fn end_test_kind(e: std.sys.IoError) -> str { if e.is_cancelled() { "cancelled" } else if e.is_interrupted() { "interrupted" } else { "failed ${e.path}" } }
+
+/// How a cancelled wait ends. A write to a child's `stdin` says `EINTR`, as [[std.sys.IoChild.write_all]] does.
+priv fn end_test_want(what: EndTestWait) -> str { if what is .WriteCaptured { "interrupted" } else { "cancelled" } }
+
+/// Waits for a child of 30 s in one way, which writes its pid to `file` first.
+priv fn end_test_wait(what: EndTestWait, file: str) -> str needs { std.sys.Process } {
+    let hold = if what is .ClosedStreams | .BatchClosed { "exec sleep 30 >&- 2>&-" } else { "exec sleep 30" }
+    let cmd = io_test_sh("echo $$$$ > $file.tmp; mv $file.tmp $file; $hold")
+    if what is .Budget { std.sys.timeout(mut cmd, 60_000_000_000) }
+    if what is .NoStreams { cmd.stdout = .Null; cmd.stderr = .Null }
+    try {
+        match what {
+            .Captured | .ClosedStreams | .NoStreams | .Budget => { let _ = std.sys.Process.run_status(cmd)? },
+            .Bytes => { let _ = std.sys.run_bytes(cmd, 0)? },
+            .Batch | .BatchClosed => { let _ = std.sys.run_batch([cmd], 2)? },
+            .IoClose => { let c = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?; let _ = c.close()? },
+            .PipeClose => { let c = std.sys.spawn_stdin(cmd)?; let _ = c.close()? },
+            .ReadClose => {
+                let options = std.sys.SpawnOptions.piped()
+                options.stdin = .Null
+                options.stdout = .Inherit
+                options.stderr = .Null
+                let c = std.sys.spawn_stdout_raw(raw_cmd(["/bin/sh", "-c", cmd.args[1].clone()]), options)?
+                let _ = c.close()?
+            },
+            .RunRaw => {
+                let options = std.sys.SpawnOptions.piped()
+                options.stdin = .Null
+                options.stdout = .Null
+                options.stderr = .Null
+                let _ = std.sys.run_raw_inherit(raw_cmd(["/bin/sh", "-c", cmd.args[1].clone()]), options)?
+            },
+            .WriteCaptured => {
+                let c = std.sys.spawn_stdin(cmd)?
+                defer std.sys.PipeChild.abort(move c)
+                let bytes: Vec<u8> = Vec.filled<u8>(1_000_000, 7u8)
+                c.write_all(bytes)?
+            },
+            .NoReap => {
+                let c = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+                defer std.sys.IoChild.abort(move c)
+                provide { std.sys.ProcSys } { let _ = std.sys.wait_no_reap(std.sys.P_PID, c.pid().to_i32(), false)? }
+            },
+        }
+        "ended"
+    } catch { e => end_test_kind(e) }
+}
+
+/// The pid in `file`, once it is there.
+priv fn end_test_pid(file: str) -> i32 needs { std.sys.Fs, std.tasks.Tasks } {
+    for _ in 0u64..2_000u64 {
+        let text = try { std.sys.Fs.read_text(file)? } catch { _ => "" }
+        if text.len() > 0 { return (try { std.num.parse_u64(text.trim())? } catch { _ => 0u64 }).to_i32() }
+        let _ = try std.tasks.sleep(std.time.millis(5))
+    }
+    0
+}
+
+/// Cancels the scope around one wait: how it ended, how long after the cancel, and the child's pid.
+priv fn end_test_cut(what: EndTestWait, file: str) -> (str, u64, i32) needs { std.tasks.Tasks, std.sys.Process, std.sys.Fs } {
+    let at: u64 = 0
+    let pid: i32 = 0
+    let how = scope {
+        let t = fork { end_test_wait(what, file) }
+        pid = end_test_pid(file)
+        let _ = try std.tasks.sleep(std.time.millis(50))
+        at = std.rt.monotonic_ns()
+        std.tasks.scope_token().cancel()
+        t.join_ok()
+    }
+    (how, std.rt.monotonic_ns() - at, pid)
+}
+
+test "a cancel ends every wait for a child at once and the child is reaped" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("child_end")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        for what in [EndTestWait.Captured, .ClosedStreams, .NoStreams, .Bytes, .Budget, .Batch, .BatchClosed, .IoClose, .PipeClose, .NoReap, .ReadClose, .RunRaw, .WriteCaptured] {
+            let best: u64 = std.u64.MAX
+            // The best of three, for a machine that gives this program no processor for a while.
+            for round in 0u64..3u64 {
+                let (how, took, pid) = end_test_cut(what, "${std.r#test.TempDir.path(dir)}/$what$round")
+                assert pid > 0
+                assert how == end_test_want(what)
+                // Reaped, not only dead: a zombie still answers signal 0.
+                assert io_test_gone(pid)
+                best = std.num.min(best, took)
+                if best < END_TEST_PROMPT_NS { break }
+            }
+            assert best < END_TEST_PROMPT_NS
+        }
+    }
+}
+
+test "in a cancelled scope no child is started" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("child_none")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = "${std.r#test.TempDir.path(dir)}/ran"
+        let ends: Vec<str> = scope {
+            std.tasks.scope_token().cancel()
+            let cmd = io_test_sh("echo x >> $file")
+            [
+                try { let _ = std.sys.Process.run_status(cmd)?; "ended" } catch { e => end_test_kind(e) },
+                try { let _ = std.sys.run_batch([cmd.clone()], 1)?; "ended" } catch { e => end_test_kind(e) },
+                try { let c = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?; c.abort(); "ended" } catch { e => end_test_kind(e) },
+            ]
+        }
+        for how in ends { assert how == "cancelled" }
+        assert !(std.sys.Fs.exists(file)?)
+    }
+}
+
+/// Sleeps 10 ms over and over until `stop`: the longest such sleep, ns.
+priv fn end_test_ticker(stop: std.sync.Atomic<bool>) -> u64 needs { std.tasks.Tasks } {
+    let worst: u64 = 0
+    while !stop.load(.Acquire) {
+        let t0 = std.rt.monotonic_ns()
+        let _ = try std.tasks.sleep(std.time.millis(10))
+        worst = std.num.max(worst, std.rt.monotonic_ns() - t0)
+    }
+    worst
+}
+
+test "three tasks wait for one child that signal 9 ends, and the tasks beside them run on" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host } {
+        let best_wait: u64 = std.u64.MAX
+        let best_tick: u64 = std.u64.MAX
+        for _ in 0u64..5u64 {
+            let c = std.sys.spawn_io(io_test_sh("exec sleep 30"), std.sys.SpawnOptions.piped())?
+            defer std.sys.IoChild.abort(move c)
+            let pid = c.pid().to_i32()
+            let stop = std.sync.Atomic.new(false)
+            let killed = std.sync.Atomic.new<u64>(0)
+            let (last, worst) = scope {
+                let tick = fork { end_test_ticker(stop) }
+                let waits = Vec.new_linear<std.tasks.Task<u64, std.tasks.NoError>>()
+                for _ in 0u64..3u64 {
+                    waits.push_linear(fork {
+                        let seen = try { provide { std.sys.ProcSys } { std.sys.wait_no_reap(std.sys.P_PID, pid, false)? } } catch { _ => .None }
+                        if seen is .Some(info) && info.exit == (std.sys.Exit.Signal { number: 9u8 }) { std.rt.monotonic_ns() } else { std.u64.MAX }
+                    })
+                }
+                let _ = try std.tasks.sleep(std.time.millis(100))
+                killed.store(std.rt.monotonic_ns(), .Release)
+                let _ = try std.sys.Process.kill(pid.to_u64(), 9)
+                let last: u64 = 0
+                for w in move waits { last = std.num.max(last, w.join_ok()) }
+                stop.store(true, .Release)
+                (last, tick.join_ok())
+            }
+            assert last != std.u64.MAX
+            assert c.wait_within(5_000_000_000)? == .Some(std.sys.Exit.Signal { number: 9u8 })
+            best_wait = std.num.min(best_wait, last - killed.load(.Acquire))
+            best_tick = std.num.min(best_tick, worst)
+            if best_wait < 100_000_000 && best_tick < 20_000_000 { break }
+        }
+        assert best_wait < 100_000_000
+        // A sleep of 20 ms has missed a tick.
+        assert best_tick < 20_000_000
+    }
+}
+
+/// The longest 10 ms sleep beside `n` tasks that each start a child and wait for it, and how many ended right.
+priv fn end_test_starts(n: u64, io: bool) -> (u64, u64) needs { std.tasks.Tasks, std.sys.Process } {
+    let stop = std.sync.Atomic.new(false)
+    let right = std.sync.Atomic.new<u64>(0)
+    let worst = scope {
+        let tick = fork { end_test_ticker(stop) }
+        scope {
+            let all = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for i in 0u64..n {
+                all.push_linear(fork {
+                    let want = std.sys.Exit.Code { code: (i % 50u64).to_u8() }
+                    let cmd = io_test_sh("exit ${i % 50u64}")
+                    let got = try { if io { let c = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?; c.wait()? } else { std.sys.Process.run_status(cmd)?.status } } catch { _ => .Unknown }
+                    if got == want { let _ = right.fetch_add(1, .AcqRel) }
+                })
+            }
+            for t in move all { t.join_ok() }
+        }
+        stop.store(true, .Release)
+        tick.join_ok()
+    }
+    (worst, right.load(.Acquire))
+}
+
+test "200 children start beside a 10 ms ticker that is never 50 ms late" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host } {
+        for io in [false, true] {
+            let best: u64 = std.u64.MAX
+            for _ in 0u64..5u64 {
+                let (worst, right) = end_test_starts(200, io)
+                assert right == 200
+                best = std.num.min(best, worst)
+                if best < 50_000_000 { break }
+            }
+            assert best < 50_000_000
+        }
+    }
+}
+
+test "a batch hears of a child's exit and takes no nap for it" {
+    if !std.os.linux() { return }
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys } {
+        let cmds: Vec<std.sys.Command> = [io_test_sh("exec 1>&- 2>&-; sleep 0.3")]
+        let results: Vec<std.sys.BytesOutput> = [std.sys.BytesOutput { status: .Unknown, stdout: [], stderr: [] }]
+        let active: Vec<std.sys.BatchSlot> = []
+        let events: Vec<std.sys.PollEvent> = []
+        let finished: Vec<u64> = []
+        let next: u64 = 0
+        let idle_us: i32 = BATCH_NAP_MIN_US
+        let poller = provide { std.sys.Poll.Live } { std.sys.Poll.open()? }
+        let steps: u64 = 0
+        while finished.len() == 0 && steps < 1_000 {
+            let _ = batch_step(cmds, 1,
+                |cmd: std.sys.Command, mask: std.sys.SigSet| -> Result<std.sys.Child, std.sys.IoError> {
+                    provide { std.os.Libc, std.sys.ProcSys } { try started_child_in(cmd, SpawnGroup.Masked { mask }) }
+                },
+                thread_mask(), false, mut next, mut idle_us, mut active, mut poller, mut events, mut results, mut finished)
+            // A nap would have doubled it.
+            assert idle_us == BATCH_NAP_MIN_US
+            steps += 1
+        }
+        provide { std.sys.Poll.Live } { std.sys.Poll.close(mut poller)? }
+        assert results[0].status == (std.sys.Exit.Code { code: 0u8 })
+        // One per 50 ms, one for each stream and one for the exit; naps of a millisecond would take hundreds.
+        assert steps < 40
+    }
+}
+
+/// How a body of [[std.sys.with_child]] ends.
+@derive(Copy, Eq, std.Show)
+priv enum EndTestBody { Value, Failure, Cancel }
+
+test "a lent child and what it started are gone when the body ends, however it ends" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host, std.os.Libc } {
+        for how in [EndTestBody.Value, .Failure, .Cancel] {
+            let pids: Vec<i32> = []
+            let options = std.sys.SpawnOptions.piped()
+            options.own_group = false
+            let answer = scope {
+                try {
+                    std.sys.with_child(io_test_sh("sleep 30 & echo $$! $$$$; wait"), options) { mut c =>
+                        let line = std.bytes.Bytes.new()
+                        io_test_read_line(mut c, false, mut line, 10_000_000_000)?
+                        for word in line.to_str()?.trim().split(" ") { pids.push(std.num.parse_u64(word)?.to_i32()) }
+                        if how is .Failure { fail std.sys.io(.NotFound, "body") }
+                        if how is .Cancel {
+                            std.tasks.scope_token().cancel()
+                            assert c.wait_within(10_000_000_000)? is .None
+                        }
+                        "value"
+                    }?
+                } catch { std.sys.IoError { path, .. } => path, _ => "other" }
+            }
+            assert answer == (if how is .Failure { "body" } else { "value" })
+            assert pids.len() == 2
+            for pid in pids { assert io_test_gone(pid) }
+        }
+    }
+}
+
+/// Runs a batch of one child of 30 s and answers how it ended.
+priv fn end_test_batch(file: str) -> str needs { std.sys.Process } {
+    try { let _ = std.sys.run_batch([io_test_sh("echo $$$$ > $file.tmp; mv $file.tmp $file; exec sleep 30")], 1)?; "ended" } catch { e => if e.kind == (std.sys.IoKind.Other { code: std.os.EINTR }) { "signal" } else { end_test_kind(e) } }
+}
+
+/// Sends this process SIGTERM (`nohup` leaves SIGHUP ignored) with a watcher open and, once every batch has killed its child of `pids`, answers what the
+/// watcher reads. Before that the two would race for the one signal.
+priv fn end_test_term(pids: Vec<i32>) -> Option<std.sys.Signal> needs { std.sys.Process, std.tasks.Tasks } {
+    provide { std.sys.Signals.Live } {
+        try {
+            let w = std.sys.Signals.open([std.sys.Signal.Term])?
+            defer { let _ = try w.close() }
+            std.sys.Process.kill(std.sys.Process.pid().to_u64(), 15)?
+            for _ in 0u64..500u64 {
+                if !pids.any(|pid| (try std.sys.Process.kill(pid.to_u64(), 0)) is .Ok(_)) { break }
+                let _ = try std.tasks.sleep(std.time.millis(10))
+            }
+            std.sys.Signals.wait(w, .Some(5_000_000_000))?
+        } catch { _ => .None }
+    }
+}
+
+test "a signal that ends the process ends a batch of cheap tasks first, and then arrives" {
+    if !std.os.linux() { return }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("child_signal")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = "${std.r#test.TempDir.path(dir)}/pid"
+        if !(scope { task_wait_here() }) { return }
+        // Opened after the batch's own, so it does not keep the batch from holding the signal back.
+        let (how, pid, came) = scope {
+            let t = fork { end_test_batch(file) }
+            let pid = end_test_pid(file)
+            let came = end_test_term([pid])
+            (t.join_ok(), pid, came)
+        }
+        assert how == "signal"
+        assert pid > 0
+        assert io_test_gone(pid)
+        assert came == .Some(std.sys.Signal.Term)
+    }
+}
+
+test "a signal that ends the process ends every batch of cheap tasks first" {
+    if !std.os.linux() { return }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("child_signals")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (a, b, c) = ("${std.r#test.TempDir.path(dir)}/a", "${std.r#test.TempDir.path(dir)}/b", "${std.r#test.TempDir.path(dir)}/c")
+        if !(scope { task_wait_here() }) { return }
+        let (how, pids, came) = scope {
+            let x = fork { end_test_batch(a) }
+            let y = fork { end_test_batch(b) }
+            let z = fork { end_test_batch(c) }
+            let pids: Vec<i32> = [end_test_pid(a), end_test_pid(b), end_test_pid(c)]
+            let came = end_test_term(pids)
+            ([x.join_ok(), y.join_ok(), z.join_ok()], pids, came)
+        }
+        assert how == ["signal", "signal", "signal"]
+        for pid in pids { assert pid > 0; assert io_test_gone(pid) }
+        assert came == .Some(std.sys.Signal.Term)
+    }
+}
+
+test "a batch leaves a signal to the watcher the program opened before it, also beside another batch" {
+    if !std.os.linux() { return }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host, std.sys.ProcSys } {
+        if !(scope { task_wait_here() }) { return }
+        let (how, came) = scope {
+            let w = std.sys.Signals.open([std.sys.Signal.Term])?
+            defer { let _ = try w.close() }
+            let x = fork { (try std.sys.run_batch([io_test_sh("sleep 1")], 1)) is .Ok(_) }
+            let y = fork { (try std.sys.run_batch([io_test_sh("sleep 1")], 1)) is .Ok(_) }
+            let _ = try std.tasks.sleep(std.time.millis(300))
+            let came = try {
+                std.sys.Process.kill(std.sys.Process.pid().to_u64(), 15)?
+                // Read late: a batch that held the signal back as well would have taken it by then.
+                let _ = try std.tasks.sleep(std.time.millis(300))
+                std.sys.Signals.wait(w, .Some(5_000_000_000))?
+            } catch { _ => .None }
+            ([x.join_ok(), y.join_ok()], came)
+        }
+        assert how == [true, true]
+        assert came == .Some(std.sys.Signal.Term)
+        // Every claim was given back: a batch that comes now holds the signal back again.
+        let again = std.sys.batch_guard_claim(0u64)
+        std.sys.batch_guard_drop(again)
+        assert again.contains(std.sys.Signal.Term)
+    }
+}
+
+test "a cancel ends a write to a child that does not read, and the tasks beside it run on" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host, std.os.Libc } {
+        let cmd = io_test_sh("exec sleep 30")
+        cmd.stdout = .Null
+        cmd.stderr = .Null
+        // A thread writes such a child's stdin in plain `write` calls, which nothing but the child ends.
+        if !(scope { task_wait_here() }) { return }
+        let c = std.sys.spawn_stdin(cmd)?
+        defer std.sys.PipeChild.abort(move c)
+        let bytes: Vec<u8> = Vec.filled<u8>(1_000_000, 7u8)
+        let stop = std.sync.Atomic.new(false)
+        let (cut, worst) = scope {
+            let tick = fork { end_test_ticker(stop) }
+            let cut = scope {
+                let token = std.tasks.scope_token()
+                let killer = fork { let _ = try std.tasks.sleep(std.time.millis(200)); token.cancel() }
+                let r = try c.write_all(bytes)
+                killer.join_ok()
+                r is .Err(_)
+            }
+            stop.store(true, .Release)
+            (cut, tick.join_ok())
+        }
+        assert cut
+        assert worst < 150_000_000
+    }
+}
+
+/// Changes this thread's mask by `how` with `set` and answers the mask it had.
+priv fn end_test_mask(how: i32, set: std.sys.SigSet) -> std.sys.SigSet needs { std.sys.ProcSys } {
+    let now = set
+    let had = std.sys.SigSet { words: [0; 16] }
+    let _ = std.sys.ProcSys.sigmask(how, mut now, mut had)
+    had
+}
+
+/// The word of blocked signals that `/proc` tells of a child started here.
+priv fn end_test_child_mask() -> u64 needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/grep")
+    std.sys.arg(mut cmd, "SigBlk")
+    std.sys.arg(mut cmd, "/proc/self/status")
+    let line = try { std.sys.Process.run_status(cmd)?.stdout } catch { _ => "" }
+    let word: u64 = 0
+    let at = line.find("\t") ?? line.len()
+    for c in line[at..line.len()].trim().chars() { word = word * 16 + (if c >= 97 { c - 87 } else { c - 48 }).to_u64() }
+    assert line.starts_with("SigBlk:")
+    word
+}
+
+test "a child has the signal mask of its caller, not of a helper, and nothing that a watcher blocked" {
+    if !std.os.linux() { return }
+    let term = 1u64 << (std.os.SIGTERM - 1).to_u64()
+    let usr2 = 1u64 << (std.sys.Signal.Usr2.number() - 1).to_u64()
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host, std.sys.ProcSys } {
+        // This thread opens the watcher over a mask that leaves the signal open.
+        let both = std.sys.SigSet { words: [0; 16] }
+        both.words[0] = term | usr2
+        let outer = end_test_mask(std.os.SIG_UNBLOCK, both)
+        defer { let _ = end_test_mask(std.sys.SIG_SETMASK, outer) }
+        let w = std.sys.Signals.open([std.sys.Signal.Term])?
+        defer { let _ = try w.close() }
+        let (blocked, plain) = scope {
+            // The mask is the thread's, so the task stays on it while the mask is changed.
+            let t = fork {
+                std.tasks.pinned() {
+                    // What a thread has that was started while the watcher was open, and a signal the program blocked itself.
+                    let had = end_test_mask(std.sys.SIG_BLOCK, both)
+                    let blocked = end_test_child_mask()
+                    let _ = end_test_mask(std.os.SIG_UNBLOCK, both)
+                    let plain = end_test_child_mask()
+                    let _ = end_test_mask(std.sys.SIG_SETMASK, had)
+                    (blocked, plain)
+                }
+            }
+            t.join_ok()
+        }
+        assert (blocked & usr2) != 0
+        assert (blocked & term) == 0
+        assert (plain & (usr2 | term)) == 0
+    }
+}

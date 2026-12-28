@@ -542,6 +542,17 @@ pub fn std.os.list_dir_lossless(path: str) -> std.os.DirListing needs { std.os.L
     std.os.DirListing { entries: out, invalid }
 }
 
+/// Lists the directory at raw OS-byte `path` as [[std.os.list_dir_lossless]] does. // fork:fiber
+pub fn std.os.list_dir_lossless_bytes(path: [u8]) -> std.os.DirListing needs { std.os.Libc } fails { std.os.Errno } { // fork:fiber
+    let out: Vec<std.sys.DirEntry> = [] // fork:fiber
+    let invalid: Vec<Vec<u8>> = [] // fork:fiber
+    let fd: std.os.Fd = std.os.open_bytes(path, std.os.O_RDONLY | std.os.o_directory(), 0)? // fork:fiber
+    defer std.os.close_quiet(move fd) // fork:fiber
+    let code: i32 = read_dir_bulk_raw(fd.borrow().raw_fd(), "", UnknownEntry.StatFd, mut out, mut invalid) // fork:fiber
+    if code != 0 { fail std.os.Errno { code } } // fork:fiber
+    std.os.DirListing { entries: out, invalid } // fork:fiber
+} // fork:fiber
+
 /// Lists the entries of `path` without sorting, skipping `.`, `..`, and non-UTF-8 names, for
 /// callers that scan large trees and filter or rank entries themselves.
 pub fn std.os.list_dir(path: str) -> Vec<std.sys.DirEntry> needs { std.os.Libc } fails { std.os.Errno } {

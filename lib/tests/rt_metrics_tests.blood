@@ -1,0 +1,355 @@
+/// Translated from tests/rt_metrics.rs, tests/rt_unstable_metrics.rs, tests/rt_worker_index.rs and
+/// tests/rt_poll_callbacks.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// `Handle::metrics` is `std.tasks.runtime_stats`. Its counters are those of the whole process, and more than this
+/// test's tasks may count, so a test looks at what was added. Tasks that are threads are not counted: every counter
+/// is 0 there, and the tests check that.
+///
+/// From tests/rt_metrics.rs: 8 tests, 5 translated, 3 dropped.
+/// From tests/rt_unstable_metrics.rs: 29 tests, 14 translated, 15 dropped.
+/// From tests/rt_worker_index.rs: 10 tests, 0 translated, 10 dropped.
+/// From tests/rt_poll_callbacks.rs: 2 tests, 0 translated, 2 dropped.
+///
+/// Dropped:
+/// - rt_metrics.rs: global_queue_depth_current_thread: the same as `global_queue_depth_multi_thread`, on
+///   another kind of runtime.
+/// - rt_metrics.rs: current_thread_coalesces_unparks, worker_park_unpark_count: exact counts of how often a
+///   thread slept and woke. A scheduler here also wakes to look after the timers of its neighbours, so the
+///   count has no exact value.
+/// - rt_unstable_metrics.rs: num_idle_blocking_threads, num_idle_blocking_threads_is_zero_after_shutdown: how
+///   many helper threads there are, or are idle. The counters here tell the calls: in line, being made, and
+///   begun.
+/// - rt_unstable_metrics.rs: remote_schedule_count, worker_local_schedule_count: a count for each queue a task
+///   was put in. The counters here tell how many tasks were forked and how many are ready, not which queue took
+///   them.
+/// - rt_unstable_metrics.rs: worker_thread_id_current_thread, worker_thread_id_threaded: which thread runs
+///   which worker, as that changes. A scheduler here keeps its thread for good.
+/// - rt_unstable_metrics.rs: worker_noop_count: how often a thread woke for nothing. That is not counted.
+/// - rt_unstable_metrics.rs: log_histogram, minimal_log_histogram, legacy_log_histogram,
+///   log_histogram_default_configuration: the settings of a histogram: its scale, its number of buckets, its
+///   error. There is one fixed shape here, which `worker_poll_count_histogram_range` checks.
+/// - rt_unstable_metrics.rs: budget_exhaustion_yield_with_joins: two futures that share one task and its
+///   budget. Each branch is a task here, with a budget of its own.
+/// - rt_unstable_metrics.rs: io_driver_fd_count: it connects to a public web server to count descriptors that
+///   are watched. That number is not told.
+/// - rt_unstable_metrics.rs: poll_time_histogram_records_each_lifo_poll,
+///   schedule_latency_lifo_polls_are_recorded_individually: times of tasks that ran out of the place for the
+///   next task, which skips the queue. No scheduler here has such a place.
+/// - rt_worker_index.rs: worker_index_current_thread, worker_index_handle_block_on_current_thread,
+///   worker_index_current_thread_concurrent_block_on, worker_index_local_runtime, worker_index_outside_runtime,
+///   worker_index_matches_metrics_worker_thread_id, worker_index_from_spawn_blocking,
+///   worker_index_multi_thread, worker_index_tokio_test_current_thread, worker_index_tokio_test_multi_thread:
+///   the number of the worker that a task or a thread is on. A task may move at any wait, and no call here
+///   tells where it is.
+/// - rt_poll_callbacks.rs: callbacks_fire_multi_thread, callbacks_fire_current_thread: a function that the
+///   runtime calls when a thread starts, stops or sleeps, or around a turn of a task. There are no such
+///   functions here; `std.tasks.runtime_stats` counts these events instead.
+namespace myaku_tokio_tests
+
+/// The number after `name` in the environment.
+priv fn rt_env(name: str) -> Option<u64> needs { std.sys.Env } {
+    match std.sys.Env.var(name) { .Some(v) => try v.parse_u64(), .None => .None }
+}
+// rt_metrics.rs: num_workers
+// rt_unstable_metrics.rs: num_workers
+test "rt_metrics and rt_unstable_metrics: num_workers" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let n = rt_schedulers()
+        if n > 0 && rt_env("BLOOD_FIBER_WORKERS") is .Some(asked) { assert n == asked }
+        if n == 0 { assert std.tasks.runtime_stats().schedulers.len() == 0 }
+    }
+}
+
+// rt_metrics.rs: num_alive_tasks
+test "rt_metrics: num_alive_tasks" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let one = if rt_schedulers() > 0 { 1u64 } else { 0 }
+        let (before, inside) = scope {
+            let before = std.tasks.runtime_stats().alive
+            let t = fork { std.tasks.runtime_stats().alive }
+            (before, t.join_ok())
+        }
+        assert inside == before + one && std.tasks.runtime_stats().alive == before
+    }
+}
+
+/// What all schedulers have ready, wherever it waits for them.
+priv fn rt_ready() -> u64 {
+    let st = std.tasks.runtime_stats()
+    let n = st.injected
+    for s in st.schedulers { n += s.ready }
+    n
+}
+
+/// From another thread: once `n` tasks keep `n` schedulers, wakes ten that wait, and looks at the count after each. `0`
+/// if the count was right each time, `1` if some scheduler stayed free, `2` if it was wrong.
+priv fn rt_wake_beside_hogs(inboxes: Vec<std.sync.Channel<bool>>, begun: Atomic<u64>, go: Atomic<bool>, n: u64) -> u64 needs { std.sys.Clock } {
+    for i in 0..n { let _ = inboxes[10 + i].try_send(true) }
+    let t0 = time_now()
+    while rt_count(begun) < n && time_now() - t0 < 300 * TIME_MS { rt_real_pause(1) }
+    let said = if rt_count(begun) < n { 1u64 } else { 0 }
+    if said == 0 {
+        for i in 0..10u64 { if rt_ready() != i { said = 2 }; let _ = inboxes[i].try_send(true) }
+        if rt_ready() != 10 { said = 2 }
+    }
+    rt_set(go)
+    said
+}
+priv fn rt_count_ready(n: u64) -> u64 needs { std.tasks.Tasks, std.sys.Clock } {
+    let begun = Atomic.new<u64>(0)
+    let go = Atomic.new<bool>(false)
+    let inboxes = rt_channels(10 + n)
+    let said = scope {
+        let ts = rt_tasks()
+        for i in 0..10 + n {
+            ts.push_linear(fork { let _ = rt_recv(inboxes[i], false); if i >= 10 { let _ = rt_add(begun); let _ = rt_hog(go, 5_000) } })
+        }
+        rt_pause(5)
+        let t = fork { std.tasks.blocking() { rt_wake_beside_hogs(inboxes, begun, go, n) } }
+        let said = t.join_ok()
+        for i in 0..10u64 { let _ = inboxes[i].try_send(true) }
+        rt_join(move ts)
+        said
+    }
+    rt_release(move inboxes)
+    said
+}
+// rt_metrics.rs: global_queue_depth_multi_thread. As there, some tries do not get hold of every scheduler.
+test "rt_metrics: global_queue_depth_multi_thread" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let n = rt_schedulers()
+        if n > 0 {
+            let said = 1u64
+            for _ in 0..10 { said = rt_count_ready(n); if said != 1 { break } }
+            // Without stealing a woken task is not counted until its own scheduler, which is held here, has seen it.
+            if rt_steals() { assert said == 0 }
+        }
+    }
+}
+
+/// Five tasks one after the other, each of which computes for 10 us and gives way once.
+priv fn rt_five_tasks() needs { std.tasks.Tasks } {
+    scope { for _ in 0..5 { let t = fork { let t0 = time_now(); while time_now() < t0 + 10 * TIME_US {}; std.tasks.fiber_yield() }; t.join_ok() } }
+}
+priv fn rt_busy() -> u64 { let n = 0u64; for s in std.tasks.runtime_stats().schedulers { n += s.busy_ns }; n }
+// rt_metrics.rs: worker_total_busy_duration
+test "rt_metrics: worker_total_busy_duration" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let on = rt_schedulers() > 0
+        let before = rt_busy()
+        rt_five_tasks()
+        let added = rt_busy() - before
+        assert if on { added >= 50 * TIME_US } else { added == 0 }
+    }
+}
+
+priv fn rt_sleeps() -> u64 { let n = 0u64; for s in std.tasks.runtime_stats().schedulers { n += s.sleeps }; n }
+// rt_metrics.rs: worker_park_count
+test "rt_metrics: worker_park_count" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let on = rt_schedulers() > 0
+        let before = rt_sleeps()
+        scope { let t = fork { rt_pause(20) }; t.join_ok() }
+        assert (rt_sleeps() > before) == on
+    }
+}
+
+priv fn rt_blocking_stats() -> (u64, u64) {
+    for h in std.tasks.runtime_stats().helpers { if h.kind is .Blocking { return (h.queued + h.running, h.calls) } }
+    (0, 0)
+}
+// rt_unstable_metrics.rs: num_blocking_threads. How many threads there are is not told, but how many calls they made.
+test "rt_unstable_metrics: num_blocking_threads" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let one = if rt_schedulers() > 0 { 1u64 } else { 0 }
+        let (_, before) = rt_blocking_stats()
+        scope { let t = fork { std.tasks.blocking() { () } }; t.join_ok() }
+        assert rt_blocking_stats().1 == before + one
+    }
+}
+
+// rt_unstable_metrics.rs: blocking_queue_depth. The number of helper threads cannot be set to one, so the calls in
+// line and those being made are looked at together.
+test "rt_unstable_metrics: blocking_queue_depth" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let two = if rt_schedulers() > 0 { 2u64 } else { 0 }
+        let go = Atomic.new<bool>(false)
+        let begun = std.sync.Channel.new<bool>(2)
+        let there = scope {
+            let ts = rt_tasks()
+            for _ in 0..2 { ts.push_linear(fork { std.tasks.blocking() { let _ = begun.try_send(true); while !rt_is(go) { rt_real_pause(1) } } }) }
+            for _ in 0..2 { let _ = rt_soon(begun) }
+            let there = rt_blocking_stats().0
+            rt_set(go)
+            rt_join(move ts)
+            there
+        }
+        begun.release()
+        // A helper says that its call is over a moment after the task went on.
+        for _ in 0..2_000 { if rt_blocking_stats().0 == 0 { break }; rt_pause(1) }
+        assert there == two && rt_blocking_stats().0 == 0
+    }
+}
+
+// rt_unstable_metrics.rs: spawned_tasks_count
+test "rt_unstable_metrics: spawned_tasks_count" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let one = if rt_schedulers() > 0 { 1u64 } else { 0 }
+        let before = std.tasks.runtime_stats().forks
+        let inside = scope { let t = fork { std.tasks.runtime_stats().forks }; t.join_ok() }
+        assert inside == before + one && std.tasks.runtime_stats().forks == before + one
+    }
+}
+
+priv fn rt_steal_count() -> u64 { let n = 0u64; for s in std.tasks.runtime_stats().schedulers { n += s.steals }; n }
+// rt_unstable_metrics.rs: worker_steal_count. A task that computes until the task it started has run: another
+// scheduler must have taken that one. A task that has not begun may be taken without stealing being on, too.
+test "rt_unstable_metrics: worker_steal_count" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let before = rt_steal_count()
+        if rt_schedulers() >= 2 {
+            // Some tries the new task goes to another scheduler from the start.
+            for _ in 0..100 {
+                let ran = scope { let t = fork { rt_hog_for_child() }; t.join_ok() }
+                assert ran
+                if rt_steal_count() > before { break }
+            }
+            assert rt_steal_count() > before
+        } else {
+            rt_five_tasks()
+            assert rt_steal_count() == before
+        }
+    }
+}
+
+// rt_unstable_metrics.rs: worker_poll_count_and_time, worker_poll_count_histogram_disabled_without_explicit_enable
+test "rt_unstable_metrics: worker_poll_count_and_time and worker_poll_count_histogram_disabled_without_explicit_enable" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let on = rt_schedulers() > 0
+        let (turns, timed) = (rt_switches(), std.tasks.runtime_stats().turns.total())
+        // All at once: a task that follows itself on a thread is no switch.
+        scope {
+            let ts = rt_tasks()
+            for _ in 0..40 { ts.push_linear(fork { for _ in 0..5 { std.tasks.fiber_yield() } }) }
+            rt_join(move ts)
+        }
+        let st = std.tasks.runtime_stats()
+        assert if on { rt_switches() >= turns + 5 } else { rt_switches() == 0 }
+        assert !st.timed && st.turns.total() == timed
+    }
+}
+
+// rt_unstable_metrics.rs: worker_poll_count_histogram, schedule_latency_counts. Each task is woken and runs at least once.
+test "rt_unstable_metrics: worker_poll_count_histogram and schedule_latency_counts" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if rt_schedulers() > 0 {
+            let before = std.tasks.runtime_stats()
+            std.tasks.measure_times(true)
+            // Some more than the 50: a turn is counted a moment after the task has ended.
+            scope { for _ in 0..60 { let t = fork { () }; t.join_ok() } }
+            let after = std.tasks.runtime_stats()
+            std.tasks.measure_times(false)
+            assert after.timed && !std.tasks.runtime_stats().timed
+            assert after.turns.total() - before.turns.total() >= 50
+            assert after.delays.total() - before.delays.total() >= 50
+        }
+    }
+}
+
+// rt_unstable_metrics.rs: worker_poll_count_histogram_range. The ranges are fixed: each bucket ends at twice the
+// time the one before it does, and the last has no end.
+test "rt_unstable_metrics: worker_poll_count_histogram_range" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if rt_schedulers() > 0 {
+            let before = std.tasks.runtime_stats().turns
+            std.tasks.measure_times(true)
+            scope { let t = fork { let t0 = time_now(); while time_now() < t0 + 9 * TIME_MS {} }; t.join_ok() }
+            std.tasks.measure_times(false)
+            let after = std.tasks.runtime_stats().turns
+            // 2^23 ns is 8.4 ms.
+            let long = 0u64
+            for i in 24..32u64 { long += after.counts[i] - before.counts[i] }
+            assert long >= 1
+        }
+        let counts = [0u64; 32]
+        counts[3] = 9
+        counts[31] = 1
+        let h = std.tasks.TimeHistogram { counts }
+        assert h.total() == 10 && h.below_ns(90) == 8 && h.below_ns(100) == 1u64 << 31
+    }
+}
+
+/// Starts `n` tasks that count, before giving its scheduler away. How many ran.
+priv fn rt_burst(n: u64) -> u64 needs { std.tasks.Tasks } {
+    let ran = Atomic.new<u64>(0)
+    scope {
+        let ts = rt_tasks()
+        for _ in 0..n { ts.push_linear(fork { let _ = rt_add(ran) }) }
+        rt_join(move ts)
+    }
+    rt_count(ran)
+}
+// rt_unstable_metrics.rs: worker_overflow_count. A burst that is more than the queue of one scheduler holds. That it
+// went to a second queue is not counted here; that all are forked and run is.
+test "rt_unstable_metrics: worker_overflow_count" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let on = rt_schedulers() > 0
+        let before = std.tasks.runtime_stats().forks
+        let ran = scope { let t = fork { rt_burst(1_000) }; t.join_ok() }
+        assert ran == 1_000
+        assert std.tasks.runtime_stats().forks - before == if on { 1_001u64 } else { 0 }
+    }
+}
+
+/// How many tasks are ready after a task has started `n`, more than before.
+priv fn rt_ready_after_forks(n: u64) -> u64 needs { std.tasks.Tasks } {
+    scope {
+        let ts = rt_tasks()
+        let before = rt_ready()
+        for _ in 0..n { ts.push_linear(fork { () }) }
+        let there = rt_ready()
+        rt_join(move ts)
+        there - before
+    }
+}
+// rt_unstable_metrics.rs: worker_local_queue_depth. With one scheduler, which the task that starts them keeps.
+test "rt_unstable_metrics: worker_local_queue_depth" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if rt_schedulers() == 1 {
+            let there = scope { let t = fork { rt_ready_after_forks(100) }; t.join_ok() }
+            assert there == 100
+        }
+    }
+}
+
+priv fn rt_budget_yields() -> u64 { let n = 0u64; for s in std.tasks.runtime_stats().schedulers { n += s.budget_yields }; n }
+// rt_unstable_metrics.rs: budget_exhaustion_yield
+test "rt_unstable_metrics: budget_exhaustion_yield" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let on = rt_schedulers() > 0
+        let before = rt_budget_yields()
+        let q = std.sync.Channel.unbounded<bool>()
+        for _ in 0..1_000 { let _ = q.try_send(true) }
+        scope { let t = fork { for _ in 0..1_000 { let _ = rt_recv(q, false) } }; t.join_ok() }
+        q.release()
+        assert (rt_budget_yields() > before) == on
+    }
+}
+
+priv fn rt_looks() -> u64 { let n = 0u64; for s in std.tasks.runtime_stats().schedulers { n += s.polls }; n }
+// rt_unstable_metrics.rs: io_driver_ready_count. What is counted are looks at the sockets, not the events they gave.
+test "rt_unstable_metrics: io_driver_ready_count" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let on = rt_schedulers() > 0
+        let (l, port) = rt_listen()?
+        let before = rt_looks()
+        let served = scope {
+            let e = fork { rt_serve_hello(l) }
+            let t = fork { std.tasks.blocking() { rt_real_pause(10); rt_read_all(port) == "hello" } }
+            let got = t.join_ok()
+            e.join_ok() && got
+        }
+        std.sys.Net.close_quiet(move l)
+        assert served && (rt_looks() > before) == on
+    }
+}

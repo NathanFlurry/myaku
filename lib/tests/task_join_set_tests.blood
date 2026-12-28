@@ -1,0 +1,604 @@
+/// Translated from tests/task_join_set.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 25 tests: 18 translated, 7 dropped. Two of the 18, join_set_coop and task_panics, are two tests each here.
+/// A `JoinSet` is a `std.tasks.TaskSet` that keeps results:
+///
+/// - `spawn` is `Spawner.start`. The set has one body, and a task is the state it is started with.
+/// - `join_next` takes the next end from `TaskSet.done`, `try_join_next` does so without waiting.
+/// - `abort` is `TaskSet.cancel` with the task's key, `abort_all` is `cancel_all`.
+/// - `shutdown` is `cancel_all` and then `wait_idle`. Dropping the set is leaving its owner block.
+///
+/// Differs from Tokio:
+/// - `len` counts the tasks that have not ended. There it also counts ends that nobody took yet. The tests
+///   check this `len` where the source checks that one, and count the ends they are still owed themselves.
+/// - The queue of ends stays open while the set does, so a receive on an empty set waits. There `join_next`
+///   answers `None`. `joinset_next` asks for no more ends than there are.
+/// - A task that is cancelled runs on to the end of its body. There it is dropped where it waits.
+/// - A task cannot be let go: every task ends before its set does. `detach_all` has no counterpart.
+///
+/// A test whose source stops the clock, or needs that no task has run yet, runs on one scheduler with a
+/// stopped clock. On threads there is no such mode, so there it uses short times and checks what holds in
+/// any order.
+///
+/// Dropped:
+/// - spawn_local::panic_outside_any_runtime, spawn_local::panic_in_multi_thread_runtime: a start in the
+///   wrong place panics. Here `TaskSet.run` needs `std.tasks.Tasks`, and the compiler refuses a call without.
+/// - spawn_local::local_set::spawn_then_join_next, spawn_local::local_set::spawn_then_shutdown,
+///   spawn_local::local_set::spawn_then_drop, spawn_local_on::local_runtime::spawn_then_join_next: the same
+///   scenarios as the tests of those names kept below, on another kind of runtime for tasks that are bound
+///   to their thread. Here what a task is started with can always go to another thread, so there is one kind.
+/// - replace_parent_waker_drops_outside_lock: a waker that runs code when it is dropped. A wake here runs
+///   no code of the caller.
+namespace myaku_tokio_tests
+
+/// `join_next`: the next end, or `None` once all `left` of them were taken.
+priv fn joinset_next<R: std.Portable>(ends: std.sync.Receiver<std.tasks.TaskDone<R>>, mut left: u64) -> Option<std.tasks.TaskDone<R>> {
+    if left == 0 { return .None }
+    left -= 1
+    (try ends.recv()).ok()
+}
+/// What the task that ended returned. A task that was cancelled breaks the contract of these tests.
+priv fn joinset_value(d: std.tasks.TaskDone<u64>) -> u64 {
+    match d.end { .Finished(n) => n, .Cancelled | .Trapped { .. } => { polled_must(false); 0 } }
+}
+/// `spawn`. A set that is open takes every task.
+priv fn joinset_spawn(p: std.tasks.Spawner<u64>, n: u64) { polled_must(p.start(n) is .Ok(_)) }
+/// Whether nothing is left: no task runs and no end waits to be taken.
+priv fn joinset_is_empty<S: ?Discard + std.Portable, R: std.Portable>(set: std.tasks.TaskSet<S, R>, ends: std.sync.Receiver<std.tasks.TaskDone<R>>) -> bool needs { std.sys.Poll } {
+    // A task is counted until just after its end can be taken.
+    let _ = try set.wait_idle()
+    set.len() == 0 && ends.try_recv() is .Err(.Empty)
+}
+/// Whether `set` says that `n` tasks run. On threads some may have ended already.
+priv fn joinset_len_is<S: ?Discard + std.Portable, R: std.Portable>(cheap: bool, set: std.tasks.TaskSet<S, R>, n: u64) -> bool {
+    if cheap { set.len() == n } else { set.len() <= n }
+}
+/// Sleeps `n` seconds on a stopped clock, and hundredths of a second on a running one.
+priv fn joinset_sleep(cheap: bool, n: u64) -> bool needs { std.tasks.Tasks } {
+    (try std.tasks.sleep(std.time.millis((n * if cheap { 1_000 } else { 10 }).to_i64()))) is .Ok(_)
+}
+/// Takes `n` ends. Each of the values `0..n` must come once.
+priv fn joinset_drain_indexes(ends: std.sync.Receiver<std.tasks.TaskDone<u64>>, n: u64) -> Vec<u64> {
+    let left = n
+    let order: Vec<u64> = []
+    let seen: Set<u64> = Set.new<u64>()
+    while joinset_next<u64>(ends, mut left) is .Some(d) {
+        let i = joinset_value(d)
+        polled_must(i < n && seen.insert(i))
+        order.push(i)
+    }
+    polled_must(seen.len() == n)
+    order
+}
+
+priv fn joinset_with_sleep(cheap: bool, set: std.tasks.TaskSet<(u64, u64), u64>) needs { std.tasks.Tasks, std.sys.Poll } {
+    let p = set.spawner()
+    let ends = set.done()
+    for i in 0..10u64 {
+        polled_must(p.start((i, 0)) is .Ok(_))
+        polled_must(joinset_len_is<(u64, u64), u64>(cheap, set, i + 1))
+    }
+    // The source detaches these ten. Here they are joined.
+    let _ = joinset_drain_indexes(ends, 10)
+    polled_must(joinset_is_empty<(u64, u64), u64>(set, ends))
+    // And again, to see that a set can be used after it was empty.
+    for _ in 0..2 {
+        let t0 = time_now()
+        for i in 0..10u64 {
+            polled_must(p.start((i, i)) is .Ok(_))
+            polled_must(joinset_len_is<(u64, u64), u64>(cheap, set, i + 1))
+        }
+        let order = joinset_drain_indexes(ends, 10)
+        if cheap {
+            polled_must(order == [0, 1, 2, 3, 4, 5, 6, 7, 8, 9])
+            polled_must(time_now() - t0 == 9_000 * TIME_MS)
+        }
+        polled_must(joinset_is_empty<(u64, u64), u64>(set, ends))
+    }
+    std.sync.Receiver.release(move ends)
+    p.release()
+}
+test "task_join_set: test_with_sleep" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cheap = polled_start()
+        std.tasks.TaskSet.run<(u64, u64), u64, ()>(std.tasks.SetOpts { keep_results: true }, { move job => {
+            let (i, secs) = job
+            if secs > 0 { let _ = joinset_sleep(cheap, secs) }
+            i
+        } }) { set => joinset_with_sleep(cheap, set) }
+    }
+}
+
+/// The body of a task that never completes on its own and owns a sender, which it drops when it is cancelled.
+priv fn joinset_pending(move tx: myaku.oneshot.Sender<()>, never: myaku.Gate) needs { std.sys.Poll } {
+    let _ = try never.pass()
+    tx.abandon()
+}
+/// Starts `n` of those and answers the receivers.
+priv fn joinset_spawn_pending(p: std.tasks.Spawner<myaku.oneshot.Sender<()>>, n: u64) -> Vec<myaku.oneshot.Receiver<()>> {
+    let all = Vec.new_linear<myaku.oneshot.Receiver<()>>()
+    for _ in 0..n {
+        let (tx, rx) = myaku.oneshot.new<()>()
+        all.push_linear(move rx)
+        match p.start(move tx) { .Ok(_) => {}, .Err(back) => { back.abandon(); polled_must(false) } }
+    }
+    all
+}
+/// Whether every sender is gone without having sent.
+priv fn joinset_all_dropped(move all: Vec<myaku.oneshot.Receiver<()>>) -> u64 needs { std.sys.Poll } {
+    let dropped = 0u64
+    all.drain_with { move rx => {
+        let got = try { rx.recv()?; 0u64 } catch { myaku.Closed { .. } => 1u64, std.tasks.Cancelled { .. } => 0u64 }
+        dropped += got
+    } }
+    dropped
+}
+
+priv fn joinset_leave(set: std.tasks.TaskSet<myaku.oneshot.Sender<()>, ()>, n: u64) -> Vec<myaku.oneshot.Receiver<()>> {
+    let p = set.spawner()
+    let all = joinset_spawn_pending(p, n)
+    p.release()
+    polled_must(set.len() == n)
+    all
+}
+test "task_join_set: test_abort_on_drop" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let never = myaku.Gate.new(false)
+        let recvs = std.tasks.TaskSet.run<myaku.oneshot.Sender<()>, (), Vec<myaku.oneshot.Receiver<()>>>(std.tasks.SetOpts { keep_results: true }, { move tx => joinset_pending(move tx, never) }) { set => joinset_leave(set, 16) }
+        assert joinset_all_dropped(move recvs) == 16
+        never.release()
+    }
+}
+
+priv fn joinset_alternating(cheap: bool, set: std.tasks.TaskSet<u64, u64>) needs { std.sys.Poll } {
+    let p = set.spawner()
+    let ends = set.done()
+    polled_must(set.len() == 0)
+    joinset_spawn(p, 0)
+    polled_must(joinset_len_is<u64, u64>(cheap, set, 1))
+    joinset_spawn(p, 0)
+    polled_must(joinset_len_is<u64, u64>(cheap, set, 2))
+    let left = 2u64
+    for _ in 0..16 {
+        polled_must(joinset_next<u64>(ends, mut left) is .Some(_))
+        // On threads a task's end can be read a moment before the set has counted the task off.
+        polled_must(!cheap || set.len() <= 2)
+        joinset_spawn(p, 0)
+        left += 1
+        polled_must(!cheap || set.len() <= 3)
+    }
+    let _ = joinset_next<u64>(ends, mut left)
+    let _ = joinset_next<u64>(ends, mut left)
+    polled_must(left == 0 && joinset_is_empty<u64, u64>(set, ends))
+    std.sync.Receiver.release(move ends)
+    p.release()
+}
+// The source stops with two tasks in the set. Here they are joined, to see that none was lost.
+test "task_join_set: alternating" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cheap = polled_start()
+        std.tasks.TaskSet.run<u64, u64, ()>(std.tasks.SetOpts { keep_results: true }, { move n => n }) { set => joinset_alternating(cheap, set) }
+    }
+}
+
+/// A task that sleeps for `secs`, and answers its number.
+priv struct JoinsetJob { i: u64, secs: u64 }
+priv fn joinset_job(cheap: bool, move job: JoinsetJob) -> u64 needs { std.tasks.Tasks } {
+    if job.secs > 0 { let _ = joinset_sleep(cheap, job.secs) }
+    job.i
+}
+/// How many finished and how many were cancelled. Only even numbers may finish.
+priv fn joinset_abort_odd(cheap: bool, set: std.tasks.TaskSet<JoinsetJob, u64>) -> (u64, u64) {
+    let p = set.spawner()
+    let ends = set.done()
+    let odd: Set<std.tasks.TaskKey> = Set.new<std.tasks.TaskKey>()
+    for i in 0..16u64 {
+        // On a running clock an odd one could end before the cancel, so there it sleeps for long.
+        let secs = if i % 2 == 0 || cheap { i } else { 100_000 }
+        match p.start(JoinsetJob { i, secs }) {
+            .Ok(key) => { if i % 2 != 0 { polled_must(set.cancel(key) && odd.insert(key)) } },
+            .Err(_) => polled_must(false),
+        }
+    }
+    let left = 16u64
+    let done = 0u64
+    let cut = 0u64
+    while joinset_next<u64>(ends, mut left) is .Some(d) {
+        match d.end {
+            .Finished(i) => { done += 1; polled_must(i % 2 == 0 && !odd.contains(d.key)) },
+            .Cancelled => { cut += 1; polled_must(odd.contains(d.key)) },
+            .Trapped { .. } => polled_must(false),
+        }
+    }
+    std.sync.Receiver.release(move ends)
+    p.release()
+    (done, cut)
+}
+test "task_join_set: abort_tasks" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cheap = polled_start()
+        let got = std.tasks.TaskSet.run<JoinsetJob, u64, (u64, u64)>(std.tasks.SetOpts { keep_results: true }, { move job => joinset_job(cheap, move job) }) { set => joinset_abort_odd(cheap, set) }
+        assert got == (8, 8)
+    }
+}
+
+/// Cancels the scope the set stands in while its one task waits. Writes 1 if that task ended cancelled.
+priv fn joinset_scope_gone(set: std.tasks.TaskSet<u64, u64>, runtime: myaku.Cancel, seen: Atomic<u64>) needs { std.tasks.Tasks, std.sys.Poll } {
+    let p = set.spawner()
+    joinset_spawn(p, 1)
+    p.release()
+    runtime.cancel()
+    // This block is cancelled as well, so it needs a shield to wait.
+    std.tasks.shielded() { let _ = try set.wait_idle() }
+    let ends = set.done()
+    if ends.try_recv() is .Ok(d) { seen.store(if d.end is .Cancelled { 1 } else { 2 }, std.sync.Ordering.SeqCst) }
+    std.sync.Receiver.release(move ends)
+}
+// A runtime cannot be dropped under a set. What comes closest is a cancel of the scope around the set.
+test "task_join_set: runtime_gone" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let runtime = myaku.Cancel.new()
+        let never = myaku.Gate.new(false)
+        let seen = Atomic.new<u64>(0)
+        let _ = runtime.scope() {
+            std.tasks.TaskSet.run<u64, u64, ()>(std.tasks.SetOpts { keep_results: true }, { move n => { let _ = try never.pass(); n } }) { set => joinset_scope_gone(set, runtime, seen) }
+        }
+        assert seen.load(std.sync.Ordering.SeqCst) == 1
+        never.release()
+        runtime.release()
+    }
+}
+
+/// `join_all`: every value, in the order the tasks ended.
+priv fn joinset_join_all(set: std.tasks.TaskSet<u64, u64>, n: u64) -> Vec<u64> {
+    let ends = set.done()
+    let left = n
+    let all: Vec<u64> = []
+    while joinset_next<u64>(ends, mut left) is .Some(d) { all.push(joinset_value(d)) }
+    std.sync.Receiver.release(move ends)
+    all
+}
+priv fn joinset_five_ones(set: std.tasks.TaskSet<u64, u64>) -> Vec<u64> {
+    let p = set.spawner()
+    for _ in 0..5 { joinset_spawn(p, 1) }
+    p.release()
+    joinset_join_all(set, 5)
+}
+test "task_join_set: join_all" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert std.tasks.TaskSet.run<u64, u64, Vec<u64>>(std.tasks.SetOpts { keep_results: true }, { move n => n }) { set => joinset_five_ones(set) } == [1, 1, 1, 1, 1]
+    }
+}
+
+/// With a sender: sends after two seconds. Without one: fails after one. Whether it did not fail.
+priv fn joinset_may_fail(cheap: bool, move job: Option<myaku.oneshot.Sender<()>>) -> bool needs { std.tasks.Tasks } {
+    match move job {
+        .Some(tx) => {
+            // On a running clock long enough that the other one always fails first.
+            if joinset_sleep(cheap, if cheap { 2 } else { 100_000 }) { let _ = tx.send(()) } else { tx.abandon() }
+            true
+        },
+        .None => { let _ = joinset_sleep(cheap, 1); false },
+    }
+}
+priv fn joinset_spawn_may_fail(p: std.tasks.Spawner<Option<myaku.oneshot.Sender<()>>>, move job: Option<myaku.oneshot.Sender<()>>) {
+    match p.start(move job) {
+        .Ok(_) => {},
+        .Err(back) => {
+            match move back { .Some(tx) => tx.abandon(), .None => {} }
+            polled_must(false)
+        },
+    }
+}
+/// Joins until one task has failed, and leaves then. Whether one did.
+priv fn joinset_until_failure(set: std.tasks.TaskSet<Option<myaku.oneshot.Sender<()>>, bool>, handed: std.sync.Channel<myaku.oneshot.Sender<()>>) -> bool {
+    let p = set.spawner()
+    let ends = set.done()
+    polled_must(set.len() == 0)
+    if handed.try_recv() is .Ok(tx) { joinset_spawn_may_fail(p, .Some(move tx)) }
+    polled_must(set.len() == 1)
+    joinset_spawn_may_fail(p, .None)
+    let left = 2u64
+    let failed = false
+    while joinset_next<bool>(ends, mut left) is .Some(d) {
+        if d.end is .Finished(false) || d.end is .Trapped { .. } { failed = true; break }
+    }
+    std.sync.Receiver.release(move ends)
+    p.release()
+    failed
+}
+/// The set of task_panics, with a task that ends in a trap or one that returns a failure. `join_all`, which panics
+/// with the task and so drops the set, is a loop that leaves at the first bad end.
+priv fn joinset_one_goes_wrong(traps: bool) needs { std.tasks.Tasks, std.sys.Poll } {
+    let cheap = polled_start()
+    let (tx, rx) = myaku.oneshot.new<()>()
+    let handed = std.sync.Channel.new<myaku.oneshot.Sender<()>>(1)
+    match handed.send(move tx) { .Ok(_) => {}, .Err(.Full { item }) => item.abandon(), .Err(.Closed { item }) => item.abandon() }
+    let failed = std.tasks.TaskSet.run<Option<myaku.oneshot.Sender<()>>, bool, bool>(std.tasks.SetOpts { keep_results: true, isolate: traps }, { move job => {
+        let fine = joinset_may_fail(cheap, move job)
+        if traps { polled_must(fine) }
+        fine
+    } }) { set => joinset_until_failure(set, handed) }
+    polled_must(failed)
+    // The other task never got to send.
+    let sent = try { rx.try_recv()? is .Some(_) } catch { myaku.Closed { .. } => false }
+    polled_must(!sent)
+    let _ = rx.close()
+    std.sync.Channel.close_drain<myaku.oneshot.Sender<()>>(move handed) { move left => left.abandon() }
+}
+test "task_join_set: task_panics" {
+    // Only some compilers can contain a trap. In a program of any other one it ends the program.
+    if !std.tasks.isolates() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } { joinset_one_goes_wrong(true) }
+}
+test "task_join_set: task_panics, a failure" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { joinset_one_goes_wrong(false) }
+}
+
+/// How many of ten tasks finished and how many were cancelled. Five never end and five sleep one second.
+priv fn joinset_abort_all(cheap: bool, set: std.tasks.TaskSet<bool, ()>) -> (u64, u64) needs { std.tasks.Tasks, std.sys.Poll } {
+    let p = set.spawner()
+    let ends = set.done()
+    for i in 0..10u64 { polled_must(p.start(i >= 5) is .Ok(_)) }
+    // Now five wait and five have ended.
+    let _ = joinset_sleep(cheap, 2)
+    while !cheap && set.len() > 5 { let _ = joinset_sleep(cheap, 1) }
+    polled_must(set.len() == 5)
+    set.cancel_all()
+    let left = 10u64
+    let done = 0u64
+    let cut = 0u64
+    while joinset_next<()>(ends, mut left) is .Some(d) { if d.end is .Cancelled { cut += 1 } else { done += 1 } }
+    polled_must(joinset_is_empty<bool, ()>(set, ends))
+    std.sync.Receiver.release(move ends)
+    p.release()
+    (done, cut)
+}
+test "task_join_set: abort_all" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cheap = polled_start()
+        let never = myaku.Gate.new(false)
+        let got = std.tasks.TaskSet.run<bool, (), (u64, u64)>(std.tasks.SetOpts { keep_results: true }, { move sleeps => {
+            if sleeps { let _ = joinset_sleep(cheap, 1) } else { let _ = try never.pass() }
+        } }) { set => joinset_abort_all(cheap, set) }
+        assert got == (5, 5)
+        never.release()
+    }
+}
+
+/// Takes the ends of 1,000 tasks that have run, without waiting for one, and gives way whenever there is
+/// none. Answers how many it got.
+priv fn joinset_coop(set: std.tasks.TaskSet<u64, u64>, sem: myaku.Semaphore) -> u64 needs { std.tasks.Tasks, std.sys.Poll } {
+    let p = set.spawner()
+    let ends = set.done()
+    for _ in 0..1_000 { joinset_spawn(p, 1) }
+    p.release()
+    let all: Option<myaku.Permit> = try sem.acquire(1_000)
+    match move all { .Some(permits) => permits.forget(), .None => polled_must(false) }
+    let count = 0u64
+    while count < 1_000 {
+        match ends.try_recv() {
+            .Ok(d) => { count += joinset_value(d) },
+            .Err(.Empty) => std.tasks.fiber_yield(),
+            .Err(.Closed) => break,
+        }
+    }
+    polled_must(joinset_is_empty<u64, u64>(set, ends))
+    std.sync.Receiver.release(move ends)
+    count
+}
+// The source also checks that a join without waiting comes back empty when the task has used up its budget. A
+// receive that does not wait never says that here. What the budget is for is in the next test.
+test "task_join_set: join_set_coop" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let sem = myaku.Semaphore.new(0)
+        let got = std.tasks.TaskSet.run<u64, u64, u64>(std.tasks.SetOpts { keep_results: true }, { move n => { sem.add(1); n } }) { set => joinset_coop(set, sem) }
+        assert got == 1_000
+        sem.release()
+    }
+}
+
+/// Takes the ends of `n` tasks that have ended, all of them ready, until another task got to run. Whether
+/// one did before the last end was taken.
+priv fn joinset_gives_way(set: std.tasks.TaskSet<u64, u64>, n: u64) -> bool needs { std.tasks.Tasks, std.sys.Poll } {
+    let p = set.spawner()
+    let ends = set.done()
+    for _ in 0..n { joinset_spawn(p, 1) }
+    p.release()
+    let _ = try set.wait_idle()
+    let ran = Atomic.new<u64>(0)
+    let seen = scope {
+        let other = fork { ran.store(1, std.sync.Ordering.SeqCst) }
+        let left = n
+        while left > 0 && ran.load(std.sync.Ordering.SeqCst) == 0 { let _ = joinset_next<u64>(ends, mut left) }
+        let seen = left > 0
+        other.join_ok()
+        seen
+    }
+    std.sync.Receiver.release(move ends)
+    seen
+}
+// The other half of join_set_coop. The number is far above any budget, and long enough for a thread to start.
+test "task_join_set: join_set_coop, a task that joins ready tasks gives way" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert std.tasks.TaskSet.run<u64, u64, bool>(std.tasks.SetOpts { keep_results: true }, { move n => n }) { set => joinset_gives_way(set, 20_000) }
+    }
+}
+
+/// The body of a task that waits for the watched value to change. Whether it did.
+priv fn joinset_changed(move rx: myaku.watch.Receiver<u64>) -> bool needs { std.sys.Poll } {
+    let ok: Option<()> = try rx.changed()
+    rx.close()
+    ok is .Some(_)
+}
+/// Starts 1,000 of those, sends, and takes the ends without waiting. Answers how many ends there were, and
+/// checks that they belong to the tasks that were started.
+priv fn joinset_try_join(set: std.tasks.TaskSet<myaku.watch.Receiver<u64>, bool>, tx: myaku.watch.Sender<u64>) -> u64 needs { std.sys.Poll } {
+    let p = set.spawner()
+    let ends = set.done()
+    let spawned: Set<std.tasks.TaskKey> = Set.new<std.tasks.TaskKey>()
+    for _ in 0..1_000 {
+        match p.start(tx.subscribe()) {
+            .Ok(key) => polled_must(spawned.insert(key)),
+            .Err(back) => { back.close(); polled_must(false) },
+        }
+    }
+    p.release()
+    polled_must(ends.try_recv() is .Err(.Empty) && set.len() == 1_000)
+    let _ = tx.replace(1)
+    // The source waits for every receiver to be gone. Here that is a moment before the last ends can be
+    // taken, and an idle set is the moment after.
+    let _ = try tx.wait_closed()
+    let _ = try set.wait_idle()
+    let count = 0u64
+    while ends.try_recv() is .Ok(d) {
+        count += 1
+        polled_must(d.end is .Finished(true) && spawned.remove(d.key))
+    }
+    polled_must(spawned.len() == 0)
+    std.sync.Receiver.release(move ends)
+    count
+}
+priv fn joinset_try_join_all() -> u64 needs { std.tasks.Tasks, std.sys.Poll } {
+    let (tx, rx) = myaku.watch.new<u64>(0)
+    rx.close()
+    let got = std.tasks.TaskSet.run<myaku.watch.Receiver<u64>, bool, u64>(std.tasks.SetOpts { keep_results: true }, { move rx => joinset_changed(move rx) }) { set => joinset_try_join(set, tx) }
+    tx.close()
+    got
+}
+test "task_join_set: try_join_next" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert joinset_try_join_all() == 1_000 }
+}
+// An end always comes with its key, so this is the test above on one scheduler, where the tasks run in turn.
+test "task_join_set: try_join_next_with_id" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let _ = polled_start()
+        assert joinset_try_join_all() == 1_000
+    }
+}
+
+priv fn joinset_extend(set: std.tasks.TaskSet<u64, u64>) -> Vec<u64> {
+    let p = set.spawner()
+    let ends = set.done()
+    for i in 0..5u64 { joinset_spawn(p, i) }
+    for i in 5..10u64 { joinset_spawn(p, i) }
+    let order = joinset_drain_indexes(ends, 10)
+    std.sync.Receiver.release(move ends)
+    p.release()
+    order
+}
+// There is no call that starts several tasks, so both halves are loops.
+test "task_join_set: extend" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert std.tasks.TaskSet.run<u64, u64, Vec<u64>>(std.tasks.SetOpts { keep_results: true }, { move n => n }) { set => joinset_extend(set) }.len() == 10
+    }
+}
+
+/// Starts eight tasks, from another task if `elsewhere`, and joins them.
+priv fn joinset_local_join(cheap: bool, elsewhere: bool, set: std.tasks.TaskSet<u64, u64>) needs { std.tasks.Tasks, std.sys.Poll } {
+    let p = set.spawner()
+    let ends = set.done()
+    if elsewhere {
+        scope {
+            let t = fork { for i in 0..8u64 { joinset_spawn(p, i) } }
+            t.join_ok()
+        }
+    } else {
+        for i in 0..8u64 { joinset_spawn(p, i) }
+        // None has run: this task has not waited since. On threads they may have.
+        if cheap { polled_must(ends.try_recv() is .Err(.Empty) && set.len() == 8) }
+    }
+    let _ = joinset_drain_indexes(ends, 8)
+    polled_must(joinset_is_empty<u64, u64>(set, ends))
+    std.sync.Receiver.release(move ends)
+    p.release()
+}
+/// Starts eight tasks that never end, from another task if `elsewhere`, and shuts them down with the set
+/// still open. Answers how many of their senders were dropped.
+priv fn joinset_local_shutdown(elsewhere: bool, set: std.tasks.TaskSet<myaku.oneshot.Sender<()>, ()>) -> u64 needs { std.tasks.Tasks, std.sys.Poll } {
+    let p = set.spawner()
+    let ends = set.done()
+    let recvs = if elsewhere {
+        scope {
+            let t = fork { joinset_spawn_pending(p, 8) }
+            t.join_ok()
+        }
+    } else { joinset_spawn_pending(p, 8) }
+    polled_must(ends.try_recv() is .Err(.Empty) && set.len() == 8)
+    set.cancel_all()
+    let left = 8u64
+    let _ = try set.wait_idle()
+    while joinset_next<()>(ends, mut left) is .Some(d) { polled_must(d.end is .Cancelled) }
+    polled_must(joinset_is_empty<myaku.oneshot.Sender<()>, ()>(set, ends))
+    std.sync.Receiver.release(move ends)
+    p.release()
+    joinset_all_dropped(move recvs)
+}
+/// Starts eight tasks that never end and leaves the set: before any has run, or once all of them wait if
+/// `driven`.
+priv fn joinset_local_leave(cheap: bool, driven: bool, set: std.tasks.TaskSet<myaku.oneshot.Sender<()>, ()>) -> Vec<myaku.oneshot.Receiver<()>> needs { std.tasks.Tasks } {
+    let before = if cheap { std.tasks.parked_tasks() } else { 0 }
+    let recvs = joinset_leave(set, 8)
+    if driven {
+        polled_settle(cheap)
+        // The set has a task of its own, which may have begun to wait as well.
+        if cheap { polled_must(std.tasks.parked_tasks() >= before + 8) }
+        polled_must(set.len() == 8)
+    }
+    recvs
+}
+priv fn joinset_local_drop(cheap: bool, driven: bool, never: myaku.Gate) -> u64 needs { std.tasks.Tasks, std.sys.Poll } {
+    joinset_all_dropped(std.tasks.TaskSet.run<myaku.oneshot.Sender<()>, (), Vec<myaku.oneshot.Receiver<()>>>(std.tasks.SetOpts { keep_results: true }, { move tx => joinset_pending(move tx, never) }) { set => joinset_local_leave(cheap, driven, set) })
+}
+
+test "task_join_set: spawn_local::local_runtime::spawn_then_join_next" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cheap = polled_start()
+        std.tasks.TaskSet.run<u64, u64, ()>(std.tasks.SetOpts { keep_results: true }, { move n => n }) { set => joinset_local_join(cheap, false, set) }
+    }
+}
+test "task_join_set: spawn_local::local_runtime::spawn_then_shutdown" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let _ = polled_start()
+        let never = myaku.Gate.new(false)
+        let dropped = std.tasks.TaskSet.run<myaku.oneshot.Sender<()>, (), u64>(std.tasks.SetOpts { keep_results: true }, { move tx => joinset_pending(move tx, never) }) { set => joinset_local_shutdown(false, set) }
+        assert dropped == 8
+        never.release()
+    }
+}
+test "task_join_set: spawn_local::local_runtime::spawn_then_drop" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cheap = polled_start()
+        let never = myaku.Gate.new(false)
+        assert joinset_local_drop(cheap, false, never) == 8
+        never.release()
+    }
+}
+
+// `spawn_local_on` names the place where the task is to run. Here that is a start by another task than the
+// one that joins: whoever holds a `Spawner` can start one.
+test "task_join_set: spawn_local_on::local_set::spawn_then_join_next" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cheap = polled_start()
+        std.tasks.TaskSet.run<u64, u64, ()>(std.tasks.SetOpts { keep_results: true }, { move n => n }) { set => joinset_local_join(cheap, true, set) }
+    }
+}
+test "task_join_set: spawn_local_on::local_set::spawn_then_shutdown" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let _ = polled_start()
+        let never = myaku.Gate.new(false)
+        let dropped = std.tasks.TaskSet.run<myaku.oneshot.Sender<()>, (), u64>(std.tasks.SetOpts { keep_results: true }, { move tx => joinset_pending(move tx, never) }) { set => joinset_local_shutdown(true, set) }
+        assert dropped == 8
+        never.release()
+    }
+}
+// The source drops the set before its tasks have run, and then again while their runtime runs.
+test "task_join_set: spawn_local_on::local_set::spawn_then_drop" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cheap = polled_start()
+        let never = myaku.Gate.new(false)
+        assert joinset_local_drop(cheap, false, never) == 8
+        assert joinset_local_drop(cheap, true, never) == 8
+        never.release()
+    }
+}

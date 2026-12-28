@@ -313,26 +313,22 @@ test "Latch: interrupted count_down unwind repair wakes parked waiters and poiso
     }
 }
 
-// ---- skipped repros: a blocked `wait` ignores cancellation ----
+// ---- a cancel ends a blocked `wait_cancel`, the form of `wait` that hears of one ---- // fork:fiber
 
-@skip("known concurrency gap: Latch.wait ignores with_timeout cancellation")
-@tag("known-bug", "concurrency-repro")
-@timeout(ms: 2000)
+@timeout(ms: 2000) // fork:fiber
 test "repro: with_timeout cancels a blocked Latch.wait without hanging" {
     if !std.rt.fibers_active() && std.rt.pool_width() < 2u64 { return }
     let l = Latch.new(1u64);
     let timed_out: bool = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
         try {
-            with_timeout(std.time.millis(50)) { l.wait(); }
+            with_timeout(std.time.millis(50)) { let _ = try l.wait_cancel(); } // fork:fiber
             false
         } catch { std.tasks.Timeout {} => true }
     };
     assert timed_out && l.count() == 1u64;
 }
 
-@skip("known concurrency gap: Latch.wait ignores scope cancellation")
-@tag("known-bug", "concurrency-repro")
-@timeout(ms: 2000)
+@timeout(ms: 2000) // fork:fiber
 test "repro: scope cancellation wakes a forked Latch.wait" {
     if !std.rt.fibers_active() && std.rt.pool_width() < 2u64 { return }
     let l = Latch.new(1u64);
@@ -343,13 +339,12 @@ test "repro: scope cancellation wakes a forked Latch.wait" {
             let tok = std.tasks.scope_token();
             let t = fork {
                 ready.notify_all();
-                l.wait();
+                let _ = try l.wait_cancel(); // fork:fiber
             };
             let _ = ready.wait_timeout(1_000_000_000u64);
             latch_t_sleep_ms(10u64);
             tok.cancel();
-            // Today the waiter stays parked and this join never returns.
-            let _ = std.tasks.Task.join(move t);
+            let _ = std.tasks.Task.join(move t); // fork:fiber
         }
     }
     assert l.count() == 1u64;

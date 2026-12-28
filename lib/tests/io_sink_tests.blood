@@ -1,0 +1,49 @@
+/// Translated from tests/io_sink.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 5 tests: 2 translated, 3 dropped. A sink is a block that drops what it gets.
+///
+/// sink_poll_write_is_cooperative: the loop is one `copy`, which gives other tasks a turn now and then.
+///
+/// sink_poll_flush_is_cooperative: a write of no bytes stands for the flush. It is a call on a pipe here, since the turn
+/// is given by the stream.
+///
+/// Dropped:
+/// - sink_write_vectored_consumes_all_buffers, sink_poll_write_vectored_is_cooperative: a writer that takes several slices
+///   at once is a second method of the writer trait. A block has one form, and takes one slice.
+/// - sink_poll_shutdown_is_cooperative: ending a writer is a method of the writer trait as well. `PipeEnd.finish` never
+///   waits.
+namespace myaku_tokio_tests
+
+/// Copies into a block that drops everything, until `stop` is set.
+priv fn sink_hog(stop: Atomic<bool>) -> u64 {
+    myaku.io.copy({ buf, _max => if stop.load(.SeqCst) { 0 } else { buf.push_bytes(b"\x01\x02\x03"); 3 } }, { _data => () })
+}
+
+test "io_sink: sink_poll_write_is_cooperative" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let stop = Atomic.new<bool>(false)
+        scope {
+            let other = fork { stop.store(true, .SeqCst) }
+            assert sink_hog(stop) % 3 == 0
+            other.join_ok()
+        }
+    }
+}
+
+/// Writes nothing over and over. Returns 0 once it is cancelled.
+priv fn sink_flush_hog(p: myaku.io.PipeEnd) -> u64 needs { std.sys.Poll } {
+    loop { if mem_put(p, b"") != 1 { return 0 } }
+}
+
+test "io_sink: sink_poll_flush_is_cooperative" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (a, b) = myaku.io.pipe(16)
+        let winner = race {
+            sink_flush_hog(a),
+            1u64,
+        }
+        assert winner == 1
+        a.close()
+        b.close()
+    }
+}

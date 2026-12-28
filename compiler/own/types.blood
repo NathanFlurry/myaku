@@ -118,7 +118,17 @@ pub fn crossing_nominal_rule(origin: blood.NominalOrigin, sig: blood.Sig) -> Nom
 
 priv fn own_gap(def_hash: blood.Hash, node: u32, feature: blood.Feature) -> blood.Unsupported {
     let _ = def_hash
-    blood.Unsupported { feature, site: blood.Site.Expr { id: node } }
+    // Every `Budget` here is a limit of the walk over one type (`MAX_TYPE_DEPTH`, `MAX_KIND_WALK_STEPS`).
+    let rule = if feature is blood.Feature.Budget { blood.budget_limit_code(blood.BudgetLimit.TypeWalk) } else { 0u32 }
+    blood.Unsupported { feature, site: blood.Site.Expr { id: node }, rule }
+}
+
+/// A type nested deeper than the walk follows. A `Reference` question fails as `Feature.Region`,
+/// which its callers read as "may hold a borrow"; the reason word still names the limit.
+priv fn own_deep_gap(def_hash: blood.Hash, node: u32, q: TypeQ) -> blood.Unsupported {
+    let gap = own_gap(def_hash, node, blood.Feature.Budget)
+    if q is TypeQ.Reference { gap.feature = blood.Feature.Region }
+    gap
 }
 
 priv fn own_malformed(def_hash: blood.Hash, node: u32) -> blood.Unsupported {

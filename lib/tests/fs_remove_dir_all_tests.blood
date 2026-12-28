@@ -1,0 +1,21 @@
+/// Translated from tests/fs_remove_dir_all.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 1 test: 1 translated, 0 dropped. `remove_dir_all` is `remove_tree`. The head of `fs_helpers_tests.blood` says what
+/// stands for Tokio's calls.
+namespace myaku_tokio_tests
+
+test "fs_remove_dir_all: remove_dir_all" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = files_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        scope {
+            let folder = dir.join("test")?
+            let path = dir.join("test/a.txt")?
+            std.sys.Fs.create_dir_mode(folder, 0o777)?
+            files_put(path, "Hello File!")?
+            std.sys.Fs.remove_tree(folder)?
+            assert !(std.sys.Fs.exists(folder)?)
+            assert !(std.sys.Fs.exists(path)?)
+        }
+    }
+}

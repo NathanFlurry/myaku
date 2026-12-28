@@ -1,0 +1,70 @@
+/// A basic HTTP server: one task per client, and every request asks a database that takes 50 ms.
+///
+/// `webserver PORT`. The database is a sleep.
+namespace webserver
+
+/// Takes clients for as long as `listener` is open: one task each.
+fn accept_all(listener: std.os.Fd)
+    needs { std.tasks.Tasks, std.sys.Net }
+{
+    scope {
+        let clients = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        while accept(listener) is .Some(client) {
+            clients.push_linear(fork { serve(client) })
+        }
+        for client in move clients { client.join_ok() }
+    }
+}
+
+/// Answers one client's requests until it leaves.
+fn serve(client: i32)
+    needs { std.tasks.Tasks, std.sys.Net }
+{
+    let conn = std.os.from_raw(client)
+    while read_request(conn) {
+        query_database()
+        reply(conn, "hello\n")
+    }
+    std.sys.Net.close_quiet(move conn)
+}
+
+fn query_database() needs { std.tasks.Tasks } {
+    let _ = try std.tasks.sleep(std.time.millis(50))
+}
+
+/// Reads up to the blank line that ends a request. False when the client is gone.
+fn read_request(conn: std.os.Fd) -> bool needs { std.sys.Net } {
+    let request = std.bytes.Bytes.with_capacity(1_024)
+    while !request.view_of().ends_with(b"\r\n\r\n") {
+        let got: Option<u64> = try std.sys.Net.recv_upto(conn, mut request, 1_024)
+        if (got ?? 0) == 0 { return false }
+    }
+    true
+}
+
+fn reply(conn: std.os.Fd, body: str) needs { std.sys.Net } {
+    let _ = try std.sys.Net.send(conn, "HTTP/1.1 200 OK\r\nContent-Length: ${body.len()}\r\n\r\n$body")
+}
+
+fn accept(listener: std.os.Fd) -> Option<i32> needs { std.sys.Net } {
+    match (try std.sys.Net.accept(listener)) {
+        .Ok(conn) => .Some(std.os.into_raw(move conn)),
+        .Err(_) => .None,
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let port = if args.len() > 0 { std.num.parse_u64(args[0]) ?? 8_080 } else { 8_080 }
+        let address = std.sys.SocketAddr.localhost(port.to_u16())
+        match (try std.sys.Net.listen(address, std.sys.ListenOptions { backlog: 4_096 })) {
+            .Ok(listener) => {
+                accept_all(listener)
+                std.sys.Net.close_quiet(move listener)
+                0
+            },
+            .Err(_) => 1,
+        }
+    }
+}

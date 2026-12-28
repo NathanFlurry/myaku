@@ -1,0 +1,43 @@
+/// Translated from tests/io_read_to_end.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 5 tests: 2 translated, 3 dropped. Reading to the end is a copy into a buffer.
+///
+/// Dropped:
+/// - read_to_end_uninit, read_to_end_doesnt_grow_with_capacity, read_to_end_grows_capacity_if_unfit: how `read_to_end` of
+///   the reader trait makes room in the caller's vector. A trait method cannot name the services a stream needs, so
+///   there is no such call; a copy reads into a buffer of its own.
+namespace myaku_tokio_tests
+
+test "io_read_to_end: read_to_end" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let rd = myaku.testkit.Script.new()
+        rd.read(b"hello world")
+        let buf = std.bytes.Bytes.new()
+        let n = myaku.io.copy({ b, max => rd.play_read(mut b, max)? }, { data => buf.push_bytes(data) })?
+        assert n == 11
+        assert buf.view_of() == b"hello world"
+    }
+}
+
+/// Reads `rd` to its end, into `buf`, and goes on after each failure: how many bytes came and how many failures.
+priv fn read_to_end_through(mut rd: myaku.testkit.Script, mut buf: std.bytes.Bytes) -> (u64, u64) needs { std.tasks.Tasks } {
+    let c = myaku.io.Copier.new()
+    let failures: u64 = 0
+    while !c.is_done() && failures < 10 {
+        let end: Option<u64> = try c.run({ b, max => rd.play_read(mut b, max)? }, { data => { buf.push_bytes(data); data.len() } })
+        if end is .None { failures += 1 }
+    }
+    (c.copied(), failures)
+}
+
+test "io_read_to_end: read_to_end_retries_interrupted" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let rd = myaku.testkit.Script.new()
+        rd.read(b"hello")
+        rd.fail()
+        rd.read(b" world")
+        let buf = std.bytes.Bytes.new()
+        assert read_to_end_through(mut rd, mut buf) == (11, 1)
+        assert buf.view_of() == b"hello world"
+    }
+}

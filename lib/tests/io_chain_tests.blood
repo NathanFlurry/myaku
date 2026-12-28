@@ -1,0 +1,8 @@
+/// Translated from tests/io_chain.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 2 tests, both dropped.
+///
+/// Dropped:
+/// - chain, empty_read_does_not_skip_first: a reader made of two readers needs a reader trait, and a trait method cannot
+///   name the services a stream needs. A block that reads the one and then the other does it, and is the caller's code.
+namespace myaku_tokio_tests

@@ -370,13 +370,15 @@ priv fn freed_slot_starts_third_child() -> bool needs { Tasks } {
     }
 }
 
-@skip("known concurrency gap: a bounded scope's owner runs a child inline while a freed slot sits idle")
-@tag("known-bug", "concurrency-repro")
-@timeout(ms: 2000)
+@timeout(ms: 2000) // fork:fiber
 test "repro: scope(max_concurrency = 2) starts child 3 as soon as child 1 finishes without waiting on child 2" {
     if std.rt.fibers_active() || std.rt.pool_width() < 2u64 { return }
     // A carrier can win the race for child 2 in one round, so a few rounds must all pass.
+    // On threads the owner of a bounded scope runs a child inline while a freed slot sits idle, as upstream; cheap // fork:fiber
+    // tasks never run a child inline.
     let saw_c3: bool = provide { PoolTasks } {
+        let cheap: bool = scope { std.rt.fiber_on() } // fork:fiber
+        if !cheap { return }
         for _ in 0u64..8u64 { if !freed_slot_starts_third_child() { break false } } else { true }
     }
     assert saw_c3

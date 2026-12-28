@@ -1002,7 +1002,7 @@ test "user packages cannot resolve std.rt.prop_* runtime helpers" {
             "prop_tape_open", "prop_tape_close", "prop_slot_open", "prop_slot_write", "prop_slot_close",
         ]
         for name: str in names {
-            assert why.contains("unbound_name: std.rt.${name}")
+            assert why.contains("unbound_name: std.rt.${name}") || why.contains("unbound_name: `std.rt.${name}` is private to ") // fork:fiber
         }
     }
 }

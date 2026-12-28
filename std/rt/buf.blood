@@ -758,7 +758,7 @@ priv fn rt_knob_env(env: u64, secure: bool) -> u64 { if secure { 0u64 } else { e
 /// Glibc `mallopt(int, int)` on Linux (resolved via `dlsym` so musl links carry zero undefined
 /// symbols) and direct `libSystem` `pthread_is_threaded_np(void)` on Darwin (gated by
 /// `@target(os = "macos")` so non-macOS links never emit the declaration). `shareable`: the one
-/// `mallopt` call runs once, behind a compare-and-swap, and only while the process has one thread.
+/// `mallopt` call runs once, behind a compare-and-swap, and only while the process has one thread, but for [[lower_glibc_trim]]. // fork:fiber
 @target(os: "linux", os: "macos")
 priv shareable extern service RtMallocOpt {
     @target(os: "linux") @indirect priv fn call_mallopt(fp: u64, param: i32, value: i32) -> i32;
@@ -775,6 +775,8 @@ priv const GLIBC_M_MMAP_THRESHOLD: i32 = -3i32;
 priv const GLIBC_MMAP_TRIGGER: u64 = 131072u64;
 priv const GLIBC_MMAP_CAP_I32: i32 = 33619968i32;
 priv const GLIBC_TRIM_CAP_I32: i32 = 67239936i32;
+/// What each arena may keep free at its top once the process has helper threads (1 MiB). // fork:fiber
+priv const GLIBC_TRIM_HELPERS_I32: i32 = 1048576i32; // fork:fiber
 /// State bits for the process's sanitizer latch (`ROOT_SAN_ONCE`): a `u32` whose bit 0 is
 /// [[CACHE_GUARD_ON]], so the busy bit sits at 1 and the latched slow-free tag at 2.
 priv const SAN_LATCH_BUSY: u32 = 2u32;
@@ -845,8 +847,24 @@ priv fn tune_glibc_mmap(total: u64) {
             let _ = RtMallocOpt.call_mallopt(fp, GLIBC_M_MMAP_THRESHOLD, GLIBC_MMAP_CAP_I32);
             let _ = RtMallocOpt.call_mallopt(fp, GLIBC_M_TRIM_THRESHOLD, GLIBC_TRIM_CAP_I32);
         }
+        std.rt.atomic_store_at<u32>(root_at(ROOT_GLIBC_ONCE), 2u32, std.sync.Ordering.Release) // fork:fiber
     }
 }
+
+/// Lowers the trim threshold that [[tune_glibc_mmap]] raised, when the first helper thread starts. The 64 MiB are reckoned for the // fork:fiber
+/// `brk` heap of a program with one thread, but they hold for every arena, and nearly each helper has one of its own: 24 calls of // fork:fiber
+/// 12 MB each left 290 MB behind. `malloc_trim` does not give that back: it leaves the top of every arena but the first alone. // fork:fiber
+/// The manual calls `mallopt` unsafe beside other threads because they may read the old threshold, one aligned word; either value // fork:fiber
+/// is fine here, and glibc takes the first arena's lock for the rest. The mmap threshold stays, so that large buffers still grow in place. // fork:fiber
+@overflow(trap) // fork:fiber
+priv fn lower_glibc_trim() { // fork:fiber
+    if std.os.target_os() != 0u8 { return () } // fork:fiber
+    if !std.os.linux() { return () } // fork:fiber
+    let (_, won) = std.rt.atomic_cas_at<u32>(root_at(ROOT_GLIBC_ONCE), 2u32, 3u32, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire) // fork:fiber
+    if !won { return () } // fork:fiber
+    let fp: u64 = provide { std.rt.RtSys } { std.rt.RtSys.dlsym(0u64, "mallopt") } // fork:fiber
+    if fp != 0u64 { provide { RtMallocOpt } { let _ = RtMallocOpt.call_mallopt(fp, GLIBC_M_TRIM_THRESHOLD, GLIBC_TRIM_HELPERS_I32) } } // fork:fiber
+} // fork:fiber
 
 /// Inline gate for [[tune_glibc_mmap]]: skips the `@cold` call on worker threads, under
 /// sanitizers, and once the process-wide `mallopt` latch has settled.
@@ -1165,6 +1183,7 @@ pub fn pool_env_run_linux(slot_a: u64, hook: (u64, u64, u64), flags: i32) -> i32
     let at: u64 = if hook.2 == 0u64 { 0u64 } else { hook.1 };
     provide { JobSys } { JobSys.run(hook.0, at) };
     let _ = std.u64.black_box(hook.1);
+    tls = rt_tls_addr<RtTls>(); // fork:fiber the job may have moved this task
     let raw_trap: u64 = rt_load_u64(tls, TLS_JOB_TRAP_CODE);
     if raw_trap != 0u64 { rt_store_u64(tls, TLS_JOB_TRAP_CODE, 0u64) };
     rt_store_u64(tls, TLS_PENDING_BOX, prev_pb);
@@ -1203,6 +1222,7 @@ pub fn pool_env_run_darwin(slot_a: u64, hook: (u64, u64, u64), alloc_len: u64) -
     let at: u64 = if hook.2 == 0u64 { 0u64 } else { hook.1 };
     provide { JobSys } { JobSys.run(hook.0, at) };
     let _ = std.u64.black_box(hook.1);
+    tls = rt_tls_addr<RtTls>(); // fork:fiber the job may have moved this task
     let raw_trap: u64 = rt_load_u64(tls, TLS_JOB_TRAP_CODE);
     if raw_trap != 0u64 { rt_store_u64(tls, TLS_JOB_TRAP_CODE, 0u64) };
     rt_store_u64(tls, TLS_PENDING_BOX, prev_pb);

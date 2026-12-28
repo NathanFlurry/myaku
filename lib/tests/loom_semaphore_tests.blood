@@ -1,0 +1,272 @@
+/// Translated from src/sync/tests/loom_semaphore_batch.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 9 tests: 9 translated. A test runs once for each of 1,000 seeds, and the seed picks which task goes next.
+/// **That explores the order of tasks on one scheduler, not the order of memory between cores**, which loom
+/// does explore. The last test runs the same rounds on real cores, in the orders that chance gives. See
+/// loom_notify_tests.blood, which also has the helpers.
+///
+/// The source tests the inner semaphore, which hands out bare counts: its `release(n)` is `add(n)`, and an
+/// `acquire` that is never given back is `forget`. A future that is polled and then dropped is a wait that
+/// another task cancels: the cancel can come before the wait, while it stands in line, or after it was served.
+namespace myaku_tokio_tests
+
+/// Takes `n` permits, holds them for a turn so that others have to wait, and gives them back.
+priv fn loom_semaphore_visit(s: myaku.Semaphore, n: u64) -> SyncSemaphoreEnd needs { std.sys.Poll } {
+    let p = s.acquire(n) catch {
+        myaku.Closed { .. } => return SyncSemaphoreEnd.Closed,
+        std.tasks.Cancelled { .. } => return SyncSemaphoreEnd.Cancelled,
+    }
+    loom_turn()
+    p.release()
+    SyncSemaphoreEnd.Held(n)
+}
+/// The task of `basic_usage`: at most 2 are inside at once.
+priv fn loom_semaphore_actor(s: myaku.Semaphore, active: Atomic<u64>) needs { std.sys.Poll } {
+    loom_turn()
+    let p = sync_semaphore_acquire(s, 1)
+    loom_check(active.fetch_add(1, std.sync.Ordering.SeqCst) <= 1)
+    loom_turn()
+    loom_check(active.fetch_sub(1, std.sync.Ordering.SeqCst) <= 2)
+    p.release()
+}
+
+// loom_semaphore_batch.rs: basic_usage
+priv fn loom_semaphore_basic_usage_round() needs { std.tasks.Tasks, std.sys.Poll } {
+    let s = myaku.Semaphore.new(2)
+    let active = Atomic.new<u64>(0)
+    scope {
+        let t1 = fork { loom_semaphore_actor(s, active) }
+        let t2 = fork { loom_semaphore_actor(s, active) }
+        loom_semaphore_actor(s, active)
+        t1.join_ok()
+        t2.join_ok()
+    }
+    loom_check(s.available() == 2)
+    s.release()
+}
+test "loom_semaphore: basic_usage" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { loom_model() { => loom_semaphore_basic_usage_round() } }
+}
+
+// loom_semaphore_batch.rs: release
+priv fn loom_semaphore_release_round() needs { std.tasks.Tasks, std.sys.Poll } {
+    let s = myaku.Semaphore.new(1)
+    scope {
+        let t = fork { loom_check(loom_semaphore_visit(s, 1) == SyncSemaphoreEnd.Held(1)) }
+        loom_turn()
+        loom_check(loom_semaphore_visit(s, 1) == SyncSemaphoreEnd.Held(1))
+        t.join_ok()
+    }
+    loom_check(s.available() == 1)
+    s.release()
+}
+test "loom_semaphore: release" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { loom_model() { => loom_semaphore_release_round() } }
+}
+
+/// Takes a permit and gives it back, up to `times` times, until the semaphore is closed.
+priv fn loom_semaphore_visits(s: myaku.Semaphore, times: u64) needs { std.sys.Poll } {
+    for _ in 0..times {
+        loom_turn()
+        if loom_semaphore_visit(s, 1) != SyncSemaphoreEnd.Held(1) { return }
+    }
+}
+
+// loom_semaphore_batch.rs: basic_closing
+priv fn loom_semaphore_basic_closing_round() needs { std.tasks.Tasks, std.sys.Poll } {
+    let s = myaku.Semaphore.new(1)
+    scope {
+        let t1 = fork { loom_semaphore_visits(s, 2) }
+        let t2 = fork { loom_semaphore_visits(s, 2) }
+        loom_turn()
+        s.close()
+        t1.join_ok()
+        t2.join_ok()
+    }
+    loom_check(s.available() == 1)
+    s.release()
+}
+test "loom_semaphore: basic_closing" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { loom_model() { => loom_semaphore_basic_closing_round() } }
+}
+
+/// The task of `concurrent_close`: whoever gets the permit closes the semaphore after it.
+priv fn loom_semaphore_visit_and_close(s: myaku.Semaphore) needs { std.sys.Poll } {
+    loom_turn()
+    if loom_semaphore_visit(s, 1) == SyncSemaphoreEnd.Held(1) {
+        loom_turn()
+        s.close()
+    }
+}
+
+// loom_semaphore_batch.rs: concurrent_close
+priv fn loom_semaphore_concurrent_close_round() needs { std.tasks.Tasks, std.sys.Poll } {
+    let s = myaku.Semaphore.new(1)
+    scope {
+        let t1 = fork { loom_semaphore_visit_and_close(s) }
+        let t2 = fork { loom_semaphore_visit_and_close(s) }
+        let t3 = fork { loom_semaphore_visit_and_close(s) }
+        t1.join_ok()
+        t2.join_ok()
+        t3.join_ok()
+    }
+    loom_check(s.is_closed())
+    loom_check(s.available() == 1)
+    s.release()
+}
+test "loom_semaphore: concurrent_close" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { loom_model() { => loom_semaphore_concurrent_close_round() } }
+}
+
+/// Waits for `n` permits until `cut` is cancelled, and gives them back if they came.
+priv fn loom_semaphore_visit_until(s: myaku.Semaphore, n: u64, cut: myaku.Cancel) needs { std.tasks.Tasks, std.sys.Poll } {
+    let _ = cut.scope() { loom_semaphore_visit(s, n) }
+}
+/// Two waits that are given up, one after the other.
+priv fn loom_semaphore_poll_and_cancel(s: myaku.Semaphore, n: u64, cut1: myaku.Cancel, cut2: myaku.Cancel) needs { std.tasks.Tasks, std.sys.Poll } {
+    loom_semaphore_visit_until(s, n, cut1)
+    loom_semaphore_visit_until(s, n, cut2)
+}
+
+// loom_semaphore_batch.rs: concurrent_cancel. Tokio's semaphore gives out bare counts, so there a permit that
+// a dropped future had already returned is lost. Here all ten must be back. They come in two parts, so that a
+// wait for three can be cancelled with a part of them in hand.
+priv fn loom_semaphore_concurrent_cancel_round(n: u64) needs { std.tasks.Tasks, std.sys.Poll } {
+    let s = myaku.Semaphore.new(0)
+    let cut1 = myaku.Cancel.new()
+    let cut2 = myaku.Cancel.new()
+    scope {
+        let t1 = fork { loom_semaphore_poll_and_cancel(s, n, cut1, cut2) }
+        let t2 = fork { loom_semaphore_poll_and_cancel(s, n, cut1, cut2) }
+        let t3 = fork { loom_semaphore_poll_and_cancel(s, n, cut1, cut2) }
+        loom_turn()
+        cut1.cancel()
+        loom_turn()
+        s.add(4)
+        loom_turn()
+        s.add(6)
+        loom_turn()
+        cut2.cancel()
+        t1.join_ok()
+        t2.join_ok()
+        t3.join_ok()
+    }
+    loom_check(s.available() == 10)
+    cut1.release()
+    cut2.release()
+    s.release()
+}
+test "loom_semaphore: concurrent_cancel" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        loom_model() { => loom_semaphore_concurrent_cancel_round(1) }
+        loom_model() { => loom_semaphore_concurrent_cancel_round(3) }
+    }
+}
+
+/// The task of `batch`: never more than 10 permits are out.
+priv fn loom_semaphore_batches(s: myaku.Semaphore, active: Atomic<u64>) needs { std.sys.Poll } {
+    let sizes: Vec<u64> = [4, 10, 8]
+    for n in sizes {
+        loom_turn()
+        let p = sync_semaphore_acquire(s, n)
+        let _ = active.fetch_add(n, std.sync.Ordering.SeqCst)
+        loom_check(active.load(std.sync.Ordering.SeqCst) <= 10)
+        loom_turn()
+        let _ = active.fetch_sub(n, std.sync.Ordering.SeqCst)
+        p.release()
+    }
+}
+
+// loom_semaphore_batch.rs: batch
+priv fn loom_semaphore_batch_round() needs { std.tasks.Tasks, std.sys.Poll } {
+    let s = myaku.Semaphore.new(10)
+    let active = Atomic.new<u64>(0)
+    scope {
+        let t1 = fork { loom_semaphore_batches(s, active) }
+        let t2 = fork { loom_semaphore_batches(s, active) }
+        t1.join_ok()
+        t2.join_ok()
+    }
+    loom_check(s.available() == 10)
+    s.release()
+}
+test "loom_semaphore: batch" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { loom_model() { => loom_semaphore_batch_round() } }
+}
+
+// loom_semaphore_batch.rs: release_during_acquire
+priv fn loom_semaphore_release_during_acquire_round() needs { std.tasks.Tasks, std.sys.Poll } {
+    let s = myaku.Semaphore.new(10)
+    semaphore_batch_try(s, 8)
+    scope {
+        let t = fork { loom_turn(); semaphore_batch_acquire(s, 4) }
+        loom_turn()
+        s.add(8)
+        t.join_ok()
+    }
+    s.add(4)
+    loom_check(s.available() == 10)
+    s.release()
+}
+test "loom_semaphore: release_during_acquire" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { loom_model() { => loom_semaphore_release_during_acquire_round() } }
+}
+
+// loom_semaphore_batch.rs: concurrent_permit_updates
+priv fn loom_semaphore_concurrent_permit_updates_round() needs { std.tasks.Tasks } {
+    let s = myaku.Semaphore.new(5)
+    scope {
+        let t1 = fork { loom_turn(); s.add(3) }
+        let t2 = fork { loom_turn(); semaphore_batch_try(s, 1) }
+        let t3 = fork { loom_turn(); loom_check(s.forget(2) == 2) }
+        t1.join_ok()
+        t2.join_ok()
+        t3.join_ok()
+    }
+    loom_check(s.available() == 5)
+    s.release()
+}
+test "loom_semaphore: concurrent_permit_updates" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { loom_model() { => loom_semaphore_concurrent_permit_updates_round() } }
+}
+
+// loom_semaphore_batch.rs: repoll_assign_close_conserves_permits. A waiter is given a permit, gives up, and
+// the semaphore closes, all at once. No permit may be lost.
+priv fn loom_semaphore_repoll_assign_close_conserves_permits_round() needs { std.tasks.Tasks, std.sys.Poll } {
+    let s = myaku.Semaphore.new(0)
+    let cut = myaku.Cancel.new()
+    scope {
+        let t = fork { loom_turn(); loom_semaphore_visit_until(s, 1, cut) }
+        let t2 = fork { loom_turn(); cut.cancel() }
+        loom_turn()
+        s.add(1)
+        loom_turn()
+        s.add(1)
+        loom_turn()
+        s.close()
+        t.join_ok()
+        t2.join_ok()
+    }
+    loom_check(s.available() == 2)
+    cut.release()
+    s.release()
+}
+test "loom_semaphore: repoll_assign_close_conserves_permits" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { loom_model() { => loom_semaphore_repoll_assign_close_conserves_permits_round() } }
+}
+
+// The same rounds without a seed: on several cores if the run has them, in whatever order they get.
+test "loom_semaphore: without a seed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        loom_free() { => loom_semaphore_basic_usage_round() }
+        loom_free() { => loom_semaphore_release_round() }
+        loom_free() { => loom_semaphore_basic_closing_round() }
+        loom_free() { => loom_semaphore_concurrent_close_round() }
+        loom_free() { => loom_semaphore_concurrent_cancel_round(1) }
+        loom_free() { => loom_semaphore_concurrent_cancel_round(3) }
+        loom_free() { => loom_semaphore_batch_round() }
+        loom_free() { => loom_semaphore_release_during_acquire_round() }
+        loom_free() { => loom_semaphore_concurrent_permit_updates_round() }
+        loom_free() { => loom_semaphore_repoll_assign_close_conserves_permits_round() }
+    }
+}

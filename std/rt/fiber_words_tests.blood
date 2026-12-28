@@ -1,0 +1,418 @@
+/// What travels with a task from one scheduler to the next: its counts of allocations and copies with the budgets that
+/// end at a reading of them, the compiler's own words, and the address of the scheduler it now belongs to.
+///
+/// Every task here ends on the scheduler that started it, as in `std/rt/fiber_handoff_tests.blood`.
+namespace std.tasks
+
+/// Runs `jobs` tasks of `body(task)` under forced moves and answers the moves.
+priv fn words_run(jobs: u64, body: |u64| -> ()) -> u64 {
+    provide { Tasks = FiberTasks } {
+        scope {
+            let moves = std.rt.fiber_count(std.rt.FS_MOVES)
+            std.rt.fiber_handoff_test(true, 0, false)
+            defer std.rt.fiber_handoff_test(false, 0, false)
+            let live = Atomic.new(jobs)
+            for i in 0..jobs {
+                handoff_fork(0, live, || -> () {
+                    let home = std.rt.fiber_sched_here()
+                    body(i)
+                    words_home(home)
+                })
+            }
+            handoff_join(live)
+            std.rt.fiber_count(std.rt.FS_MOVES) - moves
+        }
+    }
+}
+
+/// Not inlined: compiled code may keep a thread-local's address across a wait.
+@inline(never)
+priv fn words_here() -> u64 { std.rt.fiber_sched_here() }
+
+@inline(never)
+priv fn words_go() { let _ = handoff_go(words_here(), 0) }
+
+@inline(never)
+priv fn words_home(home: u64) { handoff_home(words_here(), home) }
+
+@inline(never)
+priv fn words_allocs() -> u64 { std.perf.heap_allocs() }
+
+/// One allocation, freed at once.
+@inline(never)
+priv fn words_alloc_one(v: u64) -> u64 {
+    let a: Vec<u64> = Vec.with_capacity(16)
+    a.push(std.u64.black_box(v))
+    a[0]
+}
+
+@inline(never)
+priv fn words_copies() -> u64 { std.perf.buffer_copies() }
+
+/// Charges one copy of a buffer, through the function every copy of std goes through.
+@inline(never)
+priv fn words_copy_one() { std.rt.buf_copy_charge(0) }
+
+priv fn words_moved(moves: u64, least: u64) { if std.rt.fiber_workers() > 1 { assert moves >= least } }
+
+/// `n` allocations with a move after each, under a budget of 100.
+@budget(max_heap_allocs: 100)
+priv fn words_spend(n: u64) -> u64 {
+    let sum: u64 = 0
+    for i in 0..n {
+        sum += words_alloc_one(i)
+        words_go()
+    }
+    sum
+}
+
+@budget(max_heap_allocs: 10)
+priv fn words_spend_inner() -> u64 {
+    let sum: u64 = 0
+    for i in 0..10u64 {
+        sum += words_alloc_one(i)
+        words_go()
+    }
+    sum
+}
+
+/// 10 allocations under a budget of their own inside one of 40, then `more` that only the outer one limits.
+@budget(max_heap_allocs: 40)
+priv fn words_spend_nested(more: u64) -> u64 {
+    let sum = words_spend_inner()
+    for i in 0..more {
+        sum += words_alloc_one(i)
+        words_go()
+    }
+    sum
+}
+
+/// `n` copies with a move after each, under a budget of 100.
+@budget(max_buffer_copies: 100)
+priv fn words_copy(n: u64) { for _ in 0..n { words_copy_one(); words_go() } }
+
+@budget(max_buffer_copies: 10)
+priv fn words_copy_inner() { for _ in 0..10u64 { words_copy_one(); words_go() } }
+
+/// 10 copies under a budget of their own inside one of 40, then `more` that only the outer one limits.
+@budget(max_buffer_copies: 40)
+priv fn words_copy_nested(more: u64) {
+    words_copy_inner()
+    for _ in 0..more { words_copy_one(); words_go() }
+}
+
+/// Allocates and copies without a limit, so that every scheduler's threads are far ahead of a budget that starts at 0.
+priv fn words_neighbour(turns: u64) {
+    for i in 0..turns {
+        for k in 0..20u64 { let _ = words_alloc_one(i + k); words_copy_one() }
+        words_go()
+    }
+}
+
+test "one call of the helper of these tests is one allocation" {
+    let from = words_allocs()
+    let _ = words_alloc_one(7)
+    assert words_allocs() - from == 1
+    let copies = words_copies()
+    words_copy_one()
+    assert words_copies() - copies == 1
+}
+
+test "a heap budget is spent by its task alone, on whatever scheduler" {
+    if !std.rt.fiber_supported() { return }
+    let sums = Atomic.new(0u64)
+    let moves = words_run(8, |i: u64| -> () {
+        if i < 4 { words_neighbour(2_000); return }
+        for _ in 0..100u64 { let _ = sums.fetch_add(words_spend(100), std.sync.Ordering.Relaxed) }
+    })
+    assert sums.load(std.sync.Ordering.SeqCst) == 4 * 100 * 4_950
+    words_moved(moves, 40_000)
+}
+
+test "the budget around a call with a budget of its own holds again after it, on whatever scheduler" {
+    if !std.rt.fiber_supported() { return }
+    let sums = Atomic.new(0u64)
+    let _ = words_run(8, |i: u64| -> () {
+        if i < 4 { words_neighbour(1_000); return }
+        for _ in 0..200u64 { let _ = sums.fetch_add(words_spend_nested(30), std.sync.Ordering.Relaxed) }
+    })
+    assert sums.load(std.sync.Ordering.SeqCst) == 4 * 200 * (45 + 435)
+}
+
+test "one allocation over a heap budget traps after moves, inside a nested one too" {
+    if !std.rt.fiber_supported() { return }
+    provide { std.r#test.TrapChild } {
+        std.r#test.expect_trap_kind(.HeapBudgetExceeded, || {
+            let _ = words_run(2, |i: u64| -> () { if i == 0 { words_neighbour(50) } else { let _ = words_spend(101) } })
+        })
+        std.r#test.expect_trap_kind(.HeapBudgetExceeded, || {
+            let _ = words_run(2, |i: u64| -> () { if i == 0 { words_neighbour(50) } else { let _ = words_spend_nested(31) } })
+        })
+    }
+}
+
+test "a copy budget is spent by its task alone, on whatever scheduler" {
+    if !std.rt.fiber_supported() { return }
+    let done = Atomic.new(0u64)
+    let moves = words_run(8, |i: u64| -> () {
+        if i < 4 { words_neighbour(2_000); return }
+        for _ in 0..100u64 { words_copy(100); words_copy_nested(30); handoff_add(done) }
+    })
+    assert done.load(std.sync.Ordering.SeqCst) == 4 * 100
+    words_moved(moves, 40_000)
+}
+
+test "one copy over a copy budget traps after moves, inside a nested one too" {
+    if !std.rt.fiber_supported() { return }
+    provide { std.r#test.TrapChild } {
+        std.r#test.expect_trap_kind(.BufferCopyBudgetExceeded, || {
+            let _ = words_run(2, |i: u64| -> () { if i == 0 { words_neighbour(50) } else { words_copy(101) } })
+        })
+        std.r#test.expect_trap_kind(.BufferCopyBudgetExceeded, || {
+            let _ = words_run(2, |i: u64| -> () { if i == 0 { words_neighbour(50) } else { words_copy_nested(31) } })
+        })
+    }
+}
+
+/// `calls` allocations, each made by a helper thread for the task, with a move after each.
+@budget(max_heap_allocs: 40)
+priv fn words_spend_helped(calls: u64) -> u64 {
+    let sum: u64 = 0
+    for i in 0..calls {
+        sum += words_helped(i)
+        words_go()
+    }
+    sum
+}
+
+@inline(never)
+priv fn words_helped(v: u64) -> u64 { provide { Tasks = FiberTasks } { blocking() { words_alloc_one(v) } } }
+
+/// `calls` copies, each made by a helper thread for the task, with a move after each.
+@budget(max_buffer_copies: 40)
+priv fn words_copy_helped(calls: u64) {
+    for _ in 0..calls {
+        provide { Tasks = FiberTasks } { blocking() { words_copy_one() } }
+        words_go()
+    }
+}
+
+// A helper runs under the task's words and with what is left of its budget, and the task is charged afterwards.
+test "what a helper thread allocates and copies for a task counts for that task, on whatever scheduler" {
+    if !std.rt.fiber_supported() { return }
+    let sums = Atomic.new(0u64)
+    let wrong = Atomic.new(0u64)
+    let _ = words_run(8, |i: u64| -> () {
+        if i < 4 { words_neighbour(500); return }
+        for _ in 0..50u64 {
+            let from = words_allocs()
+            let _ = sums.fetch_add(words_spend_helped(40), std.sync.Ordering.Relaxed)
+            if words_allocs() - from != 40 { handoff_add(wrong) }
+            let copies = words_copies()
+            words_copy_helped(40)
+            if words_copies() - copies != 40 { handoff_add(wrong) }
+        }
+    })
+    assert wrong.load(std.sync.Ordering.SeqCst) == 0
+    assert sums.load(std.sync.Ordering.SeqCst) == 4 * 50 * 780
+}
+
+// A test of its own: the child process of `expect_trap_kind` has none of the helper threads its parent has started.
+test "one allocation over the budget traps on a helper thread too" {
+    if !std.rt.fiber_supported() { return }
+    provide { std.r#test.TrapChild } {
+        std.r#test.expect_trap_kind(.HeapBudgetExceeded, || {
+            let _ = words_run(2, |i: u64| -> () { if i == 0 { words_neighbour(50) } else { let _ = words_spend_helped(41) } })
+        })
+        std.r#test.expect_trap_kind(.BufferCopyBudgetExceeded, || {
+            let _ = words_run(2, |i: u64| -> () { if i == 0 { words_neighbour(50) } else { words_copy_helped(41) } })
+        })
+    }
+}
+
+/// Works `n` times with a move after each, under a step budget that is enough for one task and not for two.
+@budget(max_steps: 4_000_000)
+priv fn words_steps(n: u64) -> u64 {
+    let sum: u64 = 0
+    for i in 0..n {
+        sum += words_toil(i)
+        words_go()
+    }
+    sum
+}
+
+@inline(never)
+priv fn words_toil(v: u64) -> u64 {
+    let sum: u64 = v
+    for i in 0..100u64 { sum = std.u64.black_box(sum ^ i) }
+    sum
+}
+
+@budget(max_steps: 1_000)
+priv fn words_steps_few(n: u64) -> u64 {
+    let sum: u64 = 0
+    for i in 0..n {
+        sum += words_toil(i)
+        words_go()
+    }
+    sum
+}
+
+// The count of steps is the compiler's own word.
+test "a step budget is spent by its task alone, on whatever scheduler" {
+    if !std.rt.fiber_supported() || !std.rt.fiber_words_whole() { return }
+    let _ = words_run(8, |_: u64| -> () { let _ = std.u64.black_box(words_steps(1_000)) })
+    provide { std.r#test.TrapChild } {
+        std.r#test.expect_trap_kind(.StepBudgetExceeded, || {
+            let _ = words_run(2, |i: u64| -> () { let _ = std.u64.black_box(if i == 0 { words_steps(50) } else { words_steps_few(100) }) })
+        })
+    }
+}
+
+test "a task counts its own allocations and copies across its waits" {
+    if !std.rt.fiber_supported() { return }
+    let wrong = Atomic.new(0u64)
+    let _ = words_run(8, |i: u64| -> () {
+        for n in 0..2_000u64 {
+            let (from, copies) = (words_allocs(), words_copies())
+            for k in 0..(i + 1) { let _ = words_alloc_one(n + k) }
+            for _ in 0..(2 * i + 1) { words_copy_one() }
+            words_go()
+            if words_allocs() - from != i + 1 || words_copies() - copies != 2 * i + 1 { handoff_add(wrong) }
+        }
+    })
+    assert wrong.load(std.sync.Ordering.SeqCst) == 0
+}
+
+test "a task starts with counts of zero, also in the block of a task that ended" {
+    if !std.rt.fiber_supported() { return }
+    let wrong = Atomic.new(0u64)
+    for _ in 0..20u64 {
+        let _ = words_run(16, |i: u64| -> () {
+            if words_allocs() != 0 || words_copies() != 0 { handoff_add(wrong) }
+            words_neighbour(i + 1)
+        })
+    }
+    assert wrong.load(std.sync.Ordering.SeqCst) == 0
+}
+
+/// A budget of 30 around a scope whose one task allocates and copies `task` times, then `own` times by itself.
+@budget(max_heap_allocs: 30, max_buffer_copies: 30)
+priv fn words_around_scope(task: u64, own: u64) -> u64 {
+    let sum: u64 = provide { Tasks = FiberTasks } {
+        scope {
+            let t = fork {
+                let sum: u64 = 0
+                for i in 0..task { sum += words_alloc_one(i); words_copy_one() }
+                sum
+            }
+            t.join_ok()
+        }
+    }
+    for i in 0..own { sum += words_alloc_one(i); words_copy_one() }
+    sum
+}
+
+// The budget is the forking task's: a task it forks starts with none and is not charged to it. Work that is to be
+// limited in a forked task needs a budget of its own there.
+test "a budget around a scope limits its own task and not the tasks of the scope" {
+    if !std.rt.fiber_supported() { return }
+    assert words_around_scope(100, 1) == 4_950
+    provide { std.r#test.TrapChild } {
+        std.r#test.expect_trap_kind(.HeapBudgetExceeded, || { let _ = words_around_scope(1, 31) })
+        std.r#test.expect_trap_kind(.HeapBudgetExceeded, || {
+            provide { Tasks = FiberTasks } { scope { let t = fork { words_spend(101) }; let _ = t.join_ok() } }
+        })
+    }
+}
+
+priv struct WordsFailed { task: u64, round: u64 }
+
+/// Fails with the task's own number, after a `defer` and an `errdefer` that wait.
+priv fn words_fail(task: u64, round: u64, ran: Atomic<u64>) -> u64 fails { WordsFailed } {
+    defer { words_go(); handoff_add(ran) }
+    errdefer { words_go(); handoff_add(ran) }
+    words_go()
+    if std.u64.black_box(round) != 1_000_000 { fail WordsFailed { task, round } }
+    0
+}
+
+test "a failure is the task's own after a defer that waits, 10,000 times" {
+    if !std.rt.fiber_supported() { return }
+    let ran = Atomic.new(0u64)
+    let wrong = Atomic.new(0u64)
+    let moves = words_run(4, |i: u64| -> () {
+        for r in 0..2_500u64 {
+            let own = try { let _ = words_fail(i, r, ran)?; false } catch { WordsFailed { task, round } => task == i && round == r }
+            if !own { handoff_add(wrong) }
+        }
+    })
+    assert wrong.load(std.sync.Ordering.SeqCst) == 0
+    assert ran.load(std.sync.Ordering.SeqCst) == 20_000
+    words_moved(moves, 30_000)
+}
+
+priv struct WordsNode { id: u64, kids: Vec<WordsNode> }
+
+@inline(never)
+priv fn words_tree(depth: u64) -> WordsNode {
+    let root = WordsNode { id: 0, kids: Vec.new() }
+    for i in 1..depth {
+        let next = WordsNode { id: i, kids: Vec.new() }
+        next.kids.push(root)
+        root = next
+    }
+    root
+}
+
+priv fn words_trees(turns: u64) {
+    let _ = words_run(4, |_: u64| -> () {
+        for _ in 0..turns {
+            // Over 64 deep, so that the thread's list may leave its inline buffer.
+            let t = words_tree(100)
+            words_go()
+            assert t.id == 99
+        }
+    })
+}
+
+/// Drops of nested values go through a list of the thread. No code of a program runs while the list drains (what may
+/// wait, such as a channel's end, is `linear` and is released by a call), so what is checked is that a task which moves
+/// between building and dropping leaves nothing behind on either thread.
+test "nested values built on one scheduler and dropped on another are all freed" {
+    if !std.rt.fiber_supported() { return }
+    words_trees(1_000)
+    let before = std.perf.rss_bytes() ?? 0
+    // 10,000 values of 99 allocations: about a million drops.
+    words_trees(2_500)
+    let after = std.perf.rss_bytes() ?? 0
+    assert after <= before + before / 20 + 1_048_576
+}
+
+/// Waits for `turn` with a time limit far off, woken `rounds` times.
+priv fn words_timed(p: HandoffPair, rounds: u32) {
+    for r in 1..=rounds {
+        p.said.store(r, std.sync.Ordering.SeqCst)
+        while p.turn.load(std.sync.Ordering.SeqCst) < r {
+            let _ = std.rt.park_u32_timeout(std.rt.atomic_addr<u32>(p.turn), r - 1, 30_000_000_000)
+        }
+        if p.turn.load(std.sync.Ordering.SeqCst) != r { handoff_add(p.torn) }
+        words_go()
+    }
+}
+
+test "a wait with a time limit goes on with the scheduler its task is on" {
+    if !std.rt.fiber_supported() { return }
+    let p = handoff_pair()
+    let _ = words_run(2, |i: u64| -> () {
+        if i == 0 { words_timed(p, 5_000); return }
+        for r in 1u32..=5_000 {
+            while p.said.load(std.sync.Ordering.SeqCst) != r { words_go() }
+            // A wake with the word unchanged first: the wait must go round its loop.
+            let _ = std.rt.det_sched_dispatch(std.rt.DET_OP_WAKE_ALL, words_here(), std.rt.atomic_addr<u32>(p.turn), 0, 0)
+            words_go()
+            handoff_turn(words_here(), p.turn, r)
+        }
+    })
+    assert p.torn.load(std.sync.Ordering.SeqCst) == 0
+}

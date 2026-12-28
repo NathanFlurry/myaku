@@ -525,7 +525,7 @@ priv fn pat_tree_rows(env: Env, mut s: State, d: DecisionEnv, move rows: Vec<Dec
     // first decision.
     let here = d.clone()
     loop {
-        if fuel == 0 { fail gap(site(d.origin), blood.Feature.Budget) }
+        if fuel == 0 { fail over_limit(site(d.origin), blood.BudgetLimit.MatchTests) }
         fuel -= 1
         if s.b.is_dead() { return }
         if from >= todo.len() {

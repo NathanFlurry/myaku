@@ -1,0 +1,138 @@
+/// Translated from tests/task_abort.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 8 tests: 6 translated, 2 dropped.
+///
+/// - A task that can be aborted is a member of a `std.tasks.TaskSet`, `abort` is `TaskSet.cancel` with its key, and the
+///   `JoinHandle` is the member's end in `TaskSet.done`. A handle that is dropped is a set that keeps no results.
+/// - A destructor is a `defer`: what a task does on its way out. A cancelled task runs on to the end of its body, so
+///   the `defer` runs in the task and not in whoever cancels.
+/// - A destructor that panics is a `defer` that traps, in a set opened with `isolate`. With a compiler that cannot
+///   contain a trap those two tests check nothing.
+/// - "Wait for the task to sleep" asks the set whether the task waits, and does not sleep 10 ms and hope.
+///
+/// Dropped:
+/// - test_join_error_display, test_join_error_debug: the text of an error that carries what the task panicked with. An
+///   end here carries the kind of the trap as a number, which `task_panic_tests.blood` checks. The message goes to
+///   standard error when the trap happens and is not kept.
+namespace myaku_tokio_tests
+
+/// Waits for ever. Counts in `gone` on its way out.
+priv fn task_abort_sleep(gone: Atomic<u64>) -> u64 needs { std.tasks.Tasks } {
+    defer rt_add(gone)
+    if (try std.tasks.sleep(std.time.seconds(3_600))) is .Ok(_) { 1 } else { 0 }
+}
+/// Starts a member and returns once it waits.
+priv fn task_abort_start(set: std.tasks.TaskSet<u64, u64>) -> std.tasks.TaskKey needs { std.tasks.Tasks } {
+    let p = set.spawner()
+    let started = p.start(0)
+    p.release()
+    match started {
+        .Ok(key) => { while !set.is_parked(key) { rt_pause(1) }; key },
+        .Err(_) => { polled_must(false); task_abort_start(set) },
+    }
+}
+/// How the next member ended. A set that says nothing for 20 s breaks the contract of these tests.
+priv fn task_abort_end(set: std.tasks.TaskSet<u64, u64>) -> std.tasks.TaskEnd<u64> {
+    let ended = set.done()
+    let got = ended.recv_timeout(20_000 * TIME_MS).ok()
+    std.sync.Receiver.release(move ended)
+    match got { .Some(d) => d.end, .None => { polled_must(false); .Cancelled } }
+}
+
+// task_abort.rs: test_abort_without_panic_3157
+test "task_abort: test_abort_without_panic_3157" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let gone = Atomic.new<u64>(0)
+        let cut = std.tasks.TaskSet.run<u64, u64, bool>(.{ keep_results: true }, { move _ => task_abort_sleep(gone) }) { set =>
+            polled_must(set.cancel(task_abort_start(set)))
+            task_abort_end(set) is .Cancelled
+        }
+        assert cut
+        assert rt_count(gone) == 1
+    }
+}
+
+// task_abort.rs: test_abort_without_panic_3662. The cancel comes from a thread that runs no tasks.
+test "task_abort: test_abort_without_panic_3662" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let gone = Atomic.new<u64>(0)
+        let right = std.tasks.TaskSet.run<u64, u64, bool>(.{ keep_results: true }, { move _ => task_abort_sleep(gone) }) { set =>
+            let key = task_abort_start(set)
+            let early = std.tasks.blocking() { let early = rt_count(gone); polled_must(set.cancel(key)); early }
+            let cut = task_abort_end(set) is .Cancelled
+            // By the time the end can be seen, the cleanup has run.
+            let late = rt_count(gone)
+            // The source goes on with a task that gives way once, to see that the scheduler still works.
+            let after = scope { let t = fork { rt_yield(); 7u64 }; t.join_ok() }
+            early == 0 && cut && late == 1 && after == 7
+        }
+        assert right
+    }
+}
+
+/// Waits for ever. Says in `mine` which task it is, and in `by` which one ran the cleanup.
+priv fn task_abort_own_cleanup(mine: Atomic<u64>, by: Atomic<u64>) needs { std.tasks.Tasks } {
+    mine.store(std.tasks.job_id(), std.sync.Ordering.SeqCst)
+    defer by.store(std.tasks.job_id(), std.sync.Ordering.SeqCst)
+    let _ = try std.tasks.sleep(std.time.seconds(3_600))
+}
+// task_abort.rs: remote_abort_local_set_3929. There a thing belongs to a thread, and must not be dropped on the one that
+// cancels. Here it belongs to a task: the cleanup runs in the task that was cancelled.
+test "task_abort: remote_abort_local_set_3929" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let mine = Atomic.new<u64>(0)
+        let by = Atomic.new<u64>(0)
+        let remote = std.tasks.TaskSet.run<u64, u64, u64>(.{}, { move i => { task_abort_own_cleanup(mine, by); i } }) { set =>
+            let key = task_abort_start(set)
+            scope { let t = fork { std.tasks.blocking() { polled_must(set.cancel(key)) }; std.tasks.job_id() }; t.join_ok() }
+        }
+        assert rt_count(by) != 0
+        assert rt_count(by) == rt_count(mine)
+        assert rt_count(by) != remote
+    }
+}
+
+// task_abort.rs: test_abort_wakes_task_3964. Nobody waits for the end of the task, and it ends all the same, while its
+// set stays open.
+test "task_abort: test_abort_wakes_task_3964" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let gone = Atomic.new<u64>(0)
+        let ended = std.tasks.TaskSet.run<u64, u64, bool>(.{}, { move _ => task_abort_sleep(gone) }) { set =>
+            polled_must(set.cancel(task_abort_start(set)))
+            myaku.time.timeout(std.time.seconds(20)) { try set.wait_idle() } is .Some(.Ok(_)) && rt_count(gone) == 1
+        }
+        assert ended
+    }
+}
+
+/// Waits for ever, and traps on its way out.
+priv fn task_abort_trap_on_drop(gone: Atomic<u64>) -> u64 needs { std.tasks.Tasks } {
+    defer { let _ = rt_add(gone); rt_trap(1) }
+    let _ = try std.tasks.sleep(std.time.seconds(3_600))
+    0
+}
+// task_abort.rs: test_abort_task_that_panics_on_drop_contained
+test "task_abort: test_abort_task_that_panics_on_drop_contained" {
+    if !std.tasks.isolates() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let gone = Atomic.new<u64>(0)
+        let ended = std.tasks.TaskSet.run<u64, u64, bool>(.{ isolate: true }, { move _ => task_abort_trap_on_drop(gone) }) { set =>
+            polled_must(set.cancel(task_abort_start(set)))
+            myaku.time.timeout(std.time.seconds(20)) { try set.wait_idle() } is .Some(.Ok(_)) && rt_count(gone) == 1
+        }
+        assert ended
+    }
+}
+// task_abort.rs: test_abort_task_that_panics_on_drop_returned. The trap is the end that counts, not the cancel before it.
+test "task_abort: test_abort_task_that_panics_on_drop_returned" {
+    if !std.tasks.isolates() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let gone = Atomic.new<u64>(0)
+        let code = std.tasks.TaskSet.run<u64, u64, u64>(.{ isolate: true, keep_results: true }, { move _ => task_abort_trap_on_drop(gone) }) { set =>
+            polled_must(set.cancel(task_abort_start(set)))
+            match task_abort_end(set) { .Trapped { code } => code, .Finished(_) | .Cancelled => 0 }
+        }
+        assert code == std.r#test.TrapKind.BoundsCheck.code().to_u64()
+        assert rt_count(gone) == 1
+    }
+}

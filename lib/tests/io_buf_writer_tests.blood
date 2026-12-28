@@ -1,0 +1,65 @@
+/// Translated from tests/io_buf_writer.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 21 tests: 3 translated, 18 dropped. There is no buffered writer over any stream. `FrameWriter` is the writer here
+/// that holds bytes until it is flushed, so the tests about the flush use it. Its frames have a length of one byte in
+/// front.
+///
+/// Dropped:
+/// - buf_writer, maybe_pending_buf_writer: when a buffered writer passes its buffer on by itself. That writer needs a
+///   writer trait, and a trait method cannot name the services a stream needs. `FrameWriter` writes when it is told to.
+/// - buf_writer_seek, maybe_pending_buf_writer_seek, buf_writer_seek_resets_state_on_flush_error,
+///   buf_writer_seek_resets_state_on_pre_seek_poll_complete_error, buf_writer_seek_preserves_state_on_flush_pending,
+///   buf_writer_seek_preserves_state_on_pre_seek_poll_complete_pending: a buffered writer that seeks needs a writer
+///   trait and a seek trait, for the same reason.
+/// - write_vectored_empty_on_non_vectored, write_vectored_empty_on_vectored, write_vectored_basic_on_non_vectored,
+///   write_vectored_basic_on_vectored, write_vectored_large_total_on_non_vectored,
+///   write_vectored_large_total_on_vectored, write_vectored_odd_on_non_vectored, write_vectored_odd_on_vectored,
+///   write_vectored_large_slice_on_non_vectored, write_vectored_large_slice_on_vectored: a writer that takes several
+///   slices at once is a second method of the writer trait. A block has one form, and takes one slice.
+namespace myaku_tokio_tests
+
+priv fn buf_writer_frames() -> myaku.io.FrameWriter { myaku.io.FrameWriter.new(myaku.io.FrameFormat { length_bytes: 1 }) }
+
+test "io_buf_writer: buf_writer_inner_flushes" {
+    let w = buf_writer_frames()
+    let out = std.bytes.Bytes.new()
+    w.push_frame(b"\x00\x01")?
+    assert w.held() == 3
+    w.flush { data => { out.push_bytes(data); data.len() } }?
+    assert w.held() == 0
+    assert out.view_of() == b"\x02\x00\x01"
+}
+
+// Tokio's writer is not ready at every other call. This one waits before every write, and takes one byte.
+test "io_buf_writer: maybe_pending_buf_writer_inner_flushes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let w = buf_writer_frames()
+        let out = std.bytes.Bytes.new()
+        let calls: u64 = 0
+        w.push_frame(b"\x00\x01")?
+        w.flush { data => {
+            std.tasks.sleep(std.time.millis(1))?
+            calls += 1
+            out.push_bytes(data[0..1])
+            1
+        } }?
+        assert w.held() == 0 && calls == 3
+        assert out.view_of() == b"\x02\x00\x01"
+    }
+}
+
+test "io_buf_writer: buf_writer_flush_retries_interrupted" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let to = myaku.testkit.Script.new()
+        to.fail()
+        to.write(b"\x05hello")
+        let w = buf_writer_frames()
+        w.push_frame(b"hello")?
+        let first: Option<()> = try w.flush { data => { to.play_write(data)?; data.len() } }
+        assert first is .None
+        assert w.held() == 6
+        let second: Option<()> = try w.flush { data => { to.play_write(data)?; data.len() } }
+        assert second is .Some(_)
+        assert w.held() == 0 && to.is_done()
+    }
+}

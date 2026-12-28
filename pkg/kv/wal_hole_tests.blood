@@ -1,0 +1,273 @@
+/// The judge of a hole in the tail of a marked segment: what the synced marks claim, the whole-file
+/// and the streaming scanner side by side, values that hold copies of frames, close marks, and
+/// segments from releases before the marks.
+namespace kv
+
+/// The frames of a marked segment built one after another as a writer lays them out.
+priv struct WhLog {
+    priv log: Vec<u8>,
+    priv next_seq: u64,
+    priv synced: u64,
+    /// Where each frame starts, and where the last one ends.
+    priv starts: Vec<u64>,
+}
+
+priv fn wh_new() -> WhLog { WhLog { log: [], next_seq: 1u64, synced: 0u64, starts: [0u64] } }
+
+priv fn wh_put(mut l: WhLog, key: [u8], val: [u8], kind: ChecksumKind, sync: bool) {
+    let b: WriteBatch = WriteBatch.new()
+    b.put(key, val)
+    let start: u64 = l.log.len()
+    let f: std.bytes.Bytes = std.bytes.Bytes.new()
+    wal_encode_frame_at(b.view_of(), 1u32, l.next_seq, kind, wal_lag_code(start - l.synced),
+        WalPlace { marked: true, start }, mut f)
+    l.log.push_bytes(f.view_of())
+    l.next_seq += 1u64
+    l.starts.push(l.log.len())
+    if sync { l.synced = l.log.len() }
+}
+
+priv fn wh_file(l: WhLog, feature: u32) -> Vec<u8> {
+    let out: Vec<u8> = wal_encode_seg_header_kind(1u32, 1u64, feature)
+    out.push_bytes(wt_phys(l.log.view_of()).view_of())
+    out
+}
+
+/// Loses the file's sector `n`, from frame offset `from` on if that lies inside it.
+priv fn wh_lose(mut file: Vec<u8>, n: u64, from: u64) {
+    let floor: u64 = WAL_SEG_HEADER_LEN + wal_phys_end(from)
+    let end: u64 = if (n + 1u64) * WAL_SECTOR < file.len() { (n + 1u64) * WAL_SECTOR } else { file.len() }
+    for i: u64 in n * WAL_SECTOR..end { if i >= floor { file[i] = 0u8 } }
+}
+
+/// The frames that survive, or `None` when the log is refused.
+priv fn wh_frames(file: [u8]) -> Option<u64> {
+    try {
+        let (scan, _f, _b) = wal_scan_for(file, wt_manifest_for(1u32, 0u64, 1u64))?
+        Option<u64>.Some { value: scan.frame_count }
+    } catch { e => { let _: Error = e; Option<u64>.None } }
+}
+
+priv fn wh_bytes(seed: u64, len: u64) -> Vec<u8> {
+    let r: PlRand = PlRand { state: seed }
+    let out: Vec<u8> = Vec.with_capacity<u8>(len)
+    for _i: u64 in 0u64..len { out.push((pl_next(mut r) | 1u64).to_u8() | 1u8) }
+    out
+}
+
+test "a synced mark never claims more than was synced, and at most twice the distance less" {
+    assert wal_lag_code(0u64) == 0u8
+    let r: PlRand = PlRand { state: 5u64 }
+    for bits: u64 in 0u64..62u64 {
+        for _k: u64 in 0u64..32u64 {
+            let lag: u64 = pl_below(mut r, 1u64 << bits)
+            let start: u64 = lag + pl_below(mut r, 1u64 << 40u64)
+            let code: u8 = wal_lag_code(lag)
+            assert wal_flags_ok(code, true)
+            assert wal_flags_ok(code | WAL_FLAG_SYNCED, true)
+            let claim: u64 = wal_synced_claim(start, code | WAL_FLAG_SYNCED)
+            assert claim <= start - lag
+            assert claim == 0u64 || start - claim <= 2u64 * lag
+        }
+    }
+    assert !wal_flags_ok(WAL_FLAG_UNUSED, true)
+    assert !wal_flags_ok(4u8, false)
+}
+
+test "a hole is cut when nothing after it claims it was synced, and refused when something does" {
+    for kind: ChecksumKind in [ChecksumKind.Xxh64, ChecksumKind.Blake3] {
+        for synced: u64 in 0u64..2u64 {
+            let l: WhLog = wh_new()
+            wh_put(mut l, b"a", b"1", kind, true)
+            wh_put(mut l, b"big", wh_bytes(1u64, 3000u64).view_of(), kind, synced == 1u64)
+            wh_put(mut l, b"tail", wh_bytes(2u64, 900u64).view_of(), kind, false)
+            wh_put(mut l, b"end", wh_bytes(3u64, 900u64).view_of(), kind, false)
+            let whole: Vec<u8> = wh_file(l, WAL_SEG_MARKED)
+            assert wh_frames(whole.view_of()) == .Some(4u64)
+            // Every sector the big frame lies in, each lost alone. The last one holds the header of the
+            // frame behind it too, so there only the frame after that one can still speak.
+            let last: u64 = (WAL_SEG_HEADER_LEN + wal_phys_end(l.starts[2u64]) - 1u64) / WAL_SECTOR
+            for n: u64 in 0u64..last + 1u64 {
+                let holed: Vec<u8> = owned_vec(whole.view_of())
+                wh_lose(mut holed, n, l.starts[1u64])
+                let want: Option<u64> = if synced == 1u64 { .None } else { .Some(1u64) }
+                assert wh_frames(holed.view_of()) == want
+            }
+            // A flipped bit is damage whether the frame was synced or not.
+            let flipped: Vec<u8> = owned_vec(whole.view_of())
+            flipped[1200u64] = flipped[1200u64] ^ 4u8
+            assert wh_frames(flipped.view_of()) is .None
+            // So is a zeroed mark whose sector holds data, and a sector that is only partly zero.
+            let unmarked: Vec<u8> = owned_vec(whole.view_of())
+            unmarked[1024u64] = 0u8
+            assert wh_frames(unmarked.view_of()) is .None
+            let partly: Vec<u8> = owned_vec(whole.view_of())
+            for i: u64 in 1025u64..1300u64 { partly[i] = 0u8 }
+            assert wh_frames(partly.view_of()) is .None
+            // And a flip before the hole, in a frame of which the hole took another sector.
+            let both: Vec<u8> = owned_vec(whole.view_of())
+            wh_lose(mut both, 3u64, l.starts[1u64])
+            let hdr_at: u64 = WAL_SEG_HEADER_LEN + wal_phys_at(l.starts[1u64])
+            both[hdr_at + 20u64] = both[hdr_at + 20u64] ^ 1u8
+            assert wh_frames(both.view_of()) is .None
+        }
+    }
+}
+
+test "frames written without a sync still carry the older synced point past a hole" {
+    let l: WhLog = wh_new()
+    wh_put(mut l, b"a", wh_bytes(1u64, 1500u64).view_of(), ChecksumKind.Xxh64, true)
+    wh_put(mut l, b"b", wh_bytes(2u64, 700u64).view_of(), ChecksumKind.Xxh64, false)
+    wh_put(mut l, b"c", wh_bytes(3u64, 700u64).view_of(), ChecksumKind.Xxh64, false)
+    let whole: Vec<u8> = wh_file(l, WAL_SEG_MARKED)
+    // The first frame lost a synced sector.
+    let holed: Vec<u8> = owned_vec(whole.view_of())
+    wh_lose(mut holed, 1u64, 0u64)
+    assert wh_frames(holed.view_of()) is .None
+    // The header right after the synced point is gone as well: the third frame still says it.
+    let b_sector: u64 = (WAL_SEG_HEADER_LEN + wal_phys_at(l.starts[1u64])) / WAL_SECTOR
+    wh_lose(mut holed, b_sector, 0u64)
+    assert wh_frames(holed.view_of()) is .None
+    // The second one alone was never synced.
+    let torn: Vec<u8> = owned_vec(whole.view_of())
+    wh_lose(mut torn, b_sector, l.starts[1u64])
+    assert wh_frames(torn.view_of()) == .Some(1u64)
+}
+
+test "a value that holds copies of frames never speaks for the log" {
+    // The value is a log of its own: every frame in it says that all before it was synced.
+    let inner: WhLog = wh_new()
+    for i: u64 in 0u64..40u64 { wh_put(mut inner, b"inner", wh_bytes(i, 60u64).view_of(), ChecksumKind.Xxh64, true) }
+    let l: WhLog = wh_new()
+    l.next_seq = 1u64
+    wh_put(mut l, b"a", b"1", ChecksumKind.Xxh64, true)
+    wh_put(mut l, b"copy", inner.log.view_of(), ChecksumKind.Xxh64, false)
+    wh_put(mut l, b"copy2", inner.log.view_of(), ChecksumKind.Xxh64, false)
+    let whole: Vec<u8> = wh_file(l, WAL_SEG_MARKED)
+    let last: u64 = (whole.len() - 1u64) / WAL_SECTOR
+    for n: u64 in 0u64..last {
+        let holed: Vec<u8> = owned_vec(whole.view_of())
+        wh_lose(mut holed, n, l.starts[1u64])
+        let got: Option<u64> = wh_frames(holed.view_of())
+        assert got is .Some(_)
+    }
+}
+
+test "the streaming scanner agrees with the whole-file one on holes, chunk by chunk" {
+    let keys: Vec<Vec<u8>> = [owned_vec(b"k0"), owned_vec(b"k1"), owned_vec(b"k2"), owned_vec(b"k3"), owned_vec(b"k4")]
+    let torn: u64 = 0u64
+    let refused: u64 = 0u64
+    provide { std.sys.MemFs } {
+        for seed: u64 in 0u64..96u64 {
+            let r: PlRand = PlRand { state: seed }
+            let l: WhLog = wh_new()
+            for i: u64 in 0u64..5u64 {
+                let v: Vec<u8> = if pl_below(mut r, 4u64) == 0u64 { Vec.filled<u8>(pl_below(mut r, 1500u64), 0u8) } else { wh_bytes(seed * 8u64 + i, pl_below(mut r, 1500u64)) }
+                wh_put(mut l, keys[i].view_of(), v.view_of(), if pl_below(mut r, 2u64) == 0u64 { ChecksumKind.Xxh64 } else { ChecksumKind.Blake3 }, pl_below(mut r, 3u64) == 0u64)
+            }
+            let file: Vec<u8> = wh_file(l, WAL_SEG_MARKED)
+            let sectors: u64 = (file.len() - 1u64) / WAL_SECTOR + 1u64
+            let from: u64 = l.starts[pl_below(mut r, 5u64)]
+            for n: u64 in 0u64..sectors { if pl_below(mut r, 4u64) == 0u64 { wh_lose(mut file, n, from) } }
+            if pl_below(mut r, 4u64) == 0u64 { let i: u64 = 32u64 + pl_below(mut r, file.len() - 32u64); file[i] = file[i] ^ 16u8 }
+            if wh_frames(file.view_of()) is .Some(_) { torn += 1u64 } else { refused += 1u64 }
+            for cs: u64 in [1u64, 7u64, 512u64, 4096u64] {
+                wt_assert_stream_parity("/wh", 1u32, 0u64, 1u64, file.view_of(), cs, 64u64, keys)?
+            }
+        }
+    }
+    // Both verdicts were compared.
+    assert torn >= 16u64
+    assert refused >= 16u64
+}
+
+/// Zeroes sector `n` of the log at `wp` and answers whether the store is then refused, untouched.
+priv fn wh_refused_without(dir: str, wp: str, n: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file: Vec<u8> = std.sys.Fs.read(wp)?
+    for i: u64 in n * WAL_SECTOR..(n + 1u64) * WAL_SECTOR { file[i] = 0u8 }
+    std.sys.Fs.write(wp, owned_vec(file.view_of()))?
+    let refused: bool = da_refused(dir, Config { auto_compact: false }) is .Some(Error.Corrupt)
+    refused && std.bytes.eq(std.sys.Fs.read(wp)?.view_of(), file.view_of())
+}
+
+test "a closed store vouches for its last write, writes one mark for it, and none without a write" {
+    provide { std.sys.MemFs } {
+        let opts: Config = Config { auto_compact: false }
+        let db: KvDb = KvDb.open_with("/seal", opts)?
+        let wp: str = db.active_wal_path()
+        db.close()?
+        assert std.sys.Fs.read(wp)?.len() == WAL_SEG_HEADER_LEN
+        let big: Vec<u8> = wh_bytes(1u64, 3000u64)
+        let put: KvDb = KvDb.open_with("/seal", opts)?
+        let before: u64 = 0u64
+        let err: Option<Error> = try {
+            put.put(b"big", big.view_of())?
+            before = try { std.sys.Fs.stat(wp)?.len } catch { _ => fail Error.Io }
+            Option<Error>.None
+        } catch { e => Option<Error>.Some { value: e } }
+        da_close(move put, err)?
+        let sealed: Vec<u8> = std.sys.Fs.read(wp)?
+        assert sealed.len() > before && sealed.len() <= before + 42u64
+        // Opening and closing again changes nothing.
+        let idle: KvDb = KvDb.open_with("/seal", opts)?
+        let held: Option<Error> = try { assert da_holds(mut idle, b"big", big.view_of())?; Option<Error>.None } catch { e => Option<Error>.Some { value: e } }
+        da_close(move idle, held)?
+        assert std.bytes.eq(std.sys.Fs.read(wp)?.view_of(), sealed.view_of())
+        // A write after the mark goes on with the same log, and both survive.
+        let more: KvDb = KvDb.open_with("/seal", opts)?
+        let err2: Option<Error> = try { more.put(b"z", b"9")?; assert da_holds(mut more, b"big", big.view_of())?; Option<Error>.None } catch { e => Option<Error>.Some { value: e } }
+        da_close(move more, err2)?
+        let last: KvDb = KvDb.open_with("/seal", opts)?
+        let err3: Option<Error> = try { assert da_holds(mut last, b"z", b"9")? && da_holds(mut last, b"big", big.view_of())?; Option<Error>.None } catch { e => Option<Error>.Some { value: e } }
+        da_close(move last, err3)?
+        // The last write of a closed store lost a sector: damage.
+        std.sys.Fs.write(wp, sealed)?
+        assert wh_refused_without("/seal", wp, 2u64)?
+    }
+}
+
+test "a log from before the marks opens, keeps the old rule, takes writes, and is replaced at the next flush" {
+    provide { std.sys.MemFs } {
+        let opts: Config = Config { auto_compact: false }
+        let db: KvDb = KvDb.open_with("/old", opts)?
+        let wp: str = db.active_wal_path()
+        let id: u32 = db.manifest.wal_id
+        db.close()?
+        // The log such a release leaves: plain header, plain frames.
+        let big: Vec<u8> = wh_bytes(7u64, 3000u64)
+        let b: WriteBatch = WriteBatch.new()
+        b.put(b"old", big.view_of())
+        let f: std.bytes.Bytes = std.bytes.Bytes.new()
+        wal_encode_frame_dur(b.view_of(), 1u32, 1u64, ChecksumKind.Xxh64, Durability.Stable, mut f)
+        let file: Vec<u8> = wal_encode_seg_header_kind(id, 1u64, WAL_SEG_PLAIN)
+        file.push_bytes(wt_phys(f.view_of()).view_of())
+        std.sys.Fs.write(wp, owned_vec(file.view_of()))?
+        // Its hole is refused although nothing after it speaks: the old release said so too.
+        assert wh_refused_without("/old", wp, 2u64)?
+        std.sys.Fs.write(wp, owned_vec(file.view_of()))?
+        let re: KvDb = KvDb.open_with("/old", opts)?
+        let err: Option<Error> = try {
+            assert da_holds(mut re, b"old", big.view_of())?
+            re.put(b"new", b"1")?
+            Option<Error>.None
+        } catch { e => Option<Error>.Some { value: e } }
+        da_close(move re, err)?
+        // Still a plain log, one frame longer, with no mark at its end.
+        let grown: Vec<u8> = std.sys.Fs.read(wp)?
+        assert !wal_seg_is_marked(grown.view_of())
+        assert std.bytes.eq(grown.view_of()[0u64..file.len()], file.view_of())
+        assert wal_scan_and_check(grown.view_of()[WAL_SEG_HEADER_LEN..grown.len()], 0u64)?.frame_count == 2u64
+        let up: KvDb = KvDb.open_with("/old", opts)?
+        let next: str = ""
+        let err2: Option<Error> = try {
+            up.flush()?
+            up.put(b"newer", b"2")?
+            next = up.active_wal_path()
+            assert da_holds(mut up, b"old", big.view_of())? && da_holds(mut up, b"new", b"1")?
+            Option<Error>.None
+        } catch { e => Option<Error>.Some { value: e } }
+        da_close(move up, err2)?
+        assert next != wp
+        assert wal_seg_is_marked(std.sys.Fs.read(next)?.view_of())
+    }
+}

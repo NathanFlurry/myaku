@@ -1,0 +1,118 @@
+/// Translated from tests/sync_barrier.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 6 tests: 5 translated, 1 dropped. Two more tests are not in the source. The barrier is the standard
+/// library's, `std.sync.Barrier`: these tests check that it does what a user of Tokio's expects. `wait` returns
+/// whether the caller is the leader.
+///
+/// Differs from Tokio:
+/// - A cancel or a time limit ends `wait_cancel`, not `wait`. There the one `wait` is a future, and a timeout
+///   drops it. Here a scope that is cancelled while one of its tasks is in `wait` finishes only once the
+///   missing parties arrive. So use `wait_cancel` for a party that may never come. As in Tokio, a wait that is
+///   cut stays counted as arrived.
+/// - A barrier for nobody is refused. There it lets everyone through.
+///
+/// Dropped:
+/// - panicking_waker_does_not_break_barrier: a waker that panics. A wake here runs no code of the caller.
+namespace myaku_tokio_tests
+
+/// The compiler refuses a call for a type that tasks may not share.
+priv fn sync_barrier_is_shareable<T: std.Portable + std.Shareable>(_b: T) -> bool { true }
+/// Passes the barrier, and counts the pass and who led it.
+priv fn sync_barrier_pass(b: std.sync.Barrier, passed: Atomic<u64>, leaders: Atomic<u64>) {
+    if b.wait() { let _ = leaders.fetch_add(1, std.sync.Ordering.SeqCst) }
+    let _ = passed.fetch_add(1, std.sync.Ordering.SeqCst)
+}
+
+// sync_barrier.rs: barrier_future_is_send. There are no future values, so this asks it of the barrier.
+test "sync_barrier: barrier_future_is_send" {
+    let b = std.sync.Barrier.new(1)
+    assert sync_barrier_is_shareable<std.sync.Barrier>(b)
+}
+
+// sync_barrier.rs: zero_does_not_block. See the head of this file.
+test "sync_barrier: zero_does_not_block" {
+    provide { std.sys.Host, std.os.Libc, std.test.TrapChild } {
+        std.r#test.expect_trap_msg("requires_violation") {
+            let b = std.sync.Barrier.new(0)
+            let _ = b.wait()
+        }
+    }
+}
+
+// sync_barrier.rs: single
+test "sync_barrier: single" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let b = std.sync.Barrier.new(1)
+        for _ in 0..3 { assert b.wait() }
+    }
+}
+
+// sync_barrier.rs: tango
+test "sync_barrier: tango" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let b = std.sync.Barrier.new(2)
+        let passed = Atomic.new<u64>(0)
+        let leaders = Atomic.new<u64>(0)
+        scope {
+            let w1 = fork { sync_barrier_pass(b, passed, leaders) }
+            let _ = try std.tasks.sleep(std.time.millis(5))
+            assert passed.load(std.sync.Ordering.SeqCst) == 0
+            sync_barrier_pass(b, passed, leaders)
+            w1.join_ok()
+        }
+        assert passed.load(std.sync.Ordering.SeqCst) == 2
+        assert leaders.load(std.sync.Ordering.SeqCst) == 1
+    }
+}
+
+// sync_barrier.rs: lots
+test "sync_barrier: lots" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let b = std.sync.Barrier.new(100)
+        for _ in 0..10 {
+            let passed = Atomic.new<u64>(0)
+            let leaders = Atomic.new<u64>(0)
+            scope {
+                let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+                for _ in 0..99 {
+                    let t = fork { sync_barrier_pass(b, passed, leaders) }
+                    tasks.push_linear(move t)
+                }
+                let _ = try std.tasks.sleep(std.time.millis(5))
+                assert passed.load(std.sync.Ordering.SeqCst) == 0
+                sync_barrier_pass(b, passed, leaders)
+                for t in move tasks { t.join_ok() }
+            }
+            assert passed.load(std.sync.Ordering.SeqCst) == 100
+            assert leaders.load(std.sync.Ordering.SeqCst) == 1
+        }
+    }
+}
+
+// Not in sync_barrier.rs, where every wait can be dropped: a time limit ends a wait for a party that does not
+// come.
+test "sync_barrier: a time limit ends a wait" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let b = std.sync.Barrier.new(2)
+        let cut = myaku.time.timeout(std.time.millis(10)) {
+            b.wait_cancel() catch { std.tasks.Cancelled { .. } => false }
+        }
+        assert cut is .None
+    }
+}
+
+// Not in sync_barrier.rs: the wait that was cut keeps its place, so one more party completes the round.
+// The first limit is long, so that on a busy machine it does not pass before the wait has begun.
+test "sync_barrier: a wait that was cut stays counted" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let b = std.sync.Barrier.new(2)
+        let cut = myaku.time.timeout(std.time.millis(200)) {
+            b.wait_cancel() catch { std.tasks.Cancelled { .. } => false }
+        }
+        assert cut is .None
+        let next = myaku.time.timeout(std.time.seconds(20)) {
+            b.wait_cancel() catch { std.tasks.Cancelled { .. } => false }
+        }
+        assert next == .Some(true)
+    }
+}

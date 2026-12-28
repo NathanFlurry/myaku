@@ -1,0 +1,226 @@
+/// `body`: a stream of byte chunks that says how it ended.
+///
+/// A bounded queue of owned chunks. The writer ends it as finished or failed, and learns when the
+/// reader left. HTTP bodies and tunnels need all three.
+///
+/// ```blood
+/// fn send_hello(move w: myaku.body.Writer) needs { std.sys.Poll } {
+///     let sent = w.write(b"hello") catch { std.tasks.Cancelled { .. } => .Err([]) }
+///     w.end(if sent is .Ok(_) { myaku.body.End.Finished } else { myaku.body.End.Failed(1) })
+/// }
+/// ```
+namespace myaku.body
+
+/// How a body ended. `Failed` carries a code the two sides agree on. `ReaderLeft` is what a writer
+/// passes to [[Writer.end]] when it stopped because nobody reads any more.
+///
+/// ```blood
+/// fn complete(e: myaku.body.End) -> bool { e == myaku.body.End.Finished }
+/// ```
+@derive(std.Eq, std.Show, Copy) pub enum End { Finished, Failed(u64), ReaderLeft }
+
+/// The side that writes chunks. It must end in [[Writer.end]]; the compiler refuses a writer that is
+/// dropped, so a reader never waits for a verdict nobody will give.
+///
+/// Several tasks may borrow one writer, for example one that writes and one that waits in
+/// [[Writer.reader_left]].
+///
+/// ```blood
+/// fn send_all(move w: myaku.body.Writer, chunks: Vec<Vec<u8>>) needs { std.sys.Poll } {
+///     let how = myaku.body.End.Finished
+///     for c in chunks {
+///         let sent = w.write(c.clone()) catch { std.tasks.Cancelled { .. } => { how = myaku.body.End.Failed(1); break } }
+///         if sent is .Err(_) { how = myaku.body.End.ReaderLeft; break }
+///     }
+///     w.end(how)
+/// }
+/// fn until_reader_leaves(w: myaku.body.Writer) needs { std.sys.Poll } fails { std.tasks.Cancelled } { w.reader_left()? }
+/// ```
+pub struct Writer {
+    priv tx: myaku.queue.Tx<Vec<u8>>,
+    /// Chunks that went into the queue. `Shared` only because a plain atomic in a struct keeps an
+    /// `Option` of it from being looked at in place.
+    priv written: Shared<Atomic<u64>>,
+    priv verdict: Shared<Mutex<Verdict>>,
+}
+
+/// The side that reads chunks. It must end in [[Reader.leave]].
+///
+/// ```blood
+/// fn count_bytes(move r: myaku.body.Reader) -> Option<u64> needs { std.sys.Poll } fails { std.tasks.Cancelled } {
+///     let n: u64 = 0
+///     defer myaku.body.Reader.leave(move r)
+///     while r.next()? is .Some(chunk) { n += chunk.len() }
+///     if r.end() is .Some(e) && e == myaku.body.End.Finished { .Some(n) } else { .None }
+/// }
+/// /// The same in a select, beside other arms. `None` when `stop` fired first.
+/// fn count_until(r: myaku.body.Reader, mut sel: myaku.Select, stop: myaku.Arm) -> Option<u64> needs { std.sys.Poll } fails { std.tasks.Cancelled } {
+///     let n: u64 = 0
+///     let data = r.arm(mut sel)
+///     while r.end() is .None {
+///         if sel.wait()? == stop { return .None }
+///         if r.try_next() is .Some(chunk) { n += chunk.len() }
+///     }
+///     let _ = sel.remove(data)
+///     .Some(n)
+/// }
+/// /// `attach` binds an arm that was made earlier, to fix its priority before the body exists.
+/// fn bind(r: myaku.body.Reader, sel: myaku.Select, data: myaku.Arm) { r.attach(sel, data) }
+/// fn open_body() -> (myaku.body.Writer, myaku.body.Reader) { myaku.body.new(8) }
+/// ```
+pub struct Reader {
+    priv rx: myaku.queue.Rx<Vec<u8>>,
+    /// Chunks that came out of the queue. `Shared` for the same reason as [[Writer]]'s count.
+    priv taken: Shared<Atomic<u64>>,
+    priv verdict: Shared<Mutex<Verdict>>,
+}
+
+/// What the writer said when it ended, and how many chunks it had written by then. The reader compares
+/// that with what it took, so it knows the end from the last chunk on, without another wait.
+///
+/// Rejected: sending the verdict through the queue as a last item. It would take one of the reader's
+/// places, so [[Writer.end]] would have to wait when the body is full.
+@derive(Copy) priv struct Verdict { how: Option<End>, written: u64 }
+
+/// A body that holds at most `chunks` unread chunks. 0 traps: nothing could ever be written.
+pub fn new(chunks: u64) -> (Writer, Reader) requires chunks >= 1 {
+    let (tx, rx) = myaku.queue.bounded<Vec<u8>>(chunks)
+    let verdict = Shared.new_mutex<Verdict>(Verdict { how: .None, written: 0 })
+    let w = Writer { tx, written: Shared.new_atomic<u64>(0), verdict: verdict.share() }
+    (w, Reader { rx, taken: Shared.new_atomic<u64>(0), verdict })
+}
+
+priv fn body_count(n: Shared<Atomic<u64>>) -> u64 { Shared.with(n) { v => v.load(std.sync.Ordering.SeqCst) } }
+priv fn body_count_one(n: Shared<Atomic<u64>>) { let _ = Shared.with(n) { v => v.fetch_add(1, std.sync.Ordering.SeqCst) } }
+
+/// Waits for room and sends a chunk. `Err(chunk)` hands it back if the reader left. An empty chunk is
+/// a chunk like any other and does not end the body. A write that is cancelled drops its chunk; where that
+/// matters, call [[Writer.write_or_back]].
+pub fn Writer.write(w: Writer, move chunk: Vec<u8>) -> Result<(), Vec<u8>> needs { std.sys.Poll } fails { std.tasks.Cancelled } {
+    let sent = w.tx.send(move chunk)?
+    if sent is .Ok(_) { body_count_one(w.written) }
+    sent
+}
+
+/// [[Writer.write]] that never loses the chunk: it comes back in [[myaku.queue.Unsent.Cancelled]] if the wait
+/// was cancelled, and in [[myaku.queue.Unsent.Closed]] if the reader left. The caller's next wait fails for
+/// the cancel as usual. What [[myaku.queue.Tx.send_or_back]] says about deadlines holds here too.
+///
+/// ```blood
+/// /// Writes a chunk, or adds it to what is still to be written.
+/// fn write_or_keep(w: myaku.body.Writer, move chunk: Vec<u8>, mut unwritten: Vec<Vec<u8>>) -> bool needs { std.sys.Poll } {
+///     match w.write_or_back(move chunk) {
+///         .Ok(_) => true,
+///         .Err(myaku.queue.Unsent.Closed { .. }) => false,
+///         .Err(myaku.queue.Unsent.Cancelled { item }) => { unwritten.push(item); false },
+///     }
+/// }
+/// ```
+pub fn Writer.write_or_back(w: Writer, move chunk: Vec<u8>) -> Result<(), myaku.queue.Unsent<Vec<u8>>> needs { std.sys.Poll } {
+    let sent = w.tx.send_or_back(move chunk)
+    if sent is .Ok(_) { body_count_one(w.written) }
+    sent
+}
+
+/// [[Writer.write]] that does not wait. `Err(chunk)` hands the chunk back if the body is full or the
+/// reader left; [[Writer.is_reader_gone]] tells the two apart.
+///
+/// The program in `examples/send_unless` runs this code:
+///
+/// ```blood
+/// /// Writes one chunk from a loop that also waits for `stop`. `false` if it was not written. `sel` should
+/// /// hold no other arm that is on: this loop would use up its signal.
+/// fn write_unless(w: myaku.body.Writer, move chunk: Vec<u8>, mut sel: myaku.Select, stop: myaku.Arm) -> bool needs { std.sys.Poll } fails { std.tasks.Cancelled } {
+///     let room = w.arm(mut sel)
+///     let sent = try write_or_stop(w, move chunk, mut sel, stop)
+///     // On every way out, the failure too: an arm that stays makes each later wait slower, and can win one.
+///     let _ = sel.remove(room)
+///     sent?
+/// }
+/// priv fn write_or_stop(w: myaku.body.Writer, move chunk: Vec<u8>, mut sel: myaku.Select, stop: myaku.Arm) -> bool needs { std.sys.Poll } fails { std.tasks.Cancelled } {
+///     loop {
+///         match w.try_write(move chunk) { .Ok(_) => return true, .Err(back) => { chunk = back } }
+///         if w.is_reader_gone() || sel.wait()? == stop { return false }
+///     }
+/// }
+/// ```
+///
+/// ```blood
+/// /// `attach` binds an arm that was made earlier, to fix its priority.
+/// fn bind(w: myaku.body.Writer, sel: myaku.Select, room: myaku.Arm) { w.attach(sel, room) }
+/// ```
+pub fn Writer.try_write(w: Writer, move chunk: Vec<u8>) -> Result<(), Vec<u8>> {
+    match move w.tx.try_send(move chunk) {
+        .Ok(_) => { body_count_one(w.written); .Ok(()) },
+        .Err(std.sync.SendError.Full { item }) => .Err(move item),
+        .Err(std.sync.SendError.Closed { item }) => .Err(move item),
+    }
+}
+
+/// Whether the reader left. It never comes back, so there is nothing more to write.
+pub fn Writer.is_reader_gone(w: Writer) -> bool { w.tx.is_closed() }
+
+/// Binds "room for a chunk, or the reader left" to a signal arm made earlier. It is ready on every wait for as
+/// long as that holds. So turn it off ([[myaku.Select.enable]]) while there is no chunk to write, or the loop
+/// never sleeps, and write with [[Writer.try_write]], since the arm may fire once more after the room is gone.
+/// Bind an arm once, before the loop.
+pub fn Writer.attach(w: Writer, sel: myaku.Select, a: myaku.Arm) { w.tx.attach(sel, a) }
+
+/// Makes an arm for "room for a chunk, or the reader left" and binds it. Ready for as long as that holds, as with
+/// [[Writer.attach]].
+pub fn Writer.arm(w: Writer, mut sel: myaku.Select) -> myaku.Arm { w.tx.arm(mut sel) }
+
+/// Returns once the reader left, to stop making chunks nobody reads.
+pub fn Writer.reader_left(w: Writer) needs { std.sys.Poll } fails { std.tasks.Cancelled } { w.tx.closed()? }
+
+/// Ends the body and never waits. The reader gets the chunks already written first, then this verdict.
+pub fn Writer.end(move w: Writer, how: End) {
+    let Writer { tx, written, verdict } = move w
+    let count = body_count(written)
+    Shared.release_atomic<u64>(move written)
+    // The verdict goes in before the queue closes, so a reader that sees the close finds it.
+    Shared.with_mutex(verdict) { mut v => { v = Verdict { how: .Some(how), written: count } } }
+    Shared.release_mutex(move verdict)
+    tx.close()
+}
+
+/// The next chunk, or `None` at the end. Then [[Reader.end]] says how it ended. A cancel leaves the
+/// chunks in the body.
+pub fn Reader.next(r: Reader) -> Option<Vec<u8>> needs { std.sys.Poll } fails { std.tasks.Cancelled } {
+    let chunk = r.rx.recv() catch { myaku.Closed { .. } => return .None, _ => ? }
+    body_count_one(r.taken)
+    .Some(chunk)
+}
+
+/// A chunk if there is one now. `None` means there is none yet, or the body ended: [[Reader.end]]
+/// tells the two apart. This is the call to make when an arm fires, because an arm may fire once too
+/// often and [[Reader.next]] would then wait.
+pub fn Reader.try_next(r: Reader) -> Option<Vec<u8>> {
+    let got = r.rx.try_recv() catch { myaku.Closed { .. } => .None }
+    if got is .Some(_) { body_count_one(r.taken) }
+    got
+}
+
+/// How the body ended, once every chunk was read. `None` while a chunk is unread or the writer has
+/// not ended the body. After [[Reader.next]] returned `None` there is always an answer.
+pub fn Reader.end(r: Reader) -> Option<End> {
+    let v = Shared.with_mutex(r.verdict) { mut v => v }
+    if body_count(r.taken) >= v.written { v.how } else { .None }
+}
+
+/// Binds "a chunk, or the end" to a signal arm made earlier. Bind an arm once, before the loop: it is
+/// ready on every wait while there is a chunk, until the select drops it. At the end it stays ready, so stop
+/// waiting on it once [[Reader.end]] answers.
+pub fn Reader.attach(r: Reader, sel: myaku.Select, a: myaku.Arm) { r.rx.attach(sel, a) }
+
+/// Makes an arm for "a chunk, or the end" and binds it. When it fires, call [[Reader.try_next]].
+pub fn Reader.arm(r: Reader, mut sel: myaku.Select) -> myaku.Arm { r.rx.arm(mut sel) }
+
+/// Gives the reader up; chunks it did not read are dropped. Before the end, this tells the writer that
+/// the reader left.
+pub fn Reader.leave(move r: Reader) {
+    let Reader { rx, taken, verdict } = move r
+    let _ = rx.close()
+    Shared.release_atomic<u64>(move taken)
+    Shared.release_mutex(move verdict)
+}

@@ -44,6 +44,9 @@ pub fn std.sys.pal_watch_linux_open() -> std.sys.LinuxWatchHandles needs { std.s
                     fail std.sys.io_of(code, "epoll_ctl")
                 },
             }
+            // The table of watched descriptors may still know these numbers from one that C code closed.
+            std.rt.fiber_fd_forget(ifd) // fork:fiber
+            std.rt.fiber_fd_forget(ep) // fork:fiber
             std.sys.LinuxWatchHandles { ifd, ep }
         }
     } else {
@@ -194,14 +197,27 @@ pub fn std.sys.pal_watch_linux_rm_watch(ifd: i32, wd: i32) needs { std.sys.Fs } 
     }
 }
 
+/// Parks the calling cheap task until the epoll set `ep` has an event or `timeout_ms` pass (negative: never). A set
+/// that is closed or cannot be watched ends the wait at once: the caller's own look reports it.
+priv fn watch_linux_park(ep: i32, timeout_ms: i32) fails { std.sys.IoError } { // fork:fiber
+    if ep < 0i32 { return } // fork:fiber
+    let ns = if timeout_ms < 0i32 { std.u64.MAX } else { timeout_ms.to_u64() * 1_000_000u64 } // fork:fiber
+    let got = std.rt.det_sched_dispatch(std.rt.FIBER_OP_WAIT_FD, std.rt.det_sched_slot(), ep.to_u64(), std.os.POLLIN.to_u64() | std.rt.FIBER_FD_CANCEL, ns) // fork:fiber
+    if got == std.rt.FIBER_FD_CANCELLED { std.rt.cancel_notice(); fail std.sys.io_of(125i32, "epoll_wait") } // fork:fiber
+    if (got & std.rt.FIBER_FD_ERRNO) != 0u64 { fail std.sys.io_of((got & 0xFFFF_FFFFu64).to_i32(), "epoll_wait") } // fork:fiber
+} // fork:fiber
+
 /// Waits up to `timeout_ms` on the Linux watcher's `epoll` fd. Returns `true` when readable,
-/// `false` on timeout or `EINTR`.
+/// `false` on timeout or `EINTR`. A cheap task parks meanwhile, and a cancel of its scope ends the wait with
+/// [[std.sys.IoError.is_cancelled]]. (fork:fiber)
 pub fn std.sys.pal_watch_linux_wait(ep: i32, timeout_ms: i32) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     if std.os.target() is .Linux && std.sys.allows_native_watch() {
+        // On a cheap task: park on the set itself, which is readable when it has an event, then look without a wait.
+        let look = if timeout_ms != 0i32 && std.rt.fiber_block_moves() { watch_linux_park(ep, timeout_ms)?; 0i32 } else { timeout_ms } // fork:fiber
         provide { LinuxInotifySys } {
             let evs: std.os.EpollEvents = std.os.EpollEvents { words: [0u32; 256] }
             let n: i32 = try {
-                LinuxInotifySys.epoll_wait(ep, mut evs, 8i32, timeout_ms)?
+                LinuxInotifySys.epoll_wait(ep, mut evs, 8i32, look)? // fork:fiber
             } catch {
                 std.os.Errno { code } => {
                     if code == std.os.EINTR {
@@ -236,6 +252,9 @@ pub fn std.sys.pal_watch_linux_read(ifd: i32, mut buf: [u8]) -> i64 needs { std.
 pub fn std.sys.pal_watch_linux_close(ifd: i32, ep: i32) needs { std.sys.Fs } {
     if std.os.target() is .Linux && std.sys.allows_native_watch() {
         provide { LinuxInotifySys } {
+            // Before the numbers can be given to anybody else.
+            std.rt.fiber_fd_forget(ep) // fork:fiber
+            std.rt.fiber_fd_forget(ifd) // fork:fiber
             if ep >= 0i32 {
                 let _ = try { LinuxInotifySys.close(ep)? } catch { std.os.Errno { .. } => 0i32 }
             }

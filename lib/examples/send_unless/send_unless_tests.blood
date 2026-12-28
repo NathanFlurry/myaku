@@ -1,0 +1,54 @@
+namespace send_unless
+
+test "send_unless: no way out leaves an arm behind" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let sent: u64 = 0
+        assert left_behind(100, mut sent) == 0
+        assert sent == 200
+    }
+}
+
+test "send_unless: a call that is cancelled while it waits leaves no arm behind" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = myaku.queue.bounded<u64>(1)
+        let (w, r) = myaku.body.new(1)
+        let sel = myaku.Select.new()
+        let stop = sel.signal()
+        let cancelled: u64 = 0
+        for _ in 0..5 {
+            // The first round fills the queue and the body.
+            let _ = myaku.time.timeout(std.time.millis(5)) { if try { send_unless(tx, 1, mut sel, stop)? } is .Err(_) { cancelled += 1 } }
+            let _ = myaku.time.timeout(std.time.millis(5)) { if try { write_unless(w, [1], mut sel, stop)? } is .Err(_) { cancelled += 1 } }
+        }
+        let left = arms_of(mut sel) - 1
+        sel.close()
+        tx.close()
+        let _ = rx.close()
+        w.end(myaku.body.End.Finished)
+        r.leave()
+        assert cancelled == 8
+        assert left == 0
+    }
+}
+
+test "send_unless: it waits for room and then sends" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = myaku.queue.bounded<u64>(1)
+        let ok = scope {
+            let t = fork {
+                let sel = myaku.Select.new()
+                let stop = sel.signal()
+                let all = true
+                for i in 0u64..50 { if !(send_unless(tx, i, mut sel, stop) ?? false) { all = false } }
+                sel.close()
+                all
+            }
+            let in_order = true
+            for i in 0u64..50 { if (rx.recv() catch { _ => 999 }) != i { in_order = false } }
+            t.join_ok() && in_order
+        }
+        tx.close()
+        let _ = rx.close()
+        assert ok
+    }
+}

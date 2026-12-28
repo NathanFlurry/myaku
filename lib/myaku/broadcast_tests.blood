@@ -1,0 +1,860 @@
+// The cases that name a Tokio test follow tokio/tests/sync_broadcast.rs and
+// tokio/src/sync/tests/loom_broadcast.rs of tokio 1.55.0. Copyright (c) Tokio Contributors, MIT license, see NOTICE.
+/// What this module promises. Every test runs on the task layer the test command picks; see the README.
+namespace myaku.broadcast
+
+/// What `try_recv` answers, as one number: the value (below 1000), 1000 + the number missed, 2000 for
+/// nothing there, 3000 for closed.
+priv fn next_now(rx: Receiver<u64>) -> u64 {
+    let got = rx.try_recv() catch { myaku.Lagged { missed } => return 1000 + missed, myaku.Closed { .. } => return 3000 }
+    got ?? 2000
+}
+
+priv fn sent(tx: Sender<u64>, v: u64) -> u64 { tx.send(v) catch { myaku.Closed { .. } => 0 } }
+/// For a loop that waits for another task by looking. The checkpoint is for threads with one core, where the other
+/// task runs only if this one gives its place up.
+priv fn broadcast_give_way() {
+    std.tasks.fiber_yield()
+    let _ = try std.tasks.checkpoint()
+}
+/// How many values the ring still holds.
+priv fn values_kept(tx: Sender<u64>) -> u64 {
+    Shared.with_mutex(tx.st) { mut r => {
+        let n: u64 = 0
+        for i in 0..r.slots.len() { if r.slots[i].value.is_some() { n += 1 } }
+        n
+    } }
+}
+
+test "every receiver gets every value in order" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tx = new<u64>(16)
+        let a = tx.subscribe()
+        let b = tx.subscribe()
+        for i in 0..5 { assert (try tx.send(i)) is .Ok(n) && n == 2 }
+        for i in 0..5 { assert next_now(a) == i && next_now(b) == i }
+        assert next_now(a) == 2000 && next_now(b) == 2000
+        a.close()
+        b.close()
+        tx.close()
+    }
+}
+
+/// Like [[next_now]], but waits. 4000 for a cancelled wait.
+priv fn next_wait(rx: Receiver<u64>) -> u64 needs { std.sys.Poll } {
+    rx.recv() catch {
+        myaku.Lagged { missed } => return 1000 + missed,
+        myaku.Closed { .. } => return 3000,
+        std.tasks.Cancelled { .. } => return 4000,
+    }
+}
+priv fn parked_now(tx: Sender<u64>) -> u64 { Shared.with_mutex(tx.st) { mut r => r.parked.len() } }
+/// Waits until `n` receivers wait. `false` if that takes more than 10 s.
+priv fn are_parked(tx: Sender<u64>, n: u64) -> bool needs { std.tasks.Tasks } {
+    for _ in 0..10_000 {
+        if parked_now(tx) == n { return true }
+        let _ = try std.tasks.sleep(std.time.millis(1))
+    }
+    false
+}
+
+priv fn receivers_now(tx: Sender<u64>) -> u64 { Shared.with_mutex(tx.st) { mut r => r.receivers } }
+priv fn arms_bound(tx: Sender<u64>) -> u64 { Shared.with_mutex(tx.st) { mut r => r.arms } }
+/// The next answer to a new receiver.
+priv fn one_answer(tx: Sender<u64>) -> u64 needs { std.sys.Poll } {
+    let rx = tx.subscribe()
+    let got = next_wait(rx)
+    rx.close()
+    got
+}
+
+test "a receiver gets only values sent after it subscribed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tx = new<u64>(4)
+        let early = tx.subscribe()
+        assert sent(tx, 1) == 1 && sent(tx, 2) == 1
+        let late = tx.subscribe()
+        assert next_now(late) == 2000
+        assert sent(tx, 3) == 2
+        assert next_now(late) == 3
+        for i in 1u64..=3 { assert next_now(early) == i }
+        early.close()
+        // The next receiver takes the place of the closed one, and starts at the end, not where that one was.
+        assert sent(tx, 4) == 1
+        let third = tx.subscribe()
+        assert next_now(third) == 2000 && next_now(late) == 4
+        third.close()
+        late.close()
+        tx.close()
+    }
+}
+
+test "a slow receiver gets Lagged with the count, then the oldest kept value" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // lagging_rx.
+        let tx = new<u64>(2)
+        let fast = tx.subscribe()
+        let slow = tx.subscribe()
+        assert sent(tx, 1) == 2 && sent(tx, 2) == 2
+        assert next_now(fast) == 1
+        assert sent(tx, 3) == 2
+        assert next_now(slow) == 1001 && next_now(slow) == 2
+        assert next_now(fast) == 2 && next_now(fast) == 3
+        assert sent(tx, 4) == 2 && sent(tx, 5) == 2
+        assert next_now(slow) == 1001
+        assert sent(tx, 6) == 2
+        assert next_now(slow) == 1001 && next_now(slow) == 5 && next_now(slow) == 6
+        assert next_now(slow) == 2000
+        fast.close()
+        slow.close()
+        tx.close()
+    }
+}
+
+test "the count is exactly the number of values that were overwritten unread" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // lagged_count_matches_number_of_overwritten_messages.
+        let tx = new<u64>(4)
+        let rx = tx.subscribe()
+        for i in 1u64..=4 { assert sent(tx, i) == 1 }
+        assert next_now(rx) == 1
+        for i in 5u64..=8 { assert sent(tx, i) == 1 }
+        assert next_now(rx) == 1003
+        for i in 5u64..=8 { assert next_now(rx) == i }
+        assert next_now(rx) == 2000
+        // lag_again_before_reading_retained_messages: the second count starts where the first one ended.
+        for i in 9u64..=13 { assert sent(tx, i) == 1 }
+        assert next_now(rx) == 1001
+        for i in 14u64..=19 { assert sent(tx, i) == 1 }
+        assert next_now(rx) == 1006 && next_now(rx) == 16
+        rx.close()
+        tx.close()
+
+        // For every capacity and every number of sends up to two rounds past it. The capacity is exact, also
+        // when it is no power of two.
+        for cap in 1u64..=9 {
+            for n in 0u64..=cap * 3 {
+                let tx = new<u64>(cap)
+                let rx = tx.subscribe()
+                for i in 0..n { assert sent(tx, i) == 1 }
+                let missed = if n > cap { n - cap } else { 0 }
+                if missed > 0 { assert next_now(rx) == 1000 + missed }
+                for i in missed..n { assert next_now(rx) == i }
+                assert next_now(rx) == 2000
+                rx.close()
+                tx.close()
+            }
+        }
+    }
+}
+
+test "recv reports a gap like try_recv" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // async_recv_lagged_then_resumes_from_oldest_retained.
+        let tx = new<u64>(2)
+        let rx = tx.subscribe()
+        for i in 1u64..=3 { assert sent(tx, i * 10) == 1 }
+        assert next_wait(rx) == 1001 && next_wait(rx) == 20 && next_wait(rx) == 30
+        rx.close()
+        tx.close()
+    }
+}
+
+test "the counts: receivers, senders, and how far each side is behind" {
+    let tx = new<u64>(3)
+    assert tx.receivers() == 0 && tx.len() == 0
+    let a = tx.subscribe()
+    let b = a.resubscribe()
+    let other = tx.share()
+    assert tx.receivers() == 2 && other.receivers() == 2 && a.senders() == 2
+    for i in 1u64..=2 { assert sent(tx, i) == 2 }
+    assert next_now(a) == 1 && next_now(a) == 2
+    assert a.len() == 0 && b.len() == 2 && tx.len() == 2
+    for i in 3u64..=5 { assert sent(other, i) == 2 }
+    // The sender's side stops at what is kept. A receiver's counts what it missed, until it is told.
+    assert a.len() == 3 && b.len() == 5 && tx.len() == 3
+    assert next_now(b) == 1002 && b.len() == 3
+    // A receiver that leaves is not behind any more.
+    assert next_now(a) == 3 && next_now(a) == 4
+    b.close()
+    assert tx.receivers() == 1 && tx.len() == 1
+    tx.close()
+    assert a.senders() == 1
+    other.close()
+    assert a.senders() == 0 && next_now(a) == 5 && next_now(a) == 3000
+    a.close()
+}
+
+priv fn leavers_now(tx: Sender<u64>) -> u64 { Shared.with_mutex(tx.st) { mut r => r.leavers.len() } }
+/// 1: it returned. 0: it was cancelled.
+priv fn gone(tx: Sender<u64>) -> u64 needs { std.sys.Poll } { tx.wait_closed() catch { std.tasks.Cancelled { .. } => return 0 }; 1 }
+priv fn fired_now(mut sel: myaku.Select, a: myaku.Arm) -> bool needs { std.sys.Poll } {
+    (sel.wait_until(.Some(0)) catch { std.tasks.Cancelled { .. } => .None }) == .Some(a)
+}
+
+test "the arm for no receiver fires at once if there is none, and each time the last one leaves" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tx = new<u64>(4)
+        let sel = myaku.Select.new()
+        let a = tx.arm_closed(mut sel)
+        assert fired_now(mut sel, a)
+        for _ in 0u64..3 {
+            let one = tx.subscribe()
+            let two = tx.subscribe()
+            assert !fired_now(mut sel, a)
+            one.close()
+            assert !fired_now(mut sel, a)
+            two.close()
+            assert fired_now(mut sel, a) && fired_now(mut sel, a)
+        }
+        sel.close()
+        // The next one to come clears out the one that is gone.
+        let next = myaku.Select.new()
+        let _ = tx.arm_closed(mut next)
+        assert leavers_now(tx) == 1
+        next.close()
+        tx.close()
+    }
+}
+
+test "the arm for no receiver fires at once also when values were sent before the last one left" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tx = new<u64>(4)
+        let rx = tx.subscribe()
+        assert sent(tx, 1) == 1
+        rx.close()
+        let sel = myaku.Select.new()
+        let a = tx.arm_closed(mut sel)
+        assert fired_now(mut sel, a)
+        sel.close()
+        tx.close()
+    }
+}
+
+test "wait_closed is not fooled by a receiver that came after the last one left" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tx = new<u64>(4)
+        for _ in 0u64..200 {
+            let rx = tx.subscribe()
+            let seen = Atomic.new<u64>(0)
+            scope {
+                let t = fork { let n = gone(tx); seen.store(1, std.sync.Ordering.SeqCst); n }
+                while leavers_now(tx) == 0 || seen.load(std.sync.Ordering.SeqCst) == 1 { let _ = try std.tasks.sleep(std.time.nanos(1000)) }
+                // The wake and the new receiver under one lock, so the task finds one receiver whenever it looks.
+                let late = Shared.with_mutex(tx.st) { mut r => {
+                    let late = add_reader<u64>(mut r)
+                    for i in 0..r.leavers.len() { let _ = r.leavers[i].sig.signal() }
+                    late
+                } }
+                let _ = try std.tasks.sleep(std.time.nanos(20_000))
+                assert seen.load(std.sync.Ordering.SeqCst) == 0
+                Receiver { st: tx.st.share(), id: late }.close()
+                assert seen.load(std.sync.Ordering.SeqCst) == 0
+                rx.close()
+                assert t.join_ok() == 1
+            }
+            // The wait's own arm stays in the list until the next one comes.
+            let sel = myaku.Select.new()
+            let _ = tx.arm_closed(mut sel)
+            sel.close()
+            Shared.with_mutex(tx.st) { mut r => { drop_leavers(std.mem.replace(mut r.leavers, Vec.new_linear<Leaver>())) } }
+        }
+        tx.close()
+    }
+}
+
+test "wait_closed ends with its scope, also when there is no receiver" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tx = new<u64>(4)
+        // Ends only because the wait fails once the time is up.
+        let late = myaku.time.timeout(std.time.millis(5)) { while gone(tx) == 1 {} }
+        assert late is .None
+        let rx = tx.subscribe()
+        let late = myaku.time.timeout(std.time.millis(5)) { assert gone(tx) == 0 }
+        assert late is .None
+        rx.close()
+        tx.close()
+    }
+}
+
+test "send fails Closed with no receiver" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // send_no_rx.
+        let tx = new<u64>(16)
+        assert (try tx.send(1)) is .Err(_)
+        let rx = tx.subscribe()
+        assert sent(tx, 2) == 1
+        assert next_now(rx) == 2
+        rx.close()
+        assert (try tx.send(3)) is .Err(_)
+        assert values_kept(tx) == 0
+        tx.close()
+    }
+}
+
+test "receivers drain what is left before Closed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tx = new<u64>(2)
+        let rx = tx.subscribe()
+        let other = tx.share()
+        assert sent(tx, 1) == 1
+        tx.close()
+        assert next_now(rx) == 1
+        // Not the last sender.
+        assert next_now(rx) == 2000
+        // lagging_receiver_recovers_after_wrap_closed_2.
+        for i in 1u64..=4 { assert sent(other, i) == 1 }
+        other.close()
+        assert next_now(rx) == 1002 && next_now(rx) == 3 && next_wait(rx) == 4
+        assert next_now(rx) == 3000 && next_wait(rx) == 3000 && next_now(rx) == 3000
+        rx.close()
+    }
+}
+
+test "a value goes away with its last reader" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tx = new<u64>(8)
+        let a = tx.subscribe()
+        let b = tx.subscribe()
+        for i in 0..5 { assert sent(tx, i) == 2 }
+        for _ in 0..3 { let _ = next_now(a) }
+        assert values_kept(tx) == 5
+        for _ in 0..2 { let _ = next_now(b) }
+        assert values_kept(tx) == 3
+        // unconsumed_messages_are_dropped: closing counts as having read the rest.
+        b.close()
+        assert values_kept(tx) == 2
+        assert next_now(a) == 3
+        a.close()
+        assert values_kept(tx) == 0
+        // A receiver that lagged and closes: what it missed is not counted off a second time.
+        let c = tx.subscribe()
+        let d = tx.subscribe()
+        for i in 0..11 { assert sent(tx, i) == 2 }
+        c.close()
+        assert values_kept(tx) == 8
+        assert next_now(d) == 1003 && next_now(d) == 3
+        assert values_kept(tx) == 7
+        d.close()
+        assert values_kept(tx) == 0
+        tx.close()
+    }
+}
+
+test "every reader of a text gets one of its own" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tx = new<str>(4)
+        let a = tx.subscribe()
+        let b = tx.subscribe()
+        let long = "a text that is too long to sit inside the handle itself"
+        assert (try tx.send(long.clone())) is .Ok(_)
+        let first = (a.try_recv() catch { myaku.Lagged { .. } => .None, myaku.Closed { .. } => .None }) ?? ""
+        first.push("!")
+        let second = (b.try_recv() catch { myaku.Lagged { .. } => .None, myaku.Closed { .. } => .None }) ?? ""
+        assert second == long && first.len() == long.len() + 1
+        // Left unread on purpose: the last handle frees it.
+        assert (try tx.send("unread")) is .Ok(_)
+        tx.close()
+        a.close()
+        b.close()
+    }
+}
+
+test "a send wakes every waiting receiver" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tx = new<u64>(16)
+        scope {
+            let a = fork { one_answer(tx) }
+            let b = fork { one_answer(tx) }
+            assert are_parked(tx, 2)
+            assert sent(tx, 7) == 2
+            let (got_a, got_b) = (a.join_ok(), b.join_ok())
+            assert got_a == 7 && got_b == 7
+        }
+        assert receivers_now(tx) == 0 && values_kept(tx) == 0
+        tx.close()
+    }
+}
+
+test "the last sender's close wakes every waiting receiver, an earlier one does not" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // dropping_tx_notifies_rx.
+        let tx = new<u64>(16)
+        let first = tx.share()
+        let last = tx.share()
+        scope {
+            let a = fork { one_answer(tx) }
+            let b = fork { one_answer(tx) }
+            assert are_parked(tx, 2)
+            first.close()
+            assert parked_now(tx) == 2
+            // `tx` is lent to the two tasks, so it cannot be closed here. This takes its place.
+            Shared.with_mutex(tx.st) { mut r => { r.senders -= 1 } }
+            last.close()
+            let (got_a, got_b) = (a.join_ok(), b.join_ok())
+            assert got_a == 3000 && got_b == 3000
+        }
+        Shared.with_mutex(tx.st) { mut r => { r.senders += 1 } }
+        tx.close()
+    }
+}
+
+priv fn read_from(rx: std.sync.Receiver<Receiver<u64>>) -> u64 needs { std.sys.Poll } {
+    match (try rx.recv()) {
+        .Ok(mine) => {
+            let total: u64 = 0
+            loop {
+                let got = next_wait(mine)
+                if got >= 1000 { break }
+                total += got
+            }
+            mine.close()
+            total
+        },
+        .Err(_) => 0,
+    }
+}
+
+priv fn hand_over(hand: std.sync.Channel<Receiver<u64>>, move rx: Receiver<u64>) {
+    let into = hand.sink()
+    match into.try_send(move rx) {
+        .Ok(_) => (),
+        .Err(e) => match e { .Full(back) => back.close(), .Closed(back) => back.close() },
+    }
+    std.sync.Sink.release(move into)
+}
+
+test "a receiver can be handed to another task" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tx = new<u64>(16)
+        let hand = std.sync.Channel.new<Receiver<u64>>(1)
+        let rx = tx.subscribe()
+        for i in 1u64..=4 { assert sent(tx, i) == 1 }
+        tx.close()
+        scope {
+            let t = fork { hand.with_receiver { r => read_from(r) } }
+            hand_over(hand, move rx)
+            assert t.join_ok() == 10
+        }
+        std.sync.Channel.into_vec(move hand).drain_with { move r => r.close() }
+    }
+}
+
+/// Reads `rx` until closed. Returns how many values this task got, plus 1,000,000 for each gap and 1,000,000,000
+/// if values came out of order.
+priv fn share_of(rx: Receiver<u64>, sum: Atomic<u64>, with_arm: bool) -> u64 needs { std.sys.Poll } {
+    let (n, last) = (0u64, 0u64)
+    loop {
+        let v = if with_arm { next_by_arm(rx) } else { next_wait(rx) }
+        // Another task that reads `rx` was faster.
+        if v == 2000 { continue }
+        if v >= 3000 { return n }
+        if v >= 1000 { n += 1_000_000 } else {
+            if v <= last { n += 1_000_000_000 }
+            last = v
+            n += 1
+            let _ = sum.fetch_add(v, std.sync.Ordering.SeqCst)
+        }
+    }
+}
+
+test "tasks that share one receiver get each value once between them" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for round in 0u64..100 {
+            let tx = new<u64>(1000)
+            let rx = tx.subscribe()
+            let sum: Atomic<u64> = Atomic.new<u64>(0)
+            scope {
+                let a = fork { share_of(rx, sum, false) }
+                let b = fork { share_of(rx, sum, false) }
+                let c = fork { share_of(rx, sum, round % 2 == 0) }
+                for i in 1u64..=400 {
+                    assert sent(tx, i) == 1
+                    if i % 8 == 0 { broadcast_give_way() }
+                }
+                hang_up(tx)
+                let (got_a, got_b, got_c) = (a.join_ok(), b.join_ok(), c.join_ok())
+                assert got_a + got_b + got_c == 400
+            }
+            assert sum.load(std.sync.Ordering.SeqCst) == 80_200
+            assert values_kept(tx) == 0
+            reopen(tx)
+            rx.close()
+            tx.close()
+        }
+    }
+}
+
+/// In a scope that is cancelled while the receiver waits, as decimal digits: the wait failed `Cancelled`, a
+/// second one failed as well with a value there, and the value was still there to take.
+priv fn cancelled_wait(tx: Sender<u64>) -> u64 needs { std.tasks.Tasks, std.sys.Poll } {
+    let seen: Atomic<u64> = Atomic.new<u64>(0)
+    let _ = try {
+        with_timeout(std.time.millis(10)) {
+            let rx = tx.subscribe()
+            let n: u64 = 0
+            if next_wait(rx) == 4000 { n += 1 }
+            let _ = sent(tx, 5)
+            if next_wait(rx) == 4000 { n += 10 }
+            if next_now(rx) == 5 { n += 100 }
+            rx.close()
+            seen.store(n, std.sync.Ordering.SeqCst)
+        }
+    }
+    seen.load(std.sync.Ordering.SeqCst)
+}
+
+test "a cancelled wait fails Cancelled and takes nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tx = new<u64>(4)
+        assert cancelled_wait(tx) == 111
+        assert receivers_now(tx) == 0 && values_kept(tx) == 0
+        tx.close()
+    }
+}
+
+test "waits that were given up do not pile up" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tx = new<u64>(4)
+        for _ in 0..40 { let _ = try { with_timeout(std.time.millis(1)) { let _ = one_answer(tx) } } }
+        assert parked_now(tx) <= 9
+        tx.close()
+    }
+}
+
+/// The arm that is ready now, or `None`.
+priv fn ready_now(mut sel: myaku.Select) -> Option<myaku.Arm> needs { std.sys.Poll } {
+    sel.wait_until(.Some(0)) catch { std.tasks.Cancelled { .. } => .None }
+}
+
+test "an arm fires on a value, a gap and on closed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tx = new<u64>(2)
+        let rx = tx.subscribe()
+        let sel = myaku.Select.new()
+        let news = rx.arm(mut sel)
+        assert ready_now(mut sel) is .None
+        assert sent(tx, 1) == 1
+        assert ready_now(mut sel) == .Some(news)
+        assert next_now(rx) == 1
+        assert ready_now(mut sel) is .None
+        for i in 2u64..=4 { assert sent(tx, i) == 1 }
+        // One call per turn is enough: the arm stays ready until the receiver has caught up.
+        assert ready_now(mut sel) == .Some(news) && next_now(rx) == 1001
+        assert ready_now(mut sel) == .Some(news) && next_now(rx) == 3
+        assert ready_now(mut sel) == .Some(news) && next_now(rx) == 4
+        assert ready_now(mut sel) is .None
+        tx.close()
+        // And it stays ready once the ring is closed.
+        for _ in 0..3 { assert ready_now(mut sel) == .Some(news) && next_now(rx) == 3000 }
+        rx.close()
+        sel.close()
+    }
+}
+
+test "attach keeps the arm's priority and fires at once if there is something" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let urgent = new<u64>(4)
+        let normal = new<u64>(4)
+        let u = urgent.subscribe()
+        let n = normal.subscribe()
+        let sel = myaku.Select.new()
+        let first = sel.signal()
+        assert sent(urgent, 1) == 1
+        let second = n.arm(mut sel)
+        assert sent(normal, 2) == 1
+        u.attach(sel, first)
+        assert ready_now(mut sel) == .Some(first)
+        // Ready until the value was read.
+        assert ready_now(mut sel) == .Some(first)
+        sel.enable(first, false)
+        assert ready_now(mut sel) == .Some(second)
+        // Not a signal arm: nothing is bound.
+        let timer = sel.timer()
+        u.attach(sel, timer)
+        assert arms_bound(urgent) == 1
+        u.close()
+        n.close()
+        sel.close()
+        urgent.close()
+        normal.close()
+    }
+}
+
+test "a closed receiver lets its arm go, and a closed select is forgotten" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tx = new<u64>(4)
+        let a = tx.subscribe()
+        let b = tx.subscribe()
+        let sel = myaku.Select.new()
+        let _ = a.arm(mut sel)
+        a.close()
+        assert arms_bound(tx) == 0
+        // The place of `a` is used again, and its arm is not.
+        let c = tx.subscribe()
+        assert sent(tx, 1) == 2
+        assert ready_now(mut sel) is .None
+        for _ in 0..20 {
+            let short = myaku.Select.new()
+            let _ = b.arm(mut short)
+            short.close()
+        }
+        assert arms_bound(tx) == 1
+        assert sent(tx, 2) == 2
+        assert arms_bound(tx) == 0
+        sel.close()
+        b.close()
+        c.close()
+        tx.close()
+    }
+}
+
+/// Reads until closed and returns values read plus values missed. 1,000,000 if they came out of order.
+priv fn count_all(tx: Sender<u64>, in_order: bool, with_arm: bool) -> u64 needs { std.sys.Poll } {
+    let rx = tx.subscribe()
+    let sel = myaku.Select.new()
+    let _ = if with_arm { rx.arm(mut sel) } else { sel.signal() }
+    let (n, last, ok) = (0u64, 0u64, true)
+    loop {
+        let got: Option<u64> = if with_arm {
+            let _ = sel.wait() catch { std.tasks.Cancelled { .. } => break }
+            rx.try_recv() catch { myaku.Lagged { missed } => { n += missed; .None }, myaku.Closed { .. } => break }
+        } else {
+            let v = rx.recv() catch { myaku.Lagged { missed } => { n += missed; continue }, myaku.Closed { .. } => break, std.tasks.Cancelled { .. } => break }
+            .Some(v)
+        }
+        if got is .Some(v) {
+            if in_order && v <= last { ok = false }
+            last = v
+            n += 1
+        }
+    }
+    sel.close()
+    rx.close()
+    if ok { n } else { 1_000_000 }
+}
+priv fn wait_receivers(tx: Sender<u64>, n: u64) needs { std.tasks.Tasks } {
+    while receivers_now(tx) < n { std.tasks.sleep(std.time.nanos(100_000)) catch { std.tasks.Cancelled { .. } => return } }
+}
+/// Closes the ring although `tx` is lent to other tasks. [[reopen]] before `tx` is closed itself.
+priv fn hang_up(tx: Sender<u64>) {
+    fire_all(Shared.with_mutex(tx.st) { mut r => { r.senders = 0; wake<u64>(mut r) } })
+}
+priv fn reopen(tx: Sender<u64>) { Shared.with_mutex(tx.st) { mut r => { r.senders = 1 } } }
+
+test "with two senders every value is read or counted as missed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // loom_broadcast.rs, broadcast_send. Many rounds stand in for loom's search of all orders.
+        for round in 0u64..200 {
+            let tx = new<u64>(2)
+            scope {
+                let reads = fork { count_all(tx, false, round % 2 == 0) }
+                wait_receivers(tx, 1)
+                let a = fork { for i in 1u64..=3 { let _ = sent(tx, i) } }
+                let b = fork { for i in 1u64..=3 { let _ = sent(tx, i) } }
+                a.join_ok()
+                b.join_ok()
+                hang_up(tx)
+                assert reads.join_ok() == 6
+            }
+            reopen(tx)
+            tx.close()
+        }
+    }
+}
+
+test "many receivers under a fast sender each account for every value, in order" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // loom_broadcast.rs, broadcast_wrap, at a larger size.
+        let tx = new<u64>(16)
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<u64, std.tasks.NoError>>()
+            for i in 0u64..20 {
+                let t = fork { count_all(tx, true, i % 2 == 0) }
+                tasks.push_linear(move t)
+            }
+            wait_receivers(tx, 20)
+            for i in 1u64..=5000 {
+                assert sent(tx, i) == 20
+                if i % 8 == 0 { broadcast_give_way() }
+            }
+            hang_up(tx)
+            for t in move tasks { assert t.join_ok() == 5000 }
+        }
+        assert receivers_now(tx) == 0 && values_kept(tx) == 0 && parked_now(tx) == 0 && arms_bound(tx) == 0
+        reopen(tx)
+        tx.close()
+    }
+}
+
+/// Like [[next_wait]], but through an arm of a select made for this one value.
+priv fn next_by_arm(rx: Receiver<u64>) -> u64 needs { std.sys.Poll } {
+    let sel = myaku.Select.new()
+    let _ = rx.arm(mut sel)
+    let fired = sel.wait() catch { std.tasks.Cancelled { .. } => { sel.close(); return 4000 } }
+    let _ = fired
+    sel.close()
+    next_now(rx)
+}
+/// Watches a test in which one lost wake stops everything. `turns` must change at least every 20 s until `done` is
+/// 1. If it does not, closes both rings, which wakes everyone, and returns `true`. So a lost wake is a failed
+/// assert with a line and not a hang.
+priv fn got_stuck(a: Sender<u64>, b: Sender<u64>, turns: Atomic<u64>, done: Atomic<u64>) -> bool needs { std.tasks.Tasks } {
+    let seen = turns.load(std.sync.Ordering.SeqCst)
+    let since = std.sync.wait_clock_ns()
+    while done.load(std.sync.Ordering.SeqCst) == 0 {
+        std.tasks.sleep(std.time.nanos(1_000_000)) catch { std.tasks.Cancelled { .. } => return false }
+        let now = turns.load(std.sync.Ordering.SeqCst)
+        if now != seen {
+            seen = now
+            since = std.sync.wait_clock_ns()
+        } else if std.sync.wait_clock_ns() > since + 20_000_000_000 {
+            hang_up(a)
+            hang_up(b)
+            return true
+        }
+    }
+    false
+}
+/// Answers each of `n` values from `a` with the same value on `b`. Returns how many came as expected.
+priv fn echo(a: Sender<u64>, b: Sender<u64>, n: u64) -> u64 needs { std.sys.Poll } {
+    let rx = a.subscribe()
+    let right: u64 = 0
+    for i in 0..n {
+        let got = if i % 2 == 0 { next_wait(rx) } else { next_by_arm(rx) }
+        if got != i % 1000 { break }
+        right += 1
+        let _ = sent(b, got)
+    }
+    rx.close()
+    right
+}
+
+test "one send wakes the one receiver that waits, and no later send helps" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // Nothing is sent until the last value was answered. Under steady sends the next one would hide a lost wake.
+        let there = new<u64>(1)
+        let back = new<u64>(1)
+        let turns: Atomic<u64> = Atomic.new<u64>(0)
+        let done: Atomic<u64> = Atomic.new<u64>(0)
+        let n: u64 = 20_000
+        scope {
+            let rx = back.subscribe()
+            let watch = fork { got_stuck(there, back, turns, done) }
+            let other = fork { echo(there, back, n) }
+            wait_receivers(there, 1)
+            let right: u64 = 0
+            for i in 0..n {
+                if sent(there, i % 1000) != 1 { break }
+                let got = if i % 4 < 2 { next_wait(rx) } else { next_by_arm(rx) }
+                if got != i % 1000 { break }
+                right += 1
+                turns.store(right, std.sync.Ordering.SeqCst)
+            }
+            done.store(1, std.sync.Ordering.SeqCst)
+            rx.close()
+            let stuck = watch.join_ok()
+            // Lets `echo` end if this side stopped early.
+            hang_up(there)
+            let answered = other.join_ok()
+            assert !stuck
+            assert right == n && answered == n
+        }
+        reopen(there)
+        reopen(back)
+        there.close()
+        back.close()
+    }
+}
+
+/// Subscribes, says so in `up`, waits for one value and puts it in `got`.
+priv fn hear_one(tx: Sender<u64>, up: Atomic<u64>, got: Atomic<u64>, with_arm: bool) needs { std.sys.Poll } {
+    let rx = tx.subscribe()
+    up.store(1, std.sync.Ordering.SeqCst)
+    let v = if with_arm { next_by_arm(rx) } else { next_wait(rx) }
+    rx.close()
+    got.store(v, std.sync.Ordering.SeqCst)
+}
+
+test "a single send that meets a receiver on its way to wait still wakes it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for round in 0u64..5000 {
+            let tx = new<u64>(1)
+            let up: Atomic<u64> = Atomic.new<u64>(0)
+            let got: Atomic<u64> = Atomic.new<u64>(0)
+            scope {
+                let t = fork { hear_one(tx, up, got, round % 2 == 0) }
+                while up.load(std.sync.Ordering.SeqCst) == 0 { broadcast_give_way() }
+                // Sends 0 to 10 microseconds later, so that some sends fall on each step of the way.
+                let at = std.sync.wait_clock_ns() + (round / 2 % 100) * 100
+                while std.sync.wait_clock_ns() < at { }
+                assert sent(tx, 7) == 1
+                // Not a plain join, so that a lost wake is a failed assert and not a hang.
+                let end = std.sync.wait_clock_ns() + 20_000_000_000
+                while got.load(std.sync.Ordering.SeqCst) == 0 && std.sync.wait_clock_ns() < end { broadcast_give_way() }
+                let woken = got.load(std.sync.Ordering.SeqCst) == 7
+                if !woken { hang_up(tx) }
+                t.join_ok()
+                if !woken { reopen(tx) }
+                assert woken
+            }
+            tx.close()
+        }
+    }
+}
+
+test "receivers that come and go under two senders leave nothing behind" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // loom_broadcast.rs, drop_multiple_rx_with_overflow. It says nothing about lost wakes: the senders go on
+        // until every receiver is done, so the next send would wake one that missed its own.
+        let tx = new<u64>(1)
+        let stay = tx.subscribe()
+        let done: Atomic<u64> = Atomic.new<u64>(0)
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for _ in 0..4 {
+                let t = fork {
+                    for _ in 0..200 { let _ = one_answer(tx) }
+                    let _ = done.fetch_add(1, std.sync.Ordering.SeqCst)
+                }
+                tasks.push_linear(move t)
+            }
+            for _ in 0..2 {
+                let t = fork {
+                    while done.load(std.sync.Ordering.SeqCst) < 4 {
+                        let _ = sent(tx, 1)
+                        broadcast_give_way()
+                    }
+                }
+                tasks.push_linear(move t)
+            }
+            for t in move tasks { t.join_ok() }
+        }
+        assert receivers_now(tx) == 1
+        assert next_now(stay) > 1000 && next_now(stay) == 1
+        stay.close()
+        assert values_kept(tx) == 0
+        tx.close()
+    }
+}
+
+test "a receiver that never has to wait gives other tasks a turn" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // receiver_recv_is_cooperative.
+        let tx = new<u64>(8)
+        let rx = tx.subscribe()
+        let ran: Atomic<u64> = Atomic.new<u64>(0)
+        // Ends by itself, so that a loop that never gives way is a failed test and not a hang.
+        let end = std.sync.wait_clock_ns() + 10_000_000_000
+        scope {
+            let t = fork { ran.store(1, std.sync.Ordering.SeqCst) }
+            while ran.load(std.sync.Ordering.SeqCst) == 0 && std.sync.wait_clock_ns() < end {
+                assert sent(tx, 1) == 1 && next_wait(rx) == 1
+            }
+            assert ran.load(std.sync.Ordering.SeqCst) == 1
+            t.join_ok()
+        }
+        rx.close()
+        tx.close()
+    }
+}

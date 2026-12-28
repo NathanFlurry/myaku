@@ -1,0 +1,794 @@
+/// Tasks that outlive the function that starts them. One owner opens a [[TaskSet]] with the body every
+/// member runs; anyone who holds its [[Spawner]] starts a member by moving state in, and gets a key to
+/// cancel it by. The owner's call returns once every member has ended.
+///
+/// ```blood
+/// std.tasks.TaskSet.run<Conn, (), ()>(.{}, { move c => serve(move c) }) { set =>
+///     let spawner = set.spawner()
+///     accept_loop(listener, spawner)
+///     spawner.release()
+/// }
+/// ```
+namespace std.tasks
+
+/// Names one member of one set. Never reused: no other set takes it for a member of its own, and neither does
+/// the set itself once the member has ended.
+@derive(std.Eq, std.Hash, Copy)
+pub struct TaskKey {
+    /// The [[SetState]]'s `id`.
+    priv set: u64
+    /// Counts the set's starts from 1.
+    priv seq: u64
+    /// The member's row in the set's table.
+    priv row: u64
+}
+
+/// How a set runs its members.
+@derive(Copy)
+pub struct SetOpts {
+    /// Address space reserved for a member's stack, in KiB: 64, 256, 1024 or 8192, or the next larger of them;
+    /// `0` is the process's default (`BLOOD_FIBER_STACK_KIB`, else 256). A member pays for what it touches.
+    pub stack_kib: u64 = 0
+    /// Place a member on the less loaded of two cores rather than the starter's.
+    pub spread: bool = true
+    /// Deliver what each member returned through [[TaskSet.done]]. Off, a result is dropped at once: nothing takes
+    /// one that nobody reads, so a set that lives long, such as one with a member per connection, would grow for ever.
+    /// [[TaskSet.done]] traps on a set opened without it.
+    pub keep_results: bool = false
+    /// A trap in a member ends that member and not the process: it ends as [[TaskEnd.Trapped]], and the others go on.
+    /// **This bounds the damage and does not undo it.** No `defer` of the member runs and nothing it had is dropped, so
+    /// memory and descriptors are lost, and so is its stack. What it opened with `scope` is cancelled and joined first, a
+    /// `std.sync.Mutex` it held is poisoned, and its trap guards run ([[trap_guard]]).
+    ///
+    /// Still the end of the process: a trap in a task that the member forked, unless that is a member of an isolated set
+    /// too; a trap in Blood code that C called back; a stack overflow; any trap in a program that the fork's compiler did
+    /// not build ([[isolates]]).
+    pub isolate: bool = false
+}
+
+/// How a member ended.
+pub enum TaskEnd<R> {
+    /// Its body returned this. A cancel that came late does not take it back: one that ended no wait of the body and
+    /// that the body did not ask about.
+    Finished(R),
+    /// It was cancelled, by its key, with the whole set or with the scope around the set, and that ended a wait of its
+    /// body or the body saw it with [[scope_cancelled]] ([[scope_cut]]). What the body then returned is dropped. Also
+    /// a member of [[TaskSet.run_or_return]] whose body never ran.
+    Cancelled,
+    /// It trapped, in a set opened with `isolate`. `code` is the kind of the trap, one of the `std.rt.TRAP_`
+    /// constants. Also a member that was cancelled before it trapped.
+    Trapped { code: u64 },
+}
+
+/// One ended member, as [[TaskSet.done]] delivers it.
+pub struct TaskDone<R> {
+    pub key: TaskKey
+    pub end: TaskEnd<R>
+}
+
+/// A member's row in the set's table; an ended member's row is reused, so the table is as long as the most
+/// members the set ever had at once.
+@derive(Copy)
+priv struct SetSlot {
+    /// Which member has the row, `0` once it has ended.
+    seq: u64
+    /// The member's record while it lives.
+    rec: u64
+    /// The cheap task its body runs in, `0` before it starts and on threads.
+    task: u64
+}
+
+priv struct SetState {
+    /// No other set of the process has it.
+    id: u64
+    slots: Vec<SetSlot>
+    free: Vec<u64>
+    started: u64
+    live: u64
+    /// Cancels by key that still use a record. The set outlives them too.
+    cancels: u64
+    closed: bool
+    /// Records whose member has not started, oldest first, linked by `REC_NEXT`.
+    first: u64
+    last: u64
+    /// More tasks than records may come: see [[set_turns_caught]].
+    spare: bool
+    /// Starts that were let in and have not yet done all they do in the owner's frame. Kept only if `SetFork.counts`.
+    starts: u64
+}
+
+// A member's record: these words, its cancel hub, then its [[SetJob]]. On the heap and not on the member's
+// stack, so that the member can be cancelled before it runs and its stack is free as soon as it ends.
+/// The cancel cell of the scope the body runs in.
+priv const REC_CELL: u64 = 0u64
+priv const REC_NEXT: u64 = 8u64
+priv const REC_SEQ: u64 = 16u64
+priv const REC_ROW: u64 = 24u64
+/// Who may still use the record, in steps of `REC_REF`, and two bits: whether the body has returned, and whether
+/// a cancel by key came before that.
+priv const REC_STATE: u64 = 32u64
+/// How many task-locals of the starter the record has, and where: behind the job.
+priv const REC_KEYS: u64 = 40u64
+priv const REC_LOCALS: u64 = 48u64
+priv const REC_HUB: u64 = 64u64
+
+/// The body has returned: a cancel is too late.
+priv const REC_OVER: u64 = 1u64
+/// A cancel by key came before the body returned.
+priv const REC_CUT: u64 = 2u64
+priv const REC_REF: u64 = 4u64
+
+priv struct SetJob<S> {
+    state: S
+    signal: Option<std.sync.InboxSignal>
+}
+
+/// What a start needs to fork a member into the set's scope. The addresses are of the owner's frame, which
+/// stands while a member that was let in has not ended, and with `counts` while a start is under way.
+@derive(Copy)
+priv struct SetFork {
+    live: u64
+    code: u64
+    env: u64
+    pay: u64
+    /// The set's own scope: the parent of every member's.
+    cell: u64
+    hub: u64
+    /// Whether members are cheap tasks, and the tree of schedulers they may run on.
+    fibers: bool
+    tree: u64
+    spread: bool
+    /// What a member's fork asks for.
+    stack_kib: u64
+    /// Whether `SetState.starts` is kept: on threads, where a trap of the owner can be caught. See [[set_turns_caught]].
+    counts: bool
+}
+
+/// The owner's side of a set, lent to it by [[TaskSet.run]].
+pub struct TaskSet<S, R> {
+    priv spawner: Spawner<S>
+    priv done: std.sync.Receiver<TaskDone<R>>
+    /// Whether anything is sent there: `keep_results`.
+    priv keeps: bool
+}
+
+/// Starts members, from any task or thread. An owned handle: [[Spawner.share]] makes another, and each
+/// is given up with [[Spawner.release]]. It may outlive the set, which then refuses every start.
+pub struct Spawner<S> {
+    priv state: Shared<Mutex<SetState>>
+    /// Counts the times the set became empty: the word an idle wait parks on.
+    priv idle: Shared<Atomic<u32>>
+    /// One entry per member that its starter could not fork itself.
+    priv turns: std.sync.Sink<()>
+    priv how: SetFork
+}
+
+pub fn Spawner.share<S: ?Discard + std.Portable>(p: Spawner<S>) -> Spawner<S> {
+    Spawner { state: p.state.share(), idle: p.idle.share(), turns: p.turns.share(), how: p.how }
+}
+
+pub fn Spawner.release<S: ?Discard + std.Portable>(move p: Spawner<S>) {
+    let Spawner { state, idle, turns, how: _ } = p
+    std.sync.Sink.release(move turns)
+    Shared.release_atomic(move idle)
+    Shared.release_mutex(move state)
+}
+
+/// Starts a member with `state`. `state` comes back once the set is closed, and also when there is no stack for
+/// another task: see [[room]]. That one may pass, so an accept loop tells its peer and goes on.
+pub fn Spawner.start<S: ?Discard + std.Portable>(p: Spawner<S>, move state: S) -> Result<TaskKey, S> {
+    spawner_start(p, move state, .None)
+}
+
+/// [[Spawner.start]], and signals `done` when the member has ended. A start that is refused never signals it.
+pub fn Spawner.start_signal<S: ?Discard + std.Portable>(p: Spawner<S>, move state: S, done: std.sync.InboxSignal) -> Result<TaskKey, S> {
+    spawner_start(p, move state, .Some(done.share()))
+}
+
+/// [[TaskSet.cancel]] for who starts members and has not the set at hand.
+pub fn Spawner.cancel<S: ?Discard + std.Portable>(p: Spawner<S>, key: TaskKey) -> bool {
+    let rec = Shared.with_mutex(p.state) { mut st => set_cut(mut st, key) }
+    if rec == 0u64 { return false }
+    set_rec_cancel<S>(rec)
+    // Freeing the record takes a lock in the owner's frame, and this task need not be inside the set.
+    let last = Shared.with_mutex(p.state) { mut st => { st.cancels -= 1; st.cancels == 0 && st.live == 0 } }
+    if last { set_idle_tell(p) }
+    true
+}
+
+priv fn spawner_start<S: ?Discard + std.Portable>(p: Spawner<S>, move state: S, move signal: Option<std.sync.InboxSignal>) -> Result<TaskKey, S> {
+    let stack = set_stack(p.how)
+    if stack == std.rt.FIBER_STACK_NONE {
+        match signal { .Some(s) => std.sync.InboxSignal.release(move s), .None => () }
+        return .Err(state)
+    }
+    let rec = set_rec_new(p.how, SetJob { state, signal })
+    let .Some(key) = set_let_in(p, rec) else {
+        let SetJob { state: back, signal: unused } = set_rec_job<S>(rec)
+        // The set may be gone. Its hub is not looked at: no wait has linked the record's to it.
+        set_rec_drop<S>(rec)
+        if stack != 0u64 { let _ = set_stack_give(stack) }
+        match unused { .Some(s) => std.sync.InboxSignal.release(move s), .None => () }
+        return .Err(back)
+    }
+    set_give_task(p, stack)
+    .Ok(key)
+}
+
+/// Lets the member of `rec` in, unless the set is closed. [[set_give_task]] must follow.
+priv fn set_let_in<S: ?Discard + std.Portable>(p: Spawner<S>, rec: u64) -> Option<TaskKey> {
+    let counts = p.how.counts
+    Shared.with_mutex(p.state) { mut st => {
+        let key = set_admit(mut st, rec)
+        if counts && key is .Some(_) { st.starts += 1 }
+        key
+    } }
+}
+
+/// Sees to a task for a member that was let in.
+priv fn set_give_task<S: ?Discard + std.Portable>(p: Spawner<S>, stack: u64) {
+    if !set_fork_here(p.how, stack) { let _ = p.turns.send(()) }
+    if !p.how.counts { return }
+    // The member may have ended by now, and the owner's frame goes once this is told. The set's state is on the heap.
+    let last = Shared.with_mutex(p.state) { mut st => { st.starts -= 1; st.closed && st.starts == 0 } }
+    if last { set_idle_tell(p) }
+}
+
+/// A stack for the member about to be started, before anyone knows of it: a start that was let in can no longer be
+/// refused. `0` when the member's fork is not the caller's or needs none, `FIBER_STACK_NONE` when there is none.
+priv fn set_stack(h: SetFork) -> u64 {
+    if !h.fibers { return 0u64 }
+    if set_forks_here(h) { return set_stack_take(h) }
+    if std.rt.fiber_stacks_room_far() == 0u64 { std.rt.FIBER_STACK_NONE } else { 0u64 }
+}
+
+priv fn set_stack_take(h: SetFork) -> u64 {
+    std.rt.det_sched_dispatch(std.rt.FIBER_OP_ROOM_TAKE, std.rt.fiber_sched_here(), h.stack_kib, 0u64, 0u64)
+}
+
+/// Gives a stack of [[set_stack_take]] back. The next fork gets it if it asks for the size this answers.
+priv fn set_stack_give(stack: u64) -> u64 {
+    std.rt.det_sched_dispatch(std.rt.FIBER_OP_ROOM_GIVE, std.rt.fiber_sched_here(), stack, 0u64, 0u64)
+}
+
+/// Whether the caller is a cheap task that may fork a member of the set of `h`.
+priv fn set_forks_here(h: SetFork) -> bool { std.rt.fiber_on() && set_tree(std.rt.fiber_sched_task()) == h.tree }
+
+// The forks go through the runtime's hooks, never straight to it: they may start a thread or map a stack, and
+// with those calls in its call tree a layer that runs a set would make its package declare `.Ffi`.
+
+/// Forks a task for the oldest member that waits for one, which may be another starter's: all that a member
+/// takes from its starter is in its record. `false` when the caller may not fork: it runs on the other task layer, on a plain thread, or under another thread's outermost scope, which
+/// would then have to wait for the member. The set's own task forks for those.
+priv fn set_fork_here(h: SetFork, stack: u64 = 0) -> bool {
+    if h.fibers != std.rt.fiber_on() { return false }
+    if !h.fibers {
+        let _ = std.rt.atomic_fetch_add_at<u64>(h.live, 1u64, std.sync.Ordering.AcqRel)
+        if std.rt.pool_fork_far(h.live, h.code, h.env, h.pay) { return true }
+        // No thread can take it, and to run it here would hold the starter up for as long as it lives.
+        let _ = std.rt.atomic_fetch_sub_at<u64>(h.live, 1u64, std.sync.Ordering.AcqRel)
+        return false
+    }
+    if !set_forks_here(h) { return false }
+    set_fork_fiber(h, stack)
+    true
+}
+
+priv fn set_fork_fiber(h: SetFork, stack: u64) {
+    let _ = std.rt.atomic_fetch_add_at<u64>(h.live, 1u64, std.sync.Ordering.AcqRel)
+    // A task starts in the scope of the one that forks it, and the starter's may be gone by then.
+    let before = std.rt.exchange_scope(.Some(make_cancel_token(h.cell, h.hub)))
+    // No handle names a member's stack: its key names a row of the table.
+    // Nothing waits from here to the fork, so no other task takes the stack.
+    let kib = if stack == 0u64 { h.stack_kib } else { set_stack_give(stack) }
+    std.rt.fiber_fork_far(h.live, h.code, h.env, h.pay, kib, h.spread)
+    let _ = std.rt.exchange_scope(.Some(before))
+}
+
+/// Forks a member from the set's own task. Its start was let in, so when there is no stack just now it waits for one.
+priv fn set_fork_turn(h: SetFork) needs { Tasks } {
+    if h.fibers {
+        loop {
+            let stack = set_stack_take(h)
+            if stack != std.rt.FIBER_STACK_NONE { set_fork_fiber(h, stack); break }
+            // In a cancelled set the sleep ends at once. Those that hold the stacks need the turn then.
+            let slept = try sleep(std.time.millis(10))
+            if slept is .Err(_) { fiber_yield() }
+        }
+        return
+    }
+    let _ = std.rt.atomic_fetch_add_at<u64>(h.live, 1u64, std.sync.Ordering.AcqRel)
+    if !std.rt.pool_fork_far(h.live, h.code, h.env, h.pay) { std.rt.pool_inline_far(h.live, h.code, h.env, h.pay) }
+}
+
+// Words of a cheap task's block, which `std/rt/fiber.blood` keeps to itself: what it waits on, and the
+// outside scheduler whose scope it descends from.
+priv const TASK_WAITS_ON: u64 = 40u64
+priv const TASK_TREE: u64 = 328u64
+priv fn set_tree(task: u64) -> u64 { std.rt.atomic_load_at<u64>(task + TASK_TREE, std.sync.Ordering.Relaxed) }
+
+// ---- Records -----------------------------------------------------------------------------------
+
+priv fn set_rec_align<S: ?Discard>() -> u64 {
+    std.num.max<u64>(16u64, std.num.max<u64>(std.mem.align_of<CancelHub>(), std.mem.align_of<SetJob<S>>()))
+}
+
+priv fn set_rec_job_at<S: ?Discard>() -> u64 {
+    let a = std.mem.align_of<SetJob<S>>()
+    (REC_HUB + std.mem.size_of<CancelHub>() + a - 1u64) / a * a
+}
+
+/// A record whose scope lies in the set's, with the calling task's task-locals.
+priv fn set_rec_new<S: ?Discard + std.Portable>(h: SetFork, move job: SetJob<S>) -> u64 {
+    let locals_at = (set_rec_job_at<S>() + std.mem.size_of<SetJob<S>>() + 7u64) / 8u64 * 8u64
+    let keys = std.rt.locals_count()
+    let rec = std.rt.cell_alloc_aligned(locals_at + keys * 8u64, set_rec_align<S>())
+    set_has_memory(rec != 0u64)
+    std.rt.atomic_store_at<u64>(rec + REC_CELL, h.cell, std.sync.Ordering.Relaxed)
+    std.rt.atomic_store_at<u64>(rec + REC_NEXT, 0u64, std.sync.Ordering.Relaxed)
+    std.rt.atomic_store_at<u64>(rec + REC_STATE, REC_REF, std.sync.Ordering.Relaxed)
+    std.rt.atomic_store_at<u64>(rec + REC_KEYS, keys, std.sync.Ordering.Relaxed)
+    std.rt.atomic_store_at<u64>(rec + REC_LOCALS, rec + locals_at, std.sync.Ordering.Relaxed)
+    for i in 0..keys { std.rt.atomic_store_at<u64>(rec + locals_at + i * 8, std.rt.local_word(i), std.sync.Ordering.Relaxed) }
+    std.rt.cell_store_at<CancelHub>(rec + REC_HUB, move cancel_hub_new(h.hub))
+    let ha = cancel_hub_addrs(rec + REC_HUB)
+    std.rt.atomic_store_at<u64>(ha.cancel_at_a, rec + REC_CELL, std.sync.Ordering.Relaxed)
+    // Linked to the set's hub by the first wait in it, as a scope's own hub is.
+    std.rt.atomic_store_at<u32>(ha.linked_a, HUB_DEFERRED, std.sync.Ordering.Release)
+    std.rt.cell_store_at<SetJob<S>>(rec + set_rec_job_at<S>(), move job)
+    rec
+}
+
+priv fn set_has_memory(ok: bool) requires ok {}
+
+priv fn set_rec_token(rec: u64) -> CancelToken { make_cancel_token(rec + REC_CELL, rec + REC_HUB) }
+
+priv fn set_rec_job<S: ?Discard + std.Portable>(rec: u64) -> SetJob<S> { std.rt.cell_load_at<SetJob<S>>(rec + set_rec_job_at<S>()) }
+
+/// Gives the calling task the task-locals in `rec`, and `0` for a key that is newer than the record. Nobody puts back
+/// what it had: the member is a task of its own, or a job of the pool, which does that at the end of each.
+priv fn set_locals_take(rec: u64) {
+    let keys = std.rt.atomic_load_at<u64>(rec + REC_KEYS, std.sync.Ordering.Relaxed)
+    let at = std.rt.atomic_load_at<u64>(rec + REC_LOCALS, std.sync.Ordering.Relaxed)
+    for i in 0..std.rt.locals_count() {
+        let given = if i < keys { std.rt.atomic_load_at<u64>(at + i * 8, std.sync.Ordering.Relaxed) } else { 0u64 }
+        if given != std.rt.local_word(i) { std.rt.local_word_set(i, given) }
+    }
+}
+
+/// Takes the member at `rec` for a cancel, unless its body has returned. For the holder of the set's lock,
+/// under which no row loses its record. The cancel itself, [[set_rec_cancel]], comes after the lock: it wakes
+/// tasks, at worst with a kernel call each, and every member that starts or ends meanwhile would wait for it.
+priv fn set_rec_cut(rec: u64) -> bool {
+    if (std.rt.atomic_fetch_or_at<u64>(rec + REC_STATE, REC_CUT, std.sync.Ordering.AcqRel) & REC_OVER) != 0u64 { return false }
+    let _ = std.rt.atomic_fetch_add_at<u64>(rec + REC_STATE, REC_REF, std.sync.Ordering.Relaxed)
+    true
+}
+
+priv fn set_rec_cancel<S: ?Discard + std.Portable>(rec: u64) {
+    // Not `native_cancel`, which does the same but wakes a poll by a direct kernel call: that call would count
+    // against every layer that runs a set.
+    det_cancel(set_rec_token(rec))
+    set_rec_drop<S>(rec)
+}
+
+/// The body of `rec` has returned. Answers whether a cancel cut it short. That one came first is not enough, whether
+/// by key or of the scope around the set: a member that no wait told has done its work, and its value counts.
+priv fn set_rec_over(rec: u64) -> bool {
+    let _ = std.rt.atomic_fetch_or_at<u64>(rec + REC_STATE, REC_OVER, std.sync.Ordering.AcqRel)
+    scope_cell_cut(rec + REC_CELL)
+}
+
+/// Whether the member at `rec`, whose body has not begun, is cancelled. By key the mark in its state comes before the
+/// cancel itself, and either is enough.
+priv fn set_rec_unwanted(rec: u64) -> bool {
+    if (std.rt.atomic_load_at<u64>(rec + REC_STATE, std.sync.Ordering.Acquire) & REC_CUT) != 0u64 { return true }
+    let (at, _) = scope_word_nearest(rec + REC_CELL)
+    at != 0u64
+}
+
+/// Whether the body of the member at `rec` has returned. For the holder of the set's lock.
+priv fn set_rec_is_over(rec: u64) -> bool { (std.rt.atomic_load_at<u64>(rec + REC_STATE, std.sync.Ordering.Acquire) & REC_OVER) != 0u64 }
+
+/// Gives up one use of a record whose job was taken; the last one frees it.
+priv fn set_rec_drop<S: ?Discard + std.Portable>(rec: u64) {
+    if std.rt.atomic_fetch_sub_at<u64>(rec + REC_STATE, REC_REF, std.sync.Ordering.AcqRel) >= 2u64 * REC_REF { return }
+    let hs: view CancelHubSlot = cancel_hub_slot_view_at(rec + REC_HUB)
+    std.rt.retire_cancel_hub(hs)
+    std.rt.cell_free_aligned(rec, set_rec_align<S>())
+}
+
+priv fn set_signal(move signal: Option<std.sync.InboxSignal>) {
+    match signal {
+        .Some(s) => {
+            let _ = s.signal()
+            std.sync.InboxSignal.release(move s)
+        },
+        .None => (),
+    }
+}
+
+/// Gives a new member its row and queues its record, unless the set is closed.
+priv fn set_admit(mut st: SetState, rec: u64) -> Option<TaskKey> {
+    if st.closed { return .None }
+    if st.free.is_empty() {
+        st.free.push(st.slots.len())
+        st.slots.push(SetSlot { seq: 0, rec: 0, task: 0 })
+    }
+    st.live += 1
+    st.started += 1
+    let key = TaskKey { set: st.id, seq: st.started, row: st.free.pop() ?? 0 }
+    st.slots[key.row] = SetSlot { seq: key.seq, rec, task: 0 }
+    std.rt.atomic_store_at<u64>(rec + REC_SEQ, key.seq, std.sync.Ordering.Relaxed)
+    std.rt.atomic_store_at<u64>(rec + REC_ROW, key.row, std.sync.Ordering.Relaxed)
+    if st.last == 0 { st.first = rec } else { std.rt.atomic_store_at<u64>(st.last + REC_NEXT, rec, std.sync.Ordering.Relaxed) }
+    st.last = rec
+    .Some(key)
+}
+
+/// The oldest record that waits for a task, for the caller to run. One was queued before each fork. `0` for none, once
+/// `spare` is set.
+priv fn set_next(mut st: SetState, task: u64) -> (u64, TaskKey) {
+    let rec = st.first
+    set_has_next(rec != 0 || st.spare)
+    if rec == 0 { return (0u64, TaskKey { set: st.id, seq: 0, row: 0 }) }
+    st.first = std.rt.atomic_load_at<u64>(rec + REC_NEXT, std.sync.Ordering.Relaxed)
+    if st.first == 0 { st.last = 0 }
+    let key = TaskKey {
+        set: st.id,
+        seq: std.rt.atomic_load_at<u64>(rec + REC_SEQ, std.sync.Ordering.Relaxed),
+        row: std.rt.atomic_load_at<u64>(rec + REC_ROW, std.sync.Ordering.Relaxed),
+    }
+    st.slots[key.row].task = task
+    (rec, key)
+}
+
+priv fn set_has_next(ok: bool) requires ok {}
+
+/// Takes the record of the member `key` names for a cancel, `0` when it is too late, and holds the set open for it.
+priv fn set_cut(mut st: SetState, key: TaskKey) -> u64 {
+    let .Some(slot) = set_row(st, key) else { return 0u64 }
+    if !set_rec_cut(slot.rec) { return 0u64 }
+    st.cancels += 1
+    slot.rec
+}
+
+/// The record and key of the member the calling task runs.
+priv fn set_begin<S: ?Discard + std.Portable>(p: Spawner<S>) -> (u64, TaskKey) {
+    let task = if std.rt.fiber_on() { std.rt.fiber_sched_task() } else { 0u64 }
+    Shared.with_mutex(p.state) { mut st => set_next(mut st, task) }
+}
+
+/// The row of a member that has not ended.
+priv fn set_row(st: SetState, key: TaskKey) -> Option<SetSlot> {
+    if key.set == st.id && key.row < st.slots.len() && st.slots[key.row].seq == key.seq { .Some(st.slots[key.row]) } else { .None }
+}
+
+/// Gives the row and the record of an ended member back. After its [[TaskDone]] is queued, so that whoever
+/// finds the set empty finds every end.
+priv fn set_retire<S: ?Discard + std.Portable>(p: Spawner<S>, key: TaskKey, rec: u64) {
+    let empty = Shared.with_mutex(p.state) { mut st => {
+        st.slots[key.row] = SetSlot { seq: 0, rec: 0, task: 0 }
+        st.free.push(key.row)
+        st.live -= 1
+        st.live == 0
+    } }
+    set_rec_drop<S>(rec)
+    if empty { set_idle_tell(p) }
+}
+
+/// Wakes who waits for the set to be empty.
+priv fn set_idle_tell<S: ?Discard + std.Portable>(p: Spawner<S>) {
+    let at = std.rt.shared_atomic_addr<u32>(p.idle)
+    let _ = std.rt.atomic_fetch_add_at<u32>(at, 1u32, std.sync.Ordering.SeqCst)
+    std.rt.wake_all_u32(at)
+}
+
+/// Runs `owner` with a set whose members run `body`, each in a task of its own. When `owner` returns,
+/// the set closes, the members still running are cancelled, and the call returns once they have ended.
+/// To let them finish instead, end `owner` with [[TaskSet.wait_idle]]; to hear which ones do not end, with
+/// [[TaskSet.shutdown]].
+///
+/// Every member started runs its body, also one that was cancelled before it began: `S` may be a value that has to be
+/// given up, and only the body can do that. Its first wait then fails. A body that works before it waits is better
+/// off with [[TaskSet.run_or_return]], where such a member does not run.
+pub fn TaskSet.run<S: ?Discard + std.Portable, R: std.Portable, O: ?Discard>(opts: SetOpts, body: |move S| -> R from {}, owner: |TaskSet<S, R>| -> O from {}) -> O needs { Tasks } {
+    set_run<S, R, O>(opts, false, body, { move given => set_not_returned<S>(move given) }, owner)
+}
+
+/// The `unrun` of a set that returns no state, never called. A block must do something with a value that cannot be
+/// dropped, and it cannot call `body`, which the same call lends already.
+priv fn set_not_returned<S: ?Discard + std.Portable>(move given: S) {
+    set_returns_state(false)
+    std.rt.cell_store_at<S>(0u64, move given)
+}
+priv fn set_returns_state(ok: bool) requires ok {}
+
+/// [[TaskSet.run]] in which a member that is cancelled before its body began never runs it. `unrun` gets the state
+/// back instead, to give up what it holds. It runs in the member's task, whose waits all fail, and the member ends as
+/// `Cancelled`. Each member runs exactly one of the two.
+///
+/// ```blood
+/// std.tasks.TaskSet.run_or_return<Conn, (), ()>(.{}, { move c => serve(move c) }, { move c => c.close() }) { set =>
+///     accept_loop(listener, set)
+/// }
+/// ```
+pub fn TaskSet.run_or_return<S: ?Discard + std.Portable, R: std.Portable, O: ?Discard>(opts: SetOpts, body: |move S| -> R from {}, unrun: |move S| -> () from {}, owner: |TaskSet<S, R>| -> O from {}) -> O needs { Tasks } {
+    set_run<S, R, O>(opts, true, body, unrun, owner)
+}
+
+/// `returns`: a member cancelled before its body began runs `unrun` in place of `body`. Without it `unrun` is never called.
+priv fn set_run<S: ?Discard + std.Portable, R: std.Portable, O: ?Discard>(opts: SetOpts, returns: bool, body: |move S| -> R from {}, unrun: |move S| -> () from {}, owner: |TaskSet<S, R>| -> O from {}) -> O needs { Tasks } {
+    // Under the VM's fibers there is no job to hand out; the test backend brings that.
+    if std.rt.fibers_active() { comes_with_fork_patch_f3(false) }
+    let turns = std.sync.Channel.unbounded<()>()
+    let done = std.sync.Channel.unbounded<TaskDone<R>>()
+    let state = Shared.new_mutex<SetState>(SetState { id: std.sync.next_unique_id(), slots: [], free: [], started: 0, live: 0, cancels: 0, closed: false, first: 0, last: 0, spare: false, starts: 0 })
+    let idle = Shared.new_atomic<u32>(0u32)
+    let keep = opts.keep_results
+    let isolate = opts.isolate
+    let frame = Tasks.scope_enter(Tasks.scope_context(.None), .None)
+    let within = Tasks.token(frame)
+    // The member's job, forked once per start. Its captures live in this frame, which every member's end
+    // comes before.
+    let ends: Spawner<S> = Spawner { state: state.share(), idle: idle.share(), turns: turns.sink(), how: SET_FORK_NONE }
+    let (code, env, pay) = job_parts(|| -> () {
+        let (rec, key) = set_begin(ends)
+        if rec == 0 { return }
+        let SetJob { state: given, signal } = set_rec_job<S>(rec)
+        let outer = Tasks.scope_context(.Some(set_rec_token(rec)))
+        set_locals_take(rec)
+        let r: Option<R> = .None
+        let trap = if isolate {
+            // Back into the record, from where the guarded job takes it: a block cannot take a value out of the frame around it.
+            std.rt.cell_store_at<S>(rec + set_rec_job_at<S>(), move given)
+            trap_contain(|| -> () {
+                let mine = std.rt.cell_load_at<S>(rec + set_rec_job_at<S>())
+                if returns && set_rec_unwanted(rec) { unrun(move mine) } else { r = .Some(body(move mine)) }
+            })
+        } else {
+            if returns && set_rec_unwanted(rec) { unrun(move given) } else { r = .Some(body(move given)) }
+            0u64
+        }
+        let _ = Tasks.scope_context(.Some(outer))
+        let cut = set_rec_over(rec)
+        if keep {
+            let end: TaskEnd<R> = if trap != 0 { .Trapped { code: trap } } else { match r { .Some(v) => if cut { .Cancelled } else { .Finished(v) }, .None => .Cancelled } }
+            let _ = done.send(TaskDone { key, end })
+        }
+        set_retire(ends, key, rec)
+        set_signal(move signal)
+    })
+    let fibers = std.rt.fiber_on()
+    let caught = frame.caught != 0u64
+    let how = SetFork {
+        live: cell_addr(frame.live), code, env, pay, cell: within.cancel_addr, hub: within.parent_addr,
+        fibers, tree: if fibers { set_tree(std.rt.fiber_sched_task()) } else { 0u64 }, spread: opts.spread,
+        stack_kib: opts.stack_kib, counts: caught && !fibers,
+    }
+    let up = Atomic.new<u32>(0u32)
+    // Forks for the starters that cannot. It is shielded: a cancel must not end it while members that were
+    // let in have not run.
+    task_forget(Tasks.fork(frame, || -> () {
+        if caught {
+            up.store(1, .SeqCst)
+            std.rt.wake_all_u32(std.rt.atomic_addr<u32>(up))
+            set_turns_caught(ends, turns, how)
+            return
+        }
+        shielded() {
+            loop {
+                turns.recv() ?? break
+                set_fork_turn(how)
+            }
+        }
+    }))
+    // On threads the unwind of a trap drops a task that has not begun, and nobody would close the set.
+    while caught && !fibers && up.load(.SeqCst) == 0 { std.rt.park_point(std.rt.atomic_addr<u32>(up), 0u32, .None) }
+    let set: TaskSet<S, R> = TaskSet {
+        spawner: Spawner { state, idle, turns: turns.sink(), how },
+        done: done.with_receiver() { rx => rx.share() },
+        keeps: keep,
+    }
+    let out = owner(set)
+    set.close()
+    set.cancel_all()
+    set_wait_empty(set.spawner)
+    turns.close()
+    Tasks.scope_exit(frame)
+    let TaskSet { spawner, done: ended, keeps: _ } = set
+    spawner.release()
+    ends.release()
+    std.sync.Receiver.release(move ended)
+    std.sync.Channel.release(move done)
+    std.sync.Channel.release(move turns)
+    out
+}
+
+/// The set's own task where a trap can end the job that opened the set. The unwind of a trap runs none of what ends a set:
+/// it cancels the set's scope and waits for its tasks. So this one ends the set then, before the frame that members and
+/// starters use is gone. A cancel of a scope further out says nothing about a trap, and the set goes on.
+///
+/// Rejected: closing the set in a trap guard. Those run when the frame is gone, and a start may come before.
+priv fn set_turns_caught<S: ?Discard + std.Portable>(p: Spawner<S>, turns: std.sync.Channel<()>, how: SetFork) needs { Tasks } {
+    // A task starts in the scope of the one that forks it, and that is the one around the set.
+    let _ = Tasks.scope_context(.Some(make_cancel_token(how.cell, how.hub)))
+    loop {
+        let (at, _) = scope_word_nearest(how.cell)
+        if at == how.cell { break }
+        if at == 0u64 {
+            let open = turns.recv_cancel() catch { std.sync.ChannelClosed { .. } => return, Cancelled { .. } => continue }
+            let _ = open
+            set_fork_turn(how)
+        } else {
+            // No wait tells a cancel of this scope from the one further out, which has come. So it looks.
+            let got = shielded() { turns.recv_timeout(SET_LOOK_NS) }
+            match got {
+                .Ok(_) => set_fork_turn(how),
+                .Err(e) => if e is .Closed { return },
+            }
+        }
+    }
+    Shared.with_mutex(p.state) { mut st => { st.closed = true; st.spare = true } }
+    loop {
+        while turns.try_recv() is .Ok(_) { set_fork_turn(how) }
+        // On threads the unwind has dropped the tasks that had not begun, but their members were let in and must run. One
+        // whose own task comes after all finds nothing to do.
+        // Here and one by one: a fork would leave the record queued, and this loop would fork for it again.
+        while !how.fibers && Shared.with_mutex(p.state, |mut st: SetState| -> bool { st.first != 0 }) {
+            let _ = std.rt.atomic_fetch_add_at<u64>(how.live, 1u64, std.sync.Ordering.AcqRel)
+            std.rt.pool_inline_far(how.live, how.code, how.env, how.pay)
+        }
+        let (at, seq) = set_idle_word(p)
+        // A member run here did not wait for the fork of its start, so an empty set does not say that no fork is on its way
+        // into the frame. The count does, and none is added to it once the set is closed.
+        let empty = Shared.with_mutex(p.state) { mut st => st.live == 0 && st.cancels == 0 && st.starts == 0 }
+        if empty { break }
+        // A starter that was let in before may still ask for its fork, which does not change the word.
+        std.rt.park_point(at, seq, .Some(SET_LOOK_NS))
+    }
+}
+priv const SET_LOOK_NS: u64 = 5_000_000u64
+
+priv const SET_FORK_NONE: SetFork = SetFork { live: 0u64, code: 0u64, env: 0u64, pay: 0u64, cell: 0u64, hub: 0u64, fibers: false, tree: 0u64, spread: false, stack_kib: 0u64, counts: false }
+
+/// A handle that starts members. Give it up with [[Spawner.release]].
+pub fn TaskSet.spawner<S: ?Discard + std.Portable, R: std.Portable>(s: TaskSet<S, R>) -> Spawner<S> { s.spawner.share() }
+
+/// Cancels the member `key` names, also before it has begun, and no other: the set and the scope around it go on.
+/// `false` when its body has returned already, or it is of another set. `true` does not say how it ends: a body that
+/// returns before a wait of it was told still ends as `Finished`.
+pub fn TaskSet.cancel<S: ?Discard + std.Portable, R: std.Portable>(s: TaskSet<S, R>, key: TaskKey) -> bool { s.spawner.cancel(key) }
+
+/// Cancels every member started so far. The set stays open.
+pub fn TaskSet.cancel_all<S: ?Discard + std.Portable, R: std.Portable>(s: TaskSet<S, R>) {
+    let found: Vec<u64> = []
+    Shared.with_mutex(s.spawner.state) { mut st =>
+        for i in 0..st.slots.len() { if st.slots[i].seq != 0 && set_rec_cut(st.slots[i].rec) { found.push(st.slots[i].rec) } }
+    }
+    for i in 0..found.len() { set_rec_cancel<S>(found[i]) }
+}
+
+/// Members that have started and not ended. A member can be counted for a moment after its end was received.
+pub fn TaskSet.len<S: ?Discard + std.Portable, R: std.Portable>(s: TaskSet<S, R>) -> u64 {
+    Shared.with_mutex(s.spawner.state) { mut st => st.live }
+}
+
+/// Refuses every later start. Members already started keep running.
+pub fn TaskSet.close<S: ?Discard + std.Portable, R: std.Portable>(s: TaskSet<S, R>) {
+    Shared.with_mutex(s.spawner.state) { mut st => { st.closed = true } }
+}
+
+/// Waits until no member runs. Others may start members meanwhile, so close the set first to end it.
+pub fn TaskSet.wait_idle<S: ?Discard + std.Portable, R: std.Portable>(s: TaskSet<S, R>) needs { std.sys.Poll } fails { Cancelled } {
+    loop {
+        let (at, seq) = set_idle_word(s.spawner)
+        if s.len() == 0 { break }
+        if !park_cancel(at, seq) { fail Cancelled {} }
+    }
+}
+
+/// Whether the body of the member `key` names has returned. With `keep_results` its end is in [[TaskSet.done]] then, or
+/// about to be. Also `true` for a key of another set, of which nothing runs here.
+pub fn TaskSet.is_finished<S: ?Discard + std.Portable, R: std.Portable>(s: TaskSet<S, R>, key: TaskKey) -> bool { s.spawner.is_finished(key) }
+
+/// [[TaskSet.is_finished]] for who starts members and has not the set at hand.
+pub fn Spawner.is_finished<S: ?Discard + std.Portable>(p: Spawner<S>, key: TaskKey) -> bool {
+    Shared.with_mutex(p.state) { mut st => match set_row(st, key) { .Some(slot) => set_rec_is_over(slot.rec), .None => true } }
+}
+
+/// Closes the set, cancels every member, and waits until all have ended, or `limit` is over. Answers the members that
+/// still run then, in the order they started; none when all have ended. A cancel of the caller's scope does not cut
+/// the wait, as a shutdown often follows from one.
+///
+/// The call that opened the set still waits for those members, since they use what lives in its frame. A program that
+/// must not wait for them says which they are and ends its process.
+pub fn TaskSet.shutdown<S: ?Discard + std.Portable, R: std.Portable>(s: TaskSet<S, R>, limit: std.time.Duration) -> Vec<TaskKey> needs { std.sys.Poll } {
+    let from = std.rt.monotonic_ns()
+    let most = if limit.ns > 0 { limit.ns.to_u64() } else { 0u64 }
+    s.close()
+    s.cancel_all()
+    loop {
+        // The word before the look, so that an end in between is not missed.
+        let (at, seq) = set_idle_word(s.spawner)
+        if s.len() == 0 { break [] }
+        let spent = std.rt.monotonic_ns().saturating_sub(from)
+        if spent >= most { break set_alive(s.spawner) }
+        std.rt.park_point(at, seq, .Some(most - spent))
+    }
+}
+
+/// The members whose body has not returned, oldest first.
+priv fn set_alive<S: ?Discard + std.Portable>(p: Spawner<S>) -> Vec<TaskKey> {
+    let found: Vec<TaskKey> = []
+    Shared.with_mutex(p.state) { mut st =>
+        for i in 0..st.slots.len() {
+            let slot = st.slots[i]
+            if slot.seq != 0 && !set_rec_is_over(slot.rec) { found.push(TaskKey { set: st.id, seq: slot.seq, row: i }) }
+        }
+    }
+    found.sort_by() { a, b => std.Ord.cmp(a.seq, b.seq) }
+    found
+}
+
+/// Whether the member `key` names is waiting. For tests. On threads only a wait that a cancel would end
+/// counts: std does not record that a thread waits for a lock.
+pub fn TaskSet.is_parked<S: ?Discard + std.Portable, R: std.Portable>(s: TaskSet<S, R>, key: TaskKey) -> bool {
+    Shared.with_mutex(s.spawner.state) { mut st =>
+        match set_row(st, key) {
+            .Some(slot) => {
+                if set_rec_is_over(slot.rec) { false }
+                else if slot.task != 0 { std.rt.atomic_load_at<u64>(slot.task + TASK_WAITS_ON, std.sync.Ordering.Acquire) != 0 }
+                else { set_hub_waited(slot.rec + REC_HUB) }
+            },
+            .None => false,
+        }
+    }
+}
+
+/// Whether code under the scope of `hub` waits, in it or in a scope inside. Parent before child, the order
+/// a cancel takes the locks in, so no scope can go while it is looked at.
+priv fn set_hub_waited(hub: u64) -> bool {
+    let ha = cancel_hub_addrs(hub)
+    std.rt.mutex_lock_at(ha.lock_a, ha.owner_a)
+    defer std.rt.mutex_unlock_at(ha.lock_a, ha.owner_a)
+    if std.rt.atomic_load_at<u64>(ha.waiters_a, std.sync.Ordering.Acquire) != 0 || !cancel_lists_empty(hub) { return true }
+    loop (child: u64 = std.rt.atomic_load_at<u64>(ha.children_a, std.sync.Ordering.Acquire)) {
+        if child == 0 { break false }
+        if set_hub_waited(child) { break true }
+        continue(std.rt.atomic_load_at<u64>(cancel_hub_addrs(child).sibling_next_a, std.sync.Ordering.Acquire))
+    }
+}
+
+/// One item per ended member, in the order they ended, of a set opened with `keep_results`. Without it nothing would
+/// ever come, so this traps. The queue has no bound, so a long-lived set must take them. Give the handle up with
+/// [[std.sync.Receiver.release]].
+pub fn TaskSet.done<S: ?Discard + std.Portable, R: std.Portable>(s: TaskSet<S, R>) -> std.sync.Receiver<TaskDone<R>> {
+    if !s.keeps { set_keeps_none() }
+    s.done.share()
+}
+
+/// The report of a trap names no more than a function, and that one may be missing in a release build. So the way out
+/// is said first.
+@cold
+priv fn set_keeps_none() {
+    let (at, len, _) = set_text_at("blood: TaskSet.done on a set that keeps no results. Open it with SetOpts { keep_results: true }.\n")
+    std.rt.blood_rt_diag_write(at, len)
+    set_was_opened_with_keep_results(false)
+}
+priv fn set_text_at(s: str) -> (u64, u64, u64) = @intrinsic("rt_str_parts");
+priv fn set_was_opened_with_keep_results(ok: bool) requires ok {}
+
+priv fn set_idle_word<S: ?Discard + std.Portable>(p: Spawner<S>) -> (u64, u32) {
+    let at = std.rt.shared_atomic_addr<u32>(p.idle)
+    (at, std.rt.atomic_load_at<u32>(at, std.sync.Ordering.SeqCst))
+}
+
+priv fn set_wait_empty<S: ?Discard + std.Portable>(p: Spawner<S>) {
+    loop {
+        let (at, seq) = set_idle_word(p)
+        let empty = Shared.with_mutex(p.state) { mut st => st.live == 0 && st.cancels == 0 }
+        if empty { break }
+        std.rt.park_point(at, seq, .None)
+    }
+}

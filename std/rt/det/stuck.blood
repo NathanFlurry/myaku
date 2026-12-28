@@ -1,0 +1,148 @@
+/// What test mode does when no task can run and no deadline is left: it tells which tasks wait on what, and ends the
+/// process, so that a deadlock is a failed test and not a hang.
+///
+/// Three kinds of wait can still end, and are no deadlock:
+/// - on a descriptor, alone or beside inboxes and channels: a socket, a pipe, a child's exit, a signal. Nothing here
+///   knows who holds the other end, so two tasks that wait for each other over a socket are not found;
+/// - for another thread of this process that runs tasks. On a paused clock the list is written then, once at each time
+///   of the clock, and the thread goes on waiting. A seeded run has no such thread by its rules;
+/// - for a thread that std did not start. It has [[FIBER_STUCK_NS]] of real time to wake somebody.
+///
+/// Go reports "all goroutines are asleep" by the same rule, with a count of running threads. Rejected: such a count for
+/// all clocks. It would be a word that each wait and each wake writes, for a mode that only tests use.
+namespace std.rt;
+
+/// Scheduler word: the time of the stopped clock at which the list was last written for a wait that went on.
+priv const FS_STUCK_AT: u64 = 1824u64;
+
+/// How long, in real time, a paused clock waits for a wake from another thread before the wait counts as a deadlock.
+priv const FIBER_STUCK_NS: u64 = 300_000_000u64;
+/// How many times 10 ms the list may take to be written.
+priv const FIBER_STUCK_LOOKS: u64 = 50u64;
+
+/// Called on the idle stack of `s` when no task of it can run and no deadline is left. Returns when it should look for
+/// work again; traps with the list on standard error if nothing can bring any.
+@cold
+@overflow(wrap)
+priv fn fiber_det_stuck(s: u64) {
+    if fiber_det_waits_outside(s) { fiber_idle(s, 0u64); return }
+    if !fiber_seeded(s) {
+        // A sleep may end early: by a signal, or by an event nobody waits for. The time is read from the kernel, since every
+        // other clock may stand still here.
+        let from = rt_clock_ns(std.rt.CLOCK_MONOTONIC)
+        loop (slept: u64 = 0u64) {
+            fiber_idle(s, FIBER_STUCK_NS - slept)
+            if fiber_inbox_waiting(s) || fiber_ready_any(s) || (rt_atomic_load_u64(s, FS_LOOKS) & LOOK_DUMP) != 0u64 { return }
+            let now = (rt_clock_ns(std.rt.CLOCK_MONOTONIC) - from).to_u64()
+            if now >= FIBER_STUCK_NS { break }
+            continue(now)
+        }
+        if fiber_det_other_threads(s) {
+            // The clock can only move by a wake, so it tells the reports of one wait apart.
+            if fb_get(s, FS_STUCK_AT) != fb_get(s, FS_NOW) {
+                fb_set(s, FS_STUCK_AT, fb_get(s, FS_NOW))
+                fiber_det_tell(s, "blood: every task waits and no deadline is left; another thread may still wake one\n")
+            }
+            fiber_idle(s, 0u64)
+            return
+        }
+    }
+    fiber_det_tell(s, "blood: deadlock: every task waits, no deadline is left and the clock stands still\n")
+    every_task_waits_and_no_deadline_is_left(false)
+}
+
+/// Whether a task of `s` waits for something the kernel tells. Looks at the whole wait table, which only a scheduler that
+/// has nothing else to do can afford.
+@overflow(wrap)
+priv fn fiber_det_waits_outside(s: u64) -> bool {
+    if !fiber_io_open(s) { return false }
+    if fiber_det_waits_linked(s) { return true }
+    let g = fiber_shared()
+    for i in 0u64..FIBER_BUCKETS {
+        let b = g + FG_TABLE + i * FIBER_BUCKET_BYTES
+        if std.rt.atomic_load_at<u32>(b + GB_COUNT, std.sync.Ordering.Relaxed) == 0u32 { continue }
+        fiber_bucket_lock(b)
+        let found = false
+        let f = fb_get(b, 0u64)
+        while f != 0u64 && !found {
+            if fb_get(f, FB_SCHED) == s {
+                let (kind, on) = fiber_dump_kind(f)
+                // A poll without a descriptor waits for a wake or a cancel only.
+                found = kind >= WAITS_READ && kind <= WAITS_FDS && on != f + FB_POLL_NONE
+            }
+            f = fb_get(f, FB_WNEXT)
+        }
+        fiber_bucket_unlock(b)
+        if found { return true }
+    }
+    false
+}
+
+/// Whether a task of `s` waits on a word that a descriptor is linked to ([[fiber_fd_link]]), as a `wait_any` does for a
+/// descriptor beside an inbox or a channel. The word does not tell, so this asks the descriptors. The numbers in use are
+/// low ones, so where there is such a wait it is found soon; the whole table is read before a deadlock is reported.
+///
+/// Rejected: a count of links for each scheduler. Each link and each unlink would have to look for test mode.
+@overflow(wrap)
+priv fn fiber_det_waits_linked(s: u64) -> bool {
+    let dir = std.rt.atomic_load_at<u64>(root_at(ROOT_FIBER_FDS), std.sync.Ordering.Acquire)
+    if dir == 0u64 { return false }
+    // As many descriptors as [[fiber_dump_kind]] knows.
+    for i in 0u64..16u64 {
+        let part = std.rt.atomic_load_at<u64>(dir + i * 8u64, std.sync.Ordering.Acquire)
+        if part == 0u64 { continue }
+        for fd in 0u64..FD_CHUNK_BYTES / FD_BYTES {
+            let e = part + fd * FD_BYTES
+            for at in [e + FD_CLAIM, e + FD_CLAIM_2] {
+                // The low bit is set while an event uses the word.
+                let word = std.rt.atomic_load_at<u64>(at, std.sync.Ordering.SeqCst) & ~1u64
+                if word != 0u64 && fiber_det_waits_on(s, word) { return true }
+            }
+        }
+    }
+    false
+}
+
+/// Whether a task of `s` waits on the word at `addr`. Reads the address only: the word may be gone.
+@overflow(wrap)
+priv fn fiber_det_waits_on(s: u64, addr: u64) -> bool {
+    let b = fiber_shared_bucket(addr)
+    fiber_bucket_lock(b)
+    let f = fb_get(b, 0u64)
+    while f != 0u64 && !(fb_get(f, FB_SCHED) == s && fb_get(f, FB_WADDR) == addr) { f = fb_get(f, FB_WNEXT) }
+    fiber_bucket_unlock(b)
+    f != 0u64
+}
+
+/// Whether another thread of this process may be running a task: one with a scope of cheap tasks of its own, or a worker
+/// of the thread pool that is not parked for want of work.
+@overflow(wrap)
+priv fn fiber_det_other_threads(s: u64) -> bool {
+    loop (v: u64 = fiber_sched_head()) {
+        if v == 0u64 { break }
+        if v != s && fb_get(v, FS_OUTSIDE) != 0u64 && rt_atomic_load_u64(v, FS_DEPTH) != 0u64 { return true }
+        continue(fb_get(v, FS_NEXT))
+    }
+    let page = rt_atomic_load_u64(root_at(ROOT_POOL_PAGE), 0u64)
+    // After a `fork` of the process the page tells of threads that only the parent has.
+    if page == 0u64 || pool_ld(page + POOL_PID_OFF) != std.os.current_pid().to_u64() { return false }
+    let spawned = std.rt.atomic_load_at<u64>(page + POOL_SPAWNED_OFF, std.sync.Ordering.Acquire)
+    let parked = std.rt.atomic_load_at<u64>(page + POOL_PARKED_OFF, std.sync.Ordering.SeqCst) & pool_chunk_detached_mask(0u64, spawned)
+    pool_live_detached_count_on(page, spawned) > popcount(parked)
+}
+
+/// Writes `line`, then the line of every task, to where [[std.tasks.dump_tasks]] writes. Returns once it is written, or
+/// after [[FIBER_STUCK_LOOKS]]. It counts its looks: every clock it could read here stands still.
+@overflow(wrap)
+priv fn fiber_det_tell(s: u64, line: str) {
+    let (at, len, _) = rt_str_parts(line)
+    blood_rt_diag_write(at, len)
+    let g = fiber_shared()
+    fiber_dump_ask(g, s)
+    let _ = fiber_look(s, 0u64)
+    for _ in 0u64..FIBER_STUCK_LOOKS {
+        let owed = std.rt.atomic_load_at<u32>(g + FG_DUMP_OWED, std.sync.Ordering.SeqCst)
+        if owed == 0u32 { return }
+        park_u32_timeout_raw(g + FG_DUMP_OWED, owed, 10_000_000u64)
+    }
+}

@@ -1,0 +1,465 @@
+/// Translated from tests/length_delimited.rs of tokio-util 0.7.20 (MIT, see NOTICE).
+///
+/// 41 tests: 41 translated. Tokio's builder is `myaku.io.FrameFormat`, its codec behind a reader or a writer is
+/// `FrameReader` or `FrameWriter`.
+///
+/// - Tokio's mock is the scripted stream of `myaku.testkit`: each `data` is a `read` or a `write` step.
+/// - A step that is `Pending` is a wait of 2 ms. Where Tokio sees one `Pending` per step, the test
+///   checks that the frame took at least that many waits. In the tests where the source changes something
+///   between two polls, a deadline cuts the wait, and the next call goes on with the same frame.
+/// - A writer has no flush of its own, so the `flush()` steps are gone: a writer that is done holds nothing.
+/// - Every Blood target puts the lowest byte first, so the native order is the little one.
+///
+/// Differs from Tokio on purpose: the limit is compared with the length of the frame, not with the number in the
+/// header. They differ only if the format adjusts the length. With Tokio's rule a reader refuses the longest
+/// frames that a writer with the same settings sends. No test of the source looks at it;
+/// length_delimited: a_limit_holds_for_the_frame does.
+namespace myaku_tokio_tests
+
+priv const FRAME_WAIT_MS: i64 = 2
+
+/// A stream that gives these pieces, one per read.
+priv fn frame_script(pieces: [str]) -> myaku.testkit.Script {
+    let s = myaku.testkit.Script.new()
+    for p in pieces { s.read(p) }
+    s
+}
+/// Adds `Pending`.
+priv fn frame_pend(mut s: myaku.testkit.Script) { s.wait(std.time.millis(FRAME_WAIT_MS)) }
+
+/// A scripted stream and its reader.
+priv struct FrameIn { s: myaku.testkit.Script, r: myaku.io.FrameReader }
+priv fn frame_in(move s: myaku.testkit.Script, format: myaku.io.FrameFormat) -> FrameIn { FrameIn { s, r: myaku.io.FrameReader.new(format) } }
+
+/// The next frame. "(done)" at the end of the stream, "(error)" if there is no good frame.
+priv fn frame_next(mut io: FrameIn) -> str needs { std.tasks.Tasks } {
+    // Taken out for the call: two parts of one value cannot be changed at the same time.
+    let s = std.mem.replace(mut io.s, myaku.testkit.Script.new())
+    let got = frame_read(mut s, mut io.r)
+    io.s = s
+    got
+}
+priv fn frame_read(mut s: myaku.testkit.Script, mut r: myaku.io.FrameReader) -> str needs { std.tasks.Tasks } {
+    let frame = std.bytes.Bytes.new()
+    let more = r.read_frame({ buf, max => s.play_read(mut buf, max)? }, mut frame) catch {
+        myaku.Closed { .. } => return "(error)",
+        myaku.io.BadFrame { .. } => return "(error)",
+        myaku.testkit.Broken { .. } => return "(broken script)",
+        std.tasks.Cancelled { .. } => return "(cancelled)",
+    }
+    if !more { return "(done)" }
+    frame.to_str() catch { std.Malformed { .. } => "(not text)" }
+}
+/// The same, and whether it took at least `pending` waits.
+priv fn frame_after(mut io: FrameIn, pending: u64) -> (str, bool) needs { std.tasks.Tasks } {
+    let t0 = std.sync.wait_clock_ns()
+    let got = frame_next(mut io)
+    (got, std.sync.wait_clock_ns() - t0 >= pending * FRAME_WAIT_MS.to_u64() * 1_000_000)
+}
+/// Frames that all came in one packet, and then the end.
+priv fn frames_are(format: myaku.io.FrameFormat, packet: str, frames: [str]) -> bool needs { std.tasks.Tasks } {
+    let io = frame_in(frame_script([packet.clone()]), format)
+    for want in frames { if frame_next(mut io) != want { return false } }
+    frame_next(mut io) == "(done)"
+}
+
+test "length_delimited: read_empty_io_yields_nothing" {
+    provide { std.tasks.PoolTasks } {
+        let s = myaku.testkit.Script.new()
+        let io = frame_in(move s, myaku.io.FrameFormat {})
+        assert frame_next(mut io) == "(done)"
+    }
+}
+
+test "length_delimited: read_single_frame_one_packet" {
+    provide { std.tasks.PoolTasks } {
+        let s = frame_script(["\0\0\0\x09abcdefghi"])
+        let io = frame_in(move s, myaku.io.FrameFormat {})
+        assert frame_next(mut io) == "abcdefghi"
+        assert frame_next(mut io) == "(done)"
+    }
+}
+
+test "length_delimited: read_single_multi_frame_one_packet" {
+    provide { std.tasks.PoolTasks } {
+        let s = frame_script(["\0\0\0\x09abcdefghi\0\0\0\x03123\0\0\0\x0bhello world"])
+        let io = frame_in(move s, myaku.io.FrameFormat {})
+        assert frame_next(mut io) == "abcdefghi"
+        assert frame_next(mut io) == "123"
+        assert frame_next(mut io) == "hello world"
+        assert frame_next(mut io) == "(done)"
+    }
+}
+
+test "length_delimited: read_single_frame_multi_packet" {
+    provide { std.tasks.PoolTasks } {
+        let s = frame_script(["\0\0", "\0\x09abc", "defghi"])
+        let io = frame_in(move s, myaku.io.FrameFormat {})
+        assert frame_next(mut io) == "abcdefghi"
+        assert frame_next(mut io) == "(done)"
+    }
+}
+
+test "length_delimited: read_multi_frame_multi_packet" {
+    provide { std.tasks.PoolTasks } {
+        let s = frame_script(["\0\0", "\0\x09abc", "defghi", "\0\0\0\x0312", "3\0\0\0\x0bhello world"])
+        let io = frame_in(move s, myaku.io.FrameFormat {})
+        assert frame_next(mut io) == "abcdefghi"
+        assert frame_next(mut io) == "123"
+        assert frame_next(mut io) == "hello world"
+        assert frame_next(mut io) == "(done)"
+    }
+}
+
+test "length_delimited: read_single_frame_multi_packet_wait" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let s = frame_script(["\0\0"])
+        frame_pend(mut s)
+        s.read("\0\x09abc")
+        frame_pend(mut s)
+        s.read("defghi")
+        frame_pend(mut s)
+        let io = frame_in(move s, myaku.io.FrameFormat {})
+        let (frame, waited) = frame_after(mut io, 2)
+        assert frame == "abcdefghi" && waited
+        let (end, waited_again) = frame_after(mut io, 1)
+        assert end == "(done)" && waited_again
+        assert io.s.is_done()
+    }
+}
+
+test "length_delimited: read_multi_frame_multi_packet_wait" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let s = frame_script(["\0\0"])
+        frame_pend(mut s)
+        s.read("\0\x09abc")
+        frame_pend(mut s)
+        s.read("defghi")
+        frame_pend(mut s)
+        s.read("\0\0\0\x0312")
+        frame_pend(mut s)
+        s.read("3\0\0\0\x0bhello world")
+        frame_pend(mut s)
+        let io = frame_in(move s, myaku.io.FrameFormat {})
+        let (first, waited_1) = frame_after(mut io, 2)
+        assert first == "abcdefghi" && waited_1
+        let (second, waited_2) = frame_after(mut io, 2)
+        assert second == "123" && waited_2
+        let (third, _) = frame_after(mut io, 0)
+        assert third == "hello world"
+        let (end, waited_3) = frame_after(mut io, 1)
+        assert end == "(done)" && waited_3
+        assert io.s.is_done()
+    }
+}
+
+test "length_delimited: read_incomplete_head" {
+    provide { std.tasks.PoolTasks } {
+        let s = frame_script(["\0\0"])
+        let io = frame_in(move s, myaku.io.FrameFormat {})
+        assert frame_next(mut io) == "(error)"
+    }
+}
+
+test "length_delimited: read_incomplete_head_multi" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let s = myaku.testkit.Script.new()
+        frame_pend(mut s)
+        s.read("\0")
+        frame_pend(mut s)
+        let io = frame_in(move s, myaku.io.FrameFormat {})
+        let (got, waited) = frame_after(mut io, 2)
+        assert got == "(error)" && waited
+    }
+}
+
+test "length_delimited: read_incomplete_payload" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let s = frame_script(["\0\0\0\x09ab"])
+        frame_pend(mut s)
+        s.read("cd")
+        frame_pend(mut s)
+        let io = frame_in(move s, myaku.io.FrameFormat {})
+        let (got, waited) = frame_after(mut io, 2)
+        assert got == "(error)" && waited
+    }
+}
+
+test "length_delimited: read_max_frame_len" {
+    provide { std.tasks.PoolTasks } {
+        let io = frame_in(frame_script(["\0\0\0\x09abcdefghi"]), myaku.io.FrameFormat { max_len: 5 })
+        assert frame_next(mut io) == "(error)"
+    }
+}
+
+test "length_delimited: read_update_max_frame_len_at_rest" {
+    provide { std.tasks.PoolTasks } {
+        let io = frame_in(frame_script(["\0\0\0\x09abcdefghi", "\0\0\0\x09abcdefghi"]), myaku.io.FrameFormat {})
+        assert frame_next(mut io) == "abcdefghi"
+        io.r.set_max_len(5)
+        assert frame_next(mut io) == "(error)"
+    }
+}
+
+test "length_delimited: read_update_max_frame_len_in_flight" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // A failure in the middle of the frame where Tokio's stream is not ready. The reader keeps what it has in both
+        // cases, and no time has to be hit.
+        let s = frame_script(["\0\0\0\x09abcd"])
+        s.fail()
+        s.read("efghi")
+        s.read("\0\0\0\x09abcdefghi")
+        let io = frame_in(move s, myaku.io.FrameFormat {})
+        assert frame_next(mut io) == "(broken script)"
+        io.r.set_max_len(5)
+        assert frame_next(mut io) == "abcdefghi"
+        assert frame_next(mut io) == "(error)"
+    }
+}
+
+test "length_delimited: read_single_frame_one_packet_little_endian" {
+    provide { std.tasks.PoolTasks } { assert frames_are(myaku.io.FrameFormat { little_endian: true }, "\x09\0\0\0abcdefghi", ["abcdefghi"]) }
+}
+
+test "length_delimited: read_single_frame_one_packet_native_endian" {
+    provide { std.tasks.PoolTasks } { assert frames_are(myaku.io.FrameFormat { little_endian: true }, "\x09\0\0\0abcdefghi", ["abcdefghi"]) }
+}
+
+test "length_delimited: read_one_byte_length_field" {
+    provide { std.tasks.PoolTasks } { assert frames_are(myaku.io.FrameFormat { length_bytes: 1 }, "\x09abcdefghi", ["abcdefghi"]) }
+}
+
+test "length_delimited: read_header_offset" {
+    provide { std.tasks.PoolTasks } { assert frames_are(myaku.io.FrameFormat { length_bytes: 2, length_offset: 4 }, "zzzz\0\x09abcdefghi", ["abcdefghi"]) }
+}
+
+test "length_delimited: read_single_multi_frame_one_packet_skip_none_adjusted" {
+    provide { std.tasks.PoolTasks } {
+        let format = myaku.io.FrameFormat { length_bytes: 2, length_offset: 2, skip: .Some(0), adjust: 4 }
+        assert frames_are(format, "xx\0\x09abcdefghiyy\0\x03123zz\0\x0bhello world", ["xx\0\x09abcdefghi", "yy\0\x03123", "zz\0\x0bhello world"])
+    }
+}
+
+test "length_delimited: read_single_frame_length_adjusted" {
+    provide { std.tasks.PoolTasks } {
+        assert frames_are(myaku.io.FrameFormat { length_bytes: 3, skip: .Some(4) }, "\0\0\x0b\x0cHello world", ["Hello world"])
+    }
+}
+
+test "length_delimited: read_single_multi_frame_one_packet_length_includes_head" {
+    provide { std.tasks.PoolTasks } {
+        assert frames_are(myaku.io.FrameFormat { length_bytes: 2, adjust: -2 }, "\0\x0babcdefghi\0\x05123\0\x0dhello world", ["abcdefghi", "123", "hello world"])
+    }
+}
+
+/// The scripted stream takes everything it is given or fails, so a write of it is a whole one.
+priv fn frame_play(mut s: myaku.testkit.Script, part: [u8]) -> u64 needs { std.tasks.Tasks } fails { myaku.testkit.Broken, std.tasks.Cancelled } {
+    s.play_write(part)?
+    part.len()
+}
+/// Writes one frame. "" if it is out, "(refused)" if it is too long.
+priv fn frame_send(mut w: myaku.io.FrameWriter, mut s: myaku.testkit.Script, data: str) -> str needs { std.tasks.Tasks } {
+    w.write_frame({ part => frame_play(mut s, part)? }, data) catch {
+        myaku.io.BadFrame { .. } => return "(refused)",
+        myaku.Closed { .. } => return "(closed)",
+        myaku.testkit.Broken { .. } => return "(broken script)",
+        std.tasks.Cancelled { .. } => return "(cancelled)",
+    }
+    if w.held() == 0 { "" } else { "(held)" }
+}
+/// Writes these frames in one go each and checks that `wire` came out.
+priv fn frames_become(format: myaku.io.FrameFormat, frames: [str], wire: [str]) -> bool needs { std.tasks.Tasks } {
+    let s = myaku.testkit.Script.new()
+    for part in wire { s.write(part) }
+    let w = myaku.io.FrameWriter.new(format)
+    for data in frames { if frame_send(mut w, mut s, data) != "" { return false } }
+    s.is_done()
+}
+
+test "length_delimited: write_single_frame_length_adjusted" {
+    provide { std.tasks.PoolTasks } { assert frames_become(myaku.io.FrameFormat { adjust: -2 }, ["abcdefghi"], ["\0\0\0\x0b", "abcdefghi"]) }
+}
+
+test "length_delimited: write_nothing_yields_nothing" {
+    let w = myaku.io.FrameWriter.new(myaku.io.FrameFormat {})
+    w.flush({ _part => { assert false; 0 } }) catch { myaku.Closed { .. } => assert false }
+    assert w.held() == 0
+}
+
+test "length_delimited: write_single_frame_one_packet" {
+    provide { std.tasks.PoolTasks } { assert frames_become(myaku.io.FrameFormat {}, ["abcdefghi"], ["\0\0\0\x09", "abcdefghi"]) }
+}
+
+// The source gives the bytes as a slice in place of a `Bytes`. Here both are the same call.
+test "length_delimited: write_single_frame_from_slice" {
+    provide { std.tasks.PoolTasks } {
+        let s = myaku.testkit.Script.new()
+        s.write("\0\0\0\x09abcdefghi")
+        let w = myaku.io.FrameWriter.new(myaku.io.FrameFormat {})
+        let owned = std.bytes.Bytes.new()
+        owned.push_str("-abcdefghi-")
+        let done: Option<()> = try w.write_frame({ part => frame_play(mut s, part)? }, owned.view_range(1, 10))
+        assert done is .Some(_)
+        assert s.is_done()
+    }
+}
+
+// Three frames are held and go out in one write.
+test "length_delimited: write_single_multi_frame_one_packet" {
+    provide { std.tasks.PoolTasks } {
+        let s = myaku.testkit.Script.new()
+        s.write("\0\0\0\x09abcdefghi\0\0\0\x03123\0\0\0\x0bhello world")
+        let w = myaku.io.FrameWriter.new(myaku.io.FrameFormat {})
+        for data in ["abcdefghi", "123", "hello world"] { assert (try w.push_frame(data)) is .Ok(_) }
+        let writes: u64 = 0
+        let done: Option<()> = try w.flush({ part => { writes += 1; frame_play(mut s, part)? } })
+        assert done is .Some(_)
+        assert s.is_done() && writes == 1 && w.held() == 0
+    }
+}
+
+test "length_delimited: write_single_multi_frame_multi_packet" {
+    provide { std.tasks.PoolTasks } {
+        assert frames_become(myaku.io.FrameFormat {}, ["abcdefghi", "123", "hello world"], ["\0\0\0\x09", "abcdefghi", "\0\0\0\x03", "123", "\0\0\0\x0b", "hello world"])
+    }
+}
+
+/// Takes the next bytes of `takes` steps: a write of so many bytes, or a wait that is cut for 0. Returns how
+/// often `flush` had to be called until nothing was held.
+priv fn frame_flushes(mut w: myaku.io.FrameWriter, takes: [u64], mut out: std.bytes.Bytes) -> u64 {
+    let step: u64 = 0
+    let calls: u64 = 0
+    while w.held() > 0 && calls < 100 {
+        calls += 1
+        let _: Option<()> = try w.flush { part => {
+            let n = if step < takes.len() { takes[step] } else { part.len() }
+            step += 1
+            if n == 0 { fail std.tasks.Cancelled {} }
+            let n = std.num.min(n, part.len())
+            out.push_bytes(part[0..n])
+            n
+        } }
+    }
+    calls
+}
+
+test "length_delimited: write_single_frame_would_block" {
+    let w = myaku.io.FrameWriter.new(myaku.io.FrameFormat {})
+    assert (try w.push_frame("abcdefghi")) is .Ok(_)
+    let out = std.bytes.Bytes.new()
+    // Pending, two bytes, pending, the rest.
+    assert frame_flushes(mut w, [0, 2, 0, 2, 9], mut out) == 3
+    assert out.view_of() == b"\0\0\0\x09abcdefghi"
+}
+
+test "length_delimited: write_single_frame_little_endian" {
+    provide { std.tasks.PoolTasks } { assert frames_become(myaku.io.FrameFormat { little_endian: true }, ["abcdefghi"], ["\x09\0\0\0", "abcdefghi"]) }
+}
+
+test "length_delimited: write_single_frame_with_short_length_field" {
+    provide { std.tasks.PoolTasks } { assert frames_become(myaku.io.FrameFormat { length_bytes: 1 }, ["abcdefghi"], ["\x09", "abcdefghi"]) }
+}
+
+test "length_delimited: write_max_frame_len" {
+    provide { std.tasks.PoolTasks } {
+        let s = myaku.testkit.Script.new()
+        let w = myaku.io.FrameWriter.new(myaku.io.FrameFormat { max_len: 5 })
+        assert frame_send(mut w, mut s, "abcdef") == "(refused)"
+        assert w.held() == 0
+    }
+}
+
+test "length_delimited: write_update_max_frame_len_at_rest" {
+    provide { std.tasks.PoolTasks } {
+        let s = myaku.testkit.Script.new()
+        s.write("\0\0\0\x06abcdef")
+        let w = myaku.io.FrameWriter.new(myaku.io.FrameFormat {})
+        assert frame_send(mut w, mut s, "abcdef") == ""
+        w.set_max_len(5)
+        assert frame_send(mut w, mut s, "abcdef") == "(refused)"
+        assert s.is_done()
+    }
+}
+
+test "length_delimited: write_update_max_frame_len_in_flight" {
+    let w = myaku.io.FrameWriter.new(myaku.io.FrameFormat {})
+    assert (try w.push_frame("abcdef")) is .Ok(_)
+    let out = std.bytes.Bytes.new()
+    let step: u64 = 0
+    let first: Option<()> = try w.flush { part => {
+        step += 1
+        if step == 2 { fail std.tasks.Cancelled {} }
+        out.push_bytes(part[0..6])
+        6
+    } }
+    assert first is .None && w.held() == 4
+    w.set_max_len(5)
+    assert frame_flushes(mut w, [], mut out) == 1
+    assert out.view_of() == b"\0\0\0\x06abcdef"
+    assert (try w.push_frame("abcdef")) is .Err(_)
+}
+
+// A stream that takes no byte.
+test "length_delimited: write_zero" {
+    let w = myaku.io.FrameWriter.new(myaku.io.FrameFormat {})
+    assert (try w.push_frame("abcdef")) is .Ok(_)
+    assert (try w.flush({ _part => 0 })) is .Err(_)
+    assert w.held() == 10
+}
+
+test "length_delimited: encode_overflow" {
+    let w = myaku.io.FrameWriter.new(myaku.io.FrameFormat {})
+    assert (try w.push_frame("a".repeat(1024))) is .Ok(_)
+    assert (try w.push_frame("hello")) is .Ok(_)
+    assert w.held() == 1024 + 4 + 5 + 4
+}
+
+test "length_delimited: frame_does_not_fit" { assert myaku.io.FrameFormat { length_bytes: 1, max_len: 256 }.longest() == 255 }
+
+test "length_delimited: runtime_max_frame_len_respects_length_field" {
+    for (adjust, longest) in [(-1i64, 254u64), (0, 255), (1, 256)] {
+        let w = myaku.io.FrameWriter.new(myaku.io.FrameFormat { length_bytes: 1, adjust })
+        w.set_max_len(1000)
+        assert myaku.io.FrameFormat { length_bytes: 1, adjust, max_len: 1000 }.longest() == longest
+        assert (try w.push_frame(std.bytes.Bytes.zeroed(longest).view_of())) is .Ok(_)
+        let out = std.bytes.Bytes.new()
+        assert frame_flushes(mut w, [1], mut out) == 1
+        assert out.byte(0) == 255 && out.len() == longest + 1
+
+        // One that is refused leaves what is held as it was.
+        assert (try w.push_frame("prefix")) is .Ok(_)
+        let held = w.held()
+        assert (try w.push_frame(std.bytes.Bytes.zeroed(longest + 1).view_of())) is .Err(e) && e.len == longest + 1
+        assert w.held() == held
+    }
+}
+
+test "length_delimited: neg_adjusted_frame_does_not_fit" { assert myaku.io.FrameFormat { length_bytes: 1, adjust: -1 }.longest() == 254 }
+
+test "length_delimited: pos_adjusted_frame_does_not_fit" { assert myaku.io.FrameFormat { length_bytes: 1, adjust: 1 }.longest() == 256 }
+
+test "length_delimited: max_allowed_frame_fits" { assert myaku.io.FrameFormat { length_bytes: 8, max_len: std.u64.MAX }.longest() == std.u64.MAX }
+
+test "length_delimited: smaller_frame_len_not_adjusted" { assert myaku.io.FrameFormat { length_bytes: 8, max_len: 10 }.longest() == 10 }
+
+test "length_delimited: max_allowed_length_field" { assert myaku.io.FrameFormat { length_bytes: 8, max_len: std.u64.MAX }.longest() == std.u64.MAX }
+
+// Not in the source: see "Differs from Tokio" above.
+test "length_delimited: a_limit_holds_for_the_frame" {
+    provide { std.tasks.PoolTasks } {
+        let format = myaku.io.FrameFormat { length_bytes: 2, adjust: -2, max_len: 9 }
+        assert frames_become(format, ["abcdefghi"], ["\0\x0babcdefghi"])
+        assert frames_are(format, "\0\x0babcdefghi", ["abcdefghi"])
+        let io = frame_in(frame_script(["\0\x0cabcdefghij"]), format)
+        assert frame_next(mut io) == "(error)"
+    }
+}
+
+// The builder of the source refuses the same sizes.
+test "length_delimited: a length of no bytes, or of nine, traps" {
+    provide { std.sys.Host, std.os.Libc, std.test.TrapChild } {
+        std.r#test.expect_trap_msg("myaku.io.FrameReader.new") { let _ = myaku.io.FrameReader.new(myaku.io.FrameFormat { length_bytes: 0 }) }
+        std.r#test.expect_trap_msg("myaku.io.FrameReader.new") { let _ = myaku.io.FrameReader.new(myaku.io.FrameFormat { length_bytes: 9 }) }
+        std.r#test.expect_trap_msg("myaku.io.FrameWriter.new") { let _ = myaku.io.FrameWriter.new(myaku.io.FrameFormat { length_offset: 1 }) }
+    }
+}

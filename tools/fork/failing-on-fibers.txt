@@ -1,0 +1,22 @@
+# Tests that fail with BLOOD_TASKS=fibers. One name per line, a tab, the reason.
+# Every one passes on the thread layer of the same build.
+std.tasks.fork cleanup (native): concurrent join, done-first/cancel-first, and races on PoolTasks and OffPoolTasks	the words an `@export` frame keeps in thread-local storage do not survive a scope of stackful tasks yet
+std.Net.Live accept_nonblocking on blocking listener and blocking recv_upto enter_blocking and balance exit_blocking	counts the thread pool's blocking tokens; a cheap task never takes one
+std.Net.Live skips enter_blocking on ready, non-blocking, and zero-length calls	counts the thread pool's blocking tokens; a cheap task never takes one
+std.sys.dns_tests.std.sys.Dns.Live enters blocking around getaddrinfo and skips invalid hosts	counts the thread pool's blocking tokens; a cheap task never takes one
+std.IoChild read_stdout_within enters blocking once for timed reads and zero times for zero-timeout reads	counts the thread pool's blocking tokens; a cheap task never takes one
+std.ReadPipeChild read_within enters blocking once for timed reads and zero times for zero-timeout reads	counts the thread pool's blocking tokens; a cheap task never takes one
+std.a blocking child wait gives up the runnable token exactly once	counts the thread pool's blocking tokens; a cheap task never takes one
+std.sys.fs_tests.SystemFs and lock_file_blocking enter_blocking on blocking ops and skip zero-length and non-blocking modes	counts the thread pool's blocking tokens; a cheap task never takes one
+std.sys.fs_tests.SystemFs.read_some on a blocking OS pipe allows sibling progress under PoolTasks	counts the thread pool's blocking tokens; a cheap task never takes one
+std.sys.tests.SystemStdio skips enter_blocking on is_tty and zero-length calls	counts the thread pool's blocking tokens; a cheap task never takes one
+std.sys.system poll cross-thread Waker.wake unblocks 5s Poll.wait in under 5ms	busy-waits for another task without parking, so on one scheduler the other never runs; passes at 4
+! std.a batch child that closes both streams is waited out asleep, not spinning at 100% CPU	wants a child started and reaped in under 35 ms: on a busy machine it fails on every layer, before this list held it too
+std.sys.a Linux thread that closed early still unblocks SIGUSR1 after reopening and closing last	expects a watcher to block its signal in the thread that opens it; a cheap task's watcher changes no mask
+std.sys.a child spawned by an early-closing Linux thread still dies of SIGTERM after the last watcher closes	expects a watcher to block its signal in the thread that opens it; a cheap task's watcher changes no mask
+std.sys.a live Linux thread keeps SIGTERM blocked on close while another thread holds a watcher	expects a watcher to block its signal in the thread that opens it; a cheap task's watcher changes no mask
+std.sys.a live pre-blocked opener keeps SIGTERM while an unblocked sibling opener clears it	expects a watcher to block its signal in the thread that opens it; a cheap task's watcher changes no mask
+std.sys.closing a Linux sibling watcher preserves another thread's pending SIGUSR1	expects a watcher to block its signal in the thread that opens it; a cheap task's watcher changes no mask
+std.sys.a real child spawned from a watcher-free worker still dies of the opener's SIGTERM	expects the forked task on another thread than its parent
+http.a drain never ticks: on_tick is not called again once it returns Stop with a request in flight	its client watches the clock for 250 ms without a wait, so the server gets no turn on one scheduler; passes at 4
+! std.200 children start beside a 10 ms ticker that is never 50 ms late	starts 400 children against a ticker's 50 ms: on a busy machine the ticker itself is late, on every layer (failed once in a CI run at 4 schedulers)

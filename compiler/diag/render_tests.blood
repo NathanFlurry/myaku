@@ -1125,7 +1125,7 @@ test "render hint: top 4 recurring diagnostics emit concrete actionable hints" {
     let sw_pres = blood.Presentation { name: "app.run", docs: "", locals: [], slots: ["std.sys.Fs", "std.test.Asserts"] }
     let sw_fs = blood.Diag { code: blood.Code.ServiceWiring, site: blood.Site.Whole, args: [blood.DiagArg.Def { slot: blood.SlotPath { slots: [0u16] } }] }
     let sw_fs_h = diag_hint_pres(sw_fs, Option.Some { value: sw_pres.clone() })
-    assert sw_fs_h.contains("needs { std.sys.Fs }") && sw_fs_h.contains("provide { std.sys.Fs } { ... }")
+    assert sw_fs_h.contains("needs { std.sys.Fs }") && sw_fs_h.contains("provide { std.sys.Fs = MyLayer } { ... }")
     let sw_asserts = blood.Diag { code: blood.Code.ServiceWiring, site: blood.Site.Whole, args: [blood.DiagArg.Def { slot: blood.SlotPath { slots: [1u16] } }] }
     assert diag_hint_pres(sw_asserts, Option.Some { value: sw_pres.clone() }).contains("needs { std.test.Asserts }")
     let sw_cap = blood.Diag { code: blood.Code.ServiceWiring, site: blood.Site.Whole, args: [blood.DiagArg.Refusal { refusal: blood.ServiceRefusal.PackageCaps { layer: "std.sys.Clock.Live", missing: blood.Cap.Clock.bit(), own: blood.Cap.Clock.bit(), is_test: false, external: false, test_caps: 0u32 } }] }
@@ -1212,7 +1212,7 @@ test "render hint: top 4 recurring diagnostics emit concrete actionable hints" {
         } } },
         0u32,
     )
-    assert hyd.fix is Option.Some { value } && value.contains("provide { std.sys.Fs } { ... }")
+    assert hyd.fix is Option.Some { value } && value.contains("provide { std.sys.Fs = MyLayer } { ... }")
 }
 
 test "render hint: .Ffi package cap, parallel/lifted closure service_wiring, layer vs service, dot_call migration table, and [sig] decl spans" {

@@ -1,0 +1,93 @@
+/// Sending from a select loop, on a queue and on a body, without leaving an arm behind.
+///
+/// The four functions below are the ones in the doc comments of `myaku.queue.Tx` and
+/// `myaku.body.Writer.try_write`. `examples/run.sh` checks that they stay the same.
+namespace send_unless
+
+/// Sends one item unless `stop` fires first. `false` if it did, or if nobody reads any more. `sel` should
+/// hold no other arm that is on: this loop would use up its signal.
+pub fn send_unless(tx: myaku.queue.Tx<u64>, item: u64, mut sel: myaku.Select, stop: myaku.Arm) -> bool needs { std.sys.Poll } fails { std.tasks.Cancelled } {
+    let room = tx.arm(mut sel)
+    let sent = try send_or_stop(tx, item, mut sel, stop)
+    // On every way out, the failure too: an arm that stays makes each later wait slower, and can win one.
+    let _ = sel.remove(room)
+    sent?
+}
+priv fn send_or_stop(tx: myaku.queue.Tx<u64>, item: u64, mut sel: myaku.Select, stop: myaku.Arm) -> bool needs { std.sys.Poll } fails { std.tasks.Cancelled } {
+    loop {
+        match tx.try_send(item) {
+            .Ok(_) => return true,
+            .Err(std.sync.SendError.Closed { .. }) => return false,
+            .Err(std.sync.SendError.Full { .. }) => (),
+        }
+        if sel.wait()? == stop { return false }
+    }
+}
+
+/// Writes one chunk from a loop that also waits for `stop`. `false` if it was not written. `sel` should
+/// hold no other arm that is on: this loop would use up its signal.
+pub fn write_unless(w: myaku.body.Writer, move chunk: Vec<u8>, mut sel: myaku.Select, stop: myaku.Arm) -> bool needs { std.sys.Poll } fails { std.tasks.Cancelled } {
+    let room = w.arm(mut sel)
+    let sent = try write_or_stop(w, move chunk, mut sel, stop)
+    // On every way out, the failure too: an arm that stays makes each later wait slower, and can win one.
+    let _ = sel.remove(room)
+    sent?
+}
+priv fn write_or_stop(w: myaku.body.Writer, move chunk: Vec<u8>, mut sel: myaku.Select, stop: myaku.Arm) -> bool needs { std.sys.Poll } fails { std.tasks.Cancelled } {
+    loop {
+        match w.try_write(move chunk) { .Ok(_) => return true, .Err(back) => { chunk = back } }
+        if w.is_reader_gone() || sel.wait()? == stop { return false }
+    }
+}
+
+/// How many arms `sel` holds. The place of an arm that was removed goes to the next one, so a new arm shows it.
+pub fn arms_of(mut sel: myaku.Select) -> u64 needs { std.sys.Poll } {
+    let probe = sel.signal()
+    let n = probe.index().to_u64()
+    let _ = sel.remove(probe)
+    n
+}
+
+/// How many arms `calls` sends and as many writes left in a select, for each way out: sent, stopped while the
+/// queue is full, and the reader gone. `sent` counts the calls that answered `true`.
+pub fn left_behind(calls: u64, mut sent: u64) -> u64 needs { std.sys.Poll } {
+    let sel = myaku.Select.new()
+    let stop = sel.signal()
+    let before = arms_of(mut sel)
+    let (tx, rx) = myaku.queue.bounded<u64>(calls)
+    let (w, r) = myaku.body.new(calls)
+    for _ in 0..calls { sent += send_both(tx, w, mut sel, stop, false) }
+    for _ in 0..calls { sent += send_both(tx, w, mut sel, stop, true) }
+    let _ = rx.close()
+    r.leave()
+    for _ in 0..calls { sent += send_both(tx, w, mut sel, stop, false) }
+    let left = arms_of(mut sel) - before
+    tx.close()
+    w.end(myaku.body.End.ReaderLeft)
+    sel.close()
+    left
+}
+
+/// One send and one write, each with `stop` fired before it if `stopped`. How many went through.
+priv fn send_both(tx: myaku.queue.Tx<u64>, w: myaku.body.Writer, mut sel: myaku.Select, stop: myaku.Arm, stopped: bool) -> u64 needs { std.sys.Poll } {
+    let n: u64 = 0
+    if stopped { press(sel, stop) }
+    if send_unless(tx, 1, mut sel, stop) ?? false { n += 1 }
+    if stopped { press(sel, stop) }
+    if write_unless(w, [1], mut sel, stop) ?? false { n += 1 }
+    n
+}
+
+/// Fires `a`, as another task would.
+pub fn press(sel: myaku.Select, a: myaku.Arm) {
+    if sel.signal_of(a) is .Some(sig) { let _ = sig.signal(); std.sync.InboxSignal.release(move sig) }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.FiberTasks } {
+        let sent: u64 = 0
+        let left = left_behind(100, mut sent)
+        let _ = try std.sys.Stdio.write_out("sent: $sent\narms left behind: $left\n")
+        0
+    }
+}

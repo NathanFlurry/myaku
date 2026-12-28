@@ -225,7 +225,7 @@ priv fn start_of_witness<M: Model<S, A>, S: Clone + Eq, A: Clone>(
                     let root_ok: bool = match want_r { .Some(ri) => k == ri, .None => true }
                     root_ok && match mid {
                         .Some(entry) => std.Eq.eq(cur, entry),
-                        .None => stuck<M, S, A>(m, cur),
+                        .None => may_stop<M, S, A>(m, cur),
                     }
                 },
                 Witness.Edge { root: want_r, .. } => {
@@ -428,6 +428,10 @@ priv fn render_witness_trace<M: Model<S, A> + Named<A>, S: Clone + Eq + Statecha
     if matched_exact && (witness is Witness.Trace { .. }) && id.kind == FailureKind.Deadlock {
         let cur_disp: str = trace_node_label(cur, mut seen_s, mut seen_base, mut seen_lbl)
         out.push("  deadlock at ${cur_disp}\n")
+    }
+    if matched_exact && (witness is Witness.Lasso { .. }) && cycle.len() == 0 && !stuck<M, S, A>(m, cur) {
+        let cur_disp: str = trace_node_label(cur, mut seen_s, mut seen_base, mut seen_lbl)
+        out.push("  stops at ${cur_disp}: every action left comes from outside\n")
     }
     if cycle.len() > 0 {
         let cur_disp: str = trace_node_label(cur, mut seen_s, mut seen_base, mut seen_lbl)

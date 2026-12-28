@@ -1,0 +1,200 @@
+/// A thread-local's address is taken again after every call ([[tls_addr_call]]), in every way a
+/// program is built. The probe runs: its callee moves the running code to another thread pointer,
+/// as a task that wakes on another core does, so an address kept across the call reads the old
+/// thread's variable and the program's exit code says so.
+namespace compiler;
+
+/// What the probe exits with: the old thread's 5 read twice, or 5 and the new thread's 7.
+priv const TLS_RELOAD_KEPT: i64 = 10
+priv const TLS_RELOAD_FRESH: i64 = 12
+
+/// `probe_f` reads `@probe_x`, calls `@probe_move`, and reads it again, each address written by [[tls_local]].
+priv fn tls_reload_unit(mode: RtMode) -> str {
+    let fe = plain_frame()
+    fe.rt_mode = mode
+    let out = "target triple = \"x86_64-unknown-linux-gnu\"\n$DECL_TLS_ADDR\n"
+    out.push("@probe_x = external ${rt_visibility(mode)}thread_local(initialexec) global i64, align 8\n")
+    out.push("declare i64 @probe_use(ptr)\ndeclare void @probe_move()\ndefine i64 @probe_f() noinline nounwind {\nentry:\n")
+    let p = tls_local(mut out, mut fe, "probe_x")
+    out.push("  %a = call i64 @probe_use(ptr $p)\n  call void @probe_move()\n")
+    let q = tls_local(mut out, mut fe, "probe_x")
+    out.push("  %b = call i64 @probe_use(ptr $q)\n  %s = add i64 %a, %b\n  ret i64 %s\n}\n")
+    out
+}
+
+/// `probe_move` builds a second thread block in `@probe_block`, with 7 in its `probe_x`, and points
+/// `%fs` at it with `arch_prctl(ARCH_SET_FS)`. `main` goes back before it returns. `probe_use` loads in
+/// assembly: were it a plain load, link-time optimization would move it into `probe_f` and fold the
+/// thread pointer into it, which reads fresh by luck.
+priv const TLS_RELOAD_MAIN: str = """
+target triple = "x86_64-unknown-linux-gnu"
+@probe_x = hidden thread_local(initialexec) global i64 5, align 8
+@probe_block = internal global [4096 x i8] zeroinitializer, align 64
+declare i64 @probe_f()
+define i64 @probe_use(ptr %p) noinline nounwind {
+  %v = call i64 asm sideeffect "movq ($$1), $$0", "=r,r,~{memory}"(ptr %p)
+  ret i64 %v
+}
+define void @probe_set(ptr %tp) noinline nounwind {
+  %r = call i64 asm sideeffect "syscall", "={ax},{ax},{di},{si},~{rcx},~{r11},~{memory},~{flags}"(i64 158, i64 4098, ptr %tp)
+  ret void
+}
+define void @probe_move() noinline nounwind {
+  %tp = getelementptr i8, ptr @probe_block, i64 2048
+  store ptr %tp, ptr %tp, align 8
+  %off = call i64 asm "movq $${1:c}@GOTTPOFF(%rip), $$0", "=r,i"(ptr @probe_x)
+  %x = getelementptr i8, ptr %tp, i64 %off
+  store i64 7, ptr %x, align 8
+  call void @probe_set(ptr %tp)
+  ret void
+}
+define i32 @main() {
+  %old = call ptr asm sideeffect "movq %fs:0, $$0", "=r"()
+  %r = call i64 @probe_f()
+  call void @probe_set(ptr %old)
+  %t = trunc i64 %r to i32
+  ret i32 %t
+}
+"""
+
+/// Builds the probe with `flags` and answers its exit code, or -1 with the compiler's words printed.
+priv fn tls_reload_run(cc: str, flags: Vec<str>, unit: str) -> i64 needs { std.os.Libc } fails { std.os.Errno, std.sys.IoError } {
+    let dir = std.os.temp_dir("/tmp", "blood-tls-reload")?
+    shard_test_write("$dir/unit.ll", unit)?
+    shard_test_write("$dir/main.ll", TLS_RELOAD_MAIN)?
+    let cmd = std.sys.command(cc)
+    for f in flags { std.sys.arg(mut cmd, f) }
+    for a in ["-fuse-ld=lld", "-Wno-override-module", "-x", "ir", "$dir/unit.ll", "$dir/main.ll", "-o", "$dir/probe"] { std.sys.arg(mut cmd, a) }
+    let built = provide { std.sys.SystemProcess } { std.sys.Process.run_status(cmd)? }
+    let code: i64 = if built.status is std.sys.Exit.Code { code: 0 } {
+        let ran = provide { std.sys.SystemProcess } { std.sys.Process.run_status(std.sys.command("$dir/probe"))? }
+        match ran.status { std.sys.Exit.Code { code } => code.to_i64(), _ => -2 }
+    } else {
+        std.os.print(built.stderr)?
+        -1
+    }
+    std.os.remove_all(dir)?
+    code
+}
+
+priv fn tls_reload_host() -> bool { std.os.linux() && ir_judge_host_target().starts_with("x86_64") }
+
+/// A clang whose bitcode the `lld` on the path reads: link-time optimization needs the two to be of one age.
+priv fn tls_reload_lto_cc() -> str needs { std.os.Libc } fails { std.os.Errno, std.sys.IoError } {
+    let unit = tls_reload_unit(RtMode.Shared)
+    for cc in [ir_judge_cc(), "clang-22", "/home/linuxbrew/.linuxbrew/opt/llvm@22/bin/clang", "/usr/lib/llvm-22/bin/clang"] {
+        if cc != "" && ir_judge_major(cc) > 0 && tls_reload_run(cc, ["-O0", "-flto=full"], unit)? >= 0 { return cc.clone() }
+    }
+    ""
+}
+
+test "tls reload: the fresh form is used where tasks change threads and the intrinsic elsewhere" {
+    let sym = "@__blood_arena_wm"
+    let plain = "call ptr @llvm.threadlocal.address.p0(ptr $sym)"
+    for mode in [RtMode.Program, RtMode.HostExport] {
+        let got = tls_addr_call(mode, LlvmTarget.X86_64Linux, sym)
+        assert got == "call ptr asm \"movq $${1:c}@GOTTPOFF(%rip), $$0\\0Aaddq %fs:0, $$0\", \"=r,s,~{dirflag},~{fpsr},~{flags}\"(ptr $sym) nounwind memory(read)"
+        // The form reads the offset of a variable in the static block, so the two rules must agree.
+        assert rt_tls_model(mode, LlvmTarget.X86_64Linux) == "thread_local(initialexec)"
+        for target in [LlvmTarget.Aarch64Linux, LlvmTarget.X86_64MacOs, LlvmTarget.Aarch64MacOs, LlvmTarget.X86_64Windows, LlvmTarget.Aarch64Windows, LlvmTarget.Wasm32Unknown, LlvmTarget.Wasm32Wasi] {
+            assert tls_addr_call(mode, target, sym) == plain
+        }
+    }
+    for mode in [RtMode.Library, RtMode.Shared, RtMode.Resident] {
+        assert tls_addr_call(mode, LlvmTarget.X86_64Linux, sym) == plain
+    }
+}
+
+test "tls reload: each line that names a thread-local takes its address again" {
+    let ir = tls_reload_unit(RtMode.Program)
+    assert ir.split("@GOTTPOFF").len() == 3
+    assert ir.split("(ptr @probe_x) nounwind memory(read)").len() == 3
+    assert !ir.contains("= call ptr @llvm.threadlocal.address")
+}
+
+test "tls reload: a read after a call that changes the thread sees the new thread, in debug and release builds" {
+    if tls_reload_host() { provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let builds: Vec<Vec<str>> = [["-O0"], ["-O1"], ["-O2"], ["-O3"], ["-O3", "-fPIC"], ["-O3", "-no-pie"]]
+        for flags in builds {
+            // A host with exports declares the variable without `hidden`, which the read must take too.
+            for mode in [RtMode.Program, RtMode.HostExport] {
+                assert tls_reload_run(cc, flags.clone(), tls_reload_unit(mode))? == TLS_RELOAD_FRESH
+            }
+        }
+        // The probe can tell: with the intrinsic, an optimized build keeps the address.
+        assert tls_reload_run(cc, ["-O3"], tls_reload_unit(RtMode.Shared))? == TLS_RELOAD_KEPT
+    } }
+}
+
+test "tls reload: the read stays fresh under thin and full link-time optimization" {
+    if tls_reload_host() { provide { std.os.Libc } {
+        let cc = tls_reload_lto_cc()?
+        // No clang here matches the lld on the path: name one with BLOOD_CC.
+        assert cc != ""
+        for lto in ["-flto=thin", "-flto=full"] {
+            assert tls_reload_run(cc, ["-O3", lto.clone()], tls_reload_unit(RtMode.Program))? == TLS_RELOAD_FRESH
+            assert tls_reload_run(cc, ["-O3", lto.clone()], tls_reload_unit(RtMode.Shared))? == TLS_RELOAD_KEPT
+        }
+    } }
+}
+
+test "tls reload: a body that only returns a thread's address reads memory, so LLVM cannot merge two calls of it" {
+    // One op at a time: either one classed as `None` makes its own body `memory(none)`.
+    assert memory_attr_probe([BirOp.RtCellAddr { dst: 0, ty: 1, cell: RtCell.Tls }], [], [], [1]) == "nofree nosync memory(read) "
+    assert memory_attr_probe([BirOp.CurrentTid { dst: 0 }], [], [], [1]) == "nofree nosync memory(read) "
+}
+
+test "tls reload: finished text gets the fresh form at every read, and only where tasks change threads" {
+    let old = "declare ptr @llvm.threadlocal.address.p0(ptr nonnull) nounwind\n  %a = call ptr @llvm.threadlocal.address.p0(ptr @probe_x)\n  %b = call ptr @llvm.threadlocal.address.p0(ptr @\"q.y\")\n  ret void\n"
+    for mode in [RtMode.Program, RtMode.HostExport] {
+        let got = old.clone()
+        tls_text_fresh(mut got, mode, LlvmTarget.X86_64Linux)
+        let x = tls_addr_call(mode, LlvmTarget.X86_64Linux, "@probe_x")
+        let y = tls_addr_call(mode, LlvmTarget.X86_64Linux, "@\"q.y\"")
+        assert got == "declare ptr @llvm.threadlocal.address.p0(ptr nonnull) nounwind\n  %a = $x\n  %b = $y\n  ret void\n"
+    }
+    for (mode, target) in [(RtMode.Library, LlvmTarget.X86_64Linux), (RtMode.Program, LlvmTarget.Aarch64Linux), (RtMode.Program, LlvmTarget.X86_64Windows)] {
+        let got = old.clone()
+        tls_text_fresh(mut got, mode, target)
+        assert got == old
+    }
+}
+
+/// The text of the call `call`, and all of `f` behind it.
+priv fn tls_after(f: str, call: str) -> str {
+    let at: u64 = std.text.find(f, call) ?? f.len
+    f[at..f.len].clone()
+}
+
+test "tls reload: a runtime function that runs a drop reads its thread's words again behind it" {
+    let out: str = ""
+    write_arena_drop_runtime(mut out, "hidden ", RtMode.Program, LlvmTarget.X86_64Linux, 8)
+    let restore = extract_ir_fn(out, "define hidden void @__blood_arena_restore(")
+    // The loop goes back to a label in front of the read, and the last store has a read of its own.
+    assert restore.contains("br label %loop\nloop:\n%tls_drops = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_drops)\n")
+    assert restore.contains("done:\n%tls_wm = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_wm)\nstore i64 %wm, ptr %tls_wm, align 8\n")
+    let reset: str = ""
+    write_arena_scratch_reset(mut reset, "hidden ", Option.Some(UnitSym { raw: "@probe_release" }))
+    assert tls_after(reset, "@probe_release()").contains("%wm_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_wm)\n  store i64 0, ptr %wm_p, align 8\n")
+}
+
+/// `@__blood_dead_drain` keeps four addresses while it runs disposers, so that its loop stays in
+/// registers. It may, because a task whose thread has `@__blood_draining` set is not moved: its list
+/// of dead cells stays with the thread. So the word must be set before the first disposer runs and
+/// for as long as a kept address is used.
+test "tls reload: the drain loop keeps its addresses only while the thread is marked as draining" {
+    let ir: str = ""
+    write_cell_runtime(mut ir, "hidden ", RtMode.Program, LlvmTarget.X86_64Linux, 8)
+    let drain = extract_ir_fn(ir, "define private fastcc void @__blood_dead_drain(")
+    let set: u64 = std.text.find(drain, "store i1 true, ptr %tls_draining, align 1\n") ?? drain.len
+    let first: u64 = std.text.find(drain, "call void %dispose(") ?? 0u64
+    assert set < first
+    assert std.text.count(drain, "store i1 false, ptr %tls_draining, align 1\n") == 1
+    let behind = tls_after(drain, "store i1 false, ptr %tls_draining, align 1\n")
+    assert behind == "store i1 false, ptr %tls_draining, align 1\n  ret void"
+    // Four reads, all in front of the mark.
+    assert std.text.count(drain, "@llvm.threadlocal.address.p0") == 4
+    assert std.text.count(drain[0..set], "@llvm.threadlocal.address.p0") == 4
+}

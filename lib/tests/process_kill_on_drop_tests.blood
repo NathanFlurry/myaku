@@ -1,0 +1,32 @@
+/// Translated from tests/process_kill_on_drop.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 1 test: 1 translated, 0 dropped. The head of `process_helpers_tests.blood` says what stands for Tokio's calls.
+///
+/// Differs from Tokio: `kill_on_drop` kills the child and leaves the children of the child alone, so the source reads
+/// "child ran" from one of them afterwards. `std.sys.with_child` ends the whole group and closes the pipes. The test has
+/// both processes write to a file instead, and nothing may be in it.
+namespace myaku_tokio_tests
+
+test "process_kill_on_drop: kill_on_drop" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("proc_drop")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let said = dir.join("said")?
+        let up = dir.join("up")?
+        let script = "sh -c 'echo > $up; sleep 1; echo child ran >> $said' & sleep 1; echo hello from beyond the grave >> $said"
+        scope {
+            let pid = std.sys.with_child(proc_sh(script), proc_streams(false, false, false)) { mut c =>
+                // Both run before the child is let go.
+                for _ in 0u64..400 {
+                    if std.sys.Fs.exists(up)? { break }
+                    let _ = try std.tasks.sleep(std.time.millis(5))
+                }
+                c.pid()
+            }?
+            assert std.sys.Fs.exists(up)?
+            assert proc_gone(pid)
+            let _ = try std.tasks.sleep(std.time.millis(1500))
+            assert !(std.sys.Fs.exists(said)?)
+        }
+    }
+}

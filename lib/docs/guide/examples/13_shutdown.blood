@@ -1,0 +1,71 @@
+/// A server that stops on SIGTERM: it takes no more work, tells its tasks, waits up to a limit, and names who is late.
+namespace guide13
+
+/// A session. It ends when it is cancelled, and closes its connection on the way out.
+fn session(name: str, log: std.sync.Sink<str>) needs { std.tasks.Tasks } {
+    defer note(log, "$name: closed")
+    loop { std.tasks.sleep(std.time.seconds(60)) catch { std.tasks.Cancelled { .. } => return } }
+}
+
+/// A save that must not be cut. No cancel reaches a wait inside `shielded`.
+fn save(disk_ready: std.sync.Latch, log: std.sync.Sink<str>) {
+    std.tasks.shielded() { let _ = try disk_ready.wait_cancel() }
+    note(log, "save: written")
+}
+
+/// Waits until the process is asked to stop. A cancel ends the wait too.
+fn wait_for_stop(signals: std.sys.SignalWatcher) -> str needs { std.sys.Signals } {
+    let got = std.sys.Signals.wait(signals, .None) catch { std.sys.IoError { .. } => return "cancelled" }
+    match got { .Some(.Term) => "SIGTERM", .Some(.Int) => "Ctrl+C", _ => "another signal" }
+}
+
+/// Runs the tasks until `stop` is cancelled, and then ends them.
+fn serve(stop: myaku.Cancel, log: std.sync.Sink<str>) needs { std.tasks.Tasks, std.sys.Poll } {
+    let disk_ready = std.sync.Latch.new(1)
+    let opts = myaku.task.SetOpts { keep_results: false }
+    myaku.task.Keyed.run<str, str, (), ()>(opts, { move name => { if name == "save" { save(disk_ready, log) } else { session(name, log) } } }) { tasks =>
+        for name in ["ann", "save"] { let _ = tasks.start(name, name.clone()) }
+        let _ = try stop.wait()
+        // Refuses new tasks, cancels all, and waits up to the limit. The answer is who still runs.
+        let late = tasks.shutdown(std.time.millis(500))
+        for name in late { note(log, "$name: still running after the limit") }
+        // Leaving this block waits for the late ones as well. A program that must not wait ends its process here.
+        disk_ready.count_down()
+    }
+    note(log, "all tasks have ended")
+}
+
+/// Runs the server beside the wait for a signal.
+fn serve_until_signal(signals: std.sys.SignalWatcher, log: std.sync.Sink<str>) needs { std.tasks.Tasks, std.sys.Poll, std.sys.Signals, std.sys.Process } {
+    let stop = myaku.Cancel.new()
+    scope {
+        let server = fork { serve(stop, log) }
+        ask_myself_to_stop()
+        note(log, "stopping: ${wait_for_stop(signals)}")
+        stop.cancel()
+        server.join_ok()
+    }
+    stop.release()
+}
+
+/// Stands for the operator.
+fn ask_myself_to_stop() needs { std.sys.Process } {
+    let _ = try std.sys.Process.kill(std.sys.Process.pid().to_u64(), std.sys.Signal.Term.number())
+}
+
+fn note(log: std.sync.Sink<str>, move line: str) { let _ = log.send(move line) }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.FiberTasks } {
+        // Opened first: from here on SIGTERM no longer ends the process by itself.
+        let signals = std.sys.Signals.open([.Term, .Int]) catch { std.sys.IoError { .. } => return 1 }
+        let log = std.sync.Channel.unbounded<str>()
+        let to_log = log.sink()
+        serve_until_signal(signals, to_log)
+        std.sync.Sink.release(move to_log)
+        let _ = try signals.close()
+        let lines = std.sync.Channel.into_vec(move log)
+        for line in lines { let _ = try std.sys.Stdio.write_out("$line\n") }
+        0
+    }
+}

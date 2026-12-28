@@ -1,0 +1,8 @@
+/// Translated from tests/fs_open_options_windows.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 5 tests: 0 translated, 5 dropped.
+///
+/// Dropped:
+/// - open_options_windows_access_mode, open_options_windows_share_mode, open_options_windows_custom_flags,
+///   open_options_windows_attributes, open_options_windows_security_qos_flags: Windows only.
+namespace myaku_tokio_tests

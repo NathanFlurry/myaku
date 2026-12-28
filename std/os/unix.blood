@@ -140,6 +140,7 @@ priv fn unix_socket() -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } 
         }
         if std.os.settle(got)? is .Some(value) { break value } else { continue }
     }
+    std.rt.fiber_fd_forget(raw) // fork:fiber
     let fd: std.os.Fd = std.os.from_raw(raw)
     let setup_err: Option<i32> = try {
         if std.os.target() is .MacOs {
@@ -205,6 +206,30 @@ priv fn unix_connect_raw(fd: std.os.Fd, addr: UnixAddress, len: u32) needs { std
     }
 }
 
+// fork:fiber
+/// The longest a task sleeps between two attempts to connect to a listener whose backlog is full.
+priv const UNIX_CONNECT_NAP_MAX_NS: u64 = 5_000_000u64
+
+/// [[unix_connect_raw]] on a cheap task, whose thread must not block, or in a task scope, whose cancel must
+/// end the wait: it fails `ECANCELED` then. The kernel reports a full backlog
+/// (`EAGAIN`) and never says when it has room again: `poll` calls such a socket writable at once. So the
+/// task tries again after a nap, 50 us at first and doubling.
+priv fn unix_connect_fiber(fd: std.os.Fd, addr: UnixAddress, len: u32) needs { std.os.Libc } fails { std.os.Errno } {
+    let raw: i32 = fd.borrow().raw_fd()
+    std.os.fcntl_nonblocking(raw, true)?
+    loop (nap: u64 = 50_000u64) {
+        let full: bool = try { unix_connect_raw(fd, addr, len)?; false } catch {
+            std.os.Errno { code } => if code == std.os.EAGAIN { true } else { fail std.os.Errno { code } },
+        }
+        if !full { break }
+        if std.rt.cancel_scope_state() == std.rt.CANCEL_SCOPE_CANCELLED { fail net_cancelled() }
+        if std.rt.fiber_sched_here() != 0u64 { let _ = std.rt.det_sched_dispatch(std.rt.DET_OP_SLEEP, std.rt.det_sched_slot(), nap, 0u64, 0u64) }
+        else { let _ = try std.os.Libc.poll(mut std.os.poll_batch(-1, 0i16), std.ffi.CNfds.from_u64(0), std.sys.poll_timeout_ms(.Some(nap))) }
+        continue(std.num.min<u64>(nap * 2u64, UNIX_CONNECT_NAP_MAX_NS))
+    }
+    std.os.fcntl_nonblocking(raw, false)?
+}
+
 /// A listening Unix-domain stream socket bound to `path` with `backlog`. Fails `EINVAL` for an
 /// empty or NUL-containing path, `ENAMETOOLONG` past `std.os.UNIX_PATH_MAX`, and `ENOSYS` on
 /// Windows/Wasm. The returned linear `Fd` is non-inheritable; the descriptor closes on failure,
@@ -241,7 +266,9 @@ priv fn unix_connect_with(path: str, nonblocking: bool) -> std.os.Fd needs { std
         if nonblocking {
             std.os.fcntl_nonblocking(fd.borrow().raw_fd(), true)?
         }
-        unix_connect_raw(fd, addr, addr_len)?
+        if !nonblocking && (std.rt.fiber_sched_here() != 0u64 || std.rt.cancel_scope_state() != std.rt.CANCEL_SCOPE_NONE) { unix_connect_fiber(fd, addr, addr_len)? } else { // fork:fiber
+            unix_connect_raw(fd, addr, addr_len)?
+        } // fork:fiber
         .None
     } catch {
         std.os.Errno { code } => .Some(code),
@@ -285,6 +312,8 @@ priv fn unix_pair_with(nonblocking: bool) -> (std.os.Fd, std.os.Fd) needs { std.
         }
         if std.os.settle(got)? is .Some(value) { break value } else { continue }
     }
+    std.rt.fiber_fd_forget(raw.first) // fork:fiber
+    std.rt.fiber_fd_forget(raw.second) // fork:fiber
     let a: std.os.Fd = std.os.from_raw(raw.first)
     let b: std.os.Fd = std.os.from_raw(raw.second)
     let setup_err: Option<i32> = try {

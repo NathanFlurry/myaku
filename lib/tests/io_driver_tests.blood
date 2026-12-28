@@ -1,0 +1,55 @@
+/// Translated from tests/io_driver.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 2 tests: 1 translated, 1 dropped.
+///
+/// test_drop_on_notify: Tokio drops the task that waits for a connection just before the event for it is handled, which
+/// hung when both wanted one lock. Here the task is cancelled while a connection comes in. There are 200 rounds, since
+/// one hits the moment only now and then; the listener has to work after each.
+///
+/// Dropped:
+/// - panics_when_io_disabled: there are not several runtimes and no builder that leaves out io.
+namespace myaku_tokio_tests
+
+/// Accepts and drops connections until it is cancelled. How many there were.
+priv fn driver_drain(listener: std.os.Fd, ready: Atomic<bool>) -> u64 needs { std.sys.Net } {
+    ready.store(true, .SeqCst)
+    let n: u64 = 0
+    loop {
+        let s = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => return n }
+        std.sys.Net.close_quiet(move s)
+        n += 1
+    }
+}
+
+test "io_driver: test_drop_on_notify" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = net_listen(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move listener)
+        let at = std.sys.SocketAddr.localhost(net_port(listener))
+        for round in 0u64..200 {
+            let ready = Atomic.new<bool>(false)
+            scope {
+                let t = fork { driver_drain(listener, ready) }
+                while !ready.load(.SeqCst) { let _ = try std.tasks.checkpoint() }
+                // Now and then the task gets as far as the wait.
+                if round % 4 == 0 { let _ = try std.tasks.sleep(std.time.millis(1)) }
+                let caller = fork { net_call([at]) }
+                t.cancel()
+                assert caller.join_ok()
+            }
+        }
+        // What the cancelled tasks did not take is still in line, and a new connection gets through behind it.
+        let us = std.sys.Net.connect(at, .None)?
+        defer std.sys.Net.close_quiet(move us)
+        net_send(us, b"last")
+        let found = false
+        for _ in 0u64..201 {
+            let s = std.sys.Net.accept(listener)?
+            let b = std.bytes.Bytes.new()
+            let n = net_recv(s, mut b, 16)
+            std.sys.Net.close_quiet(move s)
+            if n == 4 { found = true; break }
+        }
+        assert found
+    }
+}

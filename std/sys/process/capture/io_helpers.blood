@@ -2,7 +2,7 @@
 namespace std;
 
 priv fn io_scope_cancelled() -> bool {
-    std.rt.cancel_scope_state() == std.rt.CANCEL_SCOPE_CANCELLED
+    std.tasks.scope_cancelled() // fork:fiber every caller gives up on `true`, so it marks the cancel as told
 }
 
 /// Computes the next bounded wait slice as `min(call_rem, budget_rem, IO_CANCEL_SLICE_NS, poll_cap_ns)`
@@ -222,6 +222,12 @@ priv fn io_wait_within_posix(
         let step_ns: u64 = io_wait_step_ns(budget_rem, call_rem, RUN_EXIT_POLL_NS)
         let out_fd: i32 = raw_of(child.out.read)
         let err_fd: i32 = raw_of(child.err.read)
+        // fork:fiber A cheap task parks here for all of them; what follows then only looks.
+        if task_wait_here() && child.phase is std.sys.ChildPhase.Spawned { pid } {
+            let left: u64 = std.num.min<u64>(budget_rem ?? std.u64.MAX, call_rem ?? std.u64.MAX)
+            task_wait_child(pid.value, out_fd, err_fd, if left == std.u64.MAX { .None } else { .Some(pipe_deadline_from(now, left)) }, true)
+            step_ns = 0u64
+        }
         if out_fd >= 0 || err_fd >= 0 {
             let target_fd: i32 = if out_fd >= 0 { out_fd } else { err_fd }
             let sibling_fd: i32 = if out_fd >= 0 { err_fd } else { -1i32 }

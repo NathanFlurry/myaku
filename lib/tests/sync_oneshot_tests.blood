@@ -1,0 +1,161 @@
+/// Translated from tests/sync_oneshot.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 26 tests: 10 translated, 5 dropped, 11 that poll a future by hand and are left to
+/// polled_oneshot_tests.blood. A sender that is dropped is `abandon`, and a receiver that is dropped is
+/// `close`, which also returns an answer that had arrived.
+///
+/// A receiver has no `is_empty` and no `is_terminated`. `try_recv` answers both: `None` is empty, and
+/// [[myaku.Closed]] is an answer that was taken or will never come. It takes the value it finds, so a
+/// check for "not empty" and the read after it are one call here.
+///
+/// Dropped:
+/// - close_try_recv_poll: a wait after `close` must panic. `close` uses the receiver up, so the compiler
+///   refuses the wait.
+/// - receiver_is_terminated_send, receiver_is_terminated_drop, receiver_is_terminated_rx_close: they ask
+///   a receiver whose wait or `close` has ended. Both use the receiver up, so nothing is left to ask.
+/// - drops_tx_task_on_send_with_panicking_rx_waker: a waker that panics. A wake here is a signal from the
+///   standard library, and it runs no code of the caller.
+///
+/// Left to polled_oneshot_tests.blood: send_recv, close_tx, close_rx, explicit_close_poll,
+/// explicit_close_try_recv, drops_tasks, drops_tx_task_on_sender_drop, drops_tx_task_on_send,
+/// drops_rx_task_on_receiver_drop, receiver_changes_task, sender_changes_task.
+namespace myaku_tokio_tests
+
+/// What a receiver says when it is asked without waiting.
+@derive(Copy, Eq) priv enum SyncOneshotNow { Value(u64), Empty, Closed }
+priv fn sync_oneshot_now(rx: myaku.oneshot.Receiver<u64>) -> SyncOneshotNow {
+    let got = rx.try_recv() catch { myaku.Closed { .. } => return SyncOneshotNow.Closed }
+    if got is .Some(v) { SyncOneshotNow.Value(v) } else { SyncOneshotNow.Empty }
+}
+/// `rx.await` in full: the value, or why there is none.
+priv fn sync_oneshot_wait(move rx: myaku.oneshot.Receiver<u64>) -> SyncOneshotNow needs { std.sys.Poll } {
+    SyncOneshotNow.Value(rx.recv() catch {
+        myaku.Closed { .. } => return SyncOneshotNow.Closed,
+        // No test here cancels anything.
+        std.tasks.Cancelled { .. } => { assert false; return SyncOneshotNow.Empty },
+    })
+}
+/// Closes the receiver that a task was handed. A task can borrow what is outside of it but not take it,
+/// so the receiver comes by queue.
+priv fn sync_oneshot_drop_handed(handed: std.sync.Channel<myaku.oneshot.Receiver<u64>>) {
+    if (try handed.recv()) is .Ok(rx) { let _ = rx.close() }
+}
+
+// sync_oneshot.rs: async_send_recv
+test "sync_oneshot: async_send_recv" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = myaku.oneshot.new<u64>()
+        assert tx.send(1) is .Ok(_)
+        assert sync_oneshot_wait(move rx) == SyncOneshotNow.Value(1)
+    }
+}
+
+// sync_oneshot.rs: async_rx_closed
+test "sync_oneshot: async_rx_closed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = myaku.oneshot.new<u64>()
+        let handed = std.sync.Channel.new<myaku.oneshot.Receiver<u64>>(1)
+        match move handed.try_send(move rx) {
+            .Ok(_) => (),
+            .Err(std.sync.SendError.Full { item }) => { let _ = item.close() },
+            .Err(std.sync.SendError.Closed { item }) => { let _ = item.close() },
+        }
+        assert handed.len() == 1
+        assert !tx.is_closed()
+        scope {
+            let t = fork { sync_oneshot_drop_handed(handed) }
+            let r = try tx.wait_closed()
+            assert r is .Ok(_)
+            t.join_ok()
+        }
+        assert tx.is_closed()
+        tx.abandon()
+        std.sync.Channel.close_drain(move handed) { move left => { let _ = left.close() } }
+    }
+}
+
+// sync_oneshot.rs: close_after_recv
+test "sync_oneshot: close_after_recv" {
+    let (tx, rx) = myaku.oneshot.new<u64>()
+    assert tx.send(17) is .Ok(_)
+    assert sync_oneshot_now(rx) == SyncOneshotNow.Value(17)
+    assert rx.close() is .None
+}
+
+// sync_oneshot.rs: try_recv_after_completion
+test "sync_oneshot: try_recv_after_completion" {
+    let (tx, rx) = myaku.oneshot.new<u64>()
+    assert tx.send(17) is .Ok(_)
+    assert sync_oneshot_now(rx) == SyncOneshotNow.Value(17)
+    assert sync_oneshot_now(rx) == SyncOneshotNow.Closed
+    assert rx.close() is .None
+}
+
+// sync_oneshot.rs: try_recv_after_completion_await. `recv` uses the receiver up, so the wait that must be
+// over at once is a select's: that leaves a receiver to ask again.
+test "sync_oneshot: try_recv_after_completion_await" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = myaku.oneshot.new<u64>()
+        let sel = myaku.Select.new()
+        let a = rx.arm(mut sel)
+        assert tx.send(17) is .Ok(_)
+        let hit = sel.wait_until(.Some(0)) catch { std.tasks.Cancelled { .. } => .None }
+        assert hit is .Some(h) && h == a
+        assert sync_oneshot_now(rx) == SyncOneshotNow.Value(17)
+        assert sync_oneshot_now(rx) == SyncOneshotNow.Closed
+        assert rx.close() is .None
+        sel.close()
+    }
+}
+
+// sync_oneshot.rs: receiver_is_terminated_try_recv
+test "sync_oneshot: receiver_is_terminated_try_recv" {
+    let (tx, rx) = myaku.oneshot.new<u64>()
+    // Not over before the send.
+    assert sync_oneshot_now(rx) == SyncOneshotNow.Empty
+    assert tx.send(17) is .Ok(_)
+    // Not over after it either: the value is there.
+    assert sync_oneshot_now(rx) == SyncOneshotNow.Value(17)
+    // Over once the value was read.
+    assert sync_oneshot_now(rx) == SyncOneshotNow.Closed
+    assert rx.close() is .None
+}
+
+// sync_oneshot.rs: receiver_is_empty_send
+test "sync_oneshot: receiver_is_empty_send" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = myaku.oneshot.new<u64>()
+        assert sync_oneshot_now(rx) == SyncOneshotNow.Empty
+        assert tx.send(17) is .Ok(_)
+        assert sync_oneshot_wait(move rx) == SyncOneshotNow.Value(17)
+    }
+}
+
+// sync_oneshot.rs: receiver_is_empty_try_recv
+test "sync_oneshot: receiver_is_empty_try_recv" {
+    let (tx, rx) = myaku.oneshot.new<u64>()
+    assert sync_oneshot_now(rx) == SyncOneshotNow.Empty
+    assert tx.send(17) is .Ok(_)
+    assert sync_oneshot_now(rx) == SyncOneshotNow.Value(17)
+    // Nothing is left for `close` to return.
+    assert rx.close() is .None
+}
+
+// sync_oneshot.rs: receiver_is_empty_drop
+test "sync_oneshot: receiver_is_empty_drop" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = myaku.oneshot.new<u64>()
+        assert sync_oneshot_now(rx) == SyncOneshotNow.Empty
+        tx.abandon()
+        assert sync_oneshot_now(rx) == SyncOneshotNow.Closed
+        assert sync_oneshot_wait(move rx) == SyncOneshotNow.Closed
+    }
+}
+
+// sync_oneshot.rs: receiver_is_empty_rx_close
+test "sync_oneshot: receiver_is_empty_rx_close" {
+    let (tx, rx) = myaku.oneshot.new<u64>()
+    assert sync_oneshot_now(rx) == SyncOneshotNow.Empty
+    assert rx.close() is .None
+    tx.abandon()
+}

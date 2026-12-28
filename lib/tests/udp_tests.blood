@@ -1,0 +1,354 @@
+/// Translated from tests/udp.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 29 tests: 26 translated, 3 dropped. Seven of them come from one macro that sets an option and reads it back.
+///
+/// Tokio's plain calls are std's on a socket that may wait. A call that is polled by hand, or tried after a wait for
+/// readiness, is one on a socket set to non-blocking after a `Select` said it is ready. A buffer always grows, so the
+/// tests of the calls that fill a vector differ from the others only in how the sockets are tied together.
+///
+/// send_to_peek_from, send_to_try_peek_from, send_to_peek_from_poll: std has no read that leaves the datagram in place.
+/// `std.sys.Net.readable`, which says how long the next one is, stands for it.
+///
+/// try_send_spawn: the last datagram is sent by a thread in Tokio's test and by a task here.
+///
+/// Dropped:
+/// - peek_sender, poll_peek_sender, try_peek_sender: std does not say who sent a datagram before it is taken.
+namespace myaku_tokio_tests
+
+/// How the calls of a test wait.
+@derive(Copy, Eq) priv enum UdpBy {
+    /// The call waits.
+    Call,
+    /// A `Select` waits, then the call is tried until it finds something.
+    Ready,
+}
+/// Two sockets on 127.0.0.1 and their addresses.
+priv linear struct UdpPair { a: std.os.Fd, b: std.os.Fd, a_at: std.sys.SocketAddr, b_at: std.sys.SocketAddr }
+
+priv fn udp_pair(by: UdpBy) -> UdpPair needs { std.sys.Net } fails { std.sys.IoError } {
+    let a = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    errdefer std.sys.Net.close_quiet(move a)
+    let b = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    net_set_nonblocking(a, by == .Ready)
+    net_set_nonblocking(b, by == .Ready)
+    let a_at = std.sys.SocketAddr.localhost(net_port(a))
+    let b_at = std.sys.SocketAddr.localhost(net_port(b))
+    UdpPair { a: move a, b: move b, a_at, b_at }
+}
+priv fn udp_close(move p: UdpPair) needs { std.sys.Net } {
+    let UdpPair { a, b, .. } = move p
+    std.sys.Net.close_quiet(move a)
+    std.sys.Net.close_quiet(move b)
+}
+/// Ties `s` to `to`: it sends there, and hears from nobody else.
+priv fn udp_connect(s: std.os.Fd, to: std.sys.SocketAddr) needs { std.sys.Net } {
+    let r = try std.sys.Net.connect_fd(s, to)
+    assert r is .Ok
+}
+/// Sends one datagram to `to`, or to where the socket is tied to. Its length as the call gave it.
+priv fn udp_put(by: UdpBy, s: std.os.Fd, to: Option<std.sys.SocketAddr>, data: str) -> u64 needs { std.sys.Net, std.sys.Poll } {
+    loop {
+        if by == .Ready { assert net_wait(s.borrow(), .Writable) }
+        let sent = net_unless_blocked(match to {
+            .Some(a) => try std.sys.Net.send_to(s, a, data),
+            .None => try std.sys.Net.send_from(s, net_bytes(data), 0),
+        })
+        if sent is .Some(n) { return n }
+    }
+}
+/// Takes one datagram with the call that says who sent it.
+priv fn udp_take_from(by: UdpBy, s: std.os.Fd) -> (str, std.sys.SocketAddr) needs { std.sys.Net, std.sys.Poll } {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        if by == .Ready { assert net_wait(s.borrow(), .Readable) }
+        let got = try std.sys.Net.recv_from(s, mut buf, 512)
+        if got is .Ok(i) {
+            assert i.len == buf.len()
+            return (buf.to_str() catch { std.Malformed { .. } => "not text" }, i.addr)
+        }
+        assert got is .Err(e) && e.kind is .WouldBlock
+    }
+}
+/// Takes one datagram with a plain read, which a tied socket allows.
+priv fn udp_take(by: UdpBy, s: std.os.Fd) -> str needs { std.sys.Net, std.sys.Poll } {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        if by == .Ready { assert net_wait(s.borrow(), .Readable) }
+        if net_try_read(s, mut buf, 512) is .Some(n) {
+            assert n == buf.len()
+            return buf.to_str() catch { std.Malformed { .. } => "not text" }
+        }
+    }
+}
+
+/// `rounds` datagrams from one tied socket to the other.
+priv fn udp_tied(by: UdpBy, rounds: u64, data: str) -> bool needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let p = udp_pair(by)?
+    defer udp_close(move p)
+    udp_connect(p.a, p.b_at)
+    udp_connect(p.b, p.a_at)
+    for _ in 0..rounds {
+        if udp_put(by, p.a, .None, data) != data.len() { return false }
+        if udp_take(by, p.b) != data { return false }
+    }
+    true
+}
+/// `rounds` datagrams between sockets that are not tied, or only on the sending side.
+priv fn udp_loose(by: UdpBy, rounds: u64, data: str, sender_tied: bool) -> bool needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let p = udp_pair(by)?
+    defer udp_close(move p)
+    if sender_tied { udp_connect(p.a, p.b_at) }
+    for _ in 0..rounds {
+        if udp_put(by, p.a, if sender_tied { .None } else { .Some(p.b_at) }, data) != data.len() { return false }
+        if udp_take_from(by, p.b) != (data.clone(), p.a_at) { return false }
+    }
+    true
+}
+/// Asks twice how long the waiting datagram is, then takes it.
+priv fn udp_peeks(by: UdpBy) -> bool needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let p = udp_pair(by)?
+    defer udp_close(move p)
+    if udp_put(by, p.a, .Some(p.b_at), "hello") != 5 { return false }
+    if !net_wait(p.b.borrow(), .Readable) { return false }
+    net_queued(p.b) == 5 && net_queued(p.b) == 5 && udp_take_from(by, p.b) == ("hello", p.a_at)
+        && !net_ready(p.b.borrow(), .Readable)
+}
+
+test "udp: send_recv" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert udp_tied(.Call, 1, "hello")? }
+}
+
+test "udp: send_recv_poll" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert udp_tied(.Ready, 1, "hello")? }
+}
+
+test "udp: send_to_recv_closed_returns_err" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let p = udp_pair(.Call)?
+        let UdpPair { a, b, b_at, .. } = move p
+        std.sys.Net.close_quiet(move b)
+        udp_connect(a, b_at)
+        let sent = udp_put(.Call, a, .None, "hello")
+        // The refusal ends the wait, which nothing else would.
+        let came = net_wait(a.borrow(), .Readable)
+        let got: std.Result<u64, std.sys.IoError> = if came { try std.sys.Net.recv_upto(a, mut std.bytes.Bytes.new(), 32) } else { std.Result.Ok(0) }
+        std.sys.Net.close_quiet(move a)
+        assert sent == 5 && came
+        assert got is .Err(e) && e.kind == std.sys.IoKind.Other { code: std.os.ECONNREFUSED }
+    }
+}
+
+test "udp: send_to_recv_from" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert udp_loose(.Call, 1, "hello", false)? }
+}
+
+test "udp: send_to_recv_from_poll" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert udp_loose(.Ready, 1, "hello", false)? }
+}
+
+test "udp: send_to_peek_from" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert udp_peeks(.Call)? }
+}
+
+test "udp: send_to_try_peek_from" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert udp_peeks(.Ready)? }
+}
+
+test "udp: send_to_peek_from_poll" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // The wait begins before there is anything to look at.
+        let UdpPair { a, b, a_at, b_at } = udp_pair(.Ready)?
+        let (early, came) = scope {
+            let t = fork { net_wait(b.borrow(), .Readable) }
+            let _ = try std.tasks.sleep(std.time.millis(10))
+            let early = net_ready(b.borrow(), .Readable)
+            let _ = udp_put(.Ready, a, .Some(b_at), "hello")
+            (early, t.join_ok())
+        }
+        let there = net_queued(b)
+        let (got, from) = udp_take_from(.Ready, b)
+        let right = from == a_at
+        std.sys.Net.close_quiet(move a)
+        std.sys.Net.close_quiet(move b)
+        assert !early && came && there == 5
+        assert got == "hello" && right
+    }
+}
+
+/// One socket is read by one task and written by another.
+test "udp: split" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let UdpPair { a, b, a_at, b_at } = udp_pair(.Call)?
+        let (sent, got) = all { udp_put(.Call, a, .Some(a_at), "hello"), udp_take_from(.Call, a) }
+        let right = got == ("hello", a_at)
+        std.sys.Net.close_quiet(move a)
+        std.sys.Net.close_quiet(move b)
+        assert sent == 5 && right
+    }
+}
+
+/// One task reads a socket and hands each datagram to another, which sends it back on the same socket.
+priv fn udp_echo_through_queue(by: UdpBy) -> bool needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { std.sys.IoError } {
+    let UdpPair { a, b, a_at, b_at } = udp_pair(by)?
+    defer std.sys.Net.close_quiet(move a)
+    defer std.sys.Net.close_quiet(move b)
+    let q = std.sync.Channel.new<(str, std.sys.SocketAddr)>(1_000)
+    let good = scope {
+        let writer = fork {
+            let (data, to) = q.recv() catch { _ => ("", a_at) }
+            udp_put(by, a, .Some(to), data)
+        }
+        let reader = fork { q.try_send(udp_take_from(by, a)) is .Ok }
+        let sent = udp_put(by, b, .Some(a_at), "hello")
+        let back = udp_take_from(by, b)
+        let passed = reader.join_ok()
+        let returned = writer.join_ok()
+        passed && returned == 5 && sent == 5 && back == ("hello", a_at)
+    }
+    std.sync.Channel.release(move q)
+    good
+}
+
+test "udp: split_chan" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert udp_echo_through_queue(.Call)? }
+}
+
+test "udp: split_chan_poll" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert udp_echo_through_queue(.Ready)? }
+}
+
+test "udp: try_send_spawn" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let UdpPair { a, b, a_at, b_at } = udp_pair(.Ready)?
+        udp_connect(b, a_at)
+        assert net_wait(a.borrow(), .Writable)
+        let loose = udp_put(.Ready, a, .Some(b_at), "hello")
+        let one = udp_take(.Ready, b)
+        udp_connect(a, b_at)
+        let tied = net_try_write(a, net_bytes("world!"))
+        let two = udp_take(.Ready, b)
+        let spawned = scope {
+            let t = fork { net_try_write(a, net_bytes("hello")) }
+            t.join_ok()
+        }
+        let three = udp_take(.Ready, b)
+        std.sys.Net.close_quiet(move a)
+        std.sys.Net.close_quiet(move b)
+        assert loose == 5 && tied == .Some(6) && spawned == .Some(5)
+        assert one == "hello" && two == "world!" && three == "hello"
+    }
+}
+
+test "udp: try_send_recv" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert udp_tied(.Ready, 5, "hello world")? }
+}
+
+test "udp: try_send_to_recv_from" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert udp_loose(.Ready, 5, "hello world", false)? }
+}
+
+/// A buffer that holds something already keeps it, and gets the datagram behind it.
+test "udp: try_recv_buf" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let p = udp_pair(.Ready)?
+        udp_connect(p.a, p.b_at)
+        udp_connect(p.b, p.a_at)
+        let buf = std.bytes.Bytes.new()
+        for _ in 0..5 {
+            assert udp_put(.Ready, p.a, .None, "hello world") == 11
+            assert net_wait(p.b.borrow(), .Readable)
+            assert net_try_read(p.b, mut buf, 512) == .Some(11)
+        }
+        let empty = net_try_read(p.b, mut buf, 512)
+        udp_close(move p)
+        assert empty is .None
+        assert buf.to_str()? == "hello worldhello worldhello worldhello worldhello world"
+    }
+}
+
+test "udp: recv_buf" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert udp_tied(.Call, 1, "hello")? }
+}
+
+test "udp: try_recv_buf_from" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let p = udp_pair(.Ready)?
+        let buf = net_bytes("kept,")
+        assert udp_put(.Ready, p.a, .Some(p.b_at), "hello world") == 11
+        assert net_wait(p.b.borrow(), .Readable)
+        let got = try std.sys.Net.recv_from(p.b, mut buf, 512)
+        let right = got is .Ok(i) && i.len == 11 && i.addr == p.a_at
+        // A datagram that does not fit is a failure, and the buffer stays as it was.
+        assert udp_put(.Ready, p.a, .Some(p.b_at), "hello world") == 11
+        assert net_wait(p.b.borrow(), .Readable)
+        let cut = try std.sys.Net.recv_from(p.b, mut buf, 5)
+        udp_close(move p)
+        assert right && buf.to_str()? == "kept,hello world"
+        assert cut is .Err(e) && e.kind == std.sys.IoKind.Other { code: std.os.EMSGSIZE }
+    }
+}
+
+test "udp: recv_buf_from" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert udp_loose(.Call, 1, "hello", true)? }
+}
+
+test "udp: poll_ready" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let p = udp_pair(.Ready)?
+        let good: u64 = 0
+        for _ in 0..5 {
+            let before = net_ready(p.a.borrow(), .Writable) && !net_ready(p.b.borrow(), .Readable)
+            let sent = net_try_write_to(p.a, p.b_at, "hello world")
+            let came = net_wait(p.b.borrow(), .Readable)
+            let (got, from) = udp_take_from(.Ready, p.b)
+            if before && came && sent == .Some(11) && got == "hello world" && from == p.a_at { good += 1 }
+        }
+        udp_close(move p)
+        assert good == 5
+    }
+}
+/// One datagram that does not wait for room.
+priv fn net_try_write_to(s: std.os.Fd, to: std.sys.SocketAddr, data: str) -> Option<u64> needs { std.sys.Net } {
+    net_unless_blocked(try std.sys.Net.send_to(s, to, data))
+}
+
+/// Linux's numbers for the options that std has no name for.
+priv const UDP_SO_BROADCAST: i32 = 6
+priv const UDP_IP_TTL: i32 = 2
+priv const UDP_IP_MULTICAST_TTL: i32 = 33
+priv const UDP_IP_MULTICAST_LOOP: i32 = 34
+priv const UDP_IPV6_MULTICAST_LOOP: i32 = 19
+
+test "udp: broadcast" {
+    provide { std.sys.Host, std.os.Libc } {
+        assert socket_option(.V4, .Datagram, std.os.SOL_SOCKET, UDP_SO_BROADCAST, 1, 1)?
+        assert socket_option(.V6, .Datagram, std.os.SOL_SOCKET, UDP_SO_BROADCAST, 1, 1)?
+    }
+}
+
+test "udp: multicast_loop_v4" {
+    provide { std.sys.Host, std.os.Libc } { assert socket_option(.V4, .Datagram, SOCKET_IPPROTO_IP, UDP_IP_MULTICAST_LOOP, 0, 0)? }
+}
+
+test "udp: multicast_ttl_v4" {
+    provide { std.sys.Host, std.os.Libc } {
+        assert socket_option(.V4, .Datagram, SOCKET_IPPROTO_IP, UDP_IP_MULTICAST_TTL, 40, 40)?
+        assert socket_option(.V6, .Datagram, SOCKET_IPPROTO_IP, UDP_IP_MULTICAST_TTL, 40, 40)?
+    }
+}
+
+test "udp: multicast_loop_v6" {
+    provide { std.sys.Host, std.os.Libc } { assert socket_option(.V6, .Datagram, SOCKET_IPPROTO_IPV6, UDP_IPV6_MULTICAST_LOOP, 0, 0)? }
+}
+
+test "udp: tclass_v6" {
+    provide { std.sys.Host, std.os.Libc } { assert socket_option(.V6, .Datagram, SOCKET_IPPROTO_IPV6, SOCKET_IPV6_TCLASS, 96, 96)? }
+}
+
+test "udp: ttl" {
+    provide { std.sys.Host, std.os.Libc } { assert socket_option(.V4, .Datagram, SOCKET_IPPROTO_IP, UDP_IP_TTL, 40, 40)? }
+}
+
+test "udp: tos_v4" {
+    provide { std.sys.Host, std.os.Libc } { assert socket_option(.V4, .Datagram, SOCKET_IPPROTO_IP, SOCKET_IP_TOS, 96, 96)? }
+}

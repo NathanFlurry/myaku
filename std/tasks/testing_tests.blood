@@ -1,0 +1,1304 @@
+/// Test mode of [[FiberTasks]]: the stopped clock follows the rules of Tokio's `time::pause` and `advance`, and
+/// a seed fixes the order of tasks.
+namespace std.tasks
+
+/// Real time, whatever the clock under test says.
+priv fn real_ns() -> i64 { provide { std.sys.Host } { std.sys.Clock.wall().ns } }
+
+priv fn join_all(move ts: Vec<Task<(), NoError>>) needs { Tasks } { ts.drain_with() { move t => t.join_ok() } }
+
+/// Locks `log` and appends `n`.
+priv fn note(log: Mutex<Vec<u64>>, n: u64) { log.with() { mut v => v.push(n) } }
+
+test "a paused clock jumps to the next deadline when every task waits" {
+    if !std.rt.fiber_supported() { return }
+    provide { Tasks = FiberTasks } {
+        let real = real_ns()
+        clock_pause()
+        let start = std.sync.wait_clock_ns()
+        assert std.sync.wait_clock_ns() == start
+        scope {
+            let a = fork {
+                let _ = try sleep(std.time.seconds(3600))
+                std.sync.wait_clock_ns()
+            }
+            let b = fork {
+                let _ = try sleep(std.time.seconds(60))
+                std.sync.wait_clock_ns()
+            }
+            assert b.join_ok() == start + 60_000_000_000
+            assert a.join_ok() == start + 3_600_000_000_000
+        }
+        assert std.sync.wait_clock_ns() == start + 3_600_000_000_000
+        assert real_ns() - real < 5_000_000_000
+    }
+}
+
+test "a paused clock stands still while a task can run" {
+    if !std.rt.fiber_supported() { return }
+    provide { Tasks = FiberTasks } {
+        clock_pause()
+        let start = std.sync.wait_clock_ns()
+        scope {
+            let sleeper = fork {
+                let _ = try sleep(std.time.millis(1))
+                std.sync.wait_clock_ns()
+            }
+            for _ in 0..1_000u64 { fiber_yield() }
+            assert std.sync.wait_clock_ns() == start
+            assert sleeper.join_ok() == start + 1_000_000
+        }
+    }
+}
+
+test "clock_advance moves the clock at once and runs what comes due" {
+    if !std.rt.fiber_supported() { return }
+    provide { Tasks = FiberTasks } {
+        clock_pause()
+        let start = std.sync.wait_clock_ns()
+        let woke = Atomic.new(0u64)
+        scope {
+            let soon = fork {
+                let _ = try sleep(std.time.millis(5))
+                woke.store(std.sync.wait_clock_ns(), std.sync.Ordering.SeqCst)
+            }
+            let late = fork {
+                let _ = try sleep(std.time.millis(100))
+                woke.store(1, std.sync.Ordering.SeqCst)
+            }
+            run_until_idle()
+            clock_advance(std.time.millis(4))
+            assert woke.load(std.sync.Ordering.SeqCst) == 0
+            clock_advance(std.time.millis(6))
+            assert woke.load(std.sync.Ordering.SeqCst) == start + 10_000_000
+            assert std.sync.wait_clock_ns() == start + 10_000_000
+            soon.join_ok()
+            late.join_ok()
+        }
+        assert woke.load(std.sync.Ordering.SeqCst) == 1
+    }
+}
+
+// The next three are cases of Tokio's tests/time_pause.rs.
+
+test "10,000 sleeps in a row end exactly on time" {
+    if !std.rt.fiber_supported() { return }
+    provide { Tasks = FiberTasks } {
+        clock_pause()
+        let at = std.sync.wait_clock_ns()
+        let x: u64 = 1
+        for _ in 0..10_000u64 {
+            x = (x * 48_271) % 2_147_483_647
+            let ns = x % 1_000_000_000 + 1
+            let _ = try sleep(std.time.nanos(ns))
+            at += ns
+            assert std.sync.wait_clock_ns() == at
+        }
+    }
+}
+
+test "advances add up exactly, and a sleeper wakes at the one that reaches its time" {
+    if !std.rt.fiber_supported() { return }
+    provide { Tasks = FiberTasks } {
+        clock_pause()
+        let start = std.sync.wait_clock_ns()
+        clock_advance(std.time.nanos(51_592_000))
+        clock_advance(std.time.nanos(1_000))
+        assert std.sync.wait_clock_ns() == start + 51_593_000
+        let woke = Atomic.new(false)
+        scope {
+            let t = fork {
+                let _ = try sleep(std.time.millis(1))
+                woke.store(true, std.sync.Ordering.SeqCst)
+            }
+            run_until_idle()
+            for _ in 0..3u64 { clock_advance(std.time.nanos(250_000)) }
+            assert !woke.load(std.sync.Ordering.SeqCst)
+            clock_advance(std.time.nanos(250_000))
+            assert woke.load(std.sync.Ordering.SeqCst)
+            t.join_ok()
+        }
+    }
+}
+
+test "bytes that have arrived are read before the clock jumps" {
+    if !std.rt.fiber_supported() { return }
+    provide { std.sys.Host, Tasks = FiberTasks } {
+        clock_pause()
+        let start = std.sync.wait_clock_ns()
+        let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move l)
+        let port = std.sys.Net.local_port(l)?
+        scope {
+            let server = fork {
+                let n = socket_read(l) catch { _ => 0u64 }
+                (n, std.sync.wait_clock_ns())
+            }
+            let client = fork { (try { socket_send(port, 0)? }) is .Ok }
+            let _ = try sleep(std.time.millis(100))
+            let got = server.join_ok()
+            assert client.join_ok()
+            assert got.0 == 5 && got.1 == start
+        }
+        assert std.sync.wait_clock_ns() == start + 100_000_000
+    }
+}
+
+test "with_timeout ends on a paused clock" {
+    if !std.rt.fiber_supported() { return }
+    provide { Tasks = FiberTasks } {
+        clock_pause()
+        let start = std.sync.wait_clock_ns()
+        let ch = std.sync.Channel.new<u64>(1)
+        let got = try { with_timeout(std.time.seconds(30)) { ch.recv() ?? 0 } }
+        assert got is .Err(_)
+        assert std.sync.wait_clock_ns() == start + 30_000_000_000
+        std.sync.Channel.release(move ch)
+    }
+}
+
+test "run_until_idle leaves a blocked task parked and a released one finished" {
+    if !std.rt.fiber_supported() { return }
+    provide { Tasks = FiberTasks } {
+        clock_pause()
+        let start = std.sync.wait_clock_ns()
+        let gate = std.sync.Semaphore.new(0)
+        let done = Atomic.new(0u64)
+        scope {
+            let ts = Vec.new_linear<Task<(), NoError>>()
+            for _ in 0..3u64 {
+                ts.push_linear(fork {
+                    gate.acquire(1)
+                    let _ = done.fetch_add(1, std.sync.Ordering.SeqCst)
+                })
+            }
+            ts.push_linear(fork { let _ = try sleep(std.time.seconds(1)) })
+            assert parked_tasks() == 0
+            run_until_idle()
+            assert parked_tasks() == 4 && done.load(std.sync.Ordering.SeqCst) == 0
+            gate.release(1)
+            run_until_idle()
+            assert parked_tasks() == 3 && done.load(std.sync.Ordering.SeqCst) == 1
+            gate.release(2)
+            run_until_idle()
+            assert parked_tasks() == 1 && done.load(std.sync.Ordering.SeqCst) == 3
+            assert std.sync.wait_clock_ns() == start
+            join_all(move ts)
+        }
+    }
+}
+
+/// `n` tasks that sleep 100 ms: real time taken, in nanoseconds.
+priv fn sleepers(n: u64) -> i64 needs { Tasks } {
+    let real = real_ns()
+    let start = std.sync.wait_clock_ns()
+    let woke = Atomic.new(0u64)
+    scope {
+        let ts = Vec.new_linear<Task<(), NoError>>()
+        for _ in 0..n {
+            ts.push_linear(fork {
+                let _ = try sleep(std.time.millis(100))
+                let _ = woke.fetch_add(1, std.sync.Ordering.Relaxed)
+            })
+        }
+        join_all(move ts)
+    }
+    assert woke.load(std.sync.Ordering.Relaxed) == n
+    assert std.sync.wait_clock_ns() == start + 100_000_000
+    real_ns() - real
+}
+
+test "100,000 tasks sleep 100 ms of a paused clock" {
+    if !std.rt.fiber_supported() { return }
+    provide { Tasks = FiberTasks } {
+        clock_pause()
+        let _ = sleepers(100_000)
+    }
+}
+
+/// Ten tasks that wait in every way a scheduler sees, noting each step: the notes and the digest.
+priv fn seeded_steps(seed: u64) -> (Vec<u64>, u64) needs { Tasks } {
+    fiber_seed(seed)
+    ten_tasks()
+}
+priv fn ten_tasks() -> (Vec<u64>, u64) needs { Tasks } {
+    let log = Mutex.new<Vec<u64>>([])
+    let sem = std.sync.Semaphore.new(2)
+    let ch = std.sync.Channel.new<u64>(1)
+    scope {
+        let ts = Vec.new_linear<Task<(), NoError>>()
+        for i in 0..8u64 {
+            ts.push_linear(fork {
+                note(log, i)
+                fiber_yield()
+                sem.acquire(1)
+                note(log, 100 + i)
+                let _ = try sleep(std.time.millis((i % 3).to_i64()))
+                sem.release(1)
+                let _ = ch.send(i)
+            })
+        }
+        for _ in 0..8u64 { note(log, 200 + (ch.recv() ?? 99)) }
+        let late = try { with_timeout(std.time.millis(5)) { ch.recv() ?? 0 } }
+        note(log, if late is .Err(_) { 1_000 } else { 0 })
+        join_all(move ts)
+    }
+    std.sync.Channel.release(move ch)
+    (Mutex.into_inner(move log), schedule_digest())
+}
+
+test "one seed gives one order and one digest" (seed: u64) {
+    if !std.rt.fiber_supported() { return }
+    provide { Tasks = FiberTasks } {
+        let (steps, digest) = seeded_steps(seed)
+        let (again, same) = seeded_steps(seed)
+        assert digest != 0 && digest == same
+        assert steps == again
+    }
+}
+
+test "1,000 seeds repeat, and give different orders" {
+    if !std.rt.fiber_supported() { return }
+    provide { Tasks = FiberTasks } {
+        let digests: Set<u64> = Set.new()
+        let orders: Set<str> = Set.new()
+        for seed in 0..1_000u64 {
+            let (steps, digest) = seeded_steps(seed)
+            let (_, same) = seeded_steps(seed)
+            assert digest == same
+            let _ = digests.insert(digest)
+            let _ = orders.insert("$steps")
+        }
+        assert digests.len() > 990
+        assert orders.len() > 990
+    }
+}
+
+test "a seed on the thread layer changes nothing" {
+    if std.rt.fiber_gate() { return }
+    provide { Tasks = PoolTasks } {
+        fiber_seed(1)
+        assert fiber_now() == 0
+        scope {
+            let t = fork { fiber_now() }
+            assert t.join_ok() == 0
+        }
+        assert schedule_digest() == 0
+    }
+}
+
+test "a seeded clock starts at the same time in every run" {
+    if !std.rt.fiber_supported() { return }
+    provide { Tasks = FiberTasks } {
+        fiber_seed(5)
+        clock_pause()
+        let start = std.sync.wait_clock_ns()
+        assert start == fiber_now()
+        scope {
+            let t = fork { let _ = try sleep(std.time.seconds(2)) }
+            t.join_ok()
+        }
+        assert std.sync.wait_clock_ns() == start + 2_000_000_000
+        fiber_seed(5)
+        clock_pause()
+        assert std.sync.wait_clock_ns() == start
+    }
+}
+
+test "SimClock and the waits of std share the seeded clock" (seed: u64) {
+    if !std.rt.fiber_supported() { return }
+    provide { SimClock, Tasks = FiberTasks } {
+        fiber_seed(seed)
+        clock_pause()
+        let start = std.sys.Clock.now()
+        assert start == std.sync.wait_clock_ns()
+        scope {
+            let a = fork {
+                std.sys.Clock.sleep(std.time.seconds(3))
+                std.sync.wait_clock_ns()
+            }
+            let b = fork {
+                let _ = try sleep(std.time.seconds(2))
+                std.sys.Clock.now()
+            }
+            assert a.join_ok() == start + 3_000_000_000
+            assert b.join_ok() == start + 2_000_000_000
+        }
+        assert std.sys.Clock.wall().ns == std.sys.Clock.now().to_i64()
+    }
+}
+
+test "a wait outside every scope moves a paused and a seeded clock" (seed: u64) {
+    if !std.rt.fiber_supported() { return }
+    provide { std.sys.Host, Tasks = FiberTasks } {
+        if seed > 1 { fiber_seed(seed) }
+        clock_pause()
+        let real = real_ns()
+        let start = std.sync.wait_clock_ns()
+        let _ = try sleep(std.time.seconds(3600))
+        std.sys.Clock.sleep(std.time.seconds(3600))
+        let gate = std.sync.Semaphore.new(0)
+        assert !gate.acquire_timeout(1, std.time.seconds(3600))
+        assert std.sync.wait_clock_ns() == start + 10_800_000_000_000
+        assert real_ns() - real < 5_000_000_000
+    }
+}
+
+/// Every wait of `std` that takes a time, each 200 ms and with nothing to end it early.
+priv fn timed_waits() needs { Tasks } {
+    let ms: u64 = 200_000_000
+    let d = std.time.millis(200)
+    let ch = std.sync.Channel.new<u64>(1)
+    let sem = std.sync.Semaphore.new(0)
+    let latch = std.sync.Latch.new(1)
+    let flag = std.sync.WaitFlag.new()
+    let start = std.sync.wait_clock_ns()
+    let late: Vec<bool> = [ch.recv_timeout(ms) is .Err(_)]
+    let took: Vec<u64> = [std.sync.wait_clock_ns() - start]
+    late.push(!sem.acquire_timeout(1, d))
+    took.push(std.sync.wait_clock_ns() - start)
+    late.push(!latch.wait_timeout(d))
+    took.push(std.sync.wait_clock_ns() - start)
+    late.push(!flag.wait_timeout(ms))
+    took.push(std.sync.wait_clock_ns() - start)
+    late.push(!flag.wait_cancel(.Some(ms)))
+    took.push(std.sync.wait_clock_ns() - start)
+    late.push(with_deadline(start + 6 * ms) { ch.recv() ?? 0 } is .None)
+    took.push(std.sync.wait_clock_ns() - start)
+    std.sync.Channel.release(move ch)
+    std.sync.WaitFlag.close(move flag)
+    assert late == [true, true, true, true, true, true]
+    assert took == [ms, 2 * ms, 3 * ms, 4 * ms, 5 * ms, 6 * ms]
+}
+
+/// The same for `wait_any`: its timer, then its deadline beside a silent socket.
+priv fn timed_wait_any() -> bool needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let ms: u64 = 200_000_000
+    let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+    defer std.sys.Net.close_quiet(move l)
+    let start = std.sync.wait_clock_ns()
+    let slot = std.sync.IoSlot.new()
+    let timer = slot.timer(start + ms)
+    let first: Option<Option<u32>> = try { std.sync.wait_any(mut slot, [timer], .None)? }
+    let took = std.sync.wait_clock_ns() - start
+    let second: Option<Option<u32>> = try {
+        let quiet = slot.io(l.borrow(), std.sys.Interest.of(.Readable))?
+        std.sync.wait_any(mut slot, [quiet], .Some(start + 2 * ms))?
+    }
+    let took_both = std.sync.wait_clock_ns() - start
+    std.sync.IoSlot.close(move slot)?
+    first is .Some(.Some(0)) && took == ms && second is .Some(.None) && took_both == 2 * ms
+}
+
+test "every timed wait of std ends at its time on a paused and on a seeded clock" (seed: u64) {
+    if !std.rt.fiber_supported() { return }
+    provide { std.sys.Host, Tasks = FiberTasks } {
+        if seed > 1 { fiber_seed(seed) }
+        clock_pause()
+        timed_waits()
+        assert timed_wait_any()?
+        scope {
+            let t = fork {
+                timed_waits()
+                (try { timed_wait_any()? }) is .Ok(true)
+            }
+            assert t.join_ok()
+        }
+    }
+}
+
+/// Adds the time to `log` once `at_ns` has passed, from the scheduler's own task for deadlines.
+priv fn note_at(at_ns: u64, log: Atomic<u64>, body: || -> ()) needs { Tasks } {
+    let job = job_parts(|| -> () { log.store(std.sync.wait_clock_ns(), std.sync.Ordering.SeqCst) })
+    let block = std.rt.fiber_deadline_add(at_ns, job.0, job.1)
+    body()
+    std.rt.fiber_deadline_remove(block)
+}
+
+test "a deadline of the scheduler fires on a paused and on a seeded clock" (seed: u64) {
+    if !std.rt.fiber_supported() { return }
+    provide { Tasks = FiberTasks } {
+        if seed > 1 { fiber_seed(seed) }
+        clock_pause()
+        let start = std.sync.wait_clock_ns()
+        let fired = Atomic.new(0u64)
+        scope {
+            note_at(start + 7_000_000, fired) { let _ = try sleep(std.time.millis(10)) }
+            note_at(start + 60_000_000, fired) { let _ = try sleep(std.time.millis(10)) }
+        }
+        assert fired.load(std.sync.Ordering.SeqCst) == start + 7_000_000
+        assert std.sync.wait_clock_ns() == start + 20_000_000
+    }
+}
+
+priv fn socket_read(l: std.os.Fd) -> u64 needs { std.sys.Net } fails { std.sys.IoError } {
+    let c = std.sys.Net.accept(l)?
+    defer std.sys.Net.close_quiet(move c)
+    let b = std.bytes.Bytes.new()
+    std.sys.Net.recv_upto(c, mut b, 16)?
+}
+
+/// Connects, waits `secs` seconds and sends 5 bytes.
+priv fn socket_send(port: u16, secs: i64) needs { Tasks, std.sys.Net } fails { std.sys.IoError } {
+    let c = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move c)
+    let _ = try sleep(std.time.seconds(secs))
+    let b = std.bytes.Bytes.new()
+    b.push_str("hello")
+    std.sys.Net.send(c, b)?
+}
+
+test "a socket carries bytes while the clock is paused and while it is seeded" (seed: u64) {
+    if !std.rt.fiber_supported() { return }
+    provide { std.sys.Host, Tasks = FiberTasks } {
+        if seed > 1 { fiber_seed(seed) }
+        clock_pause()
+        let start = std.sync.wait_clock_ns()
+        let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move l)
+        let port = std.sys.Net.local_port(l)?
+        scope {
+            let server = fork { socket_read(l) catch { _ => 0u64 } }
+            let client = fork { (try { socket_send(port, 1)? }) is .Ok }
+            let got = server.join_ok()
+            let sent = client.join_ok()
+            assert got == 5 && sent
+        }
+        assert std.sync.wait_clock_ns() == start + 1_000_000_000
+    }
+}
+
+test "a recorded run is replayed without its seed" (seed: u64) {
+    if !std.rt.fiber_supported() { return }
+    provide { Tasks = FiberTasks } {
+        record_schedule(seed)
+        let (steps, digest) = ten_tasks()
+        let order = recorded_schedule()
+        replay_schedule(order)
+        let (again, same) = ten_tasks()
+        assert steps == again && digest == same
+        assert !schedule_diverged()
+    }
+}
+
+test "par_map takes the same turns under one seed" (seed: u64) {
+    if !std.rt.fiber_supported() { return }
+    provide { Tasks = FiberTasks } {
+        let items: Vec<u64> = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+        let digests: Set<u64> = Set.new()
+        for _ in 0..3u64 {
+            fiber_seed(seed)
+            clock_pause()
+            let out = par_map(items.view_of(), |x: u64| -> u64 {
+                fiber_yield()
+                x * 2
+            })
+            assert out[11] == 24
+            let _ = digests.insert(schedule_digest())
+        }
+        assert digests.len() == 1
+    }
+}
+
+test "a replay that does not fit the program says so" {
+    if !std.rt.fiber_supported() { return }
+    provide { Tasks = FiberTasks } {
+        record_schedule(3)
+        let _ = ten_tasks()
+        replay_schedule(recorded_schedule())
+        // Two tasks where the recorded program had ten: slot numbers past them cannot be followed.
+        scope {
+            let a = fork { fiber_yield() }
+            let b = fork { fiber_yield() }
+            a.join_ok()
+            b.join_ok()
+        }
+        assert schedule_diverged()
+    }
+}
+
+// Each of the next tests works on the thread first. Whatever that leaves behind must not reach what follows.
+
+/// Four tasks that only yield beside `waits` waits that end at once: enough of them to spend the yield budget.
+priv fn spenders(waits: u64) -> (Vec<u64>, u64) needs { Tasks } {
+    let log = Mutex.new<Vec<u64>>([])
+    scope {
+        let ts = Vec.new_linear<Task<(), NoError>>()
+        for i in 0..4u64 {
+            ts.push_linear(fork {
+                for k in 0..5u64 {
+                    note(log, i * 10 + k)
+                    fiber_yield()
+                }
+            })
+        }
+        spend(waits)
+        note(log, 999)
+        join_all(move ts)
+    }
+    (Mutex.into_inner(move log), schedule_digest())
+}
+priv fn spend(waits: u64) needs { Tasks } { for _ in 0..waits { let _ = try sleep(std.time.nanos(0)) } }
+
+/// How many tasks wait, asked inside a deadline that is not reached.
+priv fn parked_in_deadline() -> u64 needs { Tasks } { with_deadline<u64>(std.sync.wait_clock_ns() + 1_000_000_000) { parked_tasks() } ?? 77 }
+
+/// Leaves ended tasks, a deadline that was reached, a clock that moved and part of the budget spent.
+priv fn use_the_thread() needs { Tasks } {
+    scope {
+        let ts = Vec.new_linear<Task<(), NoError>>()
+        for i in 0..30u64 { ts.push_linear(fork { let _ = try sleep(std.time.nanos(i % 3)) }) }
+        join_all(move ts)
+    }
+    let cut = with_deadline<()>(std.sync.wait_clock_ns() + 1_000) { let _ = try sleep(std.time.seconds(5)) }
+    assert cut is .None
+    spend(100)
+}
+
+test "parked_tasks leaves out the task that runs deadlines, on a stack used before" {
+    if !std.rt.fiber_supported() { return }
+    provide { Tasks = FiberTasks } {
+        clock_pause()
+        scope {
+            for _ in 0..4u64 {
+                let t = fork { () }
+                t.join_ok()
+            }
+            assert parked_in_deadline() == 0
+        }
+    }
+}
+
+test "parked_tasks counts the one sleeper beside the first deadline" {
+    if !std.rt.fiber_supported() { return }
+    provide { Tasks = FiberTasks } {
+        clock_pause()
+        scope {
+            let sleeper = fork { let _ = try sleep(std.time.seconds(5)) }
+            let short = fork { () }
+            short.join_ok()
+            assert parked_in_deadline() == 1
+            sleeper.join_ok()
+        }
+    }
+}
+
+test "one seed gives one digest whatever budget the thread had spent" {
+    if !std.rt.fiber_supported() { return }
+    provide { Tasks = FiberTasks } {
+        fiber_seed(5)
+        clock_pause()
+        let (steps, digest) = spenders(50)
+        spend(100)
+        fiber_seed(5)
+        let (again, same) = spenders(50)
+        assert digest == same
+        assert steps == again
+    }
+}
+
+test "a replay follows its recording whatever budget the thread had spent" {
+    if !std.rt.fiber_supported() { return }
+    provide { Tasks = FiberTasks } {
+        record_schedule(11)
+        let (steps, digest) = spenders(100)
+        let order = recorded_schedule()
+        spend(100)
+        replay_schedule(order)
+        let (again, same) = spenders(100)
+        assert !schedule_diverged()
+        assert steps == again
+        assert digest == same
+    }
+}
+
+/// The run on a thread of its own is the measure: the same seed must give it on a thread with a past.
+test "digest, replay and parked_tasks do not depend on what the thread did before" (seed: u64) {
+    if !std.rt.fiber_supported() { return }
+    provide { Tasks = FiberTasks } {
+        clock_pause()
+        // A paused clock first, then an earlier seed, then the runs that are compared.
+        use_the_thread()
+        scope { assert parked_in_deadline() == 0 }
+        fiber_seed(seed)
+        let (steps, digest) = spenders(100)
+        let (ten, ten_digest) = ten_tasks()
+        for other in 0..3u64 {
+            fiber_seed(seed ^ (other + 1))
+            use_the_thread()
+            spend(other * 40)
+            record_schedule(seed)
+            scope { assert parked_in_deadline() == 0 }
+            record_schedule(seed)
+            let (again, same) = spenders(100)
+            assert digest == same && steps == again
+            let (ten_again, ten_same) = ten_tasks()
+            assert ten_digest == ten_same && ten == ten_again
+            let order = recorded_schedule()
+            use_the_thread()
+            replay_schedule(order)
+            let (replayed, replay_digest) = spenders(100)
+            assert !schedule_diverged()
+            assert digest == replay_digest && steps == replayed
+        }
+    }
+}
+
+test "a seed is taken after a deadline whose task has not run yet" {
+    if !std.rt.fiber_supported() { return }
+    provide { Tasks = FiberTasks } {
+        clock_pause()
+        assert parked_in_deadline() == 0
+        let (steps, digest) = seeded_steps(3)
+        let (again, same) = seeded_steps(3)
+        assert digest == same && steps == again
+    }
+}
+
+test "clock_advance returns once a block it cut has ended, with and without a seed" (seed: u64) {
+    if !std.rt.fiber_supported() { return }
+    provide { Tasks = FiberTasks } {
+        if seed % 2 == 1 { fiber_seed(seed) }
+        clock_pause()
+        let cut = Atomic.new(false)
+        scope {
+            let at = std.sync.wait_clock_ns() + 1_000_000
+            let t = fork {
+                let _ = with_deadline<()>(at) { let _ = try sleep(std.time.seconds(3600)) }
+                cut.store(true, std.sync.Ordering.SeqCst)
+            }
+            run_until_idle()
+            clock_advance(std.time.millis(2))
+            assert cut.load(std.sync.Ordering.SeqCst)
+            t.join_ok()
+        }
+    }
+}
+
+/// `run`, in a process of its own, must end in a trap that names `what`.
+priv fn traps(what: str, run: || -> ()) needs { std.test.Asserts } {
+    if !std.rt.fiber_supported() { return }
+    provide { std.os.Libc, std.test.TrapChild } { std.test.expect_trap_msg(what, run) }
+}
+
+test "clock_advance traps on a running clock" {
+    provide { Tasks = FiberTasks } {
+        traps("the_clock_is_not_paused", || { clock_advance(std.time.millis(1)) })
+    }
+}
+
+test "clock_pause traps after a fork, on one scheduler and on several" {
+    provide { Tasks = FiberTasks } {
+        traps("test_mode_must_start_before_the_first_fork", || {
+            scope {
+                let t = fork { fiber_yield() }
+                clock_pause()
+                t.join_ok()
+            }
+        })
+    }
+}
+
+test "clock_pause traps in a forked task on threads, and works there before any fork" {
+    provide { Tasks = PoolTasks } {
+        traps("test_mode_must_start_before_the_first_fork", || {
+            scope {
+                let t = fork { clock_pause() }
+                t.join_ok()
+            }
+        })
+        clock_pause()
+        let t0 = std.sync.wait_clock_ns()
+        let _ = try sleep(std.time.seconds(3600))
+        assert std.sync.wait_clock_ns() - t0 >= 3_600_000_000_000
+    }
+}
+
+test "fiber_seed traps after a fork" {
+    provide { Tasks = FiberTasks } {
+        traps("test_mode_must_start_before_the_first_fork", || {
+            scope {
+                let t = fork { fiber_yield() }
+                fiber_seed(1)
+                t.join_ok()
+            }
+        })
+    }
+}
+
+/// A fork that has not run yet is in no count of started tasks. `again` starts the second run over it.
+priv fn restart_over_a_fork(again: || -> ()) needs { std.test.Asserts, Tasks } {
+    traps("test_mode_must_start_before_the_first_fork", || {
+        fiber_seed(1)
+        clock_pause()
+        scope {
+            let t = fork { () }
+            again()
+            t.join_ok()
+        }
+    })
+}
+
+test "a second seed, recording or replay traps while a fork has not run yet" {
+    provide { Tasks = FiberTasks } {
+        restart_over_a_fork(|| { fiber_seed(2) })
+        restart_over_a_fork(|| { record_schedule(2) })
+        restart_over_a_fork(|| { replay_schedule(Schedule { choices: [] }) })
+        // After a deadline, whose task stands in the queue as well.
+        traps("test_mode_must_start_before_the_first_fork", || {
+            clock_pause()
+            scope {
+                let t = fork { () }
+                let _ = with_deadline<()>(std.sync.wait_clock_ns() + 1_000) { fiber_seed(2) }
+                t.join_ok()
+            }
+        })
+    }
+}
+
+test "a seed inside an open deadline traps, on the first deadline and on a later one" {
+    provide { Tasks = FiberTasks } {
+        for used in [false, true] {
+            traps("a_seeded_run_must_start_outside_every_deadline", || {
+                clock_pause()
+                if used { use_the_thread() }
+                let _ = with_deadline<()>(std.sync.wait_clock_ns() + 1_000) { fiber_seed(2) }
+            })
+        }
+    }
+}
+
+test "run_until_idle traps outside test mode" {
+    provide { Tasks = FiberTasks } {
+        traps("run_until_idle_needs_test_mode", || { scope { run_until_idle() } })
+    }
+}
+
+/// In a seeded run a task that waits in `body` for ever ends the process: no hidden timer keeps the clock going.
+priv fn stuck(body: || -> ()) needs { std.test.Asserts, Tasks } {
+    traps("every_task_waits_and_no_deadline_is_left", || {
+        fiber_seed(1)
+        scope {
+            let t = fork { fiber_yield() }
+            body()
+            t.join_ok()
+        }
+    })
+}
+
+test "a seeded run in which every task waits traps" {
+    provide { Tasks = FiberTasks } {
+        stuck(|| { std.sync.Semaphore.new(0).acquire(1) })
+        stuck(|| { std.sync.Latch.new(1).wait() })
+        stuck(|| { let _ = std.sync.Barrier.new(2).wait() })
+        stuck(|| { let _ = std.sync.WaitFlag.new().wait_cancel(.None) })
+        stuck(|| {
+            let ch = std.sync.Channel.new<u64>(1)
+            let _ = ch.recv() ?? 0
+            std.sync.Channel.release(move ch)
+        })
+    }
+}
+
+/// Sleeps `n` times whether or not it is cancelled, as a loop does that takes a cancel for a failure to try again after.
+priv fn deaf(n: u64) needs { Tasks } { for _ in 0..n { sleep(std.time.millis(10)) catch { _ => () } } }
+
+/// Cancels a task that then sleeps `n` times more, beside one that waits for the clock.
+priv fn cancel_deaf(n: u64) needs { Tasks } {
+    scope {
+        let t = fork { sleep(std.time.millis(1000)) catch { _ => () }; deaf(n) }
+        sleep(std.time.millis(15)) catch { _ => () }
+        t.cancel()
+    }
+}
+
+test "a cancelled task that goes on waiting for ever traps on a seeded and on a paused clock" {
+    provide { Tasks = FiberTasks } {
+        traps("a_cancelled_task_goes_on_waiting_and_the_clock_stands_still", || { fiber_seed(1); cancel_deaf(std.u64.MAX) })
+        traps("a_cancelled_task_goes_on_waiting_and_the_clock_stands_still", || { clock_pause(); cancel_deaf(std.u64.MAX) })
+    }
+}
+
+test "a cancelled task may make a million waits at one time, and as many again in the next run" {
+    if !std.rt.fiber_supported() { return }
+    provide { Tasks = FiberTasks } {
+        for seed in 0..10u64 { fiber_seed(seed); cancel_deaf(1_000_000) }
+    }
+}
+
+test "waits of a task that is not cancelled do not count, however many it makes at one time" {
+    if !std.rt.fiber_supported() { return }
+    provide { Tasks = FiberTasks } {
+        clock_pause()
+        scope { let t = fork { for _ in 0..10_000_000u64 { sleep(std.time.millis(0)) catch { _ => () } } }; t.join_ok() }
+    }
+}
+
+/// The id of the thread that runs this.
+priv fn thread_here() -> u64 = @intrinsic("current_tid");
+
+test "a blocking call runs on the tasks' own thread on a paused and on a seeded clock" (seed: u64) {
+    if !std.rt.fiber_supported() { return }
+    provide { Tasks = FiberTasks } {
+        for seeded in [false, true] {
+            if seeded { fiber_seed(seed) } else { clock_pause() }
+            let here = thread_here()
+            scope {
+                let a = fork { blocking() { thread_here() } }
+                let b = fork { try blocking_cancel() { thread_here() } }
+                assert a.join_ok() == here
+                assert b.join_ok() is .Ok(id) && id == here
+            }
+        }
+    }
+}
+
+test "what a blocking call sets for its task ends with the call, on a helper and on a stopped clock" {
+    provide { Tasks = PoolTasks } {
+        let key = LocalKey.new()
+        for stopped in [false, true] {
+            if stopped { clock_pause() }
+            local_set(key, 1)
+            assert blocking() { let seen = local_get(key); local_set(key, 2); seen } == 1
+            assert local_get(key) == 1
+            if !std.rt.fiber_gate() || !std.rt.fiber_supported() { break }
+        }
+    }
+}
+
+/// Whether the task beside a blocking call ran before the call's block did, and the digest of the run.
+priv fn beside_blocking(seed: u64, cancellable: bool) -> (bool, u64) needs { Tasks } {
+    fiber_seed(seed)
+    clock_pause()
+    let went = Atomic.new(false)
+    let saw = scope {
+        let call = fork {
+            if cancellable { match try blocking_cancel() { went.load(std.sync.Ordering.SeqCst) } { .Ok(x) => x, .Err(_) => false } }
+            else { blocking() { went.load(std.sync.Ordering.SeqCst) } }
+        }
+        let beside = fork { went.store(true, std.sync.Ordering.SeqCst) }
+        beside.join_ok()
+        call.join_ok()
+    }
+    (saw, schedule_digest())
+}
+
+test "a seed picks what happens between asking for a blocking call and its start" {
+    if !std.rt.fiber_supported() { return }
+    provide { Tasks = FiberTasks } {
+        for cancellable in [false, true] {
+            let before: u64 = 0
+            for seed in 0..40u64 {
+                let one = beside_blocking(seed, cancellable)
+                assert beside_blocking(seed, cancellable) == one
+                if one.0 { before += 1 }
+            }
+            assert before > 0 && before < 40
+        }
+    }
+}
+
+test "in a seeded run a cancel before a blocking call has started keeps it from running" {
+    if !std.rt.fiber_supported() { return }
+    provide { Tasks = FiberTasks } {
+        let kept: u64 = 0
+        let asked: u64 = 0
+        for seed in 0..40u64 {
+            fiber_seed(seed)
+            clock_pause()
+            let ran = Atomic.new(false)
+            let waits = Atomic.new(false)
+            scope {
+                let call = fork {
+                    waits.store(true, std.sync.Ordering.SeqCst)
+                    (try blocking_cancel() { ran.store(true, std.sync.Ordering.SeqCst) }) is .Ok(_)
+                }
+                fiber_yield()
+                // Only a cancel that finds the call asked for says anything about the call's own wait.
+                let late = waits.load(std.sync.Ordering.SeqCst) && !ran.load(std.sync.Ordering.SeqCst)
+                Tasks.cancel(scope_token())
+                let answered = call.join_ok()
+                assert answered == ran.load(std.sync.Ordering.SeqCst)
+                if late { asked += 1; if !answered { kept += 1 } }
+            }
+        }
+        assert asked > 0 && kept == asked
+    }
+}
+
+test "test mode refuses a scope of threads" {
+    if std.rt.fiber_gate() { return }
+    provide { Tasks = FiberTasks } {
+        traps("test_mode_refuses_other_threads", || {
+            clock_pause()
+            provide { Tasks = PoolTasks } {
+                scope {
+                    let t = fork { () }
+                    t.join_ok()
+                }
+            }
+        })
+    }
+}
+
+// ---- A deadlock --------------------------------------------------------------------------------
+
+/// Two tasks, each waiting for the other.
+priv fn wait_for_each_other() needs { Tasks } {
+    scope {
+        let a = std.sync.Latch.new(1)
+        let b = std.sync.Latch.new(1)
+        let t = fork { a.wait(); b.count_down() }
+        let u = fork { b.wait(); a.count_down() }
+        t.join_ok()
+        u.join_ok()
+    }
+}
+
+/// A connection that carries a byte and is closed: the scheduler watches descriptors from then on.
+priv fn use_a_socket() needs { Tasks } {
+    provide { std.sys.Host } {
+        try {
+            let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+            defer std.sys.Net.close_quiet(move l)
+            let port = std.sys.Net.local_port(l)?
+            scope {
+                let server = fork { socket_read(l) catch { _ => 0u64 } }
+                let client = fork { (try { socket_send(port, 0)? }) is .Ok }
+                let _ = server.join_ok()
+                let _ = client.join_ok()
+            }
+        } catch { _ => () }
+    }
+}
+
+test "a deadlock ends the run within a second and lists both tasks" {
+    if !std.rt.fiber_supported() { return }
+    provide { Tasks = FiberTasks, std.os.Libc, std.test.TrapChild } {
+        for seeded in [false, true] {
+            for socket in [false, true] {
+                let from = real_ns()
+                let (status, text) = std.test.child_report(|| {
+                    if seeded { fiber_seed(1) }
+                    clock_pause()
+                    if socket { use_a_socket() }
+                    wait_for_each_other()
+                })?
+                let took = real_ns() - from
+                assert (status & 127) == 0 && ((status >> 8) & 255) == 101
+                assert text.contains("blood: deadlock: every task waits")
+                assert text.contains("every_task_waits_and_no_deadline_is_left")
+                // One line for each task, and one for the scope that waits for the first.
+                assert text.split(" waits for a word at ").len() == 3
+                assert text.contains("scope of thread ") && text.contains(" listed 3 tasks")
+                assert took < 1_000_000_000
+            }
+        }
+    }
+}
+
+test "a wait outside every scope that nothing can end traps on a paused clock" {
+    provide { Tasks = FiberTasks } {
+        traps("every_task_waits_and_no_deadline_is_left", || { clock_pause(); std.sync.Latch.new(1).wait() })
+    }
+}
+
+priv fn shell(script: str) -> std.sys.Command {
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, script)
+    cmd
+}
+
+/// What the first read of a child's output brings: a wait on a descriptor, with no time limit.
+priv fn first_byte(script: str) -> u64 needs { std.sys.Process } fails { std.sys.IoError } {
+    let c = std.sys.spawn_io(shell(script), std.sys.SpawnOptions.piped())?
+    let b = std.bytes.Bytes.new()
+    let got = c.read_stdout_some(mut b) catch { std.sys.IoError { .. } => 0 }
+    c.abort()
+    got
+}
+
+test "a wait for a child's output is no deadlock, however long the child takes" {
+    if !std.rt.fiber_supported() { return }
+    provide { Tasks = FiberTasks, std.sys.Host } {
+        clock_pause()
+        scope {
+            let t = fork { try { std.sys.Process.run(shell("sleep 0.8; printf done"))?.stdout == "done" } catch { _ => false } }
+            assert t.join_ok()
+            let u = fork { try { first_byte("sleep 0.8; printf x; sleep 5")? } catch { _ => 0 } }
+            assert u.join_ok() == 1
+        }
+    }
+}
+
+/// Waits in one `wait_any` for a connection and for a queue of this process, an inbox or a channel. The connection comes
+/// from a process that takes its time. The task then waits on the slot's own word, which the descriptor is linked to.
+priv fn connection_beside(channel: bool, rx: std.sync.Receiver<u64>) -> Option<u32> needs { std.sys.Net, std.sys.Poll, std.sys.Process } fails { std.sys.IoError, Cancelled } {
+    let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+    defer std.sys.Net.close_quiet(move l)
+    let port = std.sys.Net.local_port(l)?
+    let slot = std.sync.IoSlot.new()
+    defer { let _ = try { std.sync.IoSlot.close(move slot)? } }
+    let conn = slot.io(l.borrow(), std.sys.Interest.of(.Readable))?
+    let ch = slot.chan(rx)
+    defer { let _ = slot.remove_chan(move ch) }
+    let queue = if channel { ch.source() } else { slot.inbox() }
+    let cmd = std.sys.command("/bin/bash")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "sleep 0.8; exec 3<>/dev/tcp/127.0.0.1/${port}; sleep 0.2")
+    let c = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    defer c.abort()
+    std.sync.wait_any(mut slot, [conn, queue], .None)?
+}
+
+priv fn wait_for_a_connection(channel: bool) -> Option<u32> needs { std.sys.Net, std.sys.Poll, std.sys.Process } {
+    let items = std.sync.Channel.unbounded<u64>()
+    defer std.sync.Channel.release<u64>(move items)
+    items.with_receiver(|rx: std.sync.Receiver<u64>| -> Option<u32> { try { connection_beside(channel, rx)? } catch { _ => .None } })
+}
+
+test "a wait for a connection beside an inbox or a channel is no deadlock, on a paused and on a seeded clock" {
+    if !std.rt.fiber_supported() { return }
+    provide { Tasks = FiberTasks, std.sys.Host, std.os.Libc, std.test.TrapChild } {
+        for seeded in [false, true] {
+            for channel in [false, true] {
+                let (status, text) = std.test.child_report(|| {
+                    if seeded { fiber_seed(3) }
+                    clock_pause()
+                    scope {
+                        let t = fork { wait_for_a_connection(channel) }
+                        assert t.join_ok() is .Some(0)
+                    }
+                    // The link is gone with the wait, so it hides no deadlock after it.
+                    wait_for_each_other()
+                })?
+                assert (status & 127) == 0 && ((status >> 8) & 255) == 101
+                assert text.contains("every_task_waits_and_no_deadline_is_left")
+                assert text.contains(" listed 3 tasks")
+            }
+        }
+    }
+}
+
+test "a wait for a task of a real thread is no deadlock: it is told once, and goes on" {
+    if !std.rt.fiber_supported() || std.rt.fiber_gate() { return }
+    provide { std.os.Libc, std.test.TrapChild } {
+        let (status, text) = std.test.child_report(|| {
+            provide { Tasks = PoolTasks } {
+                scope {
+                    let go = std.sync.Latch.new(1)
+                    let t = fork { let _ = try sleep(std.time.millis(900)); go.count_down() }
+                    clock_pause()
+                    go.wait()
+                    t.join_ok()
+                }
+            }
+        })?
+        assert status == 0
+        assert text.split("another thread may still wake one").len() == 2
+        assert !text.contains("deadlock")
+    }
+}
+
+// ---- The cost of a task ------------------------------------------------------------------------
+
+/// The real time of the quickest of ten rounds of `n` tasks that all wait at one time.
+priv fn quickest_round(n: u64) -> i64 needs { Tasks } {
+    let best = std.i64.MAX
+    for _ in 0..10u64 {
+        let from = real_ns()
+        scope {
+            let ts: Vec<Task<(), NoError>> = Vec.new_linear<Task<(), NoError>>()
+            for _ in 0..n { ts.push_linear(move fork { fiber_yield() }) }
+            join_all(move ts)
+        }
+        best = std.num.min<i64>(best, real_ns() - from)
+    }
+    best
+}
+
+test "a task costs a seeded run the same after 30,000 at one time have ended" {
+    if !std.rt.fiber_supported() { return }
+    provide { Tasks = FiberTasks } {
+        fiber_seed(1)
+        let before = quickest_round(1_000)
+        scope {
+            let ts: Vec<Task<(), NoError>> = Vec.new_linear<Task<(), NoError>>()
+            for _ in 0..30_000u64 { ts.push_linear(move fork { fiber_yield() }) }
+            join_all(move ts)
+        }
+        assert quickest_round(1_000) < before * 3
+    }
+}
+
+// ---- A clock for a tree of tasks ---------------------------------------------------------------
+
+priv const SECOND_NS: u64 = 1_000_000_000
+
+/// What the clock of the calling task shows after a sleep of `secs` seconds.
+priv fn slept(secs: i64) -> u64 needs { Tasks } {
+    let _ = try sleep(std.time.seconds(secs))
+    std.sync.wait_clock_ns()
+}
+
+/// [[slept]] in a task of its own.
+priv fn child_slept(secs: i64) -> u64 needs { Tasks } { scope { let t = fork { slept(secs) }; t.join_ok() } }
+
+/// When a sleep of 100 s in a task of its own ends that has a deadline after `secs` seconds.
+priv fn child_cut(secs: u64) -> u64 needs { Tasks } {
+    let at = std.sync.wait_clock_ns() + secs * SECOND_NS
+    let _ = with_deadline<()>(at) { let _ = child_slept(100) }
+    std.sync.wait_clock_ns()
+}
+
+test "two trees with clocks 5 s apart each read their own time" {
+    if !std.rt.fiber_supported() { return }
+    provide { Tasks = FiberTasks } {
+        for seed in [0u64, 7] {
+            if seed != 0 { fiber_seed(seed) }
+            clock_pause()
+            let start = std.sync.wait_clock_ns()
+            let ahead = TreeClock.new(std.time.seconds(5))
+            scope {
+                let a = fork { child_slept(2) }
+                let b = fork { ahead.run() { child_slept(1) } }
+                let read = a.join_ok()
+                assert read == start + 2 * SECOND_NS
+                read = b.join_ok()
+                assert read == start + 6 * SECOND_NS
+            }
+            // The clocks move together, and `run` gives the caller its own back.
+            assert std.sync.wait_clock_ns() == start + 2 * SECOND_NS
+            let there = ahead.run() { std.sync.wait_clock_ns() }
+            assert there == start + 7 * SECOND_NS
+            clock_advance(std.time.seconds(1))
+            assert std.sync.wait_clock_ns() == start + 3 * SECOND_NS
+        }
+    }
+}
+
+test "freezing one clock stops the timers of its tree only, and they go on with what was left" {
+    if !std.rt.fiber_supported() { return }
+    provide { Tasks = FiberTasks } {
+        for seed in [0u64, 7] {
+            if seed != 0 { fiber_seed(seed) }
+            clock_pause()
+            let start = std.sync.wait_clock_ns()
+            let node = TreeClock.new(std.time.seconds(5))
+            let ended = std.sync.Atomic.new<u64>(0)
+            scope {
+                let sleeper = fork { let at = node.run() { child_slept(10) }; let _ = ended.fetch_add(1, .SeqCst); at }
+                let cut = fork { let at = node.run() { child_cut(4) }; let _ = ended.fetch_add(1, .SeqCst); at }
+                // Both begin their waits before the clock moves.
+                run_until_idle()
+                clock_advance(std.time.seconds(1))
+                node.freeze()
+                // One is set while the clock stands.
+                let later = fork { node.run() { child_slept(2) } }
+                for secs in [3i64, 1, 2] { let _ = slept(secs) }
+                // 7 s have passed for the others, and 1 s for the node.
+                assert std.sync.wait_clock_ns() == start + 7 * SECOND_NS
+                let there = node.run() { std.sync.wait_clock_ns() }
+                assert there == start + 6 * SECOND_NS
+                assert ended.load(.SeqCst) == 0
+                node.thaw()
+                let read = later.join_ok()
+                assert read == start + 8 * SECOND_NS
+                read = cut.join_ok()
+                assert read == start + 9 * SECOND_NS
+                assert std.sync.wait_clock_ns() == start + 10 * SECOND_NS
+                read = sleeper.join_ok()
+                assert read == start + 15 * SECOND_NS
+                assert std.sync.wait_clock_ns() == start + 16 * SECOND_NS
+            }
+        }
+    }
+}
+
+test "many timers of two trees keep their order when one clock is stopped and goes on" {
+    if !std.rt.fiber_supported() { return }
+    provide { Tasks = FiberTasks } {
+        clock_pause()
+        let start = std.sync.wait_clock_ns()
+        let node = TreeClock.new(std.time.seconds(5))
+        // Sleeps of 1 to 101 s in no order, every other one in the node.
+        let woke = Mutex.new<Vec<u64>>([])
+        scope {
+            let ts: Vec<Task<(), NoError>> = Vec.new_linear<Task<(), NoError>>()
+            for i in 1..=100u64 {
+                let secs = ((i * 37) % 101).to_i64() + 1
+                ts.push_linear(move fork {
+                    if i % 2 == 0 { let _ = node.run() { slept(secs) } } else { let _ = slept(secs) }
+                    note(woke, std.sync.wait_clock_ns())
+                })
+            }
+            run_until_idle()
+            node.freeze()
+            clock_advance(std.time.millis(20_500))
+            node.thaw()
+            join_all(move ts)
+        }
+        let got = woke.into_inner()
+        assert got.len() == 100
+        // Those of the others that came due while the clock was moved all see its new time.
+        let want: Vec<u64> = []
+        for i in 1..=100u64 {
+            let at = start + ((i * 37) % 101 + 1) * SECOND_NS
+            want.push(if i % 2 == 0 { at + 20_500_000_000 } else { std.num.max<u64>(at, start + 20_500_000_000) })
+        }
+        want.sort()
+        assert got == want
+    }
+}
+
+test "a clock behind its parent's keeps its distance, and never shows zero" {
+    if !std.rt.fiber_supported() { return }
+    provide { Tasks = FiberTasks } {
+        for seed in [0u64, 7] {
+            if seed != 0 { fiber_seed(seed) }
+            clock_pause()
+            let start = std.sync.wait_clock_ns()
+            let late = TreeClock.new(std.time.millis(-300))
+            let read = late.run() { child_slept(4) }
+            assert read == start + 4 * SECOND_NS - 300_000_000
+            let first = TreeClock.new(std.time.Duration { ns: std.i64.MIN })
+            read = first.run() { std.sync.wait_clock_ns() }
+            assert read == 1
+            read = first.run() { child_slept(3) }
+            assert read == 1 + 3 * SECOND_NS
+        }
+    }
+}
+
+test "a deadline that has passed when it is set on a stopped clock cuts the first wait" {
+    provide { Tasks = FiberTasks } {
+        clock_pause()
+        let node = TreeClock.new(std.time.seconds(5))
+        node.freeze()
+        scope {
+            let t = fork { node.run() {
+                let at = std.sync.wait_clock_ns() - 1
+                with_deadline_strict<()>(at) { let _ = try sleep(std.time.seconds(5)) } is .None
+            } }
+            assert t.join_ok()
+        }
+    }
+}
+
+test "a deadlock is told though a frozen clock holds a timer" {
+    provide { Tasks = FiberTasks } {
+        traps("every_task_waits_and_no_deadline_is_left", || {
+            clock_pause()
+            let node = TreeClock.new(std.time.seconds(0))
+            node.freeze()
+            let _ = node.run() { child_slept(1) }
+        })
+    }
+}
+
+test "a clock for a tree needs a stopped clock" {
+    provide { Tasks = FiberTasks } {
+        traps("the_clock_is_not_paused", || { scope { let _ = TreeClock.new(std.time.seconds(1)) } })
+    }
+}

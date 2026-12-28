@@ -1,0 +1,24 @@
+/// Translated from tests/signal_notify_both.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 1 test: 1 translated, 0 dropped. The head of `signal_helpers_tests.blood` says what stands for Tokio's calls and why each
+/// body runs in a child process.
+///
+/// Skipped for now: on Linux a signal goes to one watcher, whichever reads first. In Tokio every stream gets it.
+namespace myaku_tokio_tests
+
+@skip("needs every watcher to hear a signal: on Linux the first of two watchers that reads it takes it away from the other")
+test "signal_notify_both: notify_both" {
+    provide { std.sys.Host, std.os.Libc, std.test.TrapChild, std.tasks.PoolTasks } {
+        std.r#test.expect_clean() {
+            scope {
+                let one = signal_open(.Usr2)
+                let two = signal_open(.Usr2)
+                signal_send(.Usr2)
+                assert signal_next(one) is .Some(std.sys.Signal.Usr2)
+                assert signal_next(two) is .Some(std.sys.Signal.Usr2)
+                signal_close(move one)
+                signal_close(move two)
+            }
+        }
+    }
+}

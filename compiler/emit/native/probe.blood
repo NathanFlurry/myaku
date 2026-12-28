@@ -459,6 +459,7 @@ priv fn native_jobs_with_proof_snapshot(
             confine_root: plan.sources[idx].confine_root.clone(),
         })
     }
+    if sys && mode is .EmitBuild { blood.store_v2.last_use_mark(plan.objs_dir, [blood.drive_core.path_basename(j.obj) for j in jobs]) }
     let snap = NativeProofSnapshot { jobs, spawned_probes }
     if !(mode is .ProofSnapshot) || !sys { return snap }
     let any_dt = false

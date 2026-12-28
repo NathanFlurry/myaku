@@ -1,0 +1,62 @@
+/// The rows of the select. Rule 3 of the other rows waits with it as well.
+namespace myaku_tokio_tests.matrix
+
+pub fn select_rows() -> Vec<str> { ["myaku.Select.wait".clone(), "myaku.Select.wait_fair".clone(), "myaku.Select.wait_random".clone(), "myaku.Select.wait_until".clone()] }
+
+priv fn select_hit(name: str, mut sel: myaku.Select) -> Option<myaku.Arm> needs { std.sys.Poll } fails { std.tasks.Cancelled } {
+    let seed: u64 = 1
+    let hit: Option<myaku.Arm> = if name == "myaku.Select.wait" { .Some(sel.wait()?) }
+        else if name == "myaku.Select.wait_fair" { .Some(sel.wait_fair()?) }
+        else if name == "myaku.Select.wait_random" { .Some(sel.wait_random(mut seed)?) }
+        else { sel.wait_until(.Some(std.sync.wait_clock_ns() + 3_600_000_000_000))? }
+    hit
+}
+/// Waits for one item with a select of its own. The item, if one was taken, and whether the select still held one after a cancel.
+priv fn select_take(name: str, rx: std.sync.Receiver<u64>) -> (Got, Option<u64>) needs { std.sys.Poll } {
+    let sel = myaku.Select.new()
+    let quiet = sel.signal()
+    let from = sel.recv<u64>(rx)
+    let got = Got.Cut
+    let item: Option<u64> = .None
+    match (try select_hit(name, mut sel)) {
+        .Ok(hit) => if hit == .Some(from.arm()) {
+            match sel.take<u64>(from) { .Ok(v) => { got = .Ready; item = .Some(v) }, .Err(std.sync.TryRecvError.Closed) => { got = .Closed }, .Err(_) => { got = .Wrong } }
+        } else { got = .Wrong },
+        .Err(_) => (),
+    }
+    let _ = quiet
+    // What a cancelled select already held for this arm comes back here.
+    if sel.drop_recv<u64>(move from) is .Some(v) { if item is .None { item = .Some(v) } else { got = .Wrong } }
+    sel.close()
+    (got, item)
+}
+priv fn select_cell(name: str, rule: u64, seed: u64) -> Saw needs { std.tasks.Tasks, std.sys.Poll } {
+    if rule == 3 {
+        let c = myaku.Cancel.new()
+        let low = myaku.Cancel.new()
+        let s = ordered_by(seed, name == "myaku.Select.wait_until", low, { => low.cancel(); c.cancel() }, { mut sel => .Some(c.arm(mut sel)) })
+        low.release()
+        c.release()
+        return s
+    }
+    let q = std.sync.Channel.new<u64>(4)
+    let rx = q.with_receiver { r => r.share() }
+    let s = if rule == 1 {
+        keeps_items(seed, { sum => { let (got, item) = select_take(name, rx); if item is .Some(v) { note(sum, v) }; got == .Ready } }, { i => { let _ = q.try_send(i) } },
+            { sum => while q.try_recv().ok() is .Some(v) { note(sum, v) } })
+    } else {
+        judge(rule, seed, .Closed, .Cut, { what => {
+            if what == .Last { q.close(); return .Ready }
+            if what == .Feed { if q.len() == 0 { let _ = q.try_send(7) }; return .Ready }
+            let (got, item) = select_take(name, rx)
+            if got == .Ready { ready(item == .Some(7)) } else if item is .Some(_) { .Wrong } else { got }
+        } }, { mut sel => { let _ = sel.signal(); .None } })
+    }
+    std.sync.Receiver.release(move rx)
+    std.sync.Channel.release(move q)
+    s
+}
+
+test "matrix: selects" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert run_rows(select_rows()) { name, rule, seed => select_cell(name, rule, seed) } == 0 }
+}

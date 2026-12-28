@@ -485,6 +485,7 @@ priv struct WalReplay {
     pub mem: MemTable,
     pub wal_len: u64,
     pub torn_bytes: u64,
+    pub sealed: bool = false,
     pub wal_file_id: Option<std.sys.FileId> = Option<std.sys.FileId>.None,
 }
 
@@ -496,7 +497,7 @@ priv struct WalReplay {
 priv fn wal_scan_for(wb: [u8], st: ManifestState) -> (WalScan, Vec<WalFrame>, Vec<u8>) fails { Error } {
     let expected_start_seq: u64 = st.flushed_seq + 1u64
     wal_verify_seg_header(wb, st.wal_id, expected_start_seq)?
-    let (scan, frames, body) = wal_scan_and_collect(wb[WAL_SEG_HEADER_LEN..wb.len], st.flushed_seq)?
+    let (scan, frames, body) = wal_scan_and_collect(wb[WAL_SEG_HEADER_LEN..wb.len], st.flushed_seq, wal_seg_is_marked(wb))?
     if frames.len() > 0u64 && frames[0u64].base_seq != expected_start_seq { fail Error.Corrupt }
     if scan.last_seq + 1u64 < st.next_seq { fail Error.Corrupt }
     (scan, frames, body)
@@ -531,13 +532,13 @@ priv fn replay_active_wal_with_chunk(
     if ws.scan.had_torn_tail {
         wal_truncate_durable(wp, valid_file_end, wal_file_id)?
     }
-    WalReplay { mem, wal_len: valid_file_end, torn_bytes, wal_file_id }
+    WalReplay { mem, wal_len: valid_file_end, torn_bytes, sealed: ws.sealed, wal_file_id }
 }
 
 /// Streams and replays `wal-<id>.log` into a `MemTable` in bounded chunks without buffering the
 /// entire file. A torn tail is streamed durably to `wal-<id>.log.torn-<seq>` and only then cut off
-/// in place; foreign, future, damaged or mid-hole logs are refused as `Corrupt` without modifying
-/// the file on disk.
+/// in place; foreign, future or damaged logs, and logs with a hole below their synced point, are
+/// refused as `Corrupt` without modifying the file on disk.
 priv fn replay_active_wal(dir: str, mut st: ManifestState) -> WalReplay needs { std.sys.Fs } fails { Error } {
     replay_active_wal_with_chunk(dir, mut st, WAL_STREAM_CHUNK, WAL_FRAME_BUF_CAP)?
 }

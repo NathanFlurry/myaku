@@ -1,0 +1,30 @@
+/// Translated from tests/io_write.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 2 tests: 2 translated.
+///
+/// write: a pipe with room for four bytes stands for the writer that takes four.
+///
+/// write_cursor: a pipe with room for all stands for the writer that grows.
+namespace myaku_tokio_tests
+
+test "io_write: write" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (a, b) = myaku.io.pipe(4)
+        assert io_pipe_write(a, b"hello world") == 4
+        a.close()
+        assert mem_text(b, 64) == "hell"
+        assert mem_read(b, 64) == 0
+        b.close()
+    }
+}
+
+test "io_write: write_cursor" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (a, b) = myaku.io.pipe(4096)
+        assert io_pipe_write(a, b"hello world") == 11
+        a.close()
+        assert mem_text(b, 64) == "hello world"
+        assert mem_read(b, 64) == 0
+        b.close()
+    }
+}

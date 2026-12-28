@@ -1,0 +1,46 @@
+/// Loads pages at the same time: two together, the faster of two mirrors, and a load that fails.
+namespace guide01
+
+@derive(std.Eq, Copy) pub struct Missing { pub page: u64 }
+
+/// One slow call. The code just waits; the scheduler runs other tasks meanwhile.
+fn load(page: u64) -> str needs { std.tasks.Tasks } fails { Missing, std.tasks.Cancelled } {
+    std.tasks.sleep(std.time.millis(5))?
+    if page == 404 { fail Missing { page } }
+    "page $page"
+}
+
+/// Both pages, or the first failure.
+fn load_two(a: u64, b: u64) -> str needs { std.tasks.Tasks } fails { Missing, std.tasks.Cancelled } {
+    let (x, y) = all { load(a)?, load(b)? }
+    "$x and $y"
+}
+
+/// The first mirror to answer. The other one's sleep is cut.
+fn load_fastest() -> str needs { std.tasks.Tasks } fails { std.tasks.Cancelled } {
+    race {
+        { std.tasks.sleep(std.time.seconds(60))?; "the slow mirror" },
+        { std.tasks.sleep(std.time.millis(5))?; "the fast mirror" },
+    }
+}
+
+/// Counts words in a task of its own. The scope ends when its tasks have ended, so the task may borrow `text`.
+fn count_words(text: str) -> u64 needs { std.tasks.Tasks } {
+    scope {
+        let words = fork { text.split(" ").len() }
+        // This task could do something else here.
+        words.join_ok()
+    }
+}
+
+fn say(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$line\n") }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.FiberTasks } {
+        say(load_two(1, 2) catch { Missing { page } => "no page $page", std.tasks.Cancelled { .. } => "cancelled" })
+        say(load_two(3, 404) catch { Missing { page } => "no page $page", std.tasks.Cancelled { .. } => "cancelled" })
+        say(load_fastest() catch { std.tasks.Cancelled { .. } => "cancelled" })
+        say("words: ${count_words("a scope waits for its tasks")}")
+        0
+    }
+}

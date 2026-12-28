@@ -1,0 +1,82 @@
+/// Running a job so that a trap in it ends the job and not the process.
+///
+/// The catch point itself is the compiler's (`write_task_catch` in `compiler/llvm/runtime/export_frame.blood`), since
+/// only it can name what a trap leaves behind. It leaves the function's address in the runtime's root block, and `0` is
+/// there in a program of a compiler without it: `std` could not link against a symbol such a compiler does not have.
+namespace std.rt;
+
+/// `at(a, b)` through the hook call of [[det_sched_dispatch]], on a slot that holds only the two words it reads. An
+/// extern call of its own would make the compiler ask a package for `.Ffi` and `.Unsafe` to provide any layer that runs a
+/// [[std.tasks.TaskSet]], as in [[pool_fork_far]].
+priv fn catch_call(at: u64, a: u64, b: u64) -> u64 {
+    let slot = JobEnv { cell: at, w1: b, w2: 0u64, w3: 0u64, w4: 0u64 }
+    let line = job_env_addr(slot)
+    let got = det_sched_dispatch(a, line, 0u64, 0u64, 0u64)
+    let _ = std.u64.black_box(line)
+    got
+}
+
+/// Where the compiler leaves the address, a word that only Darwin uses otherwise.
+priv const ROOT_TASK_CATCH: u64 = ROOT_DARWIN_TLS_OWNER;
+
+/// Whether a trap under [[trap_catch]] comes back in this program. If not, it ends the process as anywhere else. The
+/// compiler writes the catch point only into a program that calls [[trap_catch]], which it finds by that name.
+pub fn std.rt.trap_catch_works() -> bool { std.os.linux() && rt_load_u64(root_at(ROOT_TASK_CATCH), 0u64) != 0u64 }
+
+/// Runs the job of a [[rt_job_parts_fn]] packet, `env` its first word, and answers `0`, or the 1-based kind of the trap
+/// that ended it (`std.rt.TRAP_` constants). The trap is printed to stderr either way.
+///
+/// After a trap: the scopes the job had open are cancelled and joined, its wait nodes are off every cancel list, and a
+/// `Mutex` it held is poisoned. No `defer` of the job ran, and nothing was dropped: its memory, descriptors and handles
+/// are lost. What the blocks of `std.tasks` put back in a `defer` is as it was at the call: the scope whose cancel ends the
+/// task's waits (`shielded`), `pinned`, the size of `with_fork_stack`, and all values of `LocalKey`, so also one that the
+/// job set for good with `local_set`.
+///
+/// The job forks only into scopes that it opens itself. A `fork` into a scope around the call traps at once, also in a
+/// job that would have ended well, and the catch point takes that trap. The scope and its tasks are left alone.
+///
+/// The job may wait, be cancelled and go on under another thread as if there were no catch point. Calls nest, and the
+/// innermost one takes the trap. Not caught: a trap marked fatal, a trap while another one is being unwound, a stack
+/// overflow, and any trap with [[trap_catch_works]] false.
+@inline(never)
+pub fn std.rt.trap_catch(code: u64, env: u64) -> u64 {
+    if !trap_catch_works() {
+        let _ = catch_call(code, env, 0u64)
+        return 0u64
+    }
+    let open = fiber_scopes_open()
+    let forks = fiber_class_forks_now()
+    let locks = fiber_locks_now()
+    let pinned = fiber_held() & HELD_PIN
+    let locals = locals_read()
+    let cell = task_tls_read(TLS_CANCEL_CELL)
+    let hub = task_tls_read(TLS_CANCEL_HUB)
+    let trap = catch_call(rt_load_u64(root_at(ROOT_TASK_CATCH), 0u64), code, env)
+    // The unwind waited for the tasks of the scopes that the job left open, but it does not know the thread's count, nor
+    // what a block of std puts back in a `defer`: every word of the task that one of them sets is put back here. A new
+    // block of that kind needs its line here. A thread that opened its first scope in the job is no task any more, and has
+    // no stack size, count of locks or pin.
+    if trap != 0u64 {
+        while fiber_scopes_open() > open { let _ = det_sched_dispatch(FIBER_OP_SCOPE_CLOSE, det_sched_slot(), 0u64, 0u64, 0u64) }
+        fiber_class_forks_back(forks)
+        fiber_locks_back(locks)
+        if pinned == 0u64 && fiber_held() & HELD_PIN != 0u64 { fiber_let_go(HELD_PIN) }
+        locals_write(locals)
+        task_tls_write(TLS_CANCEL_CELL, cell)
+        task_tls_write(TLS_CANCEL_HUB, hub)
+    }
+    trap
+}
+
+/// What [[fiber_class_forks]] would answer now, without a change.
+@overflow(wrap)
+priv fn fiber_class_forks_now() -> u64 {
+    let s = fiber_sched_here()
+    if s == 0u64 { 0u64 } else { fb_get(fb_get(s, FS_CUR), FB_FORKS) }
+}
+
+/// [[trap_catch]] of a block.
+pub fn std.rt.trap_catch_block(f: || -> () from {}) -> u64 {
+    let (code, env, pay) = rt_job_parts_fn(f)
+    trap_catch(code, if pay == 0u64 { 0u64 } else { env })
+}

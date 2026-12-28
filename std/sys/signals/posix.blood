@@ -332,8 +332,10 @@ priv fn linux_signalfd_retry(set: std.sys.SigSet) -> i32 needs { std.os.EpollSys
     }
 }
 
-/// A Linux watcher: blocks the watched signals in the calling thread's mask and opens a
-/// non-blocking `signalfd`. Each watcher records its calling thread's `tid`, the table counts the
+/// A Linux watcher: catches the watched signals on every thread ([[catch_install]]), opens a non-blocking
+/// `signalfd` for those that are blocked, and, on a thread that runs no cheap tasks, blocks them in the calling
+/// thread's mask. A task may be closed on another core than it opened on, so it touches no mask. (fork:fiber)
+/// Each watcher records its calling thread's `tid`, the table counts the
 /// process's live watchers (both total and per signal), and each thread's own opens are counted
 /// too, so a close unblocks a signal only on a thread that did not already block it once both its
 /// own count and the process-wide count for that signal reach zero.
@@ -343,25 +345,36 @@ priv fn linux_open(signals: std.Vec<std.sys.Signal>) -> std.sys.SignalWatcher ne
     let set: std.sys.SigSet = std.sys.SigSet { words: [0; 16] };
     set.words[0] = signal_set_word(mask);
     let tbl: u64 = sig_table_get();
-    let tid: u64 = if mask != 0u8 {
+    // fork:fiber A task's watcher has no owner, `0`, also on a thread that has an id from a watcher of its own: the close
+    // tells by it which count goes down. The mask stays as it is.
+    let task: bool = std.rt.fiber_sched_here() != 0u64;
+    let tid: u64 = if mask != 0u8 && !task {
         try { linux_tid_assign(tbl)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, "") }
     } else {
-        linux_tid_lookup(tbl)
+        0u64 // fork:fiber
     };
     sig_table_lock(tbl);
     defer sig_table_unlock(tbl);
     let old_mask: std.sys.SigSet = std.sys.SigSet { words: [0; 16] };
-    let blocked: i32 = std.sys.ProcSys.sigmask(std.sys.SIG_BLOCK, mut set, mut old_mask);
+    let blocked: i32 = if task { 0i32 } else { std.sys.ProcSys.sigmask(std.sys.SIG_BLOCK, mut set, mut old_mask) }; // fork:fiber
     if blocked != 0 {
         fail std.sys.io(std.sys.IoKind.Invalid, "signal mask")
     };
-    let fd: i32 = try {
-        linux_signalfd_retry(set)?
+    // fork:fiber Both descriptors, or neither.
+    let (sig_fd, fd): (i32, i32) = try {
+        let sig_fd: i32 = linux_signalfd_retry(set)?;
+        let ep: i32 = try { catch_open(tbl, mask, sig_fd)? } catch {
+            std.os.Errno { code } => {
+                catch_close(sig_fd);
+                fail std.os.Errno { code }
+            },
+        };
+        (sig_fd, ep)
     } catch {
         std.os.Errno { code } => {
             // Unblock every bit THIS call newly blocked on THIS thread (absent from old_mask),
             // regardless of whether another thread holds a watcher for the same signal.
-            let undo: u64 = set.words[0] & (~old_mask.words[0]);
+            let undo: u64 = if task { 0u64 } else { set.words[0] & (~old_mask.words[0]) }; // fork:fiber
             if undo != 0u64 {
                 let uset: std.sys.SigSet = std.sys.SigSet { words: [0; 16] };
                 uset.words[0] = undo;
@@ -374,15 +387,57 @@ priv fn linux_open(signals: std.Vec<std.sys.Signal>) -> std.sys.SignalWatcher ne
     // This thread's own counts and the process-wide per-signal Linux counts, recorded after
     // `sigmask` and `signalfd` succeed so a failed open never bumps either count. An empty watch
     // list claims no entry and moves no count, so a watcher for no signal costs no table space.
-    let _ = linux_tid_retain(tbl, tid, mask, old_mask.words[0]);
+    if task { catch_count(tbl, mask, true) } else { let _ = linux_tid_retain(tbl, tid, mask, old_mask.words[0]); }; // fork:fiber
+    catch_install(tbl, mask); // fork:fiber
     if mask != 0u8 { linux_live_watchers_inc(tbl) };
-    if tid != 0u64 { let _ = linux_flush_deferred_locked(tbl, tid, 0u8) };
-    std.sys.SignalWatcher { fd: std.Option.Some { value: std.os.from_raw(fd) }, mask, mock_id: 0u64, owner_tid: tid, win_cursor: 0u64 }
+    // fork:fiber What this thread still owes, whoever opens here.
+    let here: u64 = linux_tid_lookup(tbl);
+    if here != 0u64 { let _ = linux_flush_deferred_locked(tbl, here, 0u8) };
+    std.sys.SignalWatcher { fd: std.Option.Some { value: std.os.from_raw(fd) }, mask, mock_id: 0u64, owner_tid: tid, win_cursor: 0u64, sig_fd } // fork:fiber
 }
+
+// fork:fiber
+/// Counts an open or a close of a watcher that no thread owns.
+priv fn catch_count(tbl: u64, mask: u8, open: bool) {
+    for i in 0..WATCHED_BITS {
+        if (mask & (1u64 << i).to_u8()) != 0u8 {
+            let c: u32 = linux_sig_count_get(tbl, i);
+            linux_sig_count_set(tbl, i, if open { c + 1u32 } else if c > 0u32 { c - 1u32 } else { 0u32 })
+        }
+    }
+}
+
+// fork:fiber
+/// One signal off the watcher's epoll set `fd`: `None` when none has come.
+priv fn linux_try_recv(fd: i32) -> std.Option<std.sys.Signal> needs { std.os.EpollSys } fails { std.sys.IoError } {
+    if !std.os.linux() { fail std.sys.io_of(std.os.ENOSYS, "") };
+    let batch: std.os.EpollEvents = std.os.EpollEvents { words: [0; 256] };
+    let layout: std.os.EpollLayout = std.os.epoll_layout(std.os.host_cpu());
+    loop {
+        let n: i32 = try { std.os.EpollSys.epoll_wait(fd, mut batch, 8i32, 0i32)? } catch {
+            std.os.Errno { code } => if code == std.os.EINTR { -1i32 } else { fail std.sys.io_of(code, "") },
+        };
+        if n == 0i32 { return std.Option.None };
+        let j: u64 = 0u64;
+        while n > 0i32 && j < n.to_u64() {
+            // An event names a signal index, or the `signalfd` ([[CATCH_BLOCKED]]).
+            let what: u64 = batch.words[j * layout.stride + layout.data_at].to_u64();
+            j += 1u64;
+            if (what & 0xFFu64) == CATCH_BLOCKED {
+                if linux_signalfd_recv((what >> 8u64).to_i32())? is .Some(sig) { return std.Option.Some { value: sig } }
+            } else if what < WATCHED_BITS && catch_take_at(what) { return std.Option.Some { value: std.sys.WATCHED_SIGNALS[what] } }
+            // Neither: another watcher took it. Look again, since the next event may be a new one.
+        }
+    }
+}
+
+// fork:fiber
+priv fn catch_take_at(i: u64) -> bool needs { std.os.EpollSys } { try { catch_take(catch_fd(sig_table_get(), i)?) } catch { std.os.Errno { .. } => false } }
 
 /// One `signalfd_siginfo` off `fd` as the signal it names: `None` when none is pending
 /// (`EAGAIN`), with `EINTR` retried and any other refusal failing.
-priv fn linux_try_recv(fd: i32) -> std.Option<std.sys.Signal> needs { std.os.EpollSys } fails { std.sys.IoError } {
+// fork:fiber
+priv fn linux_signalfd_recv(fd: i32) -> std.Option<std.sys.Signal> needs { std.os.EpollSys } fails { std.sys.IoError } {
     if !std.os.linux() { fail std.sys.io_of(std.os.ENOSYS, "") };
     let info: std.os.SignalfdSiginfo = std.os.SignalfdSiginfo { words: [0; 32] };
     let n: i64 = loop {
@@ -508,11 +563,12 @@ priv fn linux_flush_deferred_locked(tbl: u64, tid: u64, skip: u8) -> u8 needs { 
 /// (which would expose the closing thread to process-directed delivery) may run. Any previously
 /// deferred bits on the calling thread whose process-wide count is now zero are flushed before
 /// returning.
-priv fn linux_close(move fd: std.Option<std.os.Fd>, mask: u8, w_owner_tid: u64) needs { std.os.Libc, std.sys.ProcSys } {
+priv fn linux_close(move fd: std.Option<std.os.Fd>, mask: u8, w_owner_tid: u64, sig_fd: i32 = -1i32) needs { std.os.Libc, std.sys.ProcSys } { // fork:fiber
     match fd {
         std.Option.Some { value: f } => std.os.close_quiet(move f),
         std.Option.None {} => (),
     };
+    catch_close(sig_fd); // fork:fiber
     if !std.os.linux() { return () };
     let tbl: u64 = sig_table_get();
     let cur_tid: u64 = linux_tid_lookup(tbl);
@@ -521,6 +577,7 @@ priv fn linux_close(move fd: std.Option<std.os.Fd>, mask: u8, w_owner_tid: u64) 
     defer sig_table_unlock(tbl);
     let skip_flush: u8 = 0u8;
     if mask != 0u8 {
+        if w_owner_tid == 0u64 { catch_count(tbl, mask, false) }; // fork:fiber
         if linux_tid_slot_find(tbl, w_owner_tid) is std.Option.Some { value: at } {
             let due: u8 = linux_tid_release_at(tbl, at, mask, !same_thread);
             if same_thread && due != 0u8 {
@@ -536,7 +593,8 @@ priv fn linux_close(move fd: std.Option<std.os.Fd>, mask: u8, w_owner_tid: u64) 
             };
             linux_tid_slot_maybe_reset(at)
         };
-        linux_live_watchers_dec(tbl)
+        linux_live_watchers_dec(tbl);
+        catch_restore(tbl) // fork:fiber
     };
     if cur_tid != 0u64 {
         let _ = linux_flush_deferred_locked(tbl, cur_tid, skip_flush)

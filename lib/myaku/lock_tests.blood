@@ -1,0 +1,842 @@
+/// Every test runs on the task layer the test command picks; see the README. Some scenarios follow
+/// `tests/sync_mutex.rs`, `tests/sync_rwlock.rs` and `src/sync/tests/loom_rwlock.rs` of tokio 1.55.0
+/// (MIT, see NOTICE). That a ticket used with another lock traps is tested in `tests/`, where a test
+/// can start a child process.
+namespace myaku
+
+@derive(std.Eq, std.Show, Copy) priv struct LockTestError {}
+
+priv fn lock_nap(ms: i64) needs { std.tasks.Tasks } { let _ = try std.tasks.sleep(std.time.millis(ms)) }
+
+/// Adds 1 `times` times, reading and writing on two sides of a wait on every tenth turn, so a second
+/// task in the section would lose an addition.
+priv fn lock_adds(l: Lock<u64>, times: u64) needs { std.tasks.Tasks, std.sys.Poll } {
+    for i in 0..times {
+        l.with { mut v => {
+            let seen = v
+            if i % 10 == 0 { lock_nap(1) }
+            v = seen + 1
+        } }
+    }
+}
+
+/// The same through a ticket.
+priv fn lock_adds_held(l: Lock<u64>, times: u64) -> bool needs { std.tasks.Tasks, std.sys.Poll } {
+    for _ in 0..times {
+        let h = l.acquire() catch { std.tasks.Cancelled { .. } => return false }
+        let seen = l.get(h) { mut v => v }
+        lock_nap(1)
+        l.get(h) { mut v => { v = seen + 1 } }
+        l.unlock(move h)
+    }
+    true
+}
+
+/// Whether the lock is free. Does not keep it.
+priv fn lock_free<T: std.Portable>(l: Lock<T>) -> bool {
+    if l.try_acquire() is .Some(h) { l.unlock(move h); true } else { false }
+}
+
+priv fn lock_visit(l: Lock<Vec<u64>>, id: u64) needs { std.sys.Poll } { l.with { mut v => { v.push(id) } } }
+
+/// Waits for the lock. `true` if a cancel ended the wait.
+priv fn lock_cut(l: Lock<Vec<u64>>) -> bool needs { std.sys.Poll } {
+    let h = l.acquire() catch { std.tasks.Cancelled { .. } => return true }
+    l.unlock(move h)
+    false
+}
+
+/// Waits for the lock for `ms`. `true` if the wait was cut short.
+priv fn lock_gives_up(l: Lock<Vec<u64>>, ms: i64) -> bool needs { std.tasks.Tasks, std.sys.Poll } {
+    let r = try { with_timeout(std.time.millis(ms)) { lock_cut(l) } }
+    match r { .Ok(cut) => cut, .Err(_) => true }
+}
+
+/// Takes a ticket out of the queue, adds 1 with it and unlocks.
+priv fn lock_finish(l: Lock<u64>, q: std.sync.Channel<Held>) -> bool {
+    let h = q.recv() ?? return false
+    l.get(h) { mut v => { v += 1 } }
+    l.unlock(move h)
+    true
+}
+
+priv fn rw_readable(l: RwLock<u64>) -> bool {
+    if l.try_acquire_read() is .Some(h) { l.unlock_read(move h); true } else { false }
+}
+priv fn rw_writable(l: RwLock<u64>) -> bool {
+    if l.try_acquire_write() is .Some(h) { l.unlock_write(move h); true } else { false }
+}
+
+/// Holds the lock for reading until `n` readers hold it at once. `false` if they never do.
+priv fn rw_meets(l: RwLock<u64>, inside: Atomic<u64>, n: u64) -> bool needs { std.tasks.Tasks, std.sys.Poll } {
+    let h = l.acquire_read() catch { std.tasks.Cancelled { .. } => return false }
+    let _ = inside.fetch_add(1, std.sync.Ordering.SeqCst)
+    let met = sem_reads(inside, n) && l.get_read(h) { v => v } == 7
+    l.unlock_read(move h)
+    met
+}
+
+/// Writes the pair in two steps with a wait between them.
+priv fn rw_writer(l: RwLock<(u64, u64)>, times: u64) needs { std.tasks.Tasks, std.sys.Poll } {
+    for i in 0..times {
+        l.write { mut v => {
+            let (a, b) = v
+            v = (a + 1, b)
+            if i % 4 == 0 { lock_nap(1) }
+            v = (a + 1, b + 1)
+        } }
+    }
+}
+
+/// How often a reader saw a half-written pair, by block and by ticket.
+priv fn rw_reader(l: RwLock<(u64, u64)>, times: u64) -> u64 needs { std.tasks.Tasks, std.sys.Poll } {
+    let torn: u64 = 0
+    for i in 0..times {
+        let whole = l.read { v => { let (a, b) = v; a == b } }
+        if !whole { torn += 1 }
+        let h = l.acquire_read() catch { std.tasks.Cancelled { .. } => return 1000 }
+        let (a, _) = l.get_read(h) { v => v }
+        if i % 4 == 0 { lock_nap(1) }
+        let (_, b) = l.get_read(h) { v => v }
+        if a != b { torn += 1 }
+        l.unlock_read(move h)
+    }
+    torn
+}
+
+test "lock: with runs alone: 100 tasks add 100 times each" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let l = Lock.new<u64>(0)
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for _ in 0..100 {
+                let t = fork { lock_adds(l, 100) }
+                tasks.push_linear(move t)
+            }
+            for t in move tasks { t.join_ok() }
+        }
+        assert l.with { mut v => v } == 10_000
+        l.release()
+    }
+}
+
+test "lock: a ticket held across a wait keeps 8 tasks apart" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let l = Lock.new<u64>(0)
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<bool, std.tasks.NoError>>()
+            for _ in 0..8 {
+                let t = fork { lock_adds_held(l, 20) }
+                tasks.push_linear(move t)
+            }
+            for t in move tasks { assert t.join_ok() }
+        }
+        assert l.with { mut v => v } == 160
+        l.release()
+    }
+}
+
+test "lock: with unlocks when its body fails" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let l = Lock.new<u64>(1)
+        let r = try l.with { mut v => { v += 1; if v == 2 { fail LockTestError {} }; v } }
+        assert r is .Err(_)
+        // What the body changed before it failed stays.
+        assert l.with { mut v => v } == 2
+        assert lock_free(l)
+        l.release()
+    }
+}
+
+test "lock: a cancel inside with unlocks and keeps the value" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let l = Lock.new<u64>(1)
+        let _ = try {
+            with_timeout(std.time.millis(10)) {
+                let _ = try l.with { mut v => { v += 1; std.tasks.sleep(std.time.millis(5_000))? } }
+            }
+        }
+        assert l.with { mut v => v } == 2
+        assert lock_free(l)
+        l.release()
+    }
+}
+
+test "lock: with waits its turn and gets the lock in a scope that is cancelled" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let l = Lock.new<Vec<u64>>([])
+        let held = l.try_acquire()
+        scope {
+            let t = fork {
+                // One wait starts before the cancel and one after it.
+                lock_visit(l, if std.tasks.scope_cancelled() { 9 } else { 1 })
+                lock_visit(l, if std.tasks.scope_cancelled() { 2 } else { 9 })
+            }
+            // Cancelled only once it stands in line. Not after a set time: a task that was held up for longer
+            // than that would meet the cancel before its first wait.
+            assert in_line(l.sem, 1)
+            t.cancel()
+            lock_nap(40)
+            // The cancel has come and gone, and the task still stands in line.
+            assert sem_line(l.sem) == 1
+            // The end of the scope waits for the task.
+            if move held is .Some(h) { l.unlock(move h) }
+        }
+        assert l.with { mut v => v.clone() } == [1, 2]
+        l.release()
+    }
+}
+
+test "lock: a wait that no cancel ends does not keep cancels from other tasks" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let l = Lock.new<Vec<u64>>([])
+        let held = l.try_acquire()
+        scope {
+            let waits = fork { lock_visit(l, 1) }
+            assert in_line(l.sem, 1)
+            assert lock_gives_up(l, 20)
+            assert sem_line(l.sem) == 1
+            if move held is .Some(h) { l.unlock(move h) }
+            waits.join_ok()
+        }
+        assert l.with { mut v => v.len() } == 1
+        l.release()
+    }
+}
+
+test "lock: a held ticket keeps others out and moves to another task" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let l = Lock.new<u64>(5)
+        let q = std.sync.Channel.new<Held>(1)
+        scope {
+            let t = fork { lock_finish(l, q) }
+            if l.try_acquire() is .Some(h) {
+                assert !lock_free(l)
+                assert l.get(h) { mut v => { v += 1; v } } == 6
+                match q.send(move h) {
+                    .Ok(_) => (),
+                    .Err(e) => match move e { .Full { item } => l.unlock(move item), .Closed { item } => l.unlock(move item) },
+                }
+            }
+            assert t.join_ok()
+        }
+        assert l.with { mut v => v } == 7
+        std.sync.Channel.into_vec(move q).drain_with { move h => l.unlock(move h) }
+        l.release()
+    }
+}
+
+test "lock: the longest-waiting task gets the lock next" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let l = Lock.new<Vec<u64>>([])
+        let held = l.try_acquire()
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for id in 0..8 {
+                let t = fork { lock_visit(l, id) }
+                tasks.push_linear(move t)
+                assert in_line(l.sem, id + 1)
+            }
+            if move held is .Some(h) { l.unlock(move h) }
+            for t in move tasks { t.join_ok() }
+        }
+        assert l.with { mut v => v.clone() } == [0, 1, 2, 3, 4, 5, 6, 7]
+        l.release()
+    }
+}
+
+test "lock: a cancelled acquire leaves the line" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let l = Lock.new<Vec<u64>>([])
+        let held = l.try_acquire()
+        scope {
+            let gone = fork { lock_gives_up(l, 40) }
+            assert in_line(l.sem, 1)
+            let next = fork { lock_visit(l, 1) }
+            assert in_line(l.sem, 2)
+            assert gone.join_ok()
+            assert sem_line(l.sem) == 1
+            if move held is .Some(h) { l.unlock(move h) }
+            next.join_ok()
+        }
+        assert l.with { mut v => v.clone() } == [1]
+        assert lock_free(l)
+        l.release()
+    }
+}
+
+test "lock: only a ticket of the same lock counts, whichever handle made it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let l = Lock.new<u64>(1)
+        let same = l.share()
+        let other = Lock.new<u64>(1)
+        if same.try_acquire() is .Some(h) {
+            assert sem_same(l.sem.st, h.p.st) && !sem_same(other.sem.st, h.p.st)
+            assert l.get(h) { mut v => v } == 1
+            l.unlock(move h)
+        }
+        same.release()
+        assert lock_free(l) && lock_free(other)
+        l.release()
+        other.release()
+    }
+}
+
+test "lock: readers share, a writer is alone" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let l = RwLock.new<u64>(7)
+        let inside = Atomic.new<u64>(0)
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<bool, std.tasks.NoError>>()
+            for _ in 0..8 {
+                let t = fork { rw_meets(l, inside, 8) }
+                tasks.push_linear(move t)
+            }
+            // None of them leaves before all eight are in.
+            for t in move tasks { assert t.join_ok() }
+        }
+        if l.try_acquire_read() is .Some(h) {
+            assert rw_readable(l) && !rw_writable(l)
+            l.unlock_read(move h)
+        }
+        if l.try_acquire_write() is .Some(h) {
+            assert !rw_readable(l) && !rw_writable(l)
+            l.get_write(h) { mut v => { v += 1 } }
+            l.unlock_write(move h)
+        }
+        assert rw_writable(l) && l.read { v => v } == 8
+        l.release()
+    }
+}
+
+test "lock: a waiting writer holds back later readers" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let l = RwLock.new<u64>(1)
+        let held = l.try_acquire_read()
+        scope {
+            let w = fork { l.write { mut v => { v = 2 } } }
+            assert in_line(l.sem, 1)
+            assert !rw_readable(l)
+            let r = fork { l.read { v => v } }
+            assert in_line(l.sem, 2)
+            if move held is .Some(h) { l.unlock_read(move h) }
+            w.join_ok()
+            // It came after the writer, so it reads what the writer wrote.
+            assert r.join_ok() == 2
+        }
+        assert rw_writable(l)
+        l.release()
+    }
+}
+
+test "lock: a downgrade lets readers in and keeps writers out" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let l = RwLock.new<u64>(1)
+        if l.try_acquire_write() is .Some(w) {
+            scope {
+                let next = fork { l.write { mut v => { v = 2 } } }
+                assert in_line(l.sem, 1)
+                let r = l.downgrade(move w)
+                assert sem_line(l.sem) == 1
+                assert l.get_read(r) { v => v } == 1
+                l.unlock_read(move r)
+                next.join_ok()
+            }
+        }
+        if l.try_acquire_write() is .Some(w) {
+            let r = l.downgrade(move w)
+            assert rw_readable(l) && !rw_writable(l)
+            l.unlock_read(move r)
+        }
+        assert rw_writable(l) && l.read { v => v } == 2
+        l.release()
+    }
+}
+
+test "lock: read and write unlock when their body fails" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let l = RwLock.new<u64>(1)
+        let r = try l.read { v => if v == 1 { fail LockTestError {} } else { v } }
+        assert r is .Err(_)
+        let w = try l.write { mut v => { v = 2; fail LockTestError {} } }
+        assert w is .Err(_)
+        assert rw_writable(l)
+        assert l.read { v => v } == 2
+        l.release()
+    }
+}
+
+test "lock: under load no reader sees half a write" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let l = RwLock.new<(u64, u64)>((0, 0))
+        scope {
+            let writers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            let readers = Vec.new_linear<std.tasks.Task<u64, std.tasks.NoError>>()
+            for _ in 0..8 {
+                let w = fork { rw_writer(l, 20) }
+                writers.push_linear(move w)
+                let r = fork { rw_reader(l, 20) }
+                readers.push_linear(move r)
+            }
+            for w in move writers { w.join_ok() }
+            for r in move readers { assert r.join_ok() == 0 }
+        }
+        assert l.read { v => v } == (160, 160)
+        l.release()
+    }
+}
+
+test "lock: the value lives until the last handle is gone" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let l = Lock.new<str>("a value that is too long to sit inline")
+        let other = l.share()
+        l.release()
+        assert other.with { mut v => { v.push("!"); v.len() } } == 39
+        other.release()
+        let r = RwLock.new<Vec<u64>>([1, 2])
+        let second = r.share()
+        r.release()
+        assert second.read { v => v.len() } == 2
+        second.release()
+    }
+}
+
+/// The forms whose wait a cancel ends. Each asks for `l` once and adds 1 if it gets it.
+@derive(Copy) priv enum LockForm { Read, Write, AcquireRead, AcquireWrite }
+
+/// Whether the wait ended with a cancel.
+priv fn lock_form_cut(l: RwLock<u64>, form: LockForm, ran: Atomic<u64>) -> bool needs { std.sys.Poll } {
+    let r = match form {
+        .Read => try l.read_cancel { _v => { let _ = ran.fetch_add(1, std.sync.Ordering.SeqCst) } },
+        .Write => try l.write_cancel { mut v => { v += 1; let _ = ran.fetch_add(1, std.sync.Ordering.SeqCst) } },
+        .AcquireRead => {
+            let h = l.acquire_read() catch { std.tasks.Cancelled { .. } => return true }
+            l.unlock_read(move h)
+            return false
+        },
+        .AcquireWrite => {
+            let h = l.acquire_write() catch { std.tasks.Cancelled { .. } => return true }
+            l.unlock_write(move h)
+            return false
+        },
+    }
+    r is .Err(_)
+}
+
+/// Whether the wait of [[Lock.with_cancel]] ended with a cancel. Writes down when.
+priv fn lock_with_cut(l: Lock<u64>, ended: Atomic<u64>) -> bool needs { std.sys.Poll } {
+    let r = try l.with_cancel { mut v => { v += 100 } }
+    ended.store(std.sync.wait_clock_ns(), std.sync.Ordering.SeqCst)
+    r is .Err(_)
+}
+
+/// One cancelled wait, in nanoseconds from the cancel to its end. 0 if something was wrong.
+priv fn lock_cancel_round() -> u64 needs { std.tasks.Tasks, std.sys.Poll } {
+    let l = Lock.new<u64>(0)
+    let ended = Atomic.new<u64>(0)
+    let cut = Atomic.new<u64>(0)
+    let held = l.try_acquire()
+    let asked: u64 = 0
+    scope {
+        let t = fork { if lock_with_cut(l, ended) { let _ = cut.fetch_add(1, std.sync.Ordering.SeqCst) } }
+        lock_check(in_line(l.sem, 1))
+        asked = std.sync.wait_clock_ns()
+        t.cancel()
+    }
+    // The task has ended although the lock was held all the time, and it has left the line.
+    let fine = cut.load(std.sync.Ordering.SeqCst) == 1 && sem_line(l.sem) == 0 && !lock_free(l)
+    let next: u64 = 0
+    scope {
+        let t = fork { l.with { mut v => { v += 1; v } } }
+        if !in_line(l.sem, 1) { fine = false }
+        lock_give_back(l, move held)
+        next = t.join_ok()
+    }
+    // The next plain wait gets the lock, and the cancelled block never ran.
+    fine = fine && next == 1 && lock_free(l)
+    l.release()
+    if fine { std.num.max(1, ended.load(std.sync.Ordering.SeqCst) - asked) } else { 0 }
+}
+priv fn lock_give_back(l: Lock<u64>, move held: Option<Held>) { if move held is .Some(h) { l.unlock(move h) } }
+
+test "lock: a cancelled with_cancel ends within 10 ms, takes no lock, and the next plain wait gets it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let took: Vec<u64> = []
+        for _ in 0..101 {
+            let ns = lock_cancel_round()
+            assert ns != 0
+            took.push(ns)
+        }
+        took.sort()
+        let _ = dbg((took[0], took[50], took[100]))
+        // The middle one of 101: a machine that is busy with other work can hold a single task up for longer.
+        assert took[50] < 10_000_000
+    }
+}
+
+test "lock: a cancel and a deadline end every form that says so" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let l = RwLock.new<u64>(0)
+        let ran = Atomic.new<u64>(0)
+        let forms = [LockForm.Read, LockForm.Write, LockForm.AcquireRead, LockForm.AcquireWrite]
+        if l.try_acquire_write() is .Some(w) {
+            for form in forms {
+                let c = Cancel.new()
+                scope {
+                    let t = fork { c.scope() { lock_form_cut(l, form, ran) } }
+                    assert in_line(l.sem, 1)
+                    c.cancel()
+                    let _ = t.join_ok()
+                }
+                c.release()
+                assert sem_line(l.sem) == 0
+                assert myaku.time.timeout(std.time.millis(5)) { lock_form_cut(l, form, ran) } is .None
+                assert sem_line(l.sem) == 0
+            }
+            l.unlock_write(move w)
+        }
+        // Free, and nothing ran while it was held.
+        assert rw_writable(l) && ran.load(std.sync.Ordering.SeqCst) == 0
+        for form in forms { assert !lock_form_cut(l, form, ran) }
+        assert ran.load(std.sync.Ordering.SeqCst) == 2 && l.read { v => v } == 1
+        l.release()
+
+        let one = Lock.new<u64>(0)
+        let ended = Atomic.new<u64>(0)
+        if one.try_acquire() is .Some(h) {
+            assert myaku.time.timeout(std.time.millis(5)) { lock_with_cut(one, ended) } is .None
+            one.unlock(move h)
+        }
+        assert ended.load(std.sync.Ordering.SeqCst) != 0 && one.with { mut v => v } == 0
+        one.release()
+    }
+}
+
+test "lock: in a cancelled scope a wait that can end takes nothing, also from a free lock" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let l = Lock.new<u64>(0)
+        let rw = RwLock.new<u64>(0)
+        let ran = Atomic.new<u64>(0)
+        let ended = Atomic.new<u64>(0)
+        let cut = Atomic.new<u64>(0)
+        scope {
+            let t = fork {
+                while !std.tasks.scope_cancelled() { std.tasks.fiber_yield() }
+                if lock_with_cut(l, ended) { let _ = cut.fetch_add(1, std.sync.Ordering.SeqCst) }
+                for form in [LockForm.Read, LockForm.Write, LockForm.AcquireRead, LockForm.AcquireWrite] {
+                    if lock_form_cut(rw, form, ran) { let _ = cut.fetch_add(1, std.sync.Ordering.SeqCst) }
+                }
+                // The plain forms still work, as cleanup needs.
+                l.with { mut v => { v += 1 } }
+                rw.write { mut v => { v += 1 } }
+                if rw_writable(rw) && (rw.read { v => v }) == 1 { let _ = cut.fetch_add(10, std.sync.Ordering.SeqCst) }
+            }
+            t.cancel()
+        }
+        assert cut.load(std.sync.Ordering.SeqCst) == 15 && ran.load(std.sync.Ordering.SeqCst) == 0
+        assert lock_free(l) && rw_writable(rw)
+        assert l.with { mut v => v } == 1
+        l.release()
+        rw.release()
+    }
+}
+
+/// Fails with the failure of its own block or with that of the wait.
+priv fn lock_both_failures(l: Lock<u64>, rw: RwLock<u64>) -> u64 needs { std.sys.Poll } {
+    let n: u64 = 0
+    l.with_cancel { mut v => { v += 1; fail LockTestError {} } } catch { LockTestError {} => { n += 1 }, std.tasks.Cancelled { .. } => { n += 100 } }
+    rw.read_cancel { v => if v == 0 { fail LockTestError {} } } catch { LockTestError {} => { n += 1 }, std.tasks.Cancelled { .. } => { n += 100 } }
+    rw.write_cancel { mut v => { v += 1; fail LockTestError {} } } catch { LockTestError {} => { n += 1 }, std.tasks.Cancelled { .. } => { n += 100 } }
+    n
+}
+
+test "lock: the forms that a cancel ends unlock when their body fails" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let l = Lock.new<u64>(0)
+        let rw = RwLock.new<u64>(0)
+        assert lock_both_failures(l, rw) == 3
+        assert lock_free(l) && rw_writable(rw)
+        assert l.with { mut v => v } == 1 && rw.read { v => v } == 1
+        l.release()
+        rw.release()
+    }
+}
+
+/// Reads in a block that waits until `n` readers are in it at once. Keeps the most that were.
+priv fn rw_meets_inside(l: RwLock<Vec<u64>>, inside: Atomic<u64>, peak: Atomic<u64>, n: u64) -> bool needs { std.tasks.Tasks, std.sys.Poll } {
+    l.read { v => {
+        let now = inside.fetch_add(1, std.sync.Ordering.SeqCst) + 1
+        let seen = peak.load(std.sync.Ordering.SeqCst)
+        while seen < now {
+            let (was, _) = peak.compare_exchange(seen, now, std.sync.Ordering.SeqCst, std.sync.Ordering.SeqCst)
+            if was == seen { break }
+            seen = was
+        }
+        let met = sem_reads(peak, n)
+        // The value is still there after the wait, in place.
+        let whole = v.len() == 3 && v[2] == 9
+        let _ = inside.fetch_sub(1, std.sync.Ordering.SeqCst)
+        met && whole
+    } }
+}
+
+test "lock: 8 readers are in the block at once and wait in it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let l = RwLock.new<Vec<u64>>([7, 8, 9])
+        let inside = Atomic.new<u64>(0)
+        let peak = Atomic.new<u64>(0)
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<bool, std.tasks.NoError>>()
+            for _ in 0..8 {
+                let t = fork { rw_meets_inside(l, inside, peak, 8) }
+                tasks.push_linear(move t)
+            }
+            for t in move tasks { assert t.join_ok() }
+        }
+        assert dbg(peak.load(std.sync.Ordering.SeqCst)) == 8
+        assert l.try_acquire_write() is .Some(h) && { l.unlock_write(move h); true }
+        l.release()
+    }
+}
+
+/// Reads until `stop`, on every fourth turn with a wait in the block. Counts the reads, or 0 for a torn one.
+priv fn rw_loops(l: RwLock<(u64, u64)>, stop: Atomic<u64>) -> u64 needs { std.tasks.Tasks, std.sys.Poll } {
+    let n: u64 = 0
+    while stop.load(std.sync.Ordering.SeqCst) == 0 {
+        let whole = l.read { v => {
+            let (a, _) = v
+            if n % 4 == 0 { std.tasks.fiber_yield() }
+            if n % 64 == 0 { lock_nap(1) }
+            let (_, b) = v
+            a == b
+        } }
+        if !whole { return 0 }
+        n += 1
+    }
+    n
+}
+
+test "lock: 1,000 writes complete while 8 readers loop" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let l = RwLock.new<(u64, u64)>((0, 0))
+        let stop = Atomic.new<u64>(0)
+        scope {
+            let readers = Vec.new_linear<std.tasks.Task<u64, std.tasks.NoError>>()
+            for _ in 0..8 {
+                let t = fork { rw_loops(l, stop) }
+                readers.push_linear(move t)
+            }
+            for i in 0..1000 {
+                l.write { mut v => {
+                    let (a, b) = v
+                    v = (a + 1, b)
+                    if i % 16 == 0 { std.tasks.fiber_yield() }
+                    v = (a + 1, b + 1)
+                } }
+            }
+            stop.store(1, std.sync.Ordering.SeqCst)
+            let reads: u64 = 0
+            for t in move readers {
+                let n = t.join_ok()
+                assert n != 0
+                reads += n
+            }
+            let _ = dbg(reads)
+        }
+        assert l.read { v => v } == (1000, 1000)
+        l.release()
+    }
+}
+
+test "lock: a read ticket looks again inside its own look" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let l = RwLock.new<u64>(7)
+        if l.try_acquire_read() is .Some(h) {
+            assert l.get_read(h) { v => { let again = l.get_read(h) { w => w }; v + again } } == 14
+            l.unlock_read(move h)
+        }
+        assert rw_writable(l)
+        l.release()
+    }
+}
+
+/// Readers, a writer and a cancelled asker in the order that the seed picks. Whether everything adds up.
+priv fn rw_cancel_order(turns: u64) -> bool needs { std.tasks.Tasks, std.sys.Poll } {
+    let l = RwLock.new<u64>(0)
+    let ran = Atomic.new<u64>(0)
+    let wrote = Atomic.new<u64>(0)
+    let c = Cancel.new()
+    let torn = Atomic.new<u64>(0)
+    scope {
+        let w = fork { rw_cancel_writer(l) }
+        let r = fork { rw_cancel_reader(l, torn) }
+        let a = fork {
+            let cut = c.scope() { lock_form_cut(l, LockForm.Write, wrote) }
+            let _ = cut
+        }
+        let b = fork {
+            let cut = c.scope() { lock_form_cut(l, LockForm.Read, ran) }
+            let _ = cut
+        }
+        for _ in 0..turns { std.tasks.fiber_yield() }
+        c.cancel()
+        w.join_ok()
+        r.join_ok()
+        a.join_ok()
+        b.join_ok()
+    }
+    c.release()
+    // Whatever the cancel met, only blocks that ran changed the value, and the lock is free.
+    let fine = rw_writable(l) && l.read { v => v } == 20 + wrote.load(std.sync.Ordering.SeqCst) && torn.load(std.sync.Ordering.SeqCst) == 0
+    l.release()
+    fine
+}
+priv fn rw_cancel_writer(l: RwLock<u64>) needs { std.sys.Poll } {
+    for _ in 0..2 { l.write { mut v => { let seen = v; std.tasks.fiber_yield(); v = seen + 10 } } }
+}
+priv fn rw_cancel_reader(l: RwLock<u64>, torn: Atomic<u64>) needs { std.sys.Poll } {
+    for _ in 0..2 {
+        let same = l.read { v => { let seen = v.clone(); std.tasks.fiber_yield(); seen == v } }
+        if !same { let _ = torn.fetch_add(1, std.sync.Ordering.SeqCst) }
+    }
+}
+
+test "lock: a cancel among readers and writers leaves the lock whole in 1,000 task orders" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert myaku.testkit.sweep(1000) { seed => rw_cancel_order(seed % 16) } is .None
+    }
+}
+
+/// Waits for `n` permits as the plain forms do. `true` if it was turned away because the holder was lost.
+priv fn lock_turned_away(s: Semaphore, n: u64) -> bool needs { std.sys.Poll } { !lock_wait(s, n) }
+
+test "lock: a lost holder turns everybody in line away and marks the lock" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let l = Lock.new<u64>(0)
+        let rw = RwLock.new<u64>(0)
+        assert !l.is_poisoned() && !rw.is_poisoned()
+        let held = l.try_acquire()
+        let read = rw.try_acquire_read()
+        scope {
+            let a = fork { lock_turned_away(l.sem, 1) }
+            let b = fork { lock_turned_away(l.sem, 1) }
+            let w = fork { lock_turned_away(rw.sem, RW_ALL) }
+            assert in_line(l.sem, 2) && in_line(rw.sem, 1)
+            // What the end of a trapped task does; here the ticket is still at hand.
+            lock_lost(sem_none(l.sem))
+            lock_lost(sem_none(rw.sem))
+            assert a.join_ok()
+            assert b.join_ok()
+            assert w.join_ok()
+        }
+        assert l.is_poisoned() && rw.is_poisoned()
+        // A reader that was in goes on.
+        if move read is .Some(h) {
+            assert rw.get_read(h) { v => v } == 0
+            rw.unlock_read(move h)
+        }
+        if move held is .Some(h) { l.unlock(move h) }
+        rw.release()
+        l.release()
+    }
+}
+
+/// Traps, as `at` is out of bounds. Not inlined, so that the compiler does not see it coming.
+@inline(never)
+priv fn lock_bad(at: u64) -> u64 { let v: Vec<u64> = [1]; v[std.u64.black_box(at)] }
+
+/// Traps in a section of `l` or `rw`, once for each way into one.
+priv fn lock_trap_in(l: Lock<u64>, rw: RwLock<u64>, way: u64) needs { std.sys.Poll } {
+    match way {
+        0 => l.with() { mut n => n += lock_bad(7) },
+        1 => { let _ = try l.with_cancel() { mut n => n += lock_bad(7) } },
+        2 => { if l.try_acquire() is .Some(h) { l.get(h) { mut n => n += lock_bad(7) }; l.unlock(move h) } },
+        3 => { let _ = rw.read() { n => n + lock_bad(7) } },
+        4 => { let _ = try rw.read_cancel() { n => n + lock_bad(7) } },
+        5 => { if rw.try_acquire_read() is .Some(h) { let _ = rw.get_read(h) { n => n + lock_bad(7) }; rw.unlock_read(move h) } },
+        6 => rw.write() { mut n => n += lock_bad(7) },
+        7 => { let _ = try rw.write_cancel() { mut n => n += lock_bad(7) } },
+        _ => { if rw.try_acquire_write() is .Some(h) { rw.get_write(h) { mut n => n += lock_bad(7) }; rw.unlock_write(move h) } },
+    }
+}
+
+/// Runs `n` members of an isolated set, each with its number, and says how many ended in a trap.
+priv fn lock_isolated(n: u64, body: (u64) -> ()) -> u64 needs { std.tasks.Tasks, std.sys.Poll } {
+    std.tasks.TaskSet.run<u64, (), u64>(.{ isolate: true, keep_results: true }, { move k => body(k) }) { set =>
+        let s = set.spawner()
+        let ends = set.done()
+        for k in 0..n { let _ = s.start(k) }
+        s.release()
+        let trapped: u64 = 0
+        for _ in 0..n {
+            let d = queue.recv<std.tasks.TaskDone<()>>(ends) catch { _ => break }
+            if d.end is .Trapped { .. } { trapped += 1 }
+        }
+        std.sync.Receiver.release(move ends)
+        trapped
+    }
+}
+
+test "lock: a holder that traps in a section marks the lock, by every way in" {
+    // Elsewhere a trap ends the process, and there is nobody left to wait.
+    if !std.tasks.isolates() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for way in 0..9u64 {
+            let l = Lock.new<u64>(1)
+            let rw = RwLock.new<u64>(1)
+            assert lock_isolated(1, { _k => lock_trap_in(l, rw, way) }) == 1
+            assert l.is_poisoned() == (way < 3)
+            assert rw.is_poisoned() == (way >= 3)
+            l.release()
+            rw.release()
+        }
+    }
+}
+
+test "lock: who is in line for a lock whose holder traps traps too, and does not wait for ever" {
+    if !std.tasks.isolates() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for way in 0..4u64 {
+            let l = Lock.new<u64>(1)
+            let rw = RwLock.new<u64>(1)
+            // Member 0 lets the others get in line, then traps in its section. If they did not come, it ends well.
+            let trapped = lock_isolated(3, { k =>
+                if k == 0 {
+                    if way < 2 { l.with() { mut n => n += lock_bad(if in_line(l.sem, 2) { 7 } else { 0 }) } }
+                    else { rw.write() { mut n => n += lock_bad(if in_line(rw.sem, 2) { 7 } else { 0 }) } }
+                } else {
+                    while l.sem.available() == 1 && rw.sem.available() == RW_ALL { std.tasks.fiber_yield() }
+                    match way {
+                        0 => l.with() { mut n => n += 1 },
+                        1 => { let _ = try l.with_cancel() { mut n => n += 1 } },
+                        2 => { let _ = rw.read() { n => n + 1 } },
+                        _ => rw.write() { mut n => n += 1 },
+                    }
+                }
+            })
+            assert trapped == 3
+            l.release()
+            rw.release()
+        }
+    }
+}
+
+test "lock: a trap outside of a section does not mark a lock, and a section in an isolated task gives it back" {
+    if !std.tasks.isolates() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let l = Lock.new<u64>(0)
+        let rw = RwLock.new<u64>(0)
+        assert lock_isolated(8, { k => {
+            l.with() { mut n => n += 1 }
+            rw.write() { mut n => n += 1 }
+            let _ = rw.read() { n => n + 0 }
+            if k % 2 == 0 { let _ = lock_bad(7) }
+        } }) == 4
+        assert !l.is_poisoned() && !rw.is_poisoned()
+        assert l.with() { mut n => n } == 8
+        assert rw.read() { n => n } == 8
+        assert l.sem.available() == 1 && rw.sem.available() == RW_ALL
+        l.release()
+        rw.release()
+    }
+}

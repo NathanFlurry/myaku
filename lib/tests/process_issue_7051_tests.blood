@@ -1,0 +1,26 @@
+/// Translated from tests/process_issue_7051.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 1 test: 1 translated, 0 dropped. A read here makes room for 4 KiB, which is the largest packet, where the source gives
+/// it 64 KiB. The head of `process_helpers_tests.blood` says what stands for Tokio's calls.
+namespace myaku_tokio_tests
+
+/// A read on a packet mode pipe returns a single packet, so a short read does not mean that the pipe is drained.
+test "process_issue_7051: issue_7051" {
+    if std.os.linux() {
+        provide { std.sys.Host, std.tasks.PoolTasks } {
+            scope {
+                // dd sets O_DIRECT on its stdout, which makes the pipe a packet mode pipe.
+                let cmd = proc_cmd("dd", ["if=/dev/zero", "oflag=direct", "bs=131072", "count=1"])
+                let c = std.sys.spawn_io(cmd, proc_streams(false, true, false)) catch { std.sys.IoError { .. } => return }
+                defer std.sys.IoChild.abort(move c)
+                let all = std.bytes.Bytes.new()
+                loop {
+                    let n = c.read_stdout_within(mut all, 10_000_000_000)?
+                    if n == 0 { break }
+                }
+                assert all.len() == 131_072
+                assert proc_ended_well(mut c)
+            }
+        }
+    }
+}

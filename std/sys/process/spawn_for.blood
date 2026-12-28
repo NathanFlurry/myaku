@@ -1,0 +1,61 @@
+/// What a helper thread has to know of the thread it starts a child for (`spawn_child` in `task_wait.blood`):
+/// signal watchers keep what they blocked by thread. And which signals a batch on a cheap task watches. (fork:fiber)
+namespace std.sys;
+
+/// The calling thread as the open signal watchers know it, for [[std.sys.WatchedSpawn.unblock_for]]; `0` when none
+/// blocked a signal on it.
+pub fn std.sys.WatchedSpawn.caller() -> u64 { if std.os.linux() { linux_tid_lookup(sig_table_get()) } else { 0u64 } }
+
+/// What `held.unblock` would be on the thread that [[std.sys.WatchedSpawn.caller]] answered for.
+pub fn std.sys.WatchedSpawn.unblock_for(held: std.sys.WatchedSpawn, caller: u64) -> u64 {
+    if std.os.linux() { linux_spawn_unblock_mask(held.tbl, caller) } else { held.unblock }
+}
+
+/// Which of `SIGHUP`, `SIGINT` and `SIGTERM` a batch has to hold back itself while it runs, so that it kills its
+/// children before one of them ends the process: those that `blocked`, a word of a signal mask, leaves open, that the
+/// program does not ignore and that no watcher of the program's own reads. Counts the batch as a guard of each until
+/// [[std.sys.batch_guard_drop]].
+///
+/// The handler alone does not tell whose the watchers are. A batch that took another batch's guard for the program's
+/// own went without one, and its children outlived the process once the first had sent the signal again. With a guard
+/// each, a signal goes from batch to batch, and the last one out sends it to the process.
+pub fn std.sys.batch_guard_claim(blocked: u64) -> std.Vec<std.sys.Signal> needs { std.sys.ProcSys } {
+    let out: std.Vec<std.sys.Signal> = []
+    if !std.os.linux() { return out }
+    let tbl = sig_table_get()
+    sig_table_lock(tbl)
+    defer sig_table_unlock(tbl)
+    for i in 0..WATCHED_BITS {
+        let s = std.sys.WATCHED_SIGNALS[i]
+        if !(s is .Hup | .Int | .Term) || (blocked & (1u64 << (s.number() - 1).to_u64())) != 0u64 { continue }
+        let cur = catch_no_action()
+        if linux_sigaction_retry(s.number(), .None, mut cur) != 0 || cur.handler == std.os.SIG_IGN { continue }
+        // Counted before its watcher opens, so a guard in the making is never taken for the program's own.
+        let guards = batch_guards_get(tbl, i)
+        if cur.handler == catch_handler() && linux_sig_count_get(tbl, i) > guards { continue }
+        batch_guards_set(tbl, i, guards + 1u32)
+        out.push(s)
+    }
+    out
+}
+
+/// Ends the claim of [[std.sys.batch_guard_claim]] to `signals`, after their watcher closed or failed to open.
+pub fn std.sys.batch_guard_drop(signals: std.Vec<std.sys.Signal>) {
+    if !std.os.linux() || signals.len() == 0 { return }
+    let mask = signal_mask_of(signals)
+    let tbl = sig_table_get()
+    sig_table_lock(tbl)
+    defer sig_table_unlock(tbl)
+    for i in 0..WATCHED_BITS {
+        if (mask & (1u64 << i).to_u8()) != 0u8 { batch_guards_set(tbl, i, batch_guards_get(tbl, i).saturating_sub(1u32)) }
+    }
+}
+
+/// How many batches hold watched signal `i` back, under the signal table's lock.
+priv fn batch_guards_get(tbl: u64, i: u64) -> u32 {
+    std.rt.atomic_load_at<u32>(tbl + SIG_TBL_CATCH + CATCH_GUARDS + i * 4u64, std.sync.Ordering.Relaxed)
+}
+
+priv fn batch_guards_set(tbl: u64, i: u64, n: u32) {
+    std.rt.atomic_store_at<u32>(tbl + SIG_TBL_CATCH + CATCH_GUARDS + i * 4u64, n, std.sync.Ordering.Relaxed)
+}

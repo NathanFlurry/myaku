@@ -1,0 +1,572 @@
+/// Blocking calls their task can leave ([[std.rt.fiber_blocking_leave]]): what the caller sees, what the helper sees,
+/// and that nothing of either is lost, freed twice or written after its end.
+///
+/// `BLOCK_LEAVE_ROUNDS` sets the rounds of the test that reuses the caller's stack (40 without it), and `BLOCK_LEAVE_CALLS` the
+/// calls of the one that counts records and memory (3,200 without it). Give the tests a longer `--timeout` with them.
+namespace std.rt
+
+@target(os = "linux", os = "macos")
+priv shareable extern service LeaveTestSys { fn usleep(us: u32) -> i32 = "usleep"; }
+
+/// Blocks the thread, as a C library call does.
+priv fn leave_hold_us(us: u64) { let _ = provide { LeaveTestSys } { LeaveTestSys.usleep(us.to_u32()) } }
+
+priv fn leave_env(name: str, otherwise: u64) -> u64 {
+    provide { std.sys.Host } {
+        if std.sys.Env.var(name) is .Some(text) { std.num.parse_u64(text) ?? otherwise } else { otherwise }
+    }
+}
+
+/// On threads there is nothing to leave: `work` runs where it stands.
+priv fn leave_cheap() -> bool { fiber_gate() && std.perf.steps() == 0u64 }
+
+/// Words of the test, on the heap: a call its task has left may write to them until the test is over.
+priv const LT_BEGUN: u64 = 0u64;
+priv const LT_ENDED: u64 = 8u64;
+priv const LT_STOP: u64 = 16u64;
+priv const LT_BAD: u64 = 24u64;
+priv const LT_SUM: u64 = 32u64;
+priv fn leave_words() -> u64 {
+    let at = std.rt.cell_alloc(64u64)
+    for k in 0u64..8u64 { std.rt.atomic_store_at<u64>(at + k * 8u64, 0u64, std.sync.Ordering.SeqCst) }
+    at
+}
+priv fn leave_get(at: u64) -> u64 { std.rt.atomic_load_at<u64>(at, std.sync.Ordering.SeqCst) }
+priv fn leave_add(at: u64, by: u64) { let _ = std.rt.atomic_fetch_add_at<u64>(at, by, std.sync.Ordering.SeqCst) }
+
+/// Whether `f` holds within `ms`, looked at every ms by a task that sleeps.
+priv fn leave_until(ms: u64, f: || -> bool from {}) -> bool {
+    let end = monotonic_ns() + ms * 1_000_000
+    loop {
+        if f() { break true }
+        if monotonic_ns() >= end { break false }
+        fiber_block_nap(1_000_000)
+    }
+}
+
+/// `n` bytes that `seed` alone decides, and their sum.
+priv fn leave_text(seed: u64, n: u64) -> str {
+    let s = std.text.with_capacity(n)
+    for i in 0..n { s.push(if (seed + i * 7) % 3 == 0 { "a" } else if (seed + i) % 5 == 0 { "k" } else { "z" }) }
+    s
+}
+@overflow(wrap)
+priv fn leave_sum(s: str) -> u64 {
+    let h = 14_695_981_039_346_656_037u64
+    for i in 0..s.len() { h = (h ^ s.byte(i).to_u64()) * 1_099_511_628_211u64 }
+    h
+}
+
+/// What a call gets: words of the test, how long it blocks, and a text.
+priv struct LeaveArg { at: u64, us: u64, text: str }
+
+/// Blocks, then hands back its text with a mark behind it.
+priv fn leave_work(move a: LeaveArg) -> str {
+    leave_add(a.at + LT_BEGUN, 1)
+    leave_hold_us(a.us)
+    let out = a.text.clone()
+    out.push("!")
+    leave_add(a.at + LT_ENDED, 1)
+    out
+}
+
+/// Makes the call under a deadline of `ms`: what came back, and how long that took in ms.
+priv fn leave_within(ms: u64, k: u64, a: LeaveArg) -> (Option<str>, u64) {
+    let t0 = monotonic_ns()
+    let (r, _) = std.tasks.with_deadline_cut(std.sync.wait_clock_ns() + ms * 1_000_000) { fiber_blocking_leave(k, move a.clone(), leave_work) }
+    (r, (monotonic_ns() - t0) / 1_000_000)
+}
+
+/// Whether the result of a call on a text of `n` bytes is that text and the mark.
+priv fn leave_whole(at: u64, n: u64) -> bool {
+    let text = leave_text(n, n)
+    let r = fiber_blocking_leave(BLOCK_USER, move LeaveArg { at, us: 0, text: text.clone() }, leave_work)
+    if r is .Some(got) { got.len() == n + 1 && got.starts_with(text) && got.ends_with("!") } else { false }
+}
+
+test "a call nobody leaves hands back its result, long or short" {
+    let at = leave_words()
+    provide { std.tasks.PoolTasks } {
+        for n in [0u64, 5, 21, 22, 23, 24, 5_000, 300_000] {
+            assert scope { let t = fork { leave_whole(at, n) }; t.join_ok() }
+        }
+    }
+    assert leave_get(at + LT_ENDED) == 8
+    assert fiber_block_records() == 0
+    std.rt.cell_free(at)
+}
+
+test "a task whose deadline passes leaves its call at once, and the helper ends it alone" {
+    if !leave_cheap() { return }
+    let at = leave_words()
+    provide { std.tasks.PoolTasks } {
+        // The least of five: a busy machine may hold up the task's own thread.
+        let least = loop (i: u64 = 0, least: u64 = 1_000_000) {
+            if i == 5 || least < 70 { break least }
+            let (r, ms) = scope { let t = fork { leave_within(20, BLOCK_NAMES, LeaveArg { at, us: 300_000, text: "left" }) }; t.join_ok() }
+            assert r is .None
+            assert fiber_block_records() >= 1
+            continue(i + 1, std.num.min(least, ms))
+        }
+        // 20 ms of deadline and 50 to come back.
+        assert least < 70
+        scope {
+            assert leave_until(5_000) { fiber_block_records() == 0 }
+        }
+        assert leave_get(at + LT_ENDED) == leave_get(at + LT_BEGUN) && leave_get(at + LT_ENDED) >= 1
+    }
+    std.rt.cell_free(at)
+}
+
+test "a call that is in line when its task leaves never runs, and one asked for in a cancelled scope neither" {
+    if !leave_cheap() { return }
+    let at = leave_words()
+    provide { std.tasks.PoolTasks } {
+        scope {
+            // All 32 helpers for names are at work.
+            let ts = Vec.new_linear<std.tasks.Task<bool, std.tasks.NoError>>()
+            for _ in 0..32 {
+                ts.push_linear(fork { fiber_blocking_leave(BLOCK_NAMES, move LeaveArg { at, us: 400_000, text: "at work" }, leave_work) is .Some(_) })
+            }
+            assert leave_until(5_000) { leave_get(at + LT_BEGUN) == 32 }
+            let t = fork { leave_within(20, BLOCK_NAMES, LeaveArg { at, us: 0, text: "in line" }) }
+            let (r, _) = t.join_ok()
+            assert r is .None
+            assert fiber_block_records() == 32
+            let late = fork {
+                let (r, _) = std.tasks.with_deadline_cut(std.sync.wait_clock_ns() + 1_000_000) {
+                    let _ = try std.tasks.sleep(std.time.millis(20))
+                    fiber_blocking_leave(BLOCK_USER, move LeaveArg { at, us: 0, text: "too late" }, leave_work)
+                }
+                r is .None
+            }
+            assert late.join_ok()
+            // It was never in line, where a helper might have begun it.
+            assert fiber_block_class(BLOCK_USER).queued_max == 0
+            ts.drain_with { move t => assert t.join_ok() }
+        }
+        assert leave_get(at + LT_BEGUN) == 32
+        assert fiber_block_records() == 0
+    }
+    std.rt.cell_free(at)
+}
+
+// ---- What the helper sees ----------------------------------------------------------------------
+
+/// How many of these the work finds that are not a new task's: an arena, an end of a budget, a scope, a value of a
+/// [[std.tasks.LocalKey]]. It sets a value, which nobody may find later.
+priv fn leave_looks(move at: u64) -> u64 {
+    let found = 0u64
+    if rt_state_get(STATE_ARENA_BASE) != 0u64 { found += 1 }
+    if rt_state_get(STATE_HEAP_DEADLINE) != std.u64.MAX { found += 10 }
+    if rt_state_get(STATE_COPY_DEADLINE) != std.u64.MAX { found += 100 }
+    if std.rt.cancel_scope_state() != std.rt.CANCEL_SCOPE_NONE { found += 1_000 }
+    for k in 0u64..LOCAL_WORDS { if local_word(k) != 0u64 { found += 10_000 } }
+    local_word_set(3u64, 77u64)
+    leave_add(at, 1)
+    // More than the task's budget has left.
+    let kept: Vec<Vec<u64>> = []
+    for i in 0..100u64 { kept.push([i, i, i, i, i]) }
+    if kept.len() == 100 { found } else { 1_000_000 }
+}
+
+@budget(max_heap_allocs: 20, max_buffer_copies: 20)
+priv fn leave_looks_under(at: u64) -> Option<u64> { fiber_blocking_leave(BLOCK_USER, move at, leave_looks) }
+
+test "the work sees no arena, budget, scope or value of its task, and leaves none behind" {
+    if !leave_cheap() { return }
+    let at = leave_words()
+    provide { std.tasks.PoolTasks } {
+        let ok = scope {
+            let t = fork {
+                provide { std.mem.Arena } {
+                    let mine = std.slice.new<u64>(1_000, 5)
+                    local_word_set(3u64, 33u64)
+                    let r = leave_looks_under(at)
+                    let kept = local_word(3u64) == 33u64 && mine[0] == 5 && mine[999] == 5
+                    local_word_set(3u64, 0u64)
+                    kept && r is .Some(found) && found == 0
+                }
+            }
+            t.join_ok()
+        }
+        assert ok
+    }
+    assert leave_get(at) == 1
+    std.rt.cell_free(at)
+}
+
+// ---- The stack of a task that left -------------------------------------------------------------
+
+/// Reads its text over and over until the test says stop, then hands back the text and stores its sum.
+priv fn leave_reads(move a: LeaveArg) -> str {
+    leave_add(a.at + LT_BEGUN, 1)
+    let want = leave_sum(a.text)
+    while leave_get(a.at + LT_STOP) == 0 {
+        if leave_sum(a.text) != want { leave_add(a.at + LT_BAD, 1) }
+        leave_hold_us(50)
+    }
+    std.rt.atomic_store_at<u64>(a.at + LT_SUM, leave_sum(a.text), std.sync.Ordering.SeqCst)
+    leave_add(a.at + LT_ENDED, 1)
+    a.text.clone()
+}
+
+/// Fills 12 KiB of the task's stack with a pattern, lets others run, and counts the words that changed.
+priv fn leave_fills(seed: u64) -> u64 {
+    let a = [seed; 1_536]
+    let _ = std.u64.black_box(a[seed % 1_536])
+    std.tasks.fiber_yield()
+    let bad: u64 = 0
+    for i in 0..1_536 { if a[i] != seed { bad += 1 } }
+    bad
+}
+
+/// One round: whether the call was left while it ran, the 1,000 tasks found their pattern and the helper its text.
+priv fn leave_round(round: u64) -> bool needs { std.tasks.Tasks } {
+    let at = leave_words()
+    let text = leave_text(round, 40 + round % 2_000)
+    let want = leave_sum(text)
+    let ok = scope {
+        let t = fork {
+            let (r, _) = std.tasks.with_deadline_cut(std.sync.wait_clock_ns() + 1_000_000_000) {
+                scope {
+                    let tok = std.tasks.scope_token()
+                    let call = fork { fiber_blocking_leave(BLOCK_NAMES, move LeaveArg { at, us: 0, text: text.clone() }, leave_reads) is .None }
+                    let begun = leave_until(10_000) { leave_get(at + LT_BEGUN) == 1 }
+                    tok.cancel()
+                    call.join_ok() && begun
+                }
+            }
+            r
+        }
+        let left = t.join_ok()
+        let ts = Vec.new_linear<std.tasks.Task<u64, std.tasks.NoError>>()
+        for i in 0..1_000u64 { ts.push_linear(fork { leave_fills(round * 1_000 + i) }) }
+        let bad: u64 = 0
+        ts.drain_with { move t => bad += t.join_ok() }
+        // The helper was at it all the while.
+        let ran_on = leave_get(at + LT_ENDED) == 0 && fiber_block_records() == 1
+        std.rt.atomic_store_at<u64>(at + LT_STOP, 1u64, std.sync.Ordering.SeqCst)
+        let freed = leave_until(10_000) { fiber_block_records() == 0 }
+        left && bad == 0 && ran_on && freed
+    }
+    let good = ok && leave_get(at + LT_BAD) == 0 && leave_get(at + LT_SUM) == want
+    std.rt.cell_free(at)
+    good
+}
+
+test "1,000 new tasks fill the stack of a task that left while the helper reads its argument" {
+    if !leave_cheap() { return }
+    provide { std.tasks.PoolTasks } {
+        for round in 0..leave_env("BLOCK_LEAVE_ROUNDS", 40) { assert leave_round(round) }
+    }
+}
+
+// ---- Records -----------------------------------------------------------------------------------
+
+/// `n` calls by 32 tasks at once, each with 16 KiB there and back, a hold of `us` and a deadline of `ms`: how many were left.
+priv fn leave_many(at: u64, n: u64, us: u64, ms: u64) -> u64 needs { std.tasks.Tasks } {
+    scope {
+        let ts = Vec.new_linear<std.tasks.Task<u64, std.tasks.NoError>>()
+        for w in 0..32u64 {
+            ts.push_linear(fork {
+                let text = leave_text(w, 16_384)
+                let left: u64 = 0
+                for i in 0..n / 32 {
+                    let (r, _) = leave_within(ms, BLOCK_NAMES, LeaveArg { at, us: if us == 0 { 900 + (i * 37 + w) % 300 } else { us }, text: text.clone() })
+                    match r {
+                        .None => { left += 1 },
+                        .Some(got) => { if got.len() != 16_385 || !got.starts_with(text) { leave_add(at + LT_BAD, 1) } },
+                    }
+                    // So that the next call finds a helper and does not end in line.
+                    if us != 0 { fiber_block_nap(us * 1_000) }
+                }
+                left
+            })
+        }
+        let left: u64 = 0
+        ts.drain_with { move t => left += t.join_ok() }
+        let _ = leave_until(20_000) { fiber_block_records() == 0 }
+        left
+    }
+}
+
+test "calls that are left give their memory back and leave no record behind" {
+    if !leave_cheap() { return }
+    let n = leave_env("BLOCK_LEAVE_CALLS", 3_200) / 32 * 32
+    let at = leave_words()
+    provide { std.tasks.PoolTasks } {
+        // The memory that 32 helpers, the stacks and the allocator keep has its size after this. In the user's line it takes
+        // 40,000 calls: up to 512 threads come and go there, each with free memory of its own.
+        let _ = leave_many(at, 6_400, 5_000, 1)
+        let before = std.perf.rss_bytes() ?? 0
+        let begun = leave_get(at + LT_BEGUN)
+        let left = leave_many(at, n, 5_000, 1)
+        let after = std.perf.rss_bytes() ?? 0
+        let ran = leave_get(at + LT_BEGUN) - begun
+        dbg("calls $n left $left begun $ran resident $before $after")
+        // A machine that holds up a task for 4 ms may let a call end first.
+        assert left >= n / 2
+        assert ran >= n / 2
+        assert fiber_block_records() == 0
+        // 5%, or 2 MiB where the process is so small that a few stacks more are 5%: 40,000 calls end there too. A lost text is
+        // 16 KiB, so 50 MB for all 3,200; a lost record shows in the count above.
+        assert after < before + std.num.max(before / 20, 2_097_152)
+    }
+    std.rt.cell_free(at)
+}
+
+/// 64 tasks each ask for `n` calls with 16 KiB while every helper for names is at work: how many were taken back.
+priv fn leave_in_line(at: u64, n: u64) -> u64 needs { std.tasks.Tasks } {
+    scope {
+        let ts = Vec.new_linear<std.tasks.Task<u64, std.tasks.NoError>>()
+        for w in 0..64u64 {
+            ts.push_linear(fork {
+                let text = leave_text(w, 16_384)
+                let back: u64 = 0
+                for _ in 0..n { let (r, _) = leave_within(1, BLOCK_NAMES, LeaveArg { at, us: 0, text: text.clone() }); if r is .None { back += 1 } }
+                back
+            })
+        }
+        let back: u64 = 0
+        ts.drain_with { move t => back += t.join_ok() }
+        back
+    }
+}
+
+test "a call taken back from the line gives its argument back too" {
+    if !leave_cheap() { return }
+    let at = leave_words()
+    provide { std.tasks.PoolTasks } {
+        let (back, before, after) = scope {
+            let ts = Vec.new_linear<std.tasks.Task<bool, std.tasks.NoError>>()
+            for _ in 0..32 { ts.push_linear(fork { fiber_blocking_leave(BLOCK_NAMES, move LeaveArg { at, us: 0, text: "at work" }, leave_reads) is .Some(_) }) }
+            let busy = leave_until(5_000) { leave_get(at + LT_BEGUN) == 32 }
+            let _ = leave_in_line(at, 10)
+            let before = std.perf.rss_bytes() ?? 0
+            let back = leave_in_line(at, 50)
+            let after = std.perf.rss_bytes() ?? 0
+            std.rt.atomic_store_at<u64>(at + LT_STOP, 1u64, std.sync.Ordering.SeqCst)
+            ts.drain_with { move t => assert t.join_ok() }
+            (if busy { back } else { 0 }, before, after)
+        }
+        assert back == 3_200
+        assert leave_get(at + LT_BEGUN) == 32
+        assert fiber_block_records() == 0
+        // All the texts are 50 MB.
+        assert after < before + 8_388_608
+    }
+    std.rt.cell_free(at)
+}
+
+test "a deadline that comes as the call ends gives the whole result or none, and frees the record once" {
+    if !leave_cheap() { return }
+    let at = leave_words()
+    provide { std.tasks.PoolTasks } {
+        let left = leave_many(at, 3_200, 0, 1)
+        dbg("left $left of 3200")
+        assert leave_get(at + LT_BAD) == 0
+        assert fiber_block_records() == 0
+        assert leave_get(at + LT_BEGUN) == leave_get(at + LT_ENDED)
+    }
+    std.rt.cell_free(at)
+}
+
+// ---- The helper's arena ------------------------------------------------------------------------
+
+/// What a call that uses the arena gets: words of the test, whether it waits for `LT_STOP`, and the trap it ends with, 0 for none.
+priv struct LeaveArena { at: u64, waits: bool, trap: u64 }
+
+/// Fills 800 KB of the thread's arena block and 1.6 MB of a slab behind it. The word a trap leaves is set by hand, since a real
+/// trap ends the process outside a library.
+priv fn leave_arena_work(move a: LeaveArena) -> u64 {
+    leave_add(a.at + LT_BEGUN, 1)
+    let sum = provide { std.mem.Arena } {
+        let near = std.slice.new<u64>(100_000, 7)
+        let far = std.slice.new<u64>(200_000, 9)
+        near[0] + near[99_999] + far[0] + far[199_999]
+    }
+    // Or the test would count nothing.
+    if rt_state_get(STATE_ARENA_BASE) == 0u64 { leave_add(a.at + LT_BAD, 1) }
+    while a.waits && leave_get(a.at + LT_STOP) == 0 { leave_hold_us(200) }
+    leave_add(a.at + LT_ENDED, 1)
+    if a.trap != 0 { tls_set(TLS_JOB_TRAP_CODE, a.trap) }
+    sum
+}
+
+/// `rounds` times 32 calls whose tasks leave them while they run, and which then end, with the trap `trap` if that is not 0: how
+/// many a helper had begun.
+priv fn leave_arena_left(at: u64, rounds: u64, trap: u64) -> u64 needs { std.tasks.Tasks } {
+    let before = leave_get(at + LT_BEGUN)
+    for _ in 0..rounds {
+        std.rt.atomic_store_at<u64>(at + LT_STOP, 0u64, std.sync.Ordering.SeqCst)
+        scope {
+            let ts = Vec.new_linear<std.tasks.Task<bool, std.tasks.NoError>>()
+            for _ in 0..32 {
+                ts.push_linear(fork {
+                    let (r, _) = std.tasks.with_deadline_cut(std.sync.wait_clock_ns() + 30_000_000) {
+                        fiber_blocking_leave(BLOCK_NAMES, move LeaveArena { at, waits: true, trap }, leave_arena_work)
+                    }
+                    r is .None
+                })
+            }
+            let stayed: u64 = 0
+            ts.drain_with { move t => if !t.join_ok() { stayed += 1 } }
+            std.rt.atomic_store_at<u64>(at + LT_STOP, 1u64, std.sync.Ordering.SeqCst)
+            let ended = leave_until(20_000) { fiber_block_records() == 0 }
+            if stayed != 0 || !ended { leave_add(at + LT_BAD, 1) }
+        }
+    }
+    leave_get(at + LT_BEGUN) - before
+}
+
+/// [[leave_arena_left]] with `rounds` rounds at a time until `least` calls have begun: on a busy machine a call may still be
+/// in line when its task leaves. False when 20 times were not enough.
+priv fn leave_arena_left_least(at: u64, rounds: u64, trap: u64, least: u64) -> bool needs { std.tasks.Tasks } {
+    let begun: u64 = 0
+    for _ in 0..20 {
+        begun += leave_arena_left(at, rounds, trap)
+        if begun >= least { return true }
+    }
+    false
+}
+
+/// `n` calls one after another, each waited for: how many gave the right sum.
+priv fn leave_arena_done(at: u64, n: u64) -> u64 needs { std.tasks.Tasks } {
+    scope {
+        let t = fork {
+            let good: u64 = 0
+            for _ in 0..n { if fiber_blocking_leave(BLOCK_NAMES, move LeaveArena { at, waits: false, trap: 0 }, leave_arena_work) == Option<u64>.Some(32) { good += 1 } }
+            good
+        }
+        t.join_ok()
+    }
+}
+
+/// Every lost arena block is 800 KB, and every lost slab 1.6 MB.
+priv fn leave_arena_kept(what: str, before: u64) -> bool {
+    let after = std.perf.rss_bytes() ?? 0
+    dbg("arena: $what resident $before $after")
+    after < before + 67_108_864
+}
+
+test "work that uses the arena gives it back when its call was waited for" {
+    let at = leave_words()
+    provide { std.tasks.PoolTasks } {
+        assert leave_arena_done(at, 50) == 50
+        let before = std.perf.rss_bytes() ?? 0
+        assert leave_arena_done(at, 400) == 400
+        assert leave_arena_kept("400 waited for", before)
+    }
+    assert leave_get(at + LT_BAD) == 0
+    std.rt.cell_free(at)
+}
+
+test "work that uses the arena gives it back when its call was left, and when it trapped after that" {
+    if !leave_cheap() { return }
+    let at = leave_words()
+    provide { std.tasks.PoolTasks } {
+        let _ = leave_arena_left(at, 3, 0)
+        let before = std.perf.rss_bytes() ?? 0
+        assert leave_arena_left_least(at, 10, 0, 200)
+        assert leave_arena_kept("200 or more left", before)
+        let before = std.perf.rss_bytes() ?? 0
+        assert leave_arena_left_least(at, 5, TRAP_ASSERTION_FAILED.to_u64(), 100)
+        assert leave_arena_kept("100 or more trapped", before)
+    }
+    assert leave_get(at + LT_BAD) == 0
+    std.rt.cell_free(at)
+}
+
+// ---- Alignment ---------------------------------------------------------------------------------
+
+@align(64) @derive(Copy)
+priv struct LeaveWide { a: u64, b: u64 }
+
+priv fn leave_wide_both(move w: LeaveWide) -> LeaveWide { LeaveWide { a: w.b, b: w.a + 1 } }
+priv fn leave_wide_in(move w: LeaveWide) -> u64 { w.a + w.b }
+priv fn leave_wide_out(move n: u64) -> LeaveWide { LeaveWide { a: n, b: n + 1 } }
+
+/// Makes 64 records as a call makes them and frees them again: how many have a place for the argument and the result, or a
+/// size, that does not fit `want`.
+@overflow(wrap)
+priv fn leave_misplaced<A: Portable, R: Portable>(want: u64, arg: || -> A from {}, work: fn(move A) -> R) -> u64 {
+    let align = fiber_leave_align<A, R>()
+    let bad: u64 = if align == want { 0 } else { 1 }
+    let all: Vec<u64> = []
+    for _ in 0..64u64 {
+        let c = fiber_leave_new<A, R>(move arg(), work)
+        let at = fiber_leave_body<A, R>(c)
+        if at % want != 0 || at < c + 512 { bad += 1 }
+        all.push(c)
+    }
+    for c in all {
+        let _ = std.rt.cell_load_at<LeaveIn<A, R>>(fiber_leave_body<A, R>(c))
+        fiber_leave_free(c, align)
+    }
+    bad
+}
+
+test "an argument or a result of 64-byte alignment lies on such an address, and comes through whole" {
+    if !leave_cheap() { return }
+    provide { std.tasks.PoolTasks } {
+        let (misplaced, bad) = scope {
+            let t = fork {
+                let misplaced = [
+                    leave_misplaced<LeaveWide, LeaveWide>(64, || LeaveWide { a: 1, b: 2 }, leave_wide_both),
+                    leave_misplaced<LeaveWide, u64>(64, || LeaveWide { a: 1, b: 2 }, leave_wide_in),
+                    leave_misplaced<u64, LeaveWide>(64, || 1u64, leave_wide_out),
+                ]
+                let bad: u64 = 0
+                for i in 0..200u64 {
+                    if fiber_blocking_leave(BLOCK_USER, move LeaveWide { a: i, b: i * 3 }, leave_wide_both) is .Some(r) { if r.a != i * 3 || r.b != i + 1 { bad += 1 } } else { bad += 1 }
+                    if fiber_blocking_leave(BLOCK_USER, move LeaveWide { a: i, b: 5 }, leave_wide_in) != Option<u64>.Some(i + 5) { bad += 1 }
+                    if fiber_blocking_leave(BLOCK_USER, move i + 0u64, leave_wide_out) is .Some(r) { if r.a != i || r.b != i + 1 { bad += 1 } } else { bad += 1 }
+                }
+                (misplaced, bad)
+            }
+            t.join_ok()
+        }
+        assert misplaced == [0u64, 0, 0]
+        assert bad == 0
+        assert fiber_block_records() == 0
+    }
+}
+
+// ---- Test mode ---------------------------------------------------------------------------------
+
+/// How many of the 64 [[std.tasks.LocalKey]] values the work finds set. It sets all of them, which its task must not find.
+priv fn leave_locals(move at: u64) -> u64 {
+    let found: u64 = 0
+    for k in 0u64..LOCAL_WORDS {
+        if local_word(k) != 0u64 { found += 1 }
+        local_word_set(k, 77u64)
+    }
+    leave_add(at, 1)
+    found
+}
+
+test "on a seeded, stopped clock the work sees no LocalKey value of its task either, and leaves none behind" {
+    if !leave_cheap() { return }
+    locals_count_least(LOCAL_WORDS)
+    let at = leave_words()
+    provide { std.tasks.PoolTasks } {
+        std.tasks.fiber_seed(7)
+        std.tasks.clock_pause()
+        let (found, kept) = scope {
+            let t = fork {
+                assert fiber_test_mode()
+                for k in 0u64..LOCAL_WORDS { local_word_set(k, 100 + k) }
+                let found = fiber_blocking_leave(BLOCK_USER, move at + 0u64, leave_locals)
+                let kept: u64 = 0
+                for k in 0u64..LOCAL_WORDS { if local_word(k) == 100 + k { kept += 1 }; local_word_set(k, 0u64) }
+                (found, kept)
+            }
+            t.join_ok()
+        }
+        assert found == Option<u64>.Some(0)
+        assert kept == LOCAL_WORDS
+    }
+    assert leave_get(at) == 1
+    std.rt.cell_free(at)
+}

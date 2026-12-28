@@ -96,7 +96,7 @@ priv fn service_wiring_hint(d: blood.Diag, names: blood.drive_core.SlotNames) ->
     if svc == "std.test.Asserts" {
         return "inside a `test \"...\" { ... }` block `std.test.Asserts` is automatic; on a helper `fn`, add `needs { std.test.Asserts }` after the return type"
     }
-    "add `needs { $svc }` after the return type (`fn f(...) -> R needs { $svc }`), or wire it at a root (`main` / `test`) with `provide { $svc } { ... }` (or `provide { $svc = MyLayer } { ... }`)"
+    "add `needs { $svc }` after the return type (`fn f(...) -> R needs { $svc }`), or wire it at a root (`main` / `test`) with `provide { $svc = MyLayer } { ... }`, where `MyLayer` is a layer that serves it (only a service of the platform, such as `std.os.Libc`, is provided by its own name)"
 }
 
 /// `MissingProvider` carries `[Def(requiring layer), Def(missing service)]` (`check/service.blood`), so
@@ -433,7 +433,7 @@ priv const DOT_CALL_HINTS: [DotCallHint; 22] = [
     DotCallHint { member: "to_uppercase", hint: "use `s.upper()` (`std.text.upper(s)`)" },
     DotCallHint { member: "capacity", hint: "`Vec<T>` and `std.bytes.Bytes` use `.cap()` (use `v.reserve(spare)` to grow); `Map`, `Set`, and `VecDeque` use `.capacity()`" },
     DotCallHint { member: "abs", hint: "signed integers provide `x.unsigned_abs()`; floats (`f32`/`f64`) provide `x.abs()`" },
-    DotCallHint { member: "to_owned", hint: "`.to_owned()` converts a `view` to an owned value (slices use `.to_vec()`); on an already-owned value use `.clone()` to duplicate it, or omit it when copying is not needed" },
+    DotCallHint { member: "to_owned", hint: "`.to_owned()` converts a `view` to an owned value (slices use `.to_vec()`) and copies text; on any other already-owned value use `.clone()` to duplicate it, or omit it when copying is not needed" },
 ]
 
 priv fn dot_call_hint(d: blood.Diag) -> str {
@@ -443,6 +443,42 @@ priv fn dot_call_hint(d: blood.Diag) -> str {
         if row.member == member { return row.hint.clone() }
     }
     ""
+}
+
+/// The hint for a block that may keep a borrow in a value it captured. The refusing check gives the
+/// place the block is written as the place of the borrow, so the general hint speaks of a view the
+/// reader never wrote and advises a `.clone()` that cannot help; what helps is another shape.
+/// "" for every other rejection, and for a capture whose name is not known.
+priv fn block_escape_hint(d: blood.Diag, pres: Option<blood.Presentation>, at: ResolvedSpan) -> str {
+    if !(d.code is blood.Code.ViewEscapes) || !starts_block(at.source, at.span.start) { return "" }
+    let cause = blood.drive_core.decode_access_cause(d)
+    let blood.Site.Expr { id } = d.site else { return "" }
+    if cause.borrow_expr != Option.Some(id) || cause.lender is Option.Some || cause.param is Option.Some { return "" }
+    let Option.Some(l) = cause.local else { return "" }
+    let Option.Some(name) = raw_local_name(l, pres) else { return "" }
+    "the block written here changes `$name`, and it calls another block or `fn` value that could store something borrowed in `$name`. When the type of `$name` is a type parameter the compiler cannot rule that out, and `.clone()` does not help. Write one of these instead: a trait op in place of the inner block (`fn f<V: Hook>(mut v: V)`, then `{ V.hook(mut v) }`); one block made by the caller, who knows the type (`fn f(run: || -> u64 from {})`, called as `f(|| step(mut v))`); or the call outside every block. With a concrete type in place of the type parameter this code is accepted"
+}
+
+/// Whether a block starts at `start`: at its brace or its parameter bar, or, for a block passed
+/// after the call (`f() { .. }`), at the first word behind the brace.
+priv fn starts_block(source: str, start: u64) -> bool {
+    if start < source.len && (source.byte(start) == '{' || source.byte(start) == '|') { return true }
+    let k = start
+    while k > 0 && k <= source.len {
+        k -= 1
+        let b = source.byte(k)
+        if b != ' ' && b != '\n' && b != '\t' { return b == '{' }
+    }
+    false
+}
+
+/// `fault_hint` when the source at the fault's site is known.
+priv fn fault_hint_at(why: blood.drive.Why, names: blood.drive_core.SlotNames, at: Option<ResolvedSpan>) -> str {
+    if why is blood.drive.Why.Rejected { diags } && diags.len() != 0 && at is Option.Some(res) {
+        let block = block_escape_hint(diags[0], names.pres, res)
+        if block != "" { return block }
+    }
+    fault_hint(why, names)
 }
 
 /// The hint for a fault's first rejection, the one every human line prints.

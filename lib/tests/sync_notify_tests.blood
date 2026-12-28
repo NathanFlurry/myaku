@@ -1,0 +1,117 @@
+/// Translated from tests/sync_notify.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 19 tests: 6 translated, 4 dropped, 9 that poll a future by hand and are left to
+/// polled_notify_tests.blood. `notified()` followed by `enable()` is `waiter()`, and a future polled for
+/// the first time is a waiter too: both stand in line from there on. A future that must be ready is a
+/// wait that returns. If it does not return, the test runs into the time limit of the test command.
+///
+/// Dropped:
+/// - notify_multi_notified_last, notified_multi_notify_last_drop: they test `notify_last`, which wakes
+///   the newest waiter. `Notify` has no such call.
+/// - notify_in_drop_after_wake: a waker that calls `notify_waiters` when it is dropped. A wake here is a
+///   signal from the standard library, and it runs no code of the caller.
+/// - test_waker_update: a future polled with one waker, then with another. There are no wakers to swap.
+///
+/// Left to polled_notify_tests.blood: notify_multi_notified_one, notified_one_notify,
+/// notified_multi_notify, notify_notified_multi, notified_drop_notified_notify,
+/// notified_multi_notify_drop_one, notified_multi_notify_one_drop, test_poll_after_enable,
+/// test_enable_after_poll.
+namespace myaku_tokio_tests
+
+/// Whether a waiter that joins now finds a wake, taking it if so. This is `enable()` on a new future. A
+/// select's arm stands for the future because a select can look without waiting; a `Waiter` cannot.
+priv fn sync_notify_enable(n: myaku.Notify) -> bool needs { std.sys.Poll } {
+    let sel = myaku.Select.new()
+    let a = n.arm(mut sel)
+    let hit = sel.wait_until(.Some(0)) catch { std.tasks.Cancelled { .. } => .None }
+    n.detach(mut sel, a)
+    sel.close()
+    hit is .Some(_)
+}
+
+// sync_notify.rs: notify_notified_one
+test "sync_notify: notify_notified_one" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let n = myaku.Notify.new()
+        n.notify_one()
+        let r = try n.wait()
+        assert r is .Ok(_)
+        n.release()
+    }
+}
+
+// sync_notify.rs: notify_one_after_dropped_all. The first waiter leaves with the wake for everyone, so the
+// single wake must be stored for the second.
+test "sync_notify: notify_one_after_dropped_all" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let n = myaku.Notify.new()
+        let first = n.waiter()
+        n.notify_all()
+        n.notify_one()
+        first.close()
+        let r = try n.wait()
+        assert r is .Ok(_)
+        n.release()
+    }
+}
+
+// sync_notify.rs: test_notify_one_not_enabled. There the future exists but is not in line yet. The nearest
+// thing here is a wait that starts after the wake.
+test "sync_notify: test_notify_one_not_enabled" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let n = myaku.Notify.new()
+        n.notify_one()
+        let w = n.waiter()
+        let r = try w.wait()
+        assert r is .Ok(_)
+        w.close()
+        n.release()
+    }
+}
+
+// sync_notify.rs: test_notify_one_after_enable. The source also asks a finished future whether it is
+// enabled. A waiter does not finish: after its wait it is in line again.
+test "sync_notify: test_notify_one_after_enable" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let n = myaku.Notify.new()
+        let w = n.waiter()
+        n.notify_one()
+        let r = try w.wait()
+        assert r is .Ok(_)
+        w.close()
+        // The wake went to the waiter and not into the store as well.
+        assert !sync_notify_enable(n)
+        n.release()
+    }
+}
+
+// sync_notify.rs: test_enable_consumes_permit. The first future is a waiter, so that it still holds what it
+// took while the second one looks.
+test "sync_notify: test_enable_consumes_permit" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let n = myaku.Notify.new()
+        n.notify_one()
+        let first = n.waiter()
+        assert !sync_notify_enable(n)
+        let r = try first.wait()
+        assert r is .Ok(_)
+        first.close()
+        n.release()
+    }
+}
+
+// sync_notify.rs: unpolled_future_completed_by_notify_waiters_preserves_notify_one_permit
+test "sync_notify: unpolled_future_completed_by_notify_waiters_preserves_notify_one_permit" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let n = myaku.Notify.new()
+        let first = n.waiter()
+        n.notify_all()
+        n.notify_one()
+        let a = try first.wait()
+        assert a is .Ok(_)
+        first.close()
+        let b = try n.wait()
+        assert b is .Ok(_)
+        n.release()
+    }
+}

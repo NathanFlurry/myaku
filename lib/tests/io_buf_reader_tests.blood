@@ -1,0 +1,39 @@
+/// Translated from tests/io_buf_reader.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 13 tests: 1 translated, 12 dropped. There is no buffered reader over any stream. Two readers own a buffer: std's
+/// for the lines of a descriptor, and `FrameReader` for frames.
+///
+/// one_byte_capacity_still_reads: the lines come from std's reader with a buffer of one byte, and the copy from a block
+/// that hands out one byte a call.
+///
+/// Dropped:
+/// - test_buffered_reader, test_short_reads, maybe_pending, maybe_pending_buf_read, test_fill_buf_wrapper,
+///   one_byte_capacity_buf_stream_still_reads: a buffered reader needs a reader trait, and a trait method cannot name
+///   the services a stream needs.
+/// - test_buffered_reader_seek, seek_waits_for_pending_operation, test_buffered_reader_seek_underflow,
+///   maybe_pending_seek: a buffered reader that seeks needs a reader trait and a seek trait, for the same reason.
+/// - zero_capacity_panics, zero_capacity_buf_stream_panics: the same buffered reader, with no room. For std's line
+///   reader a buffer of 0 means the default size.
+namespace myaku_tokio_tests
+
+test "io_buf_reader: one_byte_capacity_still_reads" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, PipeSys } {
+        let r = line_all(b"a\nb\nc\n", std.io.Options { buffer_bytes: 1 })
+        let got: Vec<LineGot> = []
+        for _ in 0u64..4 { got.push(line_next(mut r)) }
+        r.close_quiet()
+        assert got == [LineGot.Line("a"), LineGot.Line("b"), LineGot.Line("c"), LineGot.End]
+
+        let from = std.bytes.Bytes.new()
+        from.push_str("a\nb\nc\n")
+        let copied = std.bytes.Bytes.new()
+        let n = myaku.io.copy({ buf, max => {
+            let n = std.num.min(std.num.min(max, 1), from.len())
+            buf.push_bytes(from.view_range(0, n))
+            from.consume(n)
+            n
+        } }, { data => copied.push_bytes(data) })
+        assert n == 6
+        assert copied.view_of() == b"a\nb\nc\n"
+    }
+}

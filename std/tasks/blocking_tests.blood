@@ -1,0 +1,1024 @@
+/// [[blocking]], and the calls of std that go the same way.
+namespace std.tasks
+
+@target(os = "linux", os = "macos")
+priv shareable extern service BlockingTestSys { fn usleep(us: u32) -> i32 = "usleep"; }
+
+/// Blocks the thread, as a C library call does.
+priv fn blocking_test_hold(ms: u64) { let _ = provide { BlockingTestSys } { BlockingTestSys.usleep((ms * 1_000).to_u32()) } }
+
+test "blocking runs its block and hands back what it answers" {
+    provide { PoolTasks } {
+        let base: u64 = 40
+        let name = "helper"
+        let n = scope { let t = fork { blocking() { base + 2 } }; t.join_ok() }
+        let s = scope { let t = fork { blocking() { "a ${name} thread's text, too long to lie in the string itself" } }; t.join_ok() }
+        assert n == 42
+        assert s == "a helper thread's text, too long to lie in the string itself"
+    }
+}
+
+/// Sleeps 10 ms over and over until `stop`; the longest time one sleep took, ms.
+priv fn blocking_test_ticker(stop: std.sync.Atomic<bool>) -> u64 needs { Tasks } {
+    let worst: u64 = 0
+    while !stop.load(std.sync.Ordering.Acquire) {
+        let t0 = std.sync.wait_clock_ns()
+        let _ = try sleep(std.time.millis(10))
+        worst = std.num.max(worst, std.sync.wait_clock_ns() - t0)
+    }
+    worst / 1_000_000
+}
+
+/// The longest time a plain thread took over one 10 ms sleep until `stop`, ms.
+priv fn blocking_test_plain_ticker(stop: std.sync.Atomic<bool>) -> u64 {
+    let worst: u64 = 0
+    while !stop.load(std.sync.Ordering.Acquire) {
+        let t0 = std.rt.monotonic_ns()
+        blocking_test_hold(10)
+        worst = std.num.max(worst, std.rt.monotonic_ns() - t0)
+    }
+    worst / 1_000_000
+}
+
+/// The longest sleep of a ticker task beside `f`, ms. A busy machine stretches every thread's sleep, to 30 ms and
+/// more beside the rest of std's tests, so a sleep of 20 ms or more is counted as 10 ms and what it took longer
+/// than the longest of a plain thread beside it.
+priv fn blocking_test_watch(f: || -> () from {}) -> u64 needs { Tasks } {
+    let stop = std.sync.Atomic.new(false)
+    let (worst, plain) = scope {
+        let ticker = fork { blocking_test_ticker(stop) }
+        let thread = fork { blocking() { blocking_test_plain_ticker(stop) } }
+        let _ = try sleep(std.time.millis(20))
+        f()
+        stop.store(true, std.sync.Ordering.Release)
+        (ticker.join_ok(), thread.join_ok())
+    }
+    if worst < 20 { worst } else if worst > plain { 10 + worst - plain } else { 10 }
+}
+
+/// The ticker's longest sleep beside `calls` tasks that each block for `ms` at once, and how many blocks ran.
+priv fn blocking_test_beside(calls: u64, ms: u64) -> (u64, u64) needs { Tasks } {
+    let ran = std.sync.Atomic.new(0u64)
+    // Makes the stacks first, and lets the others run now and then while it forks: 1,200 forks in one go hold up
+    // a scheduler for 10 ms, and for 24 ms if each maps a stack, whatever their tasks do.
+    scope {
+        let ts = Vec.new_linear<Task<(), NoError>>()
+        for _ in 0..calls { ts.push_linear(fork { fiber_yield() }) }
+        ts.drain_with { move t => t.join_ok() }
+    }
+    let worst = blocking_test_watch() {
+        scope {
+            let ts = Vec.new_linear<Task<(), NoError>>()
+            for i in 0..calls {
+                ts.push_linear(fork { blocking() { blocking_test_hold(ms); let _ = ran.fetch_add(1, std.sync.Ordering.SeqCst) } })
+                if i % 16 == 15 { fiber_yield() }
+            }
+            ts.drain_with { move t => t.join_ok() }
+        }
+    }
+    (worst, ran.load(std.sync.Ordering.SeqCst))
+}
+
+/// The least of up to six runs of `f`, which answers a ticker's longest sleep in ms: a busy machine may hold up the
+/// ticker's thread and not the plain one, the more so beside hundreds of helpers. A scheduler that is held up shows in every run.
+priv fn blocking_test_calmest(f: || -> u64 from {}) -> u64 {
+    let least: u64 = 1_000_000
+    for _ in 0..6 {
+        if least < 20 { break }
+        least = std.num.min(least, f())
+    }
+    least
+}
+
+/// The ticker's longest sleep in ms.
+priv fn blocking_test_ticks(calls: u64) -> u64 {
+    blocking_test_calmest() { blocking_test_once(calls, 200) }
+}
+
+priv fn blocking_test_once(calls: u64, ms: u64) -> u64 {
+    // A thread for each call is not what the thread layer is for.
+    if calls > 100 && !std.rt.fiber_gate() { return 0 }
+    provide { PoolTasks } {
+        let (worst, ran) = blocking_test_beside(calls, ms)
+        assert ran == calls
+        worst
+    }
+}
+
+test "a 10 ms ticker keeps its time beside one call that blocks for 200 ms" { assert blocking_test_ticks(1) < 20 }
+test "a 10 ms ticker keeps its time beside 20 calls that block for 200 ms" { assert blocking_test_ticks(20) < 20 }
+test "a 10 ms ticker keeps its time beside 80 calls, more than there are helper threads" { assert blocking_test_ticks(80) < 20 }
+test "a 10 ms ticker keeps its time beside 1,200 calls, more than the thread pool's line holds" {
+    assert blocking_test_calmest() { blocking_test_once(1_200, 20) } < 20
+}
+// One run takes 4 s, so it is not made again when the machine stalls: the bound leaves room for that. Alone it
+// reads 10 to 13, and up to 193 beside the other suites on a busy machine. With the thread pool's own line it reads 3,683.
+test "1,200 calls that block for 200 ms do not hold up a 10 ms ticker" { assert blocking_test_once(1_200, 200) < 1_000 }
+
+test "a cancelled call that waits for a helper thread never runs" {
+    // On threads no call waits for one: see `blocking_cancel`.
+    if !std.rt.fiber_gate() { return }
+    assert std.rt.blocking_set_cap(4)
+    provide { PoolTasks } {
+        let ran = std.sync.Atomic.new(false)
+        let went = std.sync.Atomic.new(false)
+        scope {
+            // Every helper is busy.
+            let ts = Vec.new_linear<Task<(), NoError>>()
+            for _ in 0..4 { ts.push_linear(fork { blocking() { blocking_test_hold(300) } }) }
+            let _ = try sleep(std.time.millis(50))
+            let end = std.sync.wait_clock_ns() + 100_000_000
+            let r = with_deadline(end) { try blocking_cancel() { ran.store(true, std.sync.Ordering.SeqCst) } }
+            went.store(r is .None, std.sync.Ordering.SeqCst)
+            ts.drain_with { move t => t.join_ok() }
+        }
+        assert went.load(std.sync.Ordering.SeqCst)
+        assert !ran.load(std.sync.Ordering.SeqCst)
+    }
+}
+
+/// 200 calls of 30 ms in a scope that is cancelled after 20 ms: how many began more than 200 ms after the cancel.
+priv fn blocking_test_begun_late() -> u64 needs { Tasks } {
+    let cancelled = std.sync.Atomic.new(0u64)
+    let late = std.sync.Atomic.new(0u64)
+    scope {
+        let ts = Vec.new_linear<Task<(), NoError>>()
+        for _ in 0..200 {
+            ts.push_linear(fork {
+                let _ = try blocking_cancel() {
+                    let at = cancelled.load(std.sync.Ordering.SeqCst)
+                    if at != 0 && std.sync.wait_clock_ns() > at + 200_000_000 { let _ = late.fetch_add(1, std.sync.Ordering.SeqCst) }
+                    blocking_test_hold(30)
+                }
+            })
+        }
+        shielded() { let _ = try sleep(std.time.millis(20)) }
+        Tasks.cancel(scope_token())
+        cancelled.store(std.sync.wait_clock_ns(), std.sync.Ordering.SeqCst)
+        ts.drain_with { move t => t.join_ok() }
+    }
+    late.load(std.sync.Ordering.SeqCst)
+}
+
+// Each round begins with no helper at work, since they end once no call has come for `FIBER_BLOCK_LINGER_NS`. A call that gets in line while the first
+// is being started must hear the cancel too. With one helper such a call waits long enough to be seen. Four schedulers
+// find the fault, one does not.
+test "a cancel reaches the calls that got in line while the first helper started" {
+    if !std.rt.fiber_gate() { return }
+    assert std.rt.blocking_set_cap(1)
+    provide { PoolTasks } {
+        let late: u64 = 0
+        for _ in 0..60 {
+            late += blocking_test_begun_late()
+            let _ = try sleep(std.time.nanos(2 * std.rt.FIBER_BLOCK_LINGER_NS))
+        }
+        assert late == 0
+    }
+}
+
+priv fn blocking_test_thread() -> u64 = @intrinsic("current_tid");
+/// Makes 10 calls of 5 ms with a pause of 40 ms after each, and notes the threads that made them.
+priv fn blocking_test_burst(seen: std.sync.Mutex<Vec<u64>>) needs { Tasks } {
+    for _ in 0..10 {
+        let id = blocking() { blocking_test_hold(5); blocking_test_thread() }
+        seen.with() { mut v => if !v.contains(id) { v.push(id) } }
+        let _ = try sleep(std.time.millis(40))
+    }
+}
+
+// A helper that ends after its call is replaced for the next one: bursts of 48 calls then went through more than 100
+// threads, whose ends took more processor time than the calls.
+test "bursts of 48 calls keep their helper threads" {
+    if !std.rt.fiber_gate() { return }
+    let seen = std.sync.Mutex.new(Vec.new<u64>())
+    provide { PoolTasks } {
+        scope {
+            let ts = Vec.new_linear<Task<(), NoError>>()
+            for _ in 0..48 { ts.push_linear(fork { blocking_test_burst(seen) }) }
+            ts.drain_with { move t => t.join_ok() }
+        }
+    }
+    let threads = std.sync.Mutex.into_inner<Vec<u64>>(move seen).len()
+    assert threads <= 64
+}
+
+/// A counter or deadline of this thread, `std.rt.STATE_HEAP_ALLOCS` and the like.
+priv fn blocking_test_state(slot: u8) -> u64 = @intrinsic("rt_state_get");
+
+/// Makes every helper thread allocate far more than a scheduler's thread has.
+priv fn blocking_test_wear_helpers() needs { Tasks } {
+    scope {
+        let ts = Vec.new_linear<Task<u64, NoError>>()
+        for _ in 0..64 {
+            ts.push_linear(fork { blocking() {
+                let n: u64 = 0
+                for i in 0..20_000 { let v = Vec.new<u64>(); v.push(i); n += v.len() }
+                blocking_test_hold(200)
+                n
+            } })
+        }
+        ts.drain_with { move t => { let _ = t.join_ok() } }
+    }
+}
+
+/// What is left of a budget of 200 allocations and 100 copies in a call that has allocated once.
+@budget(max_heap_allocs: 200, max_buffer_copies: 100)
+priv fn blocking_test_budget() -> (u64, u64) needs { Tasks } {
+    blocking() {
+        let v = Vec.new<u64>()
+        v.push(1)
+        (blocking_test_state(std.rt.STATE_HEAP_DEADLINE) - blocking_test_state(std.rt.STATE_HEAP_ALLOCS),
+            blocking_test_state(std.rt.STATE_COPY_DEADLINE) - blocking_test_state(std.rt.STATE_BUFFER_COPIES))
+    }
+}
+
+test "a task's budget holds in its call, however much the helper thread has allocated before" {
+    if !std.rt.fiber_gate() { return }
+    provide { PoolTasks } {
+        // Fresh helpers first: theirs must not be a larger budget.
+        let fresh = scope { let t = fork { blocking_test_budget() }; t.join_ok() }
+        blocking_test_wear_helpers()
+        let worn = scope { let t = fork { blocking_test_budget() }; t.join_ok() }
+        assert fresh.0 < 200 && fresh.0 > 150 && fresh.1 <= 100
+        assert worn.0 < 200 && worn.0 > 150 && worn.1 <= 100
+    }
+}
+
+test "what a call allocates is charged to its task's thread" {
+    if !std.rt.fiber_gate() { return }
+    provide { PoolTasks } {
+        let used = scope {
+            let t = fork {
+                let before = blocking_test_state(std.rt.STATE_HEAP_ALLOCS)
+                let n = blocking() { let n: u64 = 0; for i in 0..500 { let v = Vec.new<u64>(); v.push(i); n += v.len() }; n }
+                assert n == 500
+                blocking_test_state(std.rt.STATE_HEAP_ALLOCS) - before
+            }
+            t.join_ok()
+        }
+        assert used >= 500 && used < 600
+    }
+}
+
+test "blocking_cancel answers when nothing is cancelled, and fails at once in a cancelled scope" {
+    provide { PoolTasks } {
+        scope {
+            let t = fork { try blocking_cancel() { 7u64 } }
+            assert t.join_ok() is .Ok(7)
+            Tasks.cancel(scope_token())
+            let ran = std.sync.Atomic.new(false)
+            let r = try blocking_cancel() { ran.store(true, std.sync.Ordering.SeqCst) }
+            assert r is .Err(_)
+            assert !ran.load(std.sync.Ordering.SeqCst)
+        }
+    }
+}
+
+/// Takes memory of the region open around it, `i` in each of its 1,000 places, and answers their sum.
+priv fn blocking_test_region(i: u64) -> u64 needs { std.mem.Arena } {
+    let part = std.slice.new<u64>(1_000, i)
+    let sum: u64 = 0
+    for x in part { sum += x }
+    sum
+}
+
+/// [[blocking_test_region]] in a region of its own: a call's block may not touch that of its task.
+priv fn blocking_test_own_region(i: u64) -> u64 { provide { std.mem.Arena } { blocking_test_region(i) } }
+
+/// The same sum from a region of the task and from one its call opens, `0` if they disturbed each other.
+priv fn blocking_test_regions(i: u64) -> u64 needs { Tasks } {
+    provide { std.mem.Arena } {
+        let before = std.slice.new<u64>(1_000, i)
+        let there = blocking() { blocking_test_own_region(i) }
+        let after = blocking_test_region(i)
+        if before[0] == i && before[999] == i && after == there { there } else { 0 }
+    }
+}
+
+test "a call may open a region of its own while its task has one open" {
+    provide { PoolTasks } {
+        let sum = scope {
+            let ts = Vec.new_linear<Task<u64, NoError>>()
+            for i in 0..100 {
+                ts.push_linear(fork { blocking_test_regions(i) })
+            }
+            let sum: u64 = 0
+            ts.drain_with { move t => sum += t.join_ok() }
+            sum
+        }
+        assert sum == 1_000 * 4_950
+    }
+}
+
+/// A ticker that slept this long was held up. The faults the tests below look for read 200 ms and more; a working
+/// scheduler reads 10 to 15 alone and up to 30 beside a busy machine's other work.
+priv const BLOCKING_TEST_HELD_MS: u64 = 60
+
+test "files are written, read and listed from tasks" {
+    provide { PoolTasks, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("blood-blocking-")?
+        let base = dir.path.clone()
+        let sum = scope {
+            let ts = Vec.new_linear<Task<u64, NoError>>()
+            for i in 0..100 {
+                ts.push_linear(fork {
+                    let p = std.path.join(base, "f$i")
+                    let n = try {
+                        std.sys.write_text(p, "file $i, with some text in it")?
+                        let back = std.bytes.Bytes.new()
+                        std.sys.Fs.read_into(p, mut back)?
+                        let text = std.sys.Fs.read_text(p)?
+                        if text == "file $i, with some text in it" { back.len() } else { 0 }
+                    } catch { _ => 0u64 }
+                    n
+                })
+            }
+            let sum: u64 = 0
+            ts.drain_with { move t => sum += t.join_ok() }
+            sum
+        }
+        let seen = try { std.sys.Fs.list(base)?.len() } catch { _ => 0u64 }
+        dir.close()?
+        assert sum == 10 * 28 + 90 * 29
+        assert seen == 100
+    }
+}
+
+test "a log line does not wait for a helper thread" {
+    // On threads the callers make their calls themselves, so there is nothing to wait for.
+    let took: u64 = 0
+    provide { PoolTasks, std.sys.Host } {
+        scope {
+            let ts = Vec.new_linear<Task<(), NoError>>()
+            for _ in 0..100 { ts.push_linear(fork { blocking() { blocking_test_hold(1_000) } }) }
+            let _ = try sleep(std.time.millis(100))
+            let t0 = std.sync.wait_clock_ns()
+            std.sys.Stdio.eprintln("a log line")
+            let _ = try std.sys.Stdio.write_err_bytes("another log line\n")
+            let _ = try std.sys.Stdio.write_out("a line for stdout\n")
+            took = (std.sync.wait_clock_ns() - t0) / 1_000_000
+            ts.drain_with { move t => t.join_ok() }
+        }
+    }
+    // Far less than one of the calls takes, and room for a busy machine.
+    assert took < 500
+}
+
+/// Sends itself 1 KiB and takes it back for 400 ms. Both calls find the socket ready every time.
+priv fn blocking_test_flood(a: std.os.Fd, b: std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    let data = std.bytes.Bytes.new()
+    for _ in 0..1024u64 { data.push_byte(7) }
+    let buf = std.bytes.Bytes.new()
+    let end = std.sync.wait_clock_ns() + 400_000_000
+    while std.sync.wait_clock_ns() < end {
+        let _ = std.sys.Net.send_vectored2(a, data, "")?
+        buf.clear()
+        let _ = std.sys.Net.recv_upto(b, mut buf, 4096)?
+    }
+}
+
+test "a task whose sockets are always ready gives way to a 10 ms ticker" {
+    provide { std.sys.Host, PoolTasks } {
+        let (a, b) = std.sys.Unix.pair_nonblocking()?
+        let worst = blocking_test_calmest() { blocking_test_watch() { blocking_test_flood(a, b) catch { _ => () } } }
+        std.sys.Net.close_quiet(move a)
+        std.sys.Net.close_quiet(move b)
+        assert worst < BLOCKING_TEST_HELD_MS
+    }
+}
+
+/// Holds the lock of the file at `p` for 200 ms while another task waits for it. The longest sleep in ms of a ticker
+/// beside them, 1,000 if there is no file.
+priv fn blocking_test_locked(p: str) -> u64 needs { Tasks, std.sys.Fs } {
+    let Result.Ok(a) = try std.sys.Fs.open(p, std.sys.OpenHow.ReadWriteCreate) else { return 1_000 }
+    let Result.Ok(b) = try std.sys.Fs.open(p, std.sys.OpenHow.ReadWriteCreate) else {
+        std.sys.Fs.close_quiet(move a)
+        return 1_000
+    }
+    let _ = try std.sys.Fs.lock(a, std.os.FlockMode.Exclusive)
+    let got = std.sync.Atomic.new(false)
+    let worst = blocking_test_watch() { scope {
+        let waiter = fork { got.store((try std.sys.Fs.lock(b, std.os.FlockMode.Exclusive)) is .Ok(_), std.sync.Ordering.SeqCst) }
+        let _ = try sleep(std.time.millis(200))
+        let _ = try std.sys.Fs.lock(a, std.os.FlockMode.Unlock)
+        waiter.join_ok()
+    } }
+    std.sys.Fs.close_quiet(move a)
+    std.sys.Fs.close_quiet(move b)
+    assert got.load(std.sync.Ordering.SeqCst)
+    worst
+}
+
+test "a wait for a file lock leaves the scheduler to a 10 ms ticker" {
+    provide { std.sys.Host, PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("blood-blocking-")?
+        let p = std.path.join(dir.path, "lock")
+        let worst = blocking_test_calmest() { blocking_test_locked(p) }
+        dir.close()?
+        assert worst < BLOCKING_TEST_HELD_MS
+    }
+}
+
+test "names are looked up from many tasks" {
+    provide { PoolTasks, std.sys.Dns.Live } {
+        let found = scope {
+            let ts = Vec.new_linear<Task<u64, NoError>>()
+            for _ in 0..100 { ts.push_linear(fork { (try { std.sys.Dns.resolve("127.0.0.1")?.len() } catch { _ => 0u64 }) }) }
+            let found: u64 = 0
+            ts.drain_with { move t => found += t.join_ok() }
+            found
+        }
+        assert found == 100
+    }
+}
+
+test "a write into a full pipe holds up its own task only" {
+    let worst = blocking_test_calmest() { (try blocking_test_full()).ok() ?? 1_000 }
+    assert worst < BLOCKING_TEST_HELD_MS
+}
+
+/// Writes 2 MB to a reader that begins 200 ms later. The longest sleep in ms of a ticker beside them.
+priv fn blocking_test_full() -> u64 fails { std.sys.IoError } {
+    provide { std.sys.Host, PoolTasks } {
+        let (a, b) = std.sys.Unix.pair()?
+        let data = Vec.filled<u8>(2_000_000, 7)
+        let got = std.sync.Atomic.new(0u64)
+        let worst = blocking_test_watch() { scope {
+            let writer = fork { let _ = try std.sys.Fs.write_all(a, data) }
+            let _ = try sleep(std.time.millis(200))
+            let buf = std.bytes.Bytes.new()
+            loop {
+                if got.load(std.sync.Ordering.SeqCst) >= 2_000_000 { break }
+                buf.clear()
+                let n = (try std.sys.Fs.read_some(b, mut buf)).ok() ?? 0
+                if n == 0 { break }
+                let _ = got.fetch_add(n, std.sync.Ordering.SeqCst)
+            }
+            writer.join_ok()
+        } }
+        std.sys.Net.close_quiet(move a)
+        std.sys.Net.close_quiet(move b)
+        assert got.load(std.sync.Ordering.SeqCst) == 2_000_000
+        worst
+    }
+}
+
+/// Adds a byte to the file at `p` under `m`, and 1 to what `m` holds if the lock was still the task's own afterwards.
+priv fn blocking_test_append(m: std.sync.Mutex<u64>, p: str) needs { std.sys.Fs } {
+    m.with(|mut n: u64| -> () {
+        let text = (try std.sys.Fs.read_text(p)).ok() ?? "none"
+        let _ = try std.sys.write_text(p, "${text}x")
+        if m.is_held_by_current_task() { n += 1 }
+    })
+}
+
+test "a file call while its task holds a lock keeps the lock and lets the other tasks wait for it" {
+    provide { std.sys.Host, PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("blood-blocking-")?
+        let p = std.path.join(dir.path, "n")
+        let _ = try std.sys.write_text(p, "")
+        let m = std.sync.Mutex.new(0u64)
+        scope {
+            let ts = Vec.new_linear<Task<(), NoError>>()
+            for _ in 0..40 {
+                ts.push_linear(fork { blocking_test_append(m, p) })
+            }
+            ts.drain_with { move t => t.join_ok() }
+        }
+        let text = (try std.sys.Fs.read_text(p)).ok() ?? "none"
+        let kept = m.into_inner()
+        dir.close()?
+        assert text.len == 40
+        assert kept == 40
+    }
+}
+
+test "a file call under a stopped clock is made in place, and the clock stays where it is" {
+    provide { Tasks = FiberTasks, std.sys.Host } {
+        clock_pause()
+        let dir = std.r#test.TempDir.with_prefix("blood-blocking-")?
+        let p = std.path.join(dir.path, "f")
+        let (before, after, text) = scope {
+            // A task parked on a helper would let the clock jump to this deadline.
+            let sleeper = fork { let _ = try sleep(std.time.seconds(3600)) }
+            let t = fork {
+                let before = std.sync.wait_clock_ns()
+                let _ = try std.sys.write_text(p, "text")
+                let text = (try std.sys.Fs.read_text(p)).ok() ?? ""
+                (before, std.sync.wait_clock_ns(), text)
+            }
+            let r = t.join_ok()
+            sleeper.join_ok()
+            r
+        }
+        dir.close()?
+        assert text == "text"
+        assert before == after
+    }
+}
+
+priv fn blocking_test_lock_once(p: str) -> u64 needs { std.sys.Fs } {
+    let Result.Ok(fd) = try std.sys.Fs.open(p, std.sys.OpenHow.ReadWriteCreate) else { return 0 }
+    let ok = (try std.sys.Fs.lock(fd, std.os.FlockMode.Exclusive)) is .Ok(_)
+    std.sys.Fs.close_quiet(move fd)
+    if ok { 1 } else { 0 }
+}
+
+/// Holds the lock of the file at `p` while 100 tasks wait for it, and writes the file at `q` before letting go. How
+/// many got the lock.
+priv fn blocking_test_lock_line(p: str, q: str) -> u64 needs { Tasks, std.sys.Fs } {
+    let Result.Ok(a) = try std.sys.Fs.open(p, std.sys.OpenHow.ReadWriteCreate) else { return 0 }
+    let _ = try std.sys.Fs.lock(a, std.os.FlockMode.Exclusive)
+    let sum = scope {
+        let ts = Vec.new_linear<Task<u64, NoError>>()
+        for _ in 0..100 { ts.push_linear(fork { blocking_test_lock_once(p) }) }
+        let _ = try sleep(std.time.millis(200))
+        let _ = try std.sys.write_text(q, "the holder's write")
+        let _ = try std.sys.Fs.lock(a, std.os.FlockMode.Unlock)
+        let sum: u64 = 0
+        ts.drain_with { move t => sum += t.join_ok() }
+        sum
+    }
+    std.sys.Fs.close_quiet(move a)
+    sum
+}
+
+test "the holder of a file lock can write a file while more tasks wait for the lock than there are helper threads" {
+    provide { std.sys.Host, PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("blood-blocking-")?
+        let got = blocking_test_lock_line(std.path.join(dir.path, "lock"), std.path.join(dir.path, "data"))
+        dir.close()?
+        assert got == 100
+    }
+}
+
+/// Waits for one byte from a pipe of its own, which another task writes once `go`. `1` if it came.
+priv fn blocking_test_pipe_read(go: std.sync.Latch) -> u64 needs { Tasks, std.sys.Unix, std.sys.Net, std.sys.Fs } {
+    let Result.Ok(ends) = try std.sys.Unix.pair() else { return 0 }
+    let (a, b) = move ends
+    let n = scope {
+        let w = fork { go.wait(); let _ = try std.sys.Fs.write_all(a, "x") }
+        let buf = std.bytes.Bytes.new()
+        let n = (try std.sys.Fs.read_some(b, mut buf)).ok() ?? 0
+        w.join_ok()
+        n
+    }
+    std.sys.Net.close_quiet(move a)
+    std.sys.Net.close_quiet(move b)
+    n
+}
+
+test "a task can read a file while more tasks wait for empty pipes than there are helper threads" {
+    provide { std.sys.Host, PoolTasks } {
+        let go = std.sync.Latch.new(1)
+        let (text, sum) = scope {
+            let ts = Vec.new_linear<Task<u64, NoError>>()
+            for _ in 0..80 { ts.push_linear(fork { blocking_test_pipe_read(go) }) }
+            let _ = try sleep(std.time.millis(200))
+            let text = (try std.sys.Fs.read_text("/proc/self/comm")).ok() ?? ""
+            go.count_down()
+            let sum: u64 = 0
+            ts.drain_with { move t => sum += t.join_ok() }
+            (text, sum)
+        }
+        assert text.len > 0
+        assert sum == 80
+    }
+}
+
+test "a read of an empty pipe that does not block fails at once" {
+    provide { std.sys.Host, PoolTasks } {
+        let (a, b) = std.sys.Unix.pair_nonblocking()?
+        let empty = scope {
+            let t = fork {
+                let buf = std.bytes.Bytes.new()
+                match (try std.sys.Fs.read_some(b, mut buf)) {
+                    .Err(e) => e.kind is .WouldBlock,
+                    .Ok(_) => false,
+                }
+            }
+            t.join_ok()
+        }
+        std.sys.Net.close_quiet(move a)
+        std.sys.Net.close_quiet(move b)
+        assert empty
+    }
+}
+
+priv fn blocking_test_lock_file(p: str) -> bool needs { std.os.Libc } {
+    let r: Result<std.os.Fd, std.os.Errno> = try { std.os.lock_file_blocking(p)? }
+    match move r { .Ok(fd) => { std.os.close_quiet(move fd); true }, .Err(_) => false }
+}
+
+test "lock_file_blocking waits for a lock a task of the same scheduler holds" {
+    provide { std.sys.Host, PoolTasks, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("blood-blocking-")?
+        let p = std.path.join(dir.path, "lock")
+        let got = std.sync.Atomic.new(false)
+        let r: Result<std.os.Fd, std.os.Errno> = try { std.os.lock_file_blocking(p)? }
+        match move r {
+            .Ok(held) => scope {
+                let t = fork { got.store(blocking_test_lock_file(p), std.sync.Ordering.SeqCst) }
+                let _ = try sleep(std.time.millis(50))
+                std.os.close_quiet(move held)
+                t.join_ok()
+            },
+            .Err(_) => ()
+        }
+        dir.close()?
+        assert got.load(std.sync.Ordering.SeqCst)
+    }
+}
+
+// ---- The lines of the classes ------------------------------------------------------------------
+
+/// `n` tasks that each make one call of `ms` in the line of `class`.
+priv fn blocking_test_calls(class: u64, n: u64, ms: u64) needs { Tasks } {
+    scope {
+        let ts = Vec.new_linear<Task<(), NoError>>()
+        for _ in 0..n { ts.push_linear(fork { std.rt.fiber_blocking_as(class) { blocking_test_hold(ms) } }) }
+        ts.drain_with { move t => t.join_ok() }
+    }
+}
+
+/// [[blocking_test_calls]], and `f` 100 ms after they began, or as soon after that as a helper has every call but those past
+/// the cap: a busy machine may take longer to start 64 threads. `f` runs after `ms / 2` at the latest.
+priv fn blocking_test_held(class: u64, n: u64, ms: u64, f: || -> () from {}) needs { Tasks } {
+    scope {
+        let calls = fork { blocking_test_calls(class, n, ms) }
+        let t0 = std.sync.wait_clock_ns()
+        let _ = try sleep(std.time.millis(100))
+        let over = n.saturating_sub(std.rt.fiber_block_class(class).cap)
+        while std.rt.fiber_block_class(class).queued > over && std.sync.wait_clock_ns() - t0 < ms * 500_000 { let _ = try sleep(std.time.millis(5)) }
+        f()
+        calls.join_ok()
+    }
+}
+
+test "a file read under a deadline of 100 ms is done in time beside 64 blocking calls of 2 s" {
+    if !std.rt.fiber_gate() { return }
+    // The calls hold every helper of theirs.
+    assert std.rt.blocking_set_cap(64)
+    provide { PoolTasks, std.sys.Host } {
+        let took: u64 = 0
+        let got: u64 = 0
+        let busy = false
+        blocking_test_held(std.rt.BLOCK_USER, 64, 2_000) {
+            let user = std.rt.fiber_block_class(std.rt.BLOCK_USER)
+            busy = user.threads == 64 && user.idle == 0
+            let t0 = std.sync.wait_clock_ns()
+            got = with_deadline(t0 + 100_000_000) { (std.sys.Fs.read("/proc/self/stat") catch { _ => [] }).len() } ?? 0
+            took = std.sync.wait_clock_ns() - t0
+        }
+        assert busy
+        assert got > 0
+        assert took <= 100_000_000
+    }
+}
+
+test "each class has helper threads of its own, and calls of one do not wait for another" {
+    if !std.rt.fiber_gate() { return }
+    assert std.rt.blocking_set_cap(2)
+    provide { PoolTasks } {
+        for held in 0..std.rt.BLOCK_CLASSES {
+            let cap = std.rt.fiber_block_class(held).cap
+            let (threads, queued) = (0u64, 0u64)
+            let longest: u64 = 0
+            let good: u64 = 0
+            blocking_test_held(held, cap + 4, 700) {
+                let full = std.rt.fiber_block_class(held)
+                threads = full.threads
+                queued = full.queued
+                for other in 0..std.rt.BLOCK_CLASSES {
+                    if other != held {
+                        let before = std.rt.fiber_block_class(other).calls
+                        let t0 = std.sync.wait_clock_ns()
+                        good += std.rt.fiber_blocking_as(other) { 1u64 }
+                        longest = std.num.max(longest, std.sync.wait_clock_ns() - t0)
+                        good += std.rt.fiber_block_class(other).calls - before
+                    }
+                }
+            }
+            assert threads == cap
+            assert queued == 4
+            assert good == 6
+            assert longest < 200_000_000
+        }
+    }
+}
+
+/// `n` calls of `ms` at once; answers how many helper threads there were in the end.
+priv fn blocking_test_threads(n: u64, ms: u64) -> u64 needs { Tasks } {
+    scope {
+        let ts = Vec.new_linear<Task<(), NoError>>()
+        for _ in 0..n { ts.push_linear(fork { blocking() { blocking_test_hold(ms) } }) }
+        ts.drain_with { move t => t.join_ok() }
+    }
+    // The pool keeps a thread without a job for 5 s.
+    std.rt.blocking_counts().0
+}
+
+test "1,000 calls of 1 ms start at most 80 helper threads" {
+    if !std.rt.fiber_gate() { return }
+    provide { PoolTasks } {
+        assert std.rt.fiber_block_class(std.rt.BLOCK_USER).cap == 512
+        let threads = blocking_test_threads(1_000, 1)
+        assert threads <= 80
+        assert std.rt.fiber_block_class(std.rt.BLOCK_USER).calls == 1_000
+    }
+}
+
+test "calls that are long get more than 64 helper threads" {
+    if !std.rt.fiber_gate() { return }
+    provide { PoolTasks } { assert blocking_test_threads(150, 1_500) > 64 }
+}
+
+/// The next call goes through its C name: the compiler refuses a block that leads back to the function it is written in.
+@target(os = "linux", os = "macos")
+priv shareable extern service BlockingTestNest { fn next(n: u64) -> u64 = "blood_blocking_test_nest"; }
+
+@c_fn("blood_blocking_test_nest")
+priv fn blocking_test_nest(n: u64) -> u64 {
+    provide { PoolTasks } {
+        blocking() { if n == 0 { blocking_test_thread() } else { provide { BlockingTestNest } { BlockingTestNest.next(n - 1) } } }
+    }
+}
+
+test "600 blocking calls inside each other end, on one helper thread" {
+    provide { PoolTasks } {
+        let (outer, inner) = scope {
+            let t = fork { blocking() { (blocking_test_thread(), blocking_test_nest(599)) } }
+            t.join_ok()
+        }
+        assert outer == inner
+    }
+}
+
+test "a queued call whose deadline passes returns within 20 ms of it, and its body never runs" {
+    if !std.rt.fiber_gate() { return }
+    assert std.rt.blocking_set_cap(2)
+    provide { PoolTasks, std.sys.Host } {
+        let ran = std.sync.Atomic.new(0u64)
+        let late: u64 = 1_000_000_000
+        let left: u64 = 0
+        // A busy machine may hold up this thread, so the best of three counts.
+        for _ in 0..3 {
+            blocking_test_held(std.rt.BLOCK_USER, 2, 400) {
+                let end = std.sync.wait_clock_ns() + 50_000_000
+                let r = with_deadline(end) { try blocking_cancel() { let _ = ran.fetch_add(1, std.sync.Ordering.SeqCst) } }
+                if r is .None { left += 1 }
+                late = std.num.min(late, std.sync.wait_clock_ns() - end)
+            }
+        }
+        assert left == 3
+        assert late <= 20_000_000
+        assert std.rt.fiber_block_class(std.rt.BLOCK_USER).queued == 0
+        assert ran.load(std.sync.Ordering.SeqCst) == 0
+    }
+}
+
+test "a file call whose deadline passes in line fails as cancelled and is never made" {
+    if !std.rt.fiber_gate() { return }
+    provide { PoolTasks, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("blocking_deadline")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = std.path.join(t.path(), "late")
+        let late: u64 = 1_000_000_000
+        let cancelled: u64 = 0
+        for _ in 0..3 {
+            blocking_test_held(std.rt.BLOCK_FILES, 64, 400) {
+                let end = std.sync.wait_clock_ns() + 50_000_000
+                let _ = with_deadline(end) { std.sys.Fs.write(path, [1u8]) catch { e => if e.is_cancelled() { cancelled += 1 } } }
+                late = std.num.min(late, std.sync.wait_clock_ns() - end)
+            }
+        }
+        assert cancelled == 3
+        assert late <= 20_000_000
+        assert !(std.sys.Fs.exists(path)?)
+    }
+}
+
+test "a file call of a scope that is cancelled already waits its turn and is made" {
+    if !std.rt.fiber_gate() { return }
+    provide { PoolTasks, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("blocking_cleanup")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = std.path.join(t.path(), "left")
+        let made = false
+        blocking_test_held(std.rt.BLOCK_FILES, 64, 300) {
+            scope {
+                Tasks.cancel(scope_token())
+                made = (try std.sys.Fs.write(path, [1u8])) is .Ok(_)
+            }
+        }
+        assert made
+        assert std.sys.Fs.exists(path)?
+    }
+}
+
+@target(os = "linux", os = "macos")
+priv shareable extern service BlockingTestFds {
+    fn dup(fd: i32) -> i32 = "dup";
+    fn dup2(from: i32, to: i32) -> i32 = "dup2";
+}
+
+/// What `f` and the runtime write to standard error meanwhile.
+priv fn blocking_test_stderr(f: || -> () from {}) -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    let t = std.r#test.TempDir.with_prefix("blocking_stderr")?
+    defer std.r#test.TempDir.close_quiet(move t)
+    let path = std.path.join(t.path(), "err")
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    let kept = provide { BlockingTestFds } { BlockingTestFds.dup(2) }
+    let _ = provide { BlockingTestFds } { BlockingTestFds.dup2(fd.borrow().raw_fd(), 2) }
+    f()
+    let _ = provide { BlockingTestFds } { BlockingTestFds.dup2(kept, 2) }
+    std.sys.Fs.close(move fd)?
+    std.sys.Fs.read_text(path)?
+}
+
+test "a call that gets no helper thread runs on its scheduler, which is counted and said" {
+    if !std.rt.fiber_gate() { return }
+    provide { std.sys.Host } {
+        let here = false
+        let said = blocking_test_stderr() {
+            provide { PoolTasks } {
+                scope {
+                    assert blocking() { 1u64 } == 1
+                    assert std.rt.fiber_block_count(std.rt.FG_BLOCK_STUCK) == 0
+                    // Its server ends without a call, late if the machine is busy.
+                    while std.rt.fiber_block_class(std.rt.BLOCK_USER).threads != 0 { let _ = try sleep(std.time.millis(5)) }
+                    std.rt.fiber_block_refuse(true)
+                    here = blocking() { blocking_test_thread() } == blocking_test_thread()
+                    std.rt.fiber_block_refuse(false)
+                    assert blocking() { 2u64 } == 2
+                }
+            }
+        }?
+        assert here
+        assert std.rt.fiber_block_count(std.rt.FG_BLOCK_STUCK) == 1
+        assert said.split("holds up its scheduler").len() == 2
+        // There was no helper, so none was at work.
+        assert said.split("for a helper thread").len() == 1
+        assert std.rt.fiber_block_class(std.rt.BLOCK_USER).full == 0
+    }
+}
+
+/// How long a call in the line of `class` waits for a helper thread the host does not give, until its scheduler makes it, ns.
+priv fn blocking_test_alone(class: u64) -> u64 needs { Tasks } {
+    std.rt.fiber_blocking_as(class) { () }
+    // Not for a fixed time: a busy machine may wake the helper late, and until it has looked at the line it takes a call.
+    while std.rt.fiber_block_class(class).threads != 0 { let _ = try sleep(std.time.millis(5)) }
+    std.rt.fiber_block_refuse(true)
+    let t0 = std.sync.wait_clock_ns()
+    std.rt.fiber_blocking_as(class) { () }
+    let took = std.sync.wait_clock_ns() - t0
+    std.rt.fiber_block_refuse(false)
+    took
+}
+
+test "a call of any class waits 1 s for a helper thread before it holds up its scheduler" {
+    if !std.rt.fiber_gate() { return }
+    provide { PoolTasks } {
+        scope {
+            for class in 0..std.rt.BLOCK_CLASSES {
+                let took = blocking_test_alone(class)
+                assert took >= 1_000_000_000
+                assert took < 2_000_000_000
+            }
+        }
+        assert std.rt.fiber_block_count(std.rt.FG_BLOCK_STUCK) == std.rt.BLOCK_CLASSES
+    }
+}
+
+test "no call holds up its scheduler because the host gives no thread for 400 ms" {
+    if !std.rt.fiber_gate() { return }
+    provide { PoolTasks } {
+        scope {
+            std.rt.fiber_block_refuse(true)
+            let user = fork { blocking() { 1u64 } }
+            let file = fork { std.rt.fiber_blocking() { 2u64 } }
+            let _ = try sleep(std.time.millis(400))
+            std.rt.fiber_block_refuse(false)
+            assert user.join_ok() + file.join_ok() == 3
+        }
+        assert std.rt.fiber_block_count(std.rt.FG_BLOCK_STUCK) == 0
+    }
+}
+
+test "a call that finds a helper waiting is taken at once, not when the helper gives up" {
+    if !std.rt.fiber_gate() { return }
+    provide { PoolTasks } {
+        scope {
+            for class in 0..std.rt.BLOCK_CLASSES {
+                std.rt.fiber_blocking_as(class) { () }
+                let quick: u64 = 0
+                for _ in 0..50 {
+                    let _ = try sleep(std.time.millis(2))
+                    let t0 = std.sync.wait_clock_ns()
+                    std.rt.fiber_blocking_as(class) { () }
+                    if std.sync.wait_clock_ns() - t0 < std.rt.FIBER_BLOCK_LINGER_NS / 2 { quick += 1 }
+                }
+                // Without the wake it is none. A busy machine delays some.
+                assert quick >= 25
+            }
+        }
+    }
+}
+
+test "long calls of the user leave threads for files where the process may have few" {
+    if !std.rt.fiber_gate() { return }
+    // All lines could ask for 612.
+    std.rt.fiber_block_budget(200)
+    provide { PoolTasks, std.sys.Host } {
+        let threads: u64 = 0
+        let good: u64 = 0
+        let longest: u64 = 0
+        scope {
+            let calls = fork { blocking_test_calls(std.rt.BLOCK_USER, 300, 1_500) }
+            let _ = try sleep(std.time.millis(800))
+            threads = std.rt.fiber_block_class(std.rt.BLOCK_USER).threads
+            for _ in 0..5 {
+                let t0 = std.sync.wait_clock_ns()
+                if (std.sys.Fs.read("/proc/self/stat") catch { _ => [] }).len() > 0 { good += 1 }
+                longest = std.num.max(longest, std.sync.wait_clock_ns() - t0)
+            }
+            calls.join_ok()
+        }
+        assert good == 5
+        // Half of all are kept: 64 for files, the rest for names and logs.
+        assert threads <= 100
+        assert threads >= 50
+        assert longest < 200_000_000
+    }
+}
+
+/// Holds a processor for `ns`: a sleep that short would take longer.
+priv fn blocking_test_compute(ns: u64) {
+    let t0 = std.sync.wait_clock_ns()
+    while std.sync.wait_clock_ns() - t0 < ns { }
+}
+
+test "a call of the user that waits less than 1 ms gets no helper thread of its own" {
+    if !std.rt.fiber_gate() { return }
+    provide { PoolTasks } {
+        let one: u64 = 0
+        for _ in 0..20 {
+            scope {
+                // One helper waits, for one of the four; the last of them waits 0.3 ms.
+                blocking() { () }
+                let ts = Vec.new_linear<Task<(), NoError>>()
+                for _ in 0..4 { ts.push_linear(fork { blocking() { blocking_test_compute(100_000) } }) }
+                ts.drain_with { move t => t.join_ok() }
+                if std.rt.fiber_block_class(std.rt.BLOCK_USER).threads == 1 { one += 1 }
+                let _ = try sleep(std.time.nanos(3 * std.rt.FIBER_BLOCK_LINGER_NS))
+            }
+        }
+        // On a busy machine the helper can be late, and then a second one is right.
+        assert one >= 5
+    }
+}
+
+test "a class that is full for 1 s says so once, and once more when it was empty in between" {
+    if !std.rt.fiber_gate() { return }
+    assert std.rt.blocking_set_cap(2)
+    provide { std.sys.Host } {
+        let first: u64 = 0
+        let said = blocking_test_stderr() {
+            provide { PoolTasks } {
+                // Six calls wait, four of them for more than 1 s.
+                blocking_test_held(std.rt.BLOCK_USER, 8, 600) { }
+                first = std.rt.fiber_block_class(std.rt.BLOCK_USER).full
+                blocking_test_held(std.rt.BLOCK_USER, 8, 600) { }
+            }
+        }?
+        assert first == 1
+        assert std.rt.fiber_block_class(std.rt.BLOCK_USER).full == 2
+        assert std.rt.fiber_block_class(std.rt.BLOCK_FILES).full == 0
+        assert said.split("has waited 1 s for a helper thread").len() == 3
+    }
+}
+
+test "the body of a blocking call uses the runtime again in a scope" {
+    provide { PoolTasks } {
+        let ask = std.sync.Channel.new<u64>(1)
+        let answer = std.sync.Channel.new<u64>(1)
+        let got = scope {
+            // Answers from a task while the helper thread waits.
+            let other = fork { let n = ask.recv() ?? 0; let _ = answer.send(n * 2) }
+            let caller = fork {
+                blocking() {
+                    scope {
+                        let child = fork { let _ = try sleep(std.time.millis(5)); 1u64 }
+                        let _ = ask.send(20)
+                        (answer.recv() ?? 0) + child.join_ok()
+                    }
+                }
+            }
+            other.join_ok()
+            caller.join_ok()
+        }
+        assert got == 41
+        ask.release()
+        answer.release()
+    }
+}

@@ -14,7 +14,7 @@ namespace std;
 /// they named (`NotFound` for a missing endpoint, `Invalid` for an empty or NUL-containing path,
 /// `Other { ENAMETOOLONG }` past `std.os.UNIX_PATH_MAX`), and a non-blocking socket with nothing
 /// ready fails `WouldBlock`.
-pub service std.sys.Unix default std.sys.Unix.Live {
+pub shareable service std.sys.Unix default std.sys.Unix.Live { // fork:fiber
     /// A listener bound to `path` with `backlog`. Never unlinks: an existing entry fails
     /// `EADDRINUSE`, and the caller removes `path` once the listener is closed.
     fn listen(path: str, backlog: i32) -> std.os.Fd from {} fails { std.sys.IoError };
@@ -58,10 +58,10 @@ pub layer std.sys.Unix.Live: std.sys.Unix {
         defer std.rt.exit_blocking(net_token_or_none(tok))
         try {
             provide { std.os.Libc } {
-                if (std.os.target() is .Linux | .MacOs) && tok is .Some && state is .Blocking {
+                if (std.os.target() is .Linux | .MacOs) && tok is .Some && state is .Blocking && !net_accept_looks() { // fork:fiber
                     net_wait_slice_if_needed(raw, std.os.POLLIN, 0u8, false)?
                 }
-                std.os.unix_accept(listener)?
+                if net_accept_looks() && tok is .Some && state is .Blocking { net_fiber_accept(listener, NetAccept.Unix)? } else { std.os.unix_accept(listener)? } // fork:fiber
             }
         } catch {
             std.os.Errno { code } => fail std.sys.io_of(code, ""),

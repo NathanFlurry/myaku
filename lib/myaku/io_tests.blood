@@ -1,0 +1,1550 @@
+// The cases that name Tokio follow Tokio 1.55.0, tokio/tests/io_mem_stream.rs and tokio/tests/io_copy.rs, and
+// tokio-util 0.7.20, tokio-util/tests/length_delimited.rs. Copyright (c) Tokio Contributors, MIT license, see
+// NOTICE.
+/// What this module promises, and what the scripted stream of `myaku.testkit` promises. Every test runs on the
+/// task layer the test command picks; see the README.
+namespace myaku.io
+
+/// Writes all of `data`. 1: written. 2: closed. 3: cancelled.
+priv fn io_put(p: PipeEnd, data: [u8]) -> u64 needs { std.sys.Poll } {
+    p.write(data) catch { myaku.Closed { .. } => return 2, std.tasks.Cancelled { .. } => return 3 }
+    1
+}
+/// One read. 9999: cancelled.
+priv fn io_get(p: PipeEnd, mut buf: std.bytes.Bytes, max: u64) -> u64 needs { std.sys.Poll } {
+    p.read(mut buf, max) catch { std.tasks.Cancelled { .. } => 9999 }
+}
+/// What one read of up to 64 bytes gives, "cancelled" if it was cut short.
+priv fn io_next(p: PipeEnd) -> str needs { std.sys.Poll } {
+    let buf = std.bytes.Bytes.new()
+    if io_get(p, mut buf, 64) == 9999 { return "cancelled" }
+    buf.to_str() catch { std.Malformed { .. } => "not text" }
+}
+priv fn io_unread(p: PipeEnd) -> u64 { Shared.with_mutex(p.from.st) { b => pipe_unread(b) } }
+/// Waits up to two seconds until `p` has `n` bytes to read.
+priv fn io_fills(p: PipeEnd, n: u64) -> bool needs { std.tasks.Tasks } {
+    for _ in 0u64..2000 {
+        if io_unread(p) == n { return true }
+        let _ = try std.tasks.sleep(std.time.millis(1))
+    }
+    false
+}
+priv fn io_nap(ms: i64) needs { std.tasks.Tasks } { let _ = try std.tasks.sleep(std.time.millis(ms)) }
+/// The number of the arm that is ready now, 99 for none.
+priv fn io_poll(mut sel: myaku.Select) -> u32 needs { std.sys.Poll } {
+    let hit = sel.wait_until(.Some(0)) catch { std.tasks.Cancelled { .. } => return 98 }
+    if hit is .Some(a) { a.index() } else { 99 }
+}
+priv fn io_read_for(p: PipeEnd, ms: i64) -> str needs { std.sys.Poll, std.tasks.Tasks } {
+    try { with_timeout(std.time.millis(ms)) { io_next(p) } } catch { std.tasks.Timeout { .. } => "cancelled" }
+}
+
+test "pipe: bytes come out in order in both directions" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (a, b) = pipe(32)
+        assert io_put(a, b"ping") == 1
+        assert io_next(b) == "ping"
+        assert io_put(b, b"po") == 1 && io_put(b, b"ng") == 1
+        assert io_next(a) == "pong"
+        // The two directions do not see each other's bytes.
+        assert a.try_read(mut std.bytes.Bytes.new(), 8) is .None
+        assert b.try_read(mut std.bytes.Bytes.new(), 8) is .None
+        a.close()
+        b.close()
+    }
+}
+
+test "pipe: two tasks talk (Tokio: across_tasks)" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (a, b) = pipe(32)
+        scope {
+            let first = fork { if io_put(a, b"ping") == 1 { io_next(a) } else { "failed" } }
+            let second = fork { let got = io_next(b); let _ = io_put(b, b"pong"); got }
+            assert first.join_ok() == "pong"
+            assert second.join_ok() == "ping"
+        }
+        a.close()
+        b.close()
+    }
+}
+
+test "pipe: write waits when full" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (a, b) = pipe(4)
+        let done = Atomic.new<u64>(0)
+        scope {
+            let t = fork { done.store(io_put(a, b"0123456789"), std.sync.Ordering.SeqCst) }
+            assert io_fills(b, 4)
+            io_nap(10)
+            assert done.load(std.sync.Ordering.SeqCst) == 0
+            assert io_unread(b) == 4
+            // Room for one byte lets one byte in.
+            let got = std.bytes.Bytes.new()
+            assert io_get(b, mut got, 1) == 1
+            assert io_fills(b, 4)
+            assert done.load(std.sync.Ordering.SeqCst) == 0
+            while got.len() < 10 { assert io_get(b, mut got, 64) <= 4 }
+            t.join_ok()
+            assert got.view_of() == b"0123456789"
+            assert done.load(std.sync.Ordering.SeqCst) == 1
+        }
+        a.close()
+        b.close()
+    }
+}
+
+test "pipe: finish gives the other end 0 after what is left" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (a, b) = pipe(32)
+        assert io_put(a, b"last") == 1
+        a.finish()
+        assert io_next(b) == "last"
+        assert io_next(b) == "" && io_next(b) == ""
+        // Only that direction is over.
+        assert io_put(b, b"still here") == 1
+        assert io_next(a) == "still here"
+        // This end said it was done, so its own writes fail.
+        assert io_put(a, b"more") == 2
+        a.finish()
+        a.close()
+        b.close()
+    }
+}
+
+test "pipe: finish and close wake a reader that waits" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for by_close in [false, true] {
+            let (a, b) = pipe(32)
+            scope {
+                let t = fork { io_next(b) }
+                io_nap(5)
+                if by_close { a.close() } else { a.finish(); a.close() }
+                assert t.join_ok() == ""
+            }
+            b.close()
+        }
+    }
+}
+
+test "pipe: write to a closed end fails Closed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (a, b) = pipe(32)
+        assert io_put(b, b"bye") == 1
+        b.close()
+        assert io_put(a, b"x") == 2
+        // Tokio: zero_length_writes_to_closed_stream.
+        assert io_put(a, b"") == 2
+        // What the closed end wrote before can still be read.
+        assert io_next(a) == "bye"
+        assert io_next(a) == ""
+        a.close()
+    }
+}
+
+test "pipe: a write that waits for room fails Closed when the other end closes (Tokio: disconnect_reader)" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (a, b) = pipe(2)
+        scope {
+            let t = fork { io_put(b, b"ping") }
+            assert io_fills(a, 2)
+            a.close()
+            assert t.join_ok() == 2
+        }
+        b.close()
+    }
+}
+
+test "pipe: finish ends a write of another task on the same end" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (a, b) = pipe(2)
+        scope {
+            let t = fork { io_put(a, b"ping") }
+            assert io_fills(b, 2)
+            a.finish()
+            assert t.join_ok() == 2
+        }
+        assert io_next(b) == "pi" && io_next(b) == ""
+        a.close()
+        b.close()
+    }
+}
+
+test "pipe: nothing to move means no wait (Tokio: zero_length_operations)" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (a, b) = pipe(1)
+        let buf = std.bytes.Bytes.new()
+        assert io_get(b, mut buf, 0) == 0
+        assert io_put(a, b"x") == 1
+        assert io_put(a, b"") == 1
+        assert io_unread(b) == 1
+        a.close()
+        b.close()
+    }
+}
+
+test "pipe: a read adds to the buffer and takes no more than it may" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (a, b) = pipe(8)
+        let buf = std.bytes.Bytes.new()
+        buf.push_str("> ")
+        assert io_put(a, b"abcdef") == 1
+        assert io_get(b, mut buf, 4) == 4
+        assert buf.view_of() == b"> abcd"
+        assert io_unread(b) == 2
+        assert b.try_read(mut buf, 100) == .Some(2)
+        assert buf.view_of() == b"> abcdef"
+        assert b.try_read(mut buf, 100) is .None
+        a.close()
+        assert b.try_read(mut buf, 100) == .Some(0)
+        b.close()
+    }
+}
+
+test "pipe: a read that is cancelled takes nothing, and the next one works" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (a, b) = pipe(8)
+        assert io_read_for(b, 20) == "cancelled"
+        assert io_put(a, b"late") == 1
+        assert io_next(b) == "late"
+        a.close()
+        b.close()
+    }
+}
+
+test "pipe: a write that is cancelled leaves its first part" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (a, b) = pipe(4)
+        // Cut once the first part is there, not after some time: on a busy machine no time is long enough.
+        let stop = myaku.Cancel.new()
+        scope {
+            let t = fork { (stop.scope() { io_put(a, b"0123456789") }) ?? 3 }
+            assert io_fills(b, 4)
+            stop.cancel()
+            assert t.join_ok() == 3
+        }
+        stop.release()
+        assert io_next(b) == "0123"
+        assert b.try_read(mut std.bytes.Bytes.new(), 8) is .None
+        assert io_put(a, b"next") == 1
+        assert io_next(b) == "next"
+        a.close()
+        b.close()
+    }
+}
+
+test "pipe: in a scope that is already cancelled nothing moves" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (a, b) = pipe(8)
+        assert io_put(a, b"stay") == 1
+        let seen = Atomic.new<u64>(0)
+        let _ = try {
+            with_timeout(std.time.millis(10)) {
+                let _ = try std.tasks.sleep(std.time.millis(5_000))
+                let read = if io_next(b) == "cancelled" { 1u64 } else { 0 }
+                seen.store(read + io_put(a, b"no"), std.sync.Ordering.SeqCst)
+            }
+        }
+        assert seen.load(std.sync.Ordering.SeqCst) == 4
+        assert io_next(b) == "stay"
+        a.close()
+        b.close()
+    }
+}
+
+test "pipe: the arm fires for bytes there already, for bytes left behind and for the end" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (a, b) = pipe(8)
+        let buf = std.bytes.Bytes.new()
+        assert io_put(a, b"abc") == 1
+        let sel = myaku.Select.new()
+        let arm = b.arm_readable(mut sel)
+        assert io_poll(mut sel) == arm.index()
+        assert io_poll(mut sel) == arm.index()
+        // A part is left, so it is ready still.
+        assert b.try_read(mut buf, 1) == .Some(1)
+        assert io_poll(mut sel) == arm.index()
+        assert b.try_read(mut buf, 8) == .Some(2)
+        assert io_poll(mut sel) == 99
+        assert io_put(a, b"d") == 1
+        assert io_poll(mut sel) == arm.index()
+        assert io_get(b, mut buf, 8) == 1
+        assert io_poll(mut sel) == 99
+        a.finish()
+        assert io_poll(mut sel) == arm.index()
+        assert b.try_read(mut buf, 8) == .Some(0)
+        // The end stays.
+        assert io_poll(mut sel) == arm.index()
+        assert buf.view_of() == b"abcd"
+        sel.close()
+        // A new arm on a finished pipe is ready at once.
+        let late = myaku.Select.new()
+        let first = late.signal()
+        b.attach_readable(late, first)
+        assert io_poll(mut late) == first.index()
+        late.close()
+        a.close()
+        b.close()
+    }
+}
+
+test "pipe: an empty pipe does not fire the arm, and a write wakes a select that waits" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (a, b) = pipe(8)
+        let sel = myaku.Select.new()
+        let arm = b.arm_readable(mut sel)
+        assert io_poll(mut sel) == 99
+        scope {
+            let t = fork { io_nap(5); io_put(a, b"now") }
+            let hit = sel.wait() catch { std.tasks.Cancelled { .. } => sel.signal() }
+            assert hit == arm
+            assert t.join_ok() == 1
+        }
+        assert io_next(b) == "now"
+        sel.close()
+        a.close()
+        b.close()
+    }
+}
+
+/// Sends `len` bytes that count up, in pieces of 1 to 97 bytes.
+priv fn io_send_count(p: PipeEnd, len: u64) -> bool needs { std.sys.Poll } {
+    let at: u64 = 0
+    let piece = std.bytes.Bytes.new()
+    while at < len {
+        piece.clear()
+        let n = 1 + at * 31 % 97
+        while piece.len() < n && at < len { piece.push_byte((at % 251).to_u8()); at += 1 }
+        if io_put(p, piece.view_of()) != 1 { return false }
+    }
+    p.finish()
+    true
+}
+/// Reads to the end in changing sizes and checks every byte. Returns how many came, 9999 at the first wrong one.
+priv fn io_check_count(p: PipeEnd) -> u64 needs { std.sys.Poll } {
+    let at: u64 = 0
+    let buf = std.bytes.Bytes.new()
+    loop {
+        buf.clear()
+        let n = io_get(p, mut buf, 1 + at * 17 % 113)
+        if n == 0 { return at }
+        if n != buf.len() { return 9999 }
+        for b in buf.view_of() {
+            if b != (at % 251).to_u8() { return 9999 }
+            at += 1
+        }
+    }
+}
+
+test "pipe: many bytes both ways at once, through pipes of different sizes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for capacity in [1u64, 2, 7, 64, 1000] {
+            let len: u64 = if capacity == 1 { 2_000 } else { 20_000 }
+            let (a, b) = pipe(capacity)
+            scope {
+                let t = fork { io_send_count(a, len) }
+                let u = fork { io_send_count(b, len) }
+                let v = fork { io_check_count(a) }
+                assert io_check_count(b) == len
+                assert v.join_ok() == len
+                assert t.join_ok()
+                assert u.join_ok()
+            }
+            let kept = Shared.with_mutex(a.from.st) { b => b.buf.len() }
+            assert kept <= 2 * capacity
+            a.close()
+            b.close()
+        }
+    }
+}
+
+/// One write that does not wait: how many bytes went in, 999 if closed.
+priv fn io_try_put(p: PipeEnd, data: [u8]) -> u64 { p.try_write(data) catch { myaku.Closed { .. } => 999 } }
+
+test "pipe: try_write takes what fits, and the writable arm fires when a full pipe gets room" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (a, b) = pipe(4)
+        let sel = myaku.Select.new()
+        let room = a.arm_writable(mut sel)
+        assert io_poll(mut sel) == room.index()
+        assert io_try_put(a, b"ab") == 2
+        // There is room still, so the arm is ready still.
+        assert io_poll(mut sel) == room.index()
+        assert io_try_put(a, b"cdef") == 2
+        assert io_try_put(a, b"ef") == 0
+        assert io_poll(mut sel) == 99
+        let buf = std.bytes.Bytes.new()
+        assert b.try_read(mut buf, 1) is .Some(1)
+        assert io_poll(mut sel) == room.index()
+        assert io_try_put(a, b"ef") == 1
+        assert io_try_put(a, b"") == 0
+        assert io_next(b) == "bcde"
+        // Bound while there is room or after the end, an arm fires at once.
+        let late = sel.signal()
+        sel.enable(room, false)
+        a.attach_writable(sel, late)
+        assert io_poll(mut sel) == late.index()
+        a.finish()
+        assert io_poll(mut sel) == late.index()
+        assert io_try_put(a, b"x") == 999
+        sel.close()
+        a.close()
+        b.close()
+    }
+}
+
+test "pipe: the writable arm of a full pipe fires when the other end closes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (a, b) = pipe(2)
+        let sel = myaku.Select.new()
+        assert io_try_put(a, b"abc") == 2
+        let room = a.arm_writable(mut sel)
+        assert io_poll(mut sel) == 99
+        b.close()
+        assert io_poll(mut sel) == room.index()
+        assert io_try_put(a, b"c") == 999
+        sel.close()
+        a.close()
+    }
+}
+
+/// Writes 0, 1, 2 and so on, `total` bytes modulo 256, from a loop that waits only in its select.
+priv fn io_feed_by_arm(p: PipeEnd, total: u64) -> bool needs { std.sys.Poll } {
+    let sel = myaku.Select.new()
+    let room = p.arm_writable(mut sel)
+    let sent: u64 = 0
+    let ok = true
+    while sent < total && ok {
+        let n = io_try_put(p, [(sent % 256).to_u8()])
+        if n == 999 { ok = false }
+        else if n == 1 { sent += 1 }
+        else {
+            let hit = sel.wait_until(.Some(std.sync.wait_clock_ns() + 5_000_000_000)) catch { std.tasks.Cancelled { .. } => .None }
+            ok = hit == .Some(room)
+        }
+    }
+    sel.close()
+    ok
+}
+
+test "pipe: a writer that waits only in a select misses no room" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (a, b) = pipe(3)
+        let total: u64 = 5000
+        let (fed, seen, right) = scope {
+            let t = fork { io_feed_by_arm(a, total) }
+            let seen: u64 = 0
+            let right = true
+            while seen < total && right {
+                let buf = std.bytes.Bytes.new()
+                let n = io_get(b, mut buf, 2)
+                if n == 0 || n == 9999 { right = false; break }
+                for i in 0..n { if buf.view_of()[i].to_u64() != (seen + i) % 256 { right = false } }
+                seen += n
+            }
+            (t.join_ok(), seen, right)
+        }
+        a.close()
+        b.close()
+        assert fed && right && seen == total
+    }
+}
+
+test "pipe: the buffer never holds twice the capacity" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (a, b) = pipe(10)
+        let buf = std.bytes.Bytes.new()
+        let most: u64 = 0
+        for i in 0u64..500 {
+            assert io_put(a, b"0123456789"[0..10 - io_unread(b)]) == 1
+            let held = Shared.with_mutex(b.from.st) { s => s.buf.len() }
+            if held > most { most = held }
+            let _ = io_get(b, mut buf, 1 + i % 7)
+        }
+        assert most < 20
+        a.close()
+        b.close()
+    }
+}
+
+test "pipe: several readers and writers on one end lose nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (a, b) = pipe(5)
+        let sum = Atomic.new<u64>(0)
+        scope {
+            let writers: Vec<std.tasks.Task<u64, std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<u64, std.tasks.NoError>>()
+            let readers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for _ in 0u64..4 {
+                let w = fork {
+                    let bad: u64 = 0
+                    for _ in 0u64..200 { if io_put(a, b"\x01\x02\x03") != 1 { bad += 1 } }
+                    bad
+                }
+                writers.push_linear(move w)
+                let r = fork {
+                    let buf = std.bytes.Bytes.new()
+                    while io_get(b, mut buf, 2) > 0 {}
+                    for x in buf.view_of() { let _ = sum.fetch_add(x.to_u64(), std.sync.Ordering.SeqCst) }
+                }
+                readers.push_linear(move r)
+            }
+            for w in move writers { assert w.join_ok() == 0 }
+            a.finish()
+            for r in move readers { r.join_ok() }
+        }
+        assert sum.load(std.sync.Ordering.SeqCst) == 4 * 200 * 6
+        a.close()
+        b.close()
+    }
+}
+
+test "pipe: a task that never has to wait still lets others run (Tokio: duplex_is_cooperative)" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (a, b) = pipe(8192)
+        let seen = Atomic.new<u64>(0)
+        scope {
+            let hog = fork {
+                let buf = std.bytes.Bytes.new()
+                let turns: u64 = 0
+                while seen.load(std.sync.Ordering.SeqCst) == 0 && turns < 2_000_000 {
+                    let _ = io_put(a, b"abcd")
+                    buf.clear()
+                    let _ = io_get(b, mut buf, 4)
+                    turns += 1
+                }
+                turns
+            }
+            let other = fork { seen.store(1, std.sync.Ordering.SeqCst) }
+            assert hog.join_ok() < 2_000_000
+            other.join_ok()
+        }
+        a.close()
+        b.close()
+    }
+}
+
+/// A failure of the caller's own, to see that it comes through.
+@derive(std.Eq, std.Show, Copy) priv struct IoOops { at: u64 }
+
+test "copy moves everything and returns the count" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // More than one step of the copy, and more than the pipe holds.
+        let len: u64 = 3 * COPY_STEP + 5
+        let (a, b) = pipe(1000)
+        let (c, d) = pipe(300)
+        scope {
+            let t = fork { io_send_count(a, len) }
+            let u = fork { io_check_count(d) }
+            let n = copy({ buf, max => b.read(mut buf, max)? }, { data => c.write(data)? }) catch { _ => 0 }
+            // A copy does not end the side it writes to.
+            c.finish()
+            assert n == len
+            assert t.join_ok()
+            assert u.join_ok() == len
+        }
+        a.close()
+        b.close()
+        c.close()
+        d.close()
+    }
+}
+
+test "copy: a small stream (Tokio: copy)" {
+    let first = true
+    let out = std.bytes.Bytes.new()
+    let n = copy({ buf, _max => if first { first = false; buf.push_str("hello world"); 11 } else { 0 } }, { data => out.push_bytes(data) })
+    assert n == 11
+    assert out.view_of() == b"hello world"
+}
+
+test "copy: the caller's failure comes through from either side" {
+    let steps: u64 = 0
+    let r = try copy({ buf, _max => { steps += 1; if steps == 3 { fail IoOops { at: 3 } }; buf.push_byte(1); 1 } }, { _data => () })
+    assert r is .Err(e) && e.at == 3
+    let w = try copy({ buf, _max => { buf.push_byte(1); 1 } }, { _data => fail IoOops { at: 7 } })
+    assert w is .Err(e) && e.at == 7
+}
+
+/// Copies one way and passes the end on.
+priv fn io_relay(from: PipeEnd, to: PipeEnd) -> u64 needs { std.sys.Poll } {
+    let n = copy({ buf, max => from.read(mut buf, max)? }, { data => to.write(data)? }) catch { _ => return 0 }
+    to.finish()
+    n
+}
+
+test "copy in both directions at once inside all { }" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (client, near) = pipe(100)
+        let (far, server) = pipe(100)
+        let (up, down, sent, back, got_far, got_near) = all {
+            io_relay(near, far),
+            io_relay(far, near),
+            io_send_count(client, 5_000),
+            io_send_count(server, 7_000),
+            io_check_count(server),
+            io_check_count(client),
+        }
+        assert sent && back
+        assert up == 5_000 && down == 7_000
+        assert got_far == 5_000 && got_near == 7_000
+        client.close()
+        near.close()
+        far.close()
+        server.close()
+    }
+}
+
+test "copy: a cancel ends a copy that waits" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (a, b) = pipe(10)
+        let (c, d) = pipe(10)
+        assert io_put(a, b"some") == 1
+        let stop = myaku.Cancel.new()
+        scope {
+            let t = fork { (stop.scope() { io_relay(b, c) }) ?? 0 }
+            assert io_fills(d, 4)
+            stop.cancel()
+            assert t.join_ok() == 0
+        }
+        stop.release()
+        // What was read before the cancel was written on.
+        assert io_next(d) == "some"
+        a.close()
+        b.close()
+        c.close()
+        d.close()
+    }
+}
+
+/// The next number of a sequence that looks random and depends only on where it started (SplitMix64).
+@overflow(wrap)
+priv fn io_rand(mut seed: u64) -> u64 {
+    seed += 0x9e3779b97f4a7c15
+    let a = (seed ^ (seed >> 30)) * 0xbf58476d1ce4e5b9
+    let b = (a ^ (a >> 27)) * 0x94d049bb133111eb
+    b ^ (b >> 31)
+}
+priv fn io_random_bytes(n: u64, mut seed: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    while b.len() < n { b.push_u64_le(io_rand(mut seed)) }
+    b.truncate(n)
+    b
+}
+priv fn io_micros(n: u64) -> std.time.Duration { std.time.nanos(n * 1000) }
+
+test "pipe: write_some writes what fits, waits only for the first byte, and writes nothing when it is cut" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (a, b) = pipe(4)
+        assert io_put_some(a, b"") == 0
+        assert io_put_some(a, b"abcdef") == 4
+        // Full: cut, and nothing of it is there afterwards.
+        let cut = myaku.time.timeout(std.time.millis(5)) { assert io_put_some(a, b"xyz") == 9998 }
+        assert cut is .None
+        scope {
+            let t = fork { io_put_some(a, b"gh") }
+            io_nap(5)
+            assert io_next(b) == "abcd"
+            assert t.join_ok() == 2
+        }
+        assert io_next(b) == "gh"
+        b.close()
+        assert io_put_some(a, b"x") == 9999
+        a.close()
+    }
+}
+
+/// One [[PipeEnd.write_some]]. 9998: cancelled. 9999: closed.
+priv fn io_put_some(p: PipeEnd, data: [u8]) -> u64 needs { std.sys.Poll } {
+    p.write_some(data) catch { std.tasks.Cancelled { .. } => 9998, myaku.Closed { .. } => 9999 }
+}
+
+/// A writer that keeps small writes back until it is flushed, and passes large ones on. From 99 MB on it keeps
+/// them all, so that a copy that forgets its last flush always shows.
+///
+/// Every 64th large write and every 16th flush, with a part written, waits until it is cut. So the number of cuts
+/// in each does not depend on how the tasks happen to run.
+priv struct IoHolder { held: std.bytes.Bytes, at: u64, taken: u64, writes: u64, flushes: u64 }
+priv fn io_holder() -> IoHolder { IoHolder { held: std.bytes.Bytes.new(), at: 0, taken: 0, writes: 0, flushes: 0 } }
+priv fn io_until_ended() needs { std.tasks.Tasks } fails { std.tasks.Cancelled } { std.tasks.sleep(std.time.seconds(3600))? }
+priv fn io_hold_empty(mut h: IoHolder, to: PipeEnd) needs { std.sys.Poll } fails { myaku.Closed, std.tasks.Cancelled } {
+    while h.at < h.held.len() { h.at += to.write_some(h.held.view_range(h.at, h.held.len()))? }
+    h.held.clear()
+    h.at = 0
+}
+priv fn io_hold(mut h: IoHolder, to: PipeEnd, data: [u8]) -> u64 needs { std.sys.Poll, std.tasks.Tasks } fails { myaku.Closed, std.tasks.Cancelled } {
+    if h.held.len() > 0 {
+        if data.len() == 0 { h.flushes += 1 }
+        if data.len() == 0 && h.flushes % 16 == 0 {
+            h.at += to.write_some(h.held.view_range(h.at, h.at + 1))?
+            io_until_ended()?
+        }
+        io_hold_empty(mut h, to)?
+    }
+    if data.len() == 0 { return 0 }
+    if data.len() > 3000 && h.taken < 99_000_000 {
+        h.writes += 1
+        if h.writes % 64 == 0 { io_until_ended()? }
+        let n = to.write_some(data)?
+        h.taken += n
+        return n
+    }
+    h.held.push_bytes(data)
+    h.taken += data.len()
+    data.len()
+}
+
+/// Sends `total` bytes in pieces of all sizes and returns their hash.
+priv fn io_send_random(to: PipeEnd, total: u64, seed: u64) -> u64 needs { std.sys.Poll } {
+    let seed = seed
+    let block = io_random_bytes(70_000, mut seed)
+    let hash = std.hash.Xxh64.new(0)
+    let left = total
+    while left > 0 {
+        let n = std.num.min(left, 1 + io_rand(mut seed) % 60_000)
+        let from = io_rand(mut seed) % (block.len() - n)
+        if io_put(to, block.view_range(from, from + n)) != 1 { return 0 }
+        hash.update(block.view_range(from, from + n))
+        left -= n
+    }
+    to.finish()
+    hash.finish()
+}
+/// Waits until there was one more cut.
+priv fn io_until_cut(cuts: Atomic<u64>) needs { std.tasks.Tasks } {
+    let before = cuts.load(std.sync.Ordering.SeqCst)
+    while cuts.load(std.sync.Ordering.SeqCst) == before { let _ = try std.tasks.sleep(io_micros(20)) }
+}
+/// Reads to the end. Returns the hash and how many bytes. The first `stops` times that 50,000 more bytes have come it
+/// waits for one more in `cuts`. The copy that is cut cannot end meanwhile, as long as more is to come than fits on
+/// the way.
+priv fn io_hash_all(from: PipeEnd, cuts: Atomic<u64>, stops: u64) -> (u64, u64) needs { std.sys.Poll, std.tasks.Tasks } {
+    let hash = std.hash.Xxh64.new(0)
+    let total: u64 = 0
+    let stopped: u64 = 0
+    let buf = std.bytes.Bytes.new()
+    loop {
+        buf.clear()
+        let n = io_get(from, mut buf, 65536)
+        if n == 0 || n == 9999 && buf.len() != n { return (hash.finish(), total) }
+        hash.update(buf.view_of())
+        total += n
+        if stopped < stops && total >= 50_000 * (stopped + 1) { stopped += 1; io_until_cut(cuts) }
+    }
+}
+
+/// What a copy that was cut over and over did.
+@derive(Copy) priv struct IoCuts { copied: u64, cuts: u64, in_write: u64, in_flush: u64 }
+/// Runs one [[Copier]] to its end under deadlines at random points.
+priv fn io_copy_with_cuts(from: PipeEnd, to: PipeEnd, seed: u64) -> IoCuts needs { std.sys.Poll, std.tasks.Tasks } {
+    let seed = seed
+    let c = Copier.new()
+    let h = io_holder()
+    let s = IoCuts { copied: 0, cuts: 0, in_write: 0, in_flush: 0 }
+    while !c.is_done() {
+        let _ = myaku.time.timeout(io_micros(io_rand(mut seed) % 400)) {
+            let _ = c.run({ buf, max => from.read(mut buf, max)? }, { data => io_hold(mut h, to, data)? }) catch { _ => {
+                s.cuts += 1
+                if c.held() > 0 { s.in_write += 1 } else if h.held.len() > 0 { s.in_flush += 1 }
+                0u64
+            } }
+        }
+    }
+    s.copied = c.copied()
+    // The last bytes were handed on, not only given to the writer.
+    if h.held.len() > 0 { s.copied = 0 }
+    to.finish()
+    s
+}
+
+test "copier: 100 MB with a cut at every random moment, and not a byte lost" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let total: u64 = 100_000_000
+        let (a, b) = pipe(20_000)
+        let (c, d) = pipe(9_000)
+        let cuts = Atomic.new<u64>(0)
+        scope {
+            let sender = fork { io_send_random(a, total, 7) }
+            let reader = fork { io_hash_all(d, cuts, 0) }
+            let s = io_copy_with_cuts(b, c, 11)
+            let sent = sender.join_ok()
+            let (got, n) = reader.join_ok()
+            assert n == total && s.copied == total
+            assert got == sent
+            // The cuts fell where they could have done harm. The least there can be: a step copies at most 8192 bytes,
+            // so there are 12,000 large writes, and 122 flushes of the last megabyte.
+            assert s.in_write >= 180 && s.in_flush >= 7
+        }
+        a.close()
+        b.close()
+        c.close()
+        d.close()
+    }
+}
+
+test "copier: flushes after every step and at the end, and goes on after a failure of any of its blocks" {
+    // Every call of a block fails the first time and works the second, so each place it can stop at is tried.
+    let reads: u64 = 0
+    let read_fails = false
+    let out = std.bytes.Bytes.new()
+    let log = std.bytes.Bytes.new()
+    let write_fails = false
+    let c = Copier.new()
+    let runs: u64 = 0
+    while !c.is_done() && runs < 100 {
+        runs += 1
+        let _: Option<u64> = try c.run({ buf, _max => {
+            read_fails = !read_fails
+            if read_fails { fail IoOops { at: 1 } }
+            reads += 1
+            if reads > 3 { 0 } else { buf.push_str("abcde"); 5 }
+        } }, { data => {
+            write_fails = !write_fails
+            if write_fails { fail IoOops { at: 2 } }
+            let n = std.num.min(2u64, data.len())
+            log.push_str(if n == 0 { "f" } else { "w" })
+            out.push_bytes(data[0..n])
+            n
+        } })
+    }
+    // 4 reads, 9 writes and 4 flushes, each of which failed once.
+    assert runs == 18
+    assert out.view_of() == b"abcdeabcdeabcde"
+    assert c.copied() == 15 && c.held() == 0
+    assert log.view_of() == b"wwwfwwwfwwwff"
+    // A writer that takes nothing would be asked for ever.
+    let stuck = Copier.new()
+    let r = stuck.run({ buf, _max => { buf.push_str("x"); 1 } }, { _data => 0 }) catch { myaku.Closed { .. } => 77 }
+    assert r == 77 && stuck.held() == 1
+}
+
+test "copy and copier: blocks that never wait still let other tasks run" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for with_copier in [false, true] {
+            let seen = Atomic.new<u64>(0)
+            let steps: u64 = 0
+            let c = Copier.new()
+            scope {
+                let other = fork { seen.store(1, std.sync.Ordering.SeqCst) }
+                let n = if with_copier {
+                    c.run({ buf, _max => { steps += 1; if io_seen(seen, steps) { 0 } else { buf.push_byte(1); 1 } } }, { data => data.len() }) catch { myaku.Closed { .. } => 0 }
+                } else {
+                    copy({ buf, _max => { steps += 1; if io_seen(seen, steps) { 0 } else { buf.push_byte(1); 1 } } }, { _data => () })
+                }
+                assert n == steps - 1
+                other.join_ok()
+            }
+            assert steps < 20_000_000
+            let _ = Atomic.into_inner<u64>(move seen)
+        }
+    }
+}
+priv fn io_seen(seen: Atomic<u64>, steps: u64) -> bool { seen.load(std.sync.Ordering.SeqCst) == 1 || steps >= 20_000_000 }
+
+/// A [[TwoWay]] between two pipes under deadlines at random points. Returns the two counts, and counts in `cuts`.
+priv fn io_two_way_with_cuts(a: PipeEnd, b: PipeEnd, seed: u64, cuts: Atomic<u64>) -> (u64, u64) needs { std.sys.Poll } {
+    let seed = seed
+    let w = TwoWay.new()
+    while !w.is_done() {
+        let _ = myaku.time.timeout(io_micros(io_rand(mut seed) % 400)) {
+            let _ = w.copy_pipes(a, b) catch { _ => { let _ = cuts.fetch_add(1, std.sync.Ordering.SeqCst); (0u64, 0u64) } }
+        }
+    }
+    w.copied()
+}
+
+test "two-way copy: both directions at once, cut at random moments, and not a byte lost" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (client, near) = pipe(5_000)
+        let (far, server) = pipe(700)
+        let cuts = Atomic.new<u64>(0)
+        scope {
+            let up = fork { io_send_random(client, 5_000_000, 1) }
+            let down = fork { io_send_random(server, 3_000_000, 2) }
+            let got_up = fork { io_hash_all(server, cuts, 10) }
+            let got_down = fork { io_hash_all(client, cuts, 10) }
+            let (there, back) = io_two_way_with_cuts(near, far, 3, cuts)
+            assert there == 5_000_000 && back == 3_000_000
+            assert cuts.load(std.sync.Ordering.SeqCst) >= 10
+            let (up_hash, up_n) = got_up.join_ok()
+            let (down_hash, down_n) = got_down.join_ok()
+            assert up_hash == up.join_ok() && up_n == 5_000_000
+            assert down_hash == down.join_ok() && down_n == 3_000_000
+        }
+        client.close()
+        near.close()
+        far.close()
+        server.close()
+    }
+}
+
+/// One whole copy both ways. (77, 0): closed. (88, 0): cancelled.
+priv fn io_two_way(a: PipeEnd, b: PipeEnd) -> (u64, u64) needs { std.sys.Poll } {
+    let w = TwoWay.new()
+    w.copy_pipes(a, b) catch { myaku.Closed { .. } => (77, 0), std.tasks.Cancelled { .. } => (88, 0) }
+}
+
+test "two-way copy: one direction goes on after the other has ended" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (client, near) = pipe(16)
+        let (far, server) = pipe(16)
+        scope {
+            let t = fork { io_two_way(near, far) }
+            assert io_put(client, b"ask") == 1
+            client.finish()
+            assert io_next(server) == "ask" && io_next(server) == ""
+            io_nap(5)
+            assert io_put(server, b"answer") == 1
+            assert io_next(client) == "answer"
+            server.finish()
+            assert io_next(client) == ""
+            let (there, back) = t.join_ok()
+            assert there == 3 && back == 6
+        }
+        client.close()
+        near.close()
+        far.close()
+        server.close()
+    }
+}
+
+test "two-way copy: a side that nobody reads ends it with Closed at once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (client, near) = pipe(16)
+        let (far, server) = pipe(16)
+        server.close()
+        scope {
+            let t = fork { io_two_way(near, far) }
+            // The other direction has ended already. This one hears of it with its first byte.
+            assert io_put(client, b"lost") == 1
+            let (how, _) = t.join_ok()
+            assert how == 77
+        }
+        client.close()
+        near.close()
+        far.close()
+    }
+}
+
+/// Two ends of one TCP connection.
+priv fn io_socketpair() -> (std.os.Fd, std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let near = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), .None)?
+    errdefer std.sys.Net.close_quiet(move near)
+    let far = std.sys.Net.accept(listener)?
+    (move near, move far)
+}
+/// Sends `total` bytes over a socket and ends it. Returns their hash, 0 after a failure.
+priv fn io_send_socket(to: std.os.Fd, total: u64, seed: u64) -> u64 needs { std.sys.Net } {
+    let seed = seed
+    let block = io_random_bytes(50_000, mut seed)
+    let hash = std.hash.Xxh64.new(0)
+    let left = total
+    while left > 0 {
+        let part = block.view_range(0, std.num.min(left, 1 + io_rand(mut seed) % block.len()))
+        std.sys.Net.send(to, part) catch { std.sys.IoError { .. } => return 0 }
+        hash.update(part)
+        left -= part.len()
+    }
+    std.sys.Net.shutdown_write(to) catch { std.sys.IoError { .. } => return 0 }
+    hash.finish()
+}
+/// The hash of all that comes until the end, 1 after a failure. It stops as [[io_hash_all]] does.
+priv fn io_hash_socket(from: std.os.Fd, cuts: Atomic<u64>, stops: u64) -> u64 needs { std.sys.Net, std.tasks.Tasks } {
+    let hash = std.hash.Xxh64.new(0)
+    let (total, stopped) = (0u64, 0u64)
+    let _ = copy({ buf, max => std.sys.Net.recv_upto(from, mut buf, max)? }, { data => {
+        hash.update(data)
+        total += data.len()
+        if stopped < stops && total >= 50_000 * (stopped + 1) { stopped += 1; io_until_cut(cuts) }
+    } }) catch { std.sys.IoError { .. } => return 1 }
+    hash.finish()
+}
+/// Whether a read of `s`, on which nothing comes, waits. In non-blocking mode it fails at once.
+priv fn io_blocks(s: std.os.Fd) -> bool needs { std.sys.Net } {
+    let failed = false
+    let _ = myaku.time.timeout(std.time.millis(5)) {
+        let buf = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv_upto(s, mut buf, 1) catch { std.sys.IoError { kind, .. } => { failed = kind is .WouldBlock; 0u64 } }
+    }
+    !failed
+}
+
+test "two-way copy of sockets: cut at random moments, not a byte lost, and blocking again after each cut" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (client, near) = io_socketpair()?
+        defer std.sys.Net.close_quiet(move client)
+        defer std.sys.Net.close_quiet(move near)
+        let (far, server) = io_socketpair()?
+        defer std.sys.Net.close_quiet(move far)
+        defer std.sys.Net.close_quiet(move server)
+        let w = TwoWay.new()
+        // Nothing to copy yet: this one is cut while it waits.
+        let _ = myaku.time.timeout(std.time.millis(5)) { let _ = w.copy_sockets(near, far) catch { _ => (0u64, 0u64) } }
+        assert !w.is_done() && io_blocks(near) && io_blocks(far)
+        let cuts = Atomic.new<u64>(0)
+        scope {
+            let up = fork { io_send_socket(client, 20_000_000, 1) }
+            let down = fork { io_send_socket(server, 10_000_000, 2) }
+            // Only one side stops: the 19 MB still to come do not fit into the buffers of four sockets, 9 MB might.
+            let got_up = fork { io_hash_socket(server, cuts, 10) }
+            let got_down = fork { io_hash_socket(client, cuts, 0) }
+            let seed: u64 = 4
+            let broken = false
+            while !w.is_done() && !broken {
+                let _ = myaku.time.timeout(io_micros(100 + io_rand(mut seed) % 700)) {
+                    let _ = w.copy_sockets(near, far) catch {
+                        std.tasks.Cancelled { .. } => { let _ = cuts.fetch_add(1, std.sync.Ordering.SeqCst); (0u64, 0u64) },
+                        std.sys.IoError { .. } => { broken = true; (0u64, 0u64) },
+                    }
+                }
+            }
+            assert !broken && cuts.load(std.sync.Ordering.SeqCst) >= 10
+            let (there, back) = w.copied()
+            assert there == 20_000_000 && back == 10_000_000
+            assert got_up.join_ok() == up.join_ok()
+            assert got_down.join_ok() == down.join_ok()
+        }
+    }
+}
+
+/// Copies `n` bytes one way between blocks that never have to wait; the other way ends at once. Returns how many
+/// bytes came out, and how often `run` said that it had nothing to go on with.
+priv fn io_one_way_left(n: u64, from_a: bool) -> (u64, u64) {
+    let left = n
+    let out: u64 = 0
+    let idle: u64 = 0
+    let w = TwoWay.new()
+    let _ = if from_a { w.run(
+        { buf, _max => if left > 0 { left -= 1; buf.push_byte(1); .Some(1) } else { .Some(0) } }, { data => data.len() }, { => () },
+        { _buf, _max => .Some(0) }, { data => { out += data.len(); data.len() } }, { => () },
+        { on => if !on.ready { idle += 1 } },
+    ) } else { w.run(
+        { _buf, _max => .Some(0) }, { data => { out += data.len(); data.len() } }, { => () },
+        { buf, _max => if left > 0 { left -= 1; buf.push_byte(1); .Some(1) } else { .Some(0) } }, { data => data.len() }, { => () },
+        { on => if !on.ready { idle += 1 } },
+    ) }
+    (out, idle)
+}
+
+test "two-way copy: while only one direction has more to copy, it is told not to wait" {
+    let (from_a, idle_a) = io_one_way_left(100, true)
+    assert from_a == 100
+    assert idle_a == 0
+    let (from_b, idle_b) = io_one_way_left(100, false)
+    assert from_b == 100
+    assert idle_b == 0
+}
+
+/// Copies between two sockets whose peers send that many bytes. Returns whether one call moved them all.
+priv fn io_sockets_at_once(from_a: u64, from_b: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { std.sys.IoError } {
+    let (client, near) = io_socketpair()?
+    defer std.sys.Net.close_quiet(move client)
+    defer std.sys.Net.close_quiet(move near)
+    let (far, server) = io_socketpair()?
+    defer std.sys.Net.close_quiet(move far)
+    defer std.sys.Net.close_quiet(move server)
+    let none = Atomic.new<u64>(0)
+    let ok = false
+    scope {
+        let up = fork { io_send_socket(client, from_a, 1) }
+        let down = fork { io_send_socket(server, from_b, 2) }
+        let got_up = fork { io_hash_socket(server, none, 0) }
+        let got_down = fork { io_hash_socket(client, none, 0) }
+        let w = TwoWay.new()
+        let calls: u64 = 0
+        // The limit only ends a copy that hangs. Further calls then bring the tasks to their end.
+        while !w.is_done() && calls < 100 {
+            calls += 1
+            let _ = myaku.time.timeout(std.time.seconds(10)) { let _ = w.copy_sockets(near, far) catch { _ => (0u64, 0u64) } }
+        }
+        let (there, back) = w.copied()
+        let (up_sent, down_sent, up_got, down_got) = (up.join_ok(), down.join_ok(), got_up.join_ok(), got_down.join_ok())
+        ok = calls == 1 && there == from_a && back == from_b && up_got == up_sent && down_got == down_sent
+    }
+    ok
+}
+
+test "two-way copy of sockets: one side goes on for long after the other has ended" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert io_sockets_at_once(600_000, 1)?
+        assert io_sockets_at_once(1, 600_000)?
+    }
+}
+
+/// Has a [[TwoWay]] whose streams always have more. 1: it ended by a cancel.
+priv fn io_two_way_hog() -> u64 {
+    let w = TwoWay.new()
+    let r = w.run(
+        { buf, _max => { buf.push_byte(1); .Some(1) } }, { data => data.len() }, { => () },
+        { buf, _max => { buf.push_byte(2); .Some(1) } }, { data => data.len() }, { => () },
+        { on => { assert on.ready; std.tasks.checkpoint()? } },
+    ) catch { std.tasks.Cancelled { .. } => return 1 }
+    let (n, _) = r
+    n + 2
+}
+test "two-way copy: a cancel ends one that never has to wait" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let ended: u64 = 0
+        let _ = myaku.time.timeout(std.time.millis(10)) { ended = io_two_way_hog() }
+        assert ended == 1
+    }
+}
+
+/// Reads `n` bytes from `data`, handed out `piece` at a time. "short" if the stream ends first.
+priv fn io_exact(data: [u8], piece: u64, n: u64, mut left: u64) -> str {
+    let at: u64 = 0
+    let buf = std.bytes.Bytes.new()
+    read_exact({ b, max => {
+        let k = std.num.min(std.num.min(max, piece), data.len() - at)
+        b.push_bytes(data[at..at + k])
+        at += k
+        k
+    } }, mut buf, n) catch { myaku.Closed { .. } => { left = buf.len(); return "short" } }
+    left = data.len() - at
+    buf.to_str() catch { std.Malformed { .. } => "not text" }
+}
+
+test "read_exact fails Closed on a short stream" {
+    let left: u64 = 0
+    for piece in 1u64..12 {
+        assert io_exact(b"hello world", piece, 5, mut left) == "hello" && left == 6
+        assert io_exact(b"hello world", piece, 11, mut left) == "hello world" && left == 0
+        // What was read before the end stays in the buffer.
+        assert io_exact(b"hello world", piece, 12, mut left) == "short" && left == 11
+    }
+    assert io_exact(b"", 1, 0, mut left) == ""
+    assert io_exact(b"", 1, 1, mut left) == "short"
+}
+
+test "read_exact: a read that is cut goes on for the bytes that are missing" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (a, b) = pipe(64)
+        assert io_put(a, b"hel") == 1
+        let buf = std.bytes.Bytes.new()
+        let stop = myaku.Cancel.new()
+        scope {
+            // Cuts the read once it has taken all there is.
+            let t = fork { let taken = io_fills(b, 0); stop.cancel(); taken }
+            let r = stop.scope() { read_exact({ t, max => b.read(mut t, max)? }, mut buf, 5) catch { _ => () } }
+            let taken = t.join_ok()
+            assert r is .None && taken
+        }
+        stop.release()
+        assert buf.view_of() == b"hel"
+        assert io_put(a, b"lo!") == 1
+        read_exact({ t, max => b.read(mut t, max)? }, mut buf, 5 - buf.len()) catch { _ => assert false }
+        assert buf.view_of() == b"hello"
+        assert io_next(b) == "!"
+        a.close()
+        b.close()
+    }
+}
+
+/// Reads frames from `data`, handed out `piece` bytes at a time, and writes them down: `<frame>` each, then `end`
+/// at a clean end, `closed` or `bad`.
+priv fn io_frames(data: [u8], piece: u64, format: FrameFormat) -> str {
+    let at: u64 = 0
+    let r = FrameReader.new(format)
+    let frame = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    loop {
+        let more = r.read_frame({ b, max => {
+            let k = std.num.min(std.num.min(max, piece), data.len() - at)
+            b.push_bytes(data[at..at + k])
+            at += k
+            k
+        } }, mut frame) catch {
+            myaku.Closed { .. } => { out.push_str("closed"); break },
+            BadFrame { .. } => { out.push_str("bad"); break },
+        }
+        if !more { out.push_str("end"); break }
+        out.push_str("<")
+        out.push_bytes(frame.view_of())
+        out.push_str(">")
+    }
+    out.to_str() catch { std.Malformed { .. } => "not text" }
+}
+priv fn io_up_to(max_len: u64) -> FrameFormat { FrameFormat { max_len } }
+
+test "frames: whole ones, a clean end, a cut frame and one that is too long" {
+    // However the stream is split, the frames are the same. The bytes are those of Tokio's
+    // read_single_frame_one_packet, read_single_multi_frame_one_packet and their split forms.
+    for piece in 1u64..30 {
+        assert io_frames(b"", piece, io_up_to(64)) == "end"
+        assert io_frames(b"\0\0\0\x09abcdefghi", piece, io_up_to(64)) == "<abcdefghi>end"
+        assert io_frames(b"\0\0\0\x09abcdefghi\0\0\0\x03123\0\0\0\x0bhello world", piece, io_up_to(64)) == "<abcdefghi><123><hello world>end"
+        assert io_frames(b"\0\0\0\0\0\0\0\x01x", piece, io_up_to(64)) == "<><x>end"
+        // Cut in the length, right after it, and in the bytes.
+        assert io_frames(b"\0\0", piece, io_up_to(64)) == "closed"
+        assert io_frames(b"\0\0\0\x09", piece, io_up_to(64)) == "closed"
+        assert io_frames(b"\0\0\0\x03123\0\0\0\x09abcdefgh", piece, io_up_to(64)) == "<123>closed"
+        // The limit is the longest frame that is let through.
+        assert io_frames(b"\0\0\0\x09abcdefghi", piece, io_up_to(9)) == "<abcdefghi>end"
+        assert io_frames(b"\0\0\0\x09abcdefghi", piece, io_up_to(8)) == "bad"
+        // A length of 4 GB is refused, and does not make the buffer grow.
+        assert io_frames(b"\xff\xff\xff\xffabc", piece, io_up_to(1000)) == "bad"
+        assert io_frames(b"\xff\xff\xff\xffabc", piece, io_up_to(0xFFFF_FFFF)) == "closed"
+    }
+}
+
+/// What a writer of `f` makes of `data`, "bad" if it refuses it.
+priv fn io_framed(f: FrameFormat, data: [u8]) -> std.bytes.Bytes {
+    let w = FrameWriter.new(f)
+    let out = std.bytes.Bytes.new()
+    w.write_frame({ part => { out.push_bytes(part); part.len() } }, data) catch { _ => { assert w.held() == 0; out.push_str("bad") } }
+    out
+}
+
+test "frames: every format reads what it writes, at every length around its limits" {
+    for length_bytes in 1u64..=8 {
+        for little_endian in [false, true] {
+            for adjust in [-9i64, -2, 0, 3] {
+                let f = FrameFormat { length_bytes, little_endian, adjust, max_len: 400 }
+                for len in [0u64, 1, 2, 3, 4, 246, 247, 253, 254, 255, 256, 258, 259, 399, 400, 401] {
+                    let seed = len
+                    let data = io_random_bytes(len, mut seed)
+                    let wire = io_framed(f, data.view_of())
+                    // A length above zero cannot say "less than what is added to it".
+                    let fits = len <= f.longest() && (adjust <= 0 || len >= 3)
+                    if !fits { assert wire.view_of() == b"bad"; continue }
+                    assert wire.len() == length_bytes + len
+                    let r = FrameReader.new(f)
+                    let frame = std.bytes.Bytes.new()
+                    r.feed(wire.view_of())
+                    assert (try r.take_frame(mut frame)) is .Ok(true)
+                    assert frame.view_of() == data.view_of() && r.unread() == 0
+                }
+            }
+        }
+    }
+    // The length as it is on the wire.
+    assert io_framed(FrameFormat { length_bytes: 3 }, b"ab").view_of() == b"\0\0\x02ab"
+    assert io_framed(FrameFormat { length_bytes: 3, little_endian: true, adjust: -3 }, b"ab").view_of() == b"\x05\0\0ab"
+}
+
+test "frames: a length that counts less than its own header is refused, also with the smallest adjust" {
+    assert io_frames(b"\0\0\0\x03abc", 100, FrameFormat { adjust: -4 }) == "bad"
+    assert io_frames(b"\0\0\0\x04", 100, FrameFormat { adjust: -4 }) == "<>end"
+    let least = FrameFormat { length_bytes: 8, adjust: std.i64.MIN, max_len: std.u64.MAX }
+    assert io_frames(b"\0\0\0\0\0\0\0\0", 100, least) == "bad"
+    assert io_frames(b"\x80\0\0\0\0\0\0\x01a", 100, least) == "<a>end"
+    // The largest number, with something added: refused, or waited for, and no overflow.
+    let most = FrameFormat { length_bytes: 8, adjust: std.i64.MAX, max_len: std.u64.MAX }
+    assert io_frames(b"\xff\xff\xff\xff\xff\xff\xff\xffa", 100, most) == "closed"
+    assert io_frames(b"\xff\xff\xff\xff\xff\xff\xff\xffa", 100, io_up_to(8)) == "bad"
+}
+
+test "frames: where the frame keeps its header, a length that ends inside the header is refused" {
+    let whole = FrameFormat { length_bytes: 2, skip: .Some(0) }
+    // Before, a length of 0 gave empty frames without end.
+    assert io_frames(b"\0\0ab", 100, whole) == "bad"
+    assert io_frames(b"\0\x01ab", 100, whole) == "bad"
+    assert io_frames(b"\0\x02\0\x03a", 100, whole) == "<\0\x02><\0\x03a>end"
+    let half = FrameFormat { length_offset: 1, length_bytes: 1, skip: .Some(1) }
+    assert io_frames(b"T\0", 100, half) == "bad"
+    assert io_frames(b"T\x01", 100, half) == "<\x01>end"
+}
+
+/// Whether a frame came.
+priv fn io_frame(mut r: FrameReader, from: PipeEnd, mut frame: std.bytes.Bytes) -> bool needs { std.sys.Poll } {
+    r.read_frame({ buf, max => from.read(mut buf, max)? }, mut frame) catch { _ => false }
+}
+
+test "frames: what was read too far comes back, and the buffer does not grow with the stream" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (a, b) = pipe(3)
+        scope {
+            let t = fork { let n = io_put(a, b"\0\0\0\x05hello\0\0\0\x02yotail"); a.finish(); n }
+            let r = FrameReader.new(FrameFormat {})
+            let frame = std.bytes.Bytes.new()
+            assert io_frame(mut r, b, mut frame)
+            assert frame.view_of() == b"hello"
+            assert io_frame(mut r, b, mut frame)
+            assert frame.view_of() == b"yo"
+            let rest = r.into_unread()
+            let _ = copy({ buf, max => b.read(mut buf, max)? }, { data => rest.push_bytes(data) }) catch { std.tasks.Cancelled { .. } => 0 }
+            assert rest.view_of() == b"tail"
+            assert t.join_ok() == 1
+        }
+        a.close()
+        b.close()
+    }
+    let r = FrameReader.new(FrameFormat { length_bytes: 1 })
+    let frame = std.bytes.Bytes.new()
+    for _ in 0u64..1000 {
+        // Never empty: a frame and a half in, a frame out.
+        r.feed(b"\x04abcd")
+        r.feed(b"\x04ab")
+        assert (try r.take_frame(mut frame)) is .Ok(true)
+        r.feed(b"cd")
+        assert (try r.take_frame(mut frame)) is .Ok(true)
+        assert frame.view_of() == b"abcd" && r.buf.len() <= 16
+        assert (try r.take_frame(mut frame)) is .Ok(false)
+    }
+    // An unfinished frame comes back with its header.
+    r.feed(b"\x04ab")
+    assert (try r.take_frame(mut frame)) is .Ok(false)
+    assert r.into_unread().view_of() == b"\x04ab"
+}
+
+/// Sends `n` frames of all sizes in pieces of all sizes, and returns the hash of every byte. In every eighth
+/// frame it stops half-way until the reader was cut in the middle of a frame once more.
+priv fn io_send_frames(to: PipeEnd, n: u64, seed: u64, mid_cuts: Atomic<u64>) -> u64 needs { std.sys.Poll, std.tasks.Tasks } {
+    let seed = seed
+    let hash = std.hash.Xxh64.new(0)
+    let wire = std.bytes.Bytes.new()
+    for i in 0..n {
+        let len = if i % 50 == 0 { io_rand(mut seed) % 20_000 } else { io_rand(mut seed) % 200 }
+        wire.clear()
+        wire.push_u32_be(len.to_u32())
+        wire.push_bytes(io_random_bytes(len, mut seed).view_of())
+        hash.update(wire.view_of())
+        let stop = if i % 8 == 0 { 1 + io_rand(mut seed) % (wire.len() - 1) } else { 0 }
+        let at: u64 = 0
+        while at < wire.len() {
+            let k = std.num.min(1 + io_rand(mut seed) % 3000, wire.len() - at)
+            if at < stop { k = std.num.min(k, stop - at) }
+            if io_put(to, wire.view_range(at, at + k)) != 1 { return 0 }
+            at += k
+            if at == stop {
+                io_until_cut(mid_cuts)
+            }
+        }
+    }
+    to.finish()
+    hash.finish()
+}
+/// Reads frames to the end under deadlines at random points. Returns how many, and the hash of every byte.
+priv fn io_read_frames_with_cuts(from: PipeEnd, seed: u64, mid_cuts: Atomic<u64>) -> (u64, u64) needs { std.sys.Poll } {
+    let seed = seed
+    let r = FrameReader.new(FrameFormat {})
+    let hash = std.hash.Xxh64.new(0)
+    let frame = std.bytes.Bytes.new()
+    let head = std.bytes.Bytes.new()
+    let n: u64 = 0
+    let open = true
+    while open {
+        let _ = myaku.time.timeout(io_micros(io_rand(mut seed) % 300)) {
+            loop {
+                let more = r.read_frame({ buf, max => from.read(mut buf, max)? }, mut frame) catch {
+                    std.tasks.Cancelled { .. } => { if r.unread() > 0 { let _ = mid_cuts.fetch_add(1, std.sync.Ordering.SeqCst) }; break },
+                    _ => { n = 0; open = false; break },
+                }
+                if !more { open = false; break }
+                head.clear()
+                head.push_u32_be(frame.len().to_u32())
+                hash.update(head.view_of())
+                hash.update(frame.view_of())
+                n += 1
+            }
+        }
+    }
+    (n, hash.finish())
+}
+
+test "frames: 10,000 read under deadlines that cut in the middle of a frame, and not a byte lost" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (a, b) = pipe(1000)
+        let mid_cuts = Atomic.new<u64>(0)
+        scope {
+            let t = fork { io_send_frames(a, 10_000, 5, mid_cuts) }
+            let (n, got) = io_read_frames_with_cuts(b, 6, mid_cuts)
+            assert n == 10_000
+            assert got == t.join_ok()
+        }
+        assert Atomic.into_inner<u64>(move mid_cuts) >= 1250
+        a.close()
+        b.close()
+    }
+}
+
+/// Reads frames until the end, a few bytes at a time, and returns how many and the hash of their bytes. After every
+/// 200 frames it stops until the writer was cut once more.
+priv fn io_read_frames(from: PipeEnd, total: u64, cuts: Atomic<u64>) -> (u64, u64) needs { std.sys.Poll, std.tasks.Tasks } {
+    let r = FrameReader.new(FrameFormat { length_bytes: 2 })
+    let hash = std.hash.Xxh64.new(0)
+    let frame = std.bytes.Bytes.new()
+    let n: u64 = 0
+    loop {
+        let more = r.read_frame({ buf, _max => from.read(mut buf, 37)? }, mut frame) catch { _ => return (0, 0) }
+        if !more { return (n, hash.finish()) }
+        hash.update(frame.view_of())
+        n += 1
+        if n % 200 == 0 && n < total { io_until_cut(cuts) }
+    }
+}
+
+test "frames: 3,000 written under deadlines that cut in the middle of a frame, and not a byte lost" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (a, b) = pipe(64)
+        let cuts = Atomic.new<u64>(0)
+        scope {
+            let t = fork { io_read_frames(b, 3_000, cuts) }
+            let w = FrameWriter.new(FrameFormat { length_bytes: 2 })
+            let hash = std.hash.Xxh64.new(0)
+            let seed: u64 = 9
+            for _ in 0u64..3_000 {
+                let data = io_random_bytes(io_rand(mut seed) % 900, mut seed)
+                hash.update(data.view_of())
+                assert (try w.push_frame(data.view_of())) is .Ok(_)
+                while w.held() > 0 {
+                    let _ = myaku.time.timeout(io_micros(io_rand(mut seed) % 60)) {
+                        w.flush({ part => a.write_some(part)? }) catch { _ => { let _ = cuts.fetch_add(1, std.sync.Ordering.SeqCst) } }
+                    }
+                }
+            }
+            a.finish()
+            let (n, got) = t.join_ok()
+            assert n == 3_000 && got == hash.finish()
+            assert cuts.load(std.sync.Ordering.SeqCst) >= 14
+        }
+        a.close()
+        b.close()
+    }
+}
+
+test "frames: a peer that claims a long frame cannot make one read ask for all of it" {
+    let r = FrameReader.new(FrameFormat {})
+    let frame = std.bytes.Bytes.new()
+    let asked: Vec<u64> = []
+    let ended = false
+    let _ = r.read_frame({ buf, max => {
+        asked.push(max)
+        // The header claims 0x7f0000 bytes, which the format allows. Then come three of them, and the end.
+        if asked.len() == 1 { buf.push_bytes(b"\0\x7f\0\0"); 4 } else if asked.len() == 2 { buf.push_bytes("abc"); 3 } else { 0 }
+    } }, mut frame) catch { myaku.Closed { .. } => { ended = true; false }, BadFrame { .. } => false }
+    assert ended
+    assert asked.len() == 3
+    assert asked[1] == 65536
+    assert asked[2] == 65536
+}
+
+test "frames: a writer that always holds a little does not grow with the stream" {
+    let w = FrameWriter.new(FrameFormat {})
+    let r = FrameReader.new(FrameFormat {})
+    let data = std.bytes.Bytes.new()
+    let frame = std.bytes.Bytes.new()
+    let most_held: u64 = 0
+    let most_buf: u64 = 0
+    let got: u64 = 0
+    for i in 0u64..20_000 {
+        // A frame has 100 bytes and so has the room of a round, but the first round brings two frames.
+        let frames: u64 = if i == 0 { 2 } else { 1 }
+        for _ in 0..frames {
+            data.clear()
+            for _ in 0u64..96 { data.push_byte((i & 255).to_u8()) }
+            assert (try w.push_frame(data.view_of())) is .Ok(_)
+        }
+        // Takes 60 bytes, then 40, then nothing: a flush that is cut.
+        let room: u64 = 100
+        w.flush { part => {
+            let n = std.num.min(std.num.min(part.len(), 60), room)
+            if n == 0 { fail myaku.Closed {} }
+            r.feed(part[0..n])
+            room -= n
+            n
+        } } catch { myaku.Closed { .. } => () }
+        most_held = std.num.max(most_held, w.held())
+        most_buf = std.num.max(most_buf, w.buf.len())
+        while r.take_frame(mut frame) catch { BadFrame { .. } => false } {
+            // The first round sent two frames of the same bytes.
+            let want = got.saturating_sub(1) & 255
+            assert frame.len() == 96
+            assert frame.view_of()[0].to_u64() == want && frame.view_of()[95].to_u64() == want
+            got += 1
+        }
+    }
+    assert got == 20_000
+    assert most_held == 100
+    assert most_buf <= 400
+}
+
+/// Plays one read. 900: refused. 901: cancelled.
+priv fn io_play_read(mut s: myaku.testkit.Script, mut buf: std.bytes.Bytes, max: u64) -> u64 needs { std.tasks.Tasks } {
+    s.play_read(mut buf, max) catch { myaku.testkit.Broken { .. } => 900, std.tasks.Cancelled { .. } => 901 }
+}
+/// Plays one write. `false` if it was refused or cancelled.
+priv fn io_play_write(mut s: myaku.testkit.Script, data: [u8]) -> bool needs { std.tasks.Tasks } {
+    s.play_write(data) catch { _ => return false }
+    true
+}
+
+test "script: plays its steps in order, in any pieces" {
+    provide { std.tasks.PoolTasks } {
+        let s = myaku.testkit.Script.new()
+        s.read(b"hello")
+        s.write(b"wor")
+        s.write(b"ld")
+        s.read(b"")
+        s.read(b"!")
+        let buf = std.bytes.Bytes.new()
+        assert io_play_read(mut s, mut buf, 3) == 3
+        assert io_play_read(mut s, mut buf, 30) == 2
+        assert buf.view_of() == b"hello"
+        // Two writes that do not match the steps' lengths.
+        assert io_play_write(mut s, b"worl")
+        assert !s.is_done()
+        assert io_play_write(mut s, b"") && io_play_write(mut s, b"d")
+        // An end of the stream in the middle, then more.
+        assert io_play_read(mut s, mut buf, 8) == 0
+        assert !s.is_done()
+        assert io_play_read(mut s, mut buf, 8) == 1
+        assert s.is_done()
+        assert io_play_read(mut s, mut buf, 8) == 0
+        assert !io_play_write(mut s, b"x")
+    }
+}
+
+test "script: refuses what is not next" {
+    provide { std.tasks.PoolTasks } {
+        let buf = std.bytes.Bytes.new()
+        let s = myaku.testkit.Script.new()
+        s.write(b"pong")
+        s.read(b"ping")
+        assert io_play_read(mut s, mut buf, 8) == 900
+        assert !io_play_write(mut s, b"pang")
+        assert io_play_write(mut s, b"pong")
+        assert !io_play_write(mut s, b"more")
+        // Too long: the script has a read after these bytes.
+        let t = myaku.testkit.Script.new()
+        t.write(b"ab")
+        t.read(b"c")
+        assert !io_play_write(mut t, b"abc")
+    }
+}
+
+test "script: waits and fails when told to, once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let buf = std.bytes.Bytes.new()
+        let s = myaku.testkit.Script.new()
+        s.wait(std.time.millis(20))
+        s.read(b"a")
+        s.fail()
+        s.read(b"b")
+        s.fail()
+        s.write(b"c")
+        let from = std.sync.wait_clock_ns()
+        assert io_play_read(mut s, mut buf, 8) == 1
+        assert std.sync.wait_clock_ns() - from >= 19_000_000
+        assert io_play_read(mut s, mut buf, 8) == 900
+        assert io_play_read(mut s, mut buf, 8) == 1
+        assert !io_play_write(mut s, b"c")
+        assert io_play_write(mut s, b"c")
+        assert s.is_done() && buf.view_of() == b"ab"
+    }
+}
+
+test "script: copy over two scripts, and a failure in the middle" {
+    provide { std.tasks.PoolTasks } {
+        let from = myaku.testkit.Script.new()
+        from.read(b"ab")
+        from.read(b"cd")
+        from.fail()
+        let to = myaku.testkit.Script.new()
+        to.write(b"a")
+        to.write(b"bcd")
+        let r = try copy({ buf, max => from.play_read(mut buf, max) catch { _ => fail myaku.testkit.Broken {} } }, { data => to.play_write(data) catch { _ => fail myaku.testkit.Broken {} } })
+        assert r is .Err(_)
+        assert from.is_done() && to.is_done()
+    }
+}

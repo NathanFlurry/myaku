@@ -1,0 +1,197 @@
+/// Translated from tests/macros_try_join.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 15 tests: 12 translated, 3 dropped. `try_join!` is the language's `all { }` with a `?` in its
+/// branches: the first failure cancels the others, waits for them, and is raised. `try` turns that into
+/// a `Result`. `all` takes two branches or more; one or none is `std.tasks.all_n`, whose count is a
+/// value. There is one form, so where the source repeats a test with `biased;` this file tests once.
+///
+/// Dropped:
+/// - try_join_size, try_join_size_biased: they measure the future the macro builds. There are no future
+///   values here.
+/// - a_different_future_is_polled_first_every_time_poll_fn_is_polled: `try_join!` polls its branches
+///   itself and rotates which goes first. `all` polls nothing; the task layer runs the branches.
+namespace myaku_tokio_tests
+
+@derive(std.Eq, std.Show, Copy) priv struct TryJoinBad { code: u64 }
+
+/// `ok(v)` of the source: a branch that could fail and does not.
+priv fn try_join_ok(v: u64) -> u64 fails { TryJoinBad } { if v == 0 { fail TryJoinBad { code: 0 } } else { v } }
+priv fn try_join_err(code: u64) -> u64 fails { TryJoinBad } { fail TryJoinBad { code } }
+
+// macros_try_join.rs: sync_one_lit_expr_comma
+test "macros_try_join: sync_one_lit_expr_comma" {
+    provide { std.tasks.PoolTasks } {
+        let foo = scope {
+            let one = fork { try_join_ok(1)? }
+            one.join()
+        }
+        assert foo == .Ok(1)
+    }
+}
+
+// macros_try_join.rs: sync_one_lit_expr_no_comma
+test "macros_try_join: sync_one_lit_expr_no_comma" {
+    provide { std.tasks.PoolTasks } {
+        let foo = std.tasks.all_n<u64, TryJoinBad>(1, 1) { i => try try_join_ok(i + 1) }
+        assert foo is .Ok(v) && v == [1]
+    }
+}
+
+// macros_try_join.rs: sync_two_lit_expr_comma
+test "macros_try_join: sync_two_lit_expr_comma" {
+    provide { std.tasks.PoolTasks } {
+        let foo = try { all { try_join_ok(1)?, try_join_ok(2)?, } }
+        assert foo == .Ok((1, 2))
+    }
+}
+
+// macros_try_join.rs: sync_two_lit_expr_no_comma
+test "macros_try_join: sync_two_lit_expr_no_comma" {
+    provide { std.tasks.PoolTasks } {
+        let foo = try { all { try_join_ok(1)?, try_join_ok(2)? } }
+        assert foo == .Ok((1, 2))
+    }
+}
+
+// macros_try_join.rs: two_await
+test "macros_try_join: two_await" {
+    provide { std.tasks.PoolTasks } {
+        let rx1 = std.sync.Channel.new<str>(1)
+        let rx2 = std.sync.Channel.new<u32>(1)
+        let done = Atomic.new<bool>(false)
+        scope {
+            let join = fork {
+                let both = try { all { rx1.recv()?, rx2.recv()? } }
+                done.store(true, std.sync.Ordering.SeqCst)
+                both
+            }
+            select_settle()
+            assert !done.load(std.sync.Ordering.SeqCst)
+            assert rx2.try_send(123) is .Ok(_)
+            select_settle()
+            assert !done.load(std.sync.Ordering.SeqCst)
+            assert rx1.try_send("hello") is .Ok(_)
+            assert join.join_ok() is .Ok(both) && both.0 == "hello" && both.1 == 123
+        }
+        std.sync.Channel.release(move rx1)
+        std.sync.Channel.release(move rx2)
+    }
+}
+
+// macros_try_join.rs: err_abort_early. Closing the first queue is dropping its sender. The third branch
+// waits on a queue that nobody sends to or closes, so only the failure of the first can end it.
+test "macros_try_join: err_abort_early" {
+    provide { std.tasks.PoolTasks } {
+        let rx1 = std.sync.Channel.new<str>(1)
+        let rx2 = std.sync.Channel.new<u32>(1)
+        let rx3 = std.sync.Channel.new<u32>(1)
+        let done = Atomic.new<bool>(false)
+        scope {
+            let join = fork {
+                let three = try { all { rx1.recv()?, rx2.recv()?, rx3.recv()? } }
+                done.store(true, std.sync.Ordering.SeqCst)
+                three is .Err(_)
+            }
+            select_settle()
+            assert !done.load(std.sync.Ordering.SeqCst)
+            assert rx2.try_send(123) is .Ok(_)
+            select_settle()
+            assert !done.load(std.sync.Ordering.SeqCst)
+            rx1.close()
+            assert join.join_ok()
+            assert !rx3.is_closed()
+        }
+        std.sync.Channel.release(move rx1)
+        std.sync.Channel.release(move rx2)
+        std.sync.Channel.release(move rx3)
+    }
+}
+
+// macros_try_join.rs: try_join_does_not_allow_tasks_to_starve
+test "macros_try_join: try_join_does_not_allow_tasks_to_starve" {
+    provide { std.tasks.PoolTasks } {
+        let permits = std.sync.Semaphore.new(10)
+        let result = try { all { try_join_ok(join_non_cooperative(permits))?, try_join_ok(join_poor_little(permits))? } }
+        assert result == .Ok((5, 5))
+        assert permits.available_permits() == 10
+    }
+}
+
+priv fn try_join_rounds(x: u64, order: std.sync.Channel<u64>, round: std.sync.Barrier) -> u64 fails { TryJoinBad } {
+    join_rounds(x, order, round)
+    try_join_ok(x)?
+}
+
+// macros_try_join.rs: futures_are_polled_in_order_in_biased_mode. No order holds inside a round, since the
+// branches are tasks. What must hold is that all three advance together: a branch that ran to its end
+// first would wait at the barrier for good.
+test "macros_try_join: futures_are_polled_in_order_in_biased_mode" {
+    provide { std.tasks.PoolTasks } {
+        let order = std.sync.Channel.new<u64>(0)
+        let round = std.sync.Barrier.new(3)
+        let all_three = try {
+            all {
+                try_join_rounds(1, order, round)?,
+                try_join_rounds(2, order, round)?,
+                try_join_rounds(3, order, round)?,
+            }
+        }
+        assert all_three == .Ok((1, 2, 3))
+        let seen = std.sync.Channel.into_vec(move order)
+        assert seen.len() == 12
+        for r in 0..4 {
+            let three = seen.slice(r * 3, r * 3 + 3)
+            three.sort()
+            assert three == [1, 2, 3]
+        }
+    }
+}
+
+// macros_try_join.rs: empty_try_join
+test "macros_try_join: empty_try_join" {
+    provide { std.tasks.PoolTasks } {
+        let none = std.tasks.all_n<u64, TryJoinBad>(0, 1) { i => try try_join_err(i) }
+        assert none is .Ok(v) && v.is_empty()
+    }
+}
+
+priv fn try_join_send(q: std.sync.Channel<u32>, v: u32) -> u64 fails { TryJoinBad } {
+    if q.try_send(v) is .Ok(_) { 1 } else { fail TryJoinBad { code: 1 } }
+}
+
+// macros_try_join.rs: caller_names_const_count
+test "macros_try_join: caller_names_const_count" {
+    provide { std.tasks.PoolTasks } {
+        let count: u32 = 2
+        let q = std.sync.Channel.new<u32>(1)
+        let sent = try { all { try_join_send(q, count)?, try_join_ok(1)? } }
+        assert sent is .Ok(_)
+        assert q.try_recv() is .Ok(got) && got == 2
+        std.sync.Channel.release(move q)
+    }
+}
+
+// macros_try_join.rs: uninhabited_ok_type. A branch that can only fail.
+test "macros_try_join: uninhabited_ok_type" {
+    provide { std.tasks.PoolTasks } {
+        let first = try { all { try_join_err(1)?, try_join_ok(2)? } }
+        assert first == .Err(TryJoinBad { code: 1 })
+        let second = try { all { try_join_ok(1)?, try_join_err(2)? } }
+        assert second == .Err(TryJoinBad { code: 2 })
+        let alone = std.tasks.all_n<u64, TryJoinBad>(1, 1) { i => try try_join_err(i + 1) }
+        assert alone is .Err(e) && e == TryJoinBad { code: 1 }
+    }
+}
+
+// macros_try_join.rs: uninhabited_err_type. A branch that cannot fail needs no `?`, and with none that can
+// there is no `Result` to look into.
+test "macros_try_join: uninhabited_err_type" {
+    provide { std.tasks.PoolTasks } {
+        let both = all { 1u64, 2u64 }
+        assert both == (1, 2)
+        let mixed = try { all { 1u64, try_join_ok(2)? } }
+        assert mixed == .Ok((1, 2))
+        let alone = std.tasks.all_n<u64, std.tasks.NoError>(1, 1) { i => .Ok(i + 1) }
+        assert alone is .Ok(v) && v == [1]
+    }
+}

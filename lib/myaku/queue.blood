@@ -1,0 +1,1153 @@
+// The line of tasks waiting for a place follows tokio 1.55.0, src/sync/batch_semaphore.rs (MIT, see NOTICE).
+/// `queue`: what std's channels leave out.
+///
+/// `std.sync.Channel` is the queue to use: bounded or unbounded, many senders, `try_send`. This module
+/// adds a receive that a cancel ends, and queues of its own, [[bounded]] and [[unbounded]]. Their senders can
+/// reserve places, learn that the receiver left, get an item back from a send that was cancelled, and be weak.
+///
+/// ```blood
+/// fn reserve_then_send(tx: myaku.queue.Tx<u64>) -> bool needs { std.sys.Poll } {
+///     let slot = tx.reserve() catch { myaku.Closed { .. } => return false, std.tasks.Cancelled { .. } => return false }
+///     // The place is ours, so the value can be made now and sending it wait.
+///     slot.send(7) is .Ok(_)
+/// }
+/// ```
+namespace myaku.queue
+
+/// Receives from a std channel. A cancel ends the wait with `std.tasks.Cancelled`; std's own `recv`
+/// does not say so. Fails [[myaku.Closed]] once the queue is closed and drained.
+///
+/// ```blood
+/// fn sum(rx: std.sync.Receiver<u64>) -> u64 needs { std.sys.Poll } fails { std.tasks.Cancelled } {
+///     let total: u64 = 0
+///     loop {
+///         total += myaku.queue.recv<u64>(rx) catch { myaku.Closed { .. } => break, _ => ? }
+///     }
+///     total
+/// }
+/// ```
+pub fn recv<T: ?Discard + std.Portable>(rx: std.sync.Receiver<T>) -> T needs { std.sys.Poll } fails { myaku.Closed, std.tasks.Cancelled } {
+    // Fails if the scope is cancelled, and counts as a wait: a loop that always finds an item would otherwise
+    // keep its core, because the calls below that find one never reach a wait of std.
+    std.tasks.checkpoint()?
+    // std's own wait. A cancel that ends it leaves the item in the queue, so an item that is returned was not
+    // cut, and [[myaku.time.deadline]] counts it. Rejected: an `IoSlot` and `wait_any`. A send moves
+    // its item into the slot, and where `wait_any` is Blood's own it still reports a cancel that comes before this
+    // task runs: the item is out of the queue, and the deadline takes a receive that has it for one that was cut.
+    rx.recv() catch { std.sync.ChannelClosed { .. } => {
+        // std answers a cancel in the same way as a close.
+        if std.tasks.scope_cancelled() { fail std.tasks.Cancelled {} }
+        fail myaku.Closed {}
+    } }
+}
+
+/// Waits for one source that is not a socket. `false` if the scope was cancelled, which this does not mark
+/// as told: a caller that fails for it calls `std.tasks.scope_cancelled`, and one that still returns a value
+/// does not, so a deadline around it does not take the value for one it cut.
+priv fn wait_one(mut slot: std.sync.IoSlot, src: std.sync.WaitSource) -> bool needs { std.sys.Poll } {
+    let only: Vec<std.sync.WaitSource> = [src]
+    loop {
+        let hit = std.sync.wait_any_unmarked(mut slot, only, .None) catch {
+            std.tasks.Cancelled { .. } => return false,
+            // Only a socket can raise this, and there is none here.
+            std.sys.IoError { .. } => .None,
+        }
+        if hit is .Some(_) { return true }
+    }
+}
+
+priv fn slot_close(move slot: std.sync.IoSlot) needs { std.sys.Poll } {
+    std.sync.IoSlot.close(move slot) catch { std.sys.IoError { .. } => () }
+}
+
+/// A way to reach a queue's sender without keeping the queue open for good. Every handle must end in
+/// [[WeakSink.release]].
+///
+/// It is for a std channel, which does not tell when its last sender leaves. For a queue of this module use
+/// [[Tx.downgrade]]: that weak sender stops working by itself, as in Tokio. Here the owner says so with
+/// [[WeakSink.clear]]. Until then the weak sender holds a strong
+/// one, and so does whatever [[WeakSink.upgrade]] returned, until it is released. Releasing the last
+/// handle has the same effect as clearing it.
+///
+/// ```blood
+/// fn late_event(events: std.sync.Sink<u64>) -> bool {
+///     let w = myaku.queue.weak<u64>(events)
+///     let sent = match w.upgrade() {
+///         .Some(tx) => { let r = tx.try_send(1); std.sync.Sink.release(move tx); r is .Ok(_) },
+///         .None => false,
+///     }
+///     w.clear()
+///     w.release()
+///     sent
+/// }
+/// ```
+pub struct WeakSink<T> { priv st: Shared<Mutex<Option<std.sync.Sink<T>>>> }
+
+/// A weak sender for the queue behind `tx`.
+pub fn weak<T: ?Discard + std.Portable>(tx: std.sync.Sink<T>) -> WeakSink<T> {
+    WeakSink<T> { st: Shared.new_mutex<Option<std.sync.Sink<T>>>(.Some(tx.share())) }
+}
+/// A strong sender, or `None` after [[WeakSink.clear]].
+pub fn WeakSink.upgrade<T: ?Discard + std.Portable>(w: WeakSink<T>) -> Option<std.sync.Sink<T>> {
+    Shared.with_mutex(w.st) { mut held => match held {
+        .Some(tx) => Option<std.sync.Sink<T>>.Some(tx.share()),
+        .None => Option<std.sync.Sink<T>>.None,
+    } }
+}
+/// Ends every handle to this weak sender: from here on [[WeakSink.upgrade]] returns `None`. The owner of
+/// the queue calls it when it is done sending; until then the queue stays open.
+pub fn WeakSink.clear<T: ?Discard + std.Portable>(w: WeakSink<T>) {
+    // The sink is taken out under the lock and released after it: the last release wakes receivers.
+    sink_drop<T>(Shared.with_mutex(w.st) { mut held => std.mem.replace<Option<std.sync.Sink<T>>>(mut held, .None) })
+}
+/// Gives this handle up.
+pub fn WeakSink.release<T: ?Discard + std.Portable>(move w: WeakSink<T>) {
+    let WeakSink { st } = move w
+    Shared.release_mutex_with<Option<std.sync.Sink<T>>>(move st) { move held => sink_drop<T>(move held) }
+}
+
+priv fn sink_drop<T: ?Discard + std.Portable>(move held: Option<std.sync.Sink<T>>) {
+    match move held { .Some(tx) => std.sync.Sink.release<T>(move tx), .None => () }
+}
+
+/// The sending side of a [[bounded]] or [[unbounded]] queue. Every handle must end in [[Tx.close]].
+///
+/// ```blood
+/// fn send_all(tx: myaku.queue.Tx<u64>, items: Vec<u64>) needs { std.sys.Poll } fails { std.tasks.Cancelled } {
+///     let mine = tx.share()
+///     defer myaku.queue.Tx.close<u64>(move mine)
+///     for i in items { if mine.send(i)? is .Err(_) { break } }
+///     // Done sending; stay until the reader is.
+///     mine.closed()?
+/// }
+/// /// `attach` binds an arm that was made earlier, to fix its priority.
+/// fn bind(tx: myaku.queue.Tx<u64>, sel: myaku.Select, room: myaku.Arm) { tx.attach(sel, room) }
+/// ```
+///
+/// A send in a select loop. The program in `examples/send_unless` runs this code:
+///
+/// ```blood
+/// /// Sends one item unless `stop` fires first. `false` if it did, or if nobody reads any more. `sel` should
+/// /// hold no other arm that is on: this loop would use up its signal.
+/// fn send_unless(tx: myaku.queue.Tx<u64>, item: u64, mut sel: myaku.Select, stop: myaku.Arm) -> bool needs { std.sys.Poll } fails { std.tasks.Cancelled } {
+///     let room = tx.arm(mut sel)
+///     let sent = try send_or_stop(tx, item, mut sel, stop)
+///     // On every way out, the failure too: an arm that stays makes each later wait slower, and can win one.
+///     let _ = sel.remove(room)
+///     sent?
+/// }
+/// priv fn send_or_stop(tx: myaku.queue.Tx<u64>, item: u64, mut sel: myaku.Select, stop: myaku.Arm) -> bool needs { std.sys.Poll } fails { std.tasks.Cancelled } {
+///     loop {
+///         match tx.try_send(item) {
+///             .Ok(_) => return true,
+///             .Err(std.sync.SendError.Closed { .. }) => return false,
+///             .Err(std.sync.SendError.Full { .. }) => (),
+///         }
+///         if sel.wait()? == stop { return false }
+///     }
+/// }
+/// ```
+///
+/// `id` tells the handles of one queue apart, for the arms that end with theirs.
+pub struct Tx<T> { priv st: Shared<Mutex<Places>>, priv q: std.sync.Sink<T>, priv id: u64 }
+
+/// A sender that does not keep its queue open. It must end in [[WeakTx.release]].
+///
+/// It works as long as a [[Tx]] or a reserved place is left, and stops working by itself after the last.
+///
+/// ```blood
+/// fn remind_later(w: myaku.queue.WeakTx<u64>) -> bool {
+///     // `None`: every sender is gone, so the reader has seen the end or is about to.
+///     let .Some(tx) = move w.upgrade() else { return false }
+///     let sent = tx.try_send(1) is .Ok(_)
+///     tx.close()
+///     sent
+/// }
+/// fn ends_by_itself() -> bool {
+///     let (tx, rx) = myaku.queue.bounded<u64>(4)
+///     let w = tx.downgrade()
+///     let before = remind_later(w)
+///     tx.close()
+///     let after = remind_later(w)
+///     w.release()
+///     let left = rx.close()
+///     before && !after && left.len() == 1
+/// }
+/// ```
+pub struct WeakTx<T> { priv st: Shared<Mutex<Places>>, priv q: std.sync.Sink<T> }
+
+/// An item that [[Tx.send_or_back]] did not send, and why.
+///
+/// ```blood
+/// fn unsent_job(e: myaku.queue.Unsent<u64>) -> u64 {
+///     match e {
+///         myaku.queue.Unsent.Closed { item } => item,
+///         myaku.queue.Unsent.Cancelled { item } => item,
+///     }
+/// }
+/// ```
+@derive(Copy)
+pub enum Unsent<T> { Closed { item: T }, Cancelled { item: T } }
+
+/// The receiving side of a [[bounded]] or [[unbounded]] queue. Must end in [[Rx.close]].
+///
+/// ```blood
+/// fn first_item(move rx: myaku.queue.Rx<u64>, mut sel: myaku.Select) -> u64 needs { std.sys.Poll } {
+///     let first = sel.signal()
+///     rx.attach(sel, first)
+///     let _ = rx.arm(mut sel)
+///     let now = rx.try_recv() catch { myaku.Closed { .. } => .None }
+///     let v = match now { .Some(v) => v, .None => rx.recv() catch { myaku.Closed { .. } => 0, std.tasks.Cancelled { .. } => 0 } }
+///     let left = rx.close()
+///     v + left.len()
+/// }
+/// ```
+pub struct Rx<T> {
+    priv st: Shared<Mutex<Places>>,
+    priv q: std.sync.Channel<T>,
+    /// Kept for the life of the queue: a std channel closes when its last receiver is released.
+    priv items: std.sync.Receiver<T>,
+}
+
+/// A reserved place in a [[bounded]] queue. It ends in [[Slot.send]] or [[Slot.release]].
+///
+/// ```blood
+/// fn only_if_room() -> bool needs { std.sys.Poll } {
+///     let (tx, rx) = myaku.queue.bounded<u64>(1)
+///     let slot = tx.try_reserve() catch { myaku.Closed { .. } => .None }
+///     let had_room = match move slot { .Some(s) => { s.release(); true }, .None => false }
+///     tx.close()
+///     let _ = rx.close()
+///     had_room
+/// }
+/// ```
+pub linear struct Slot<T> { priv st: Shared<Mutex<Places>>, priv q: std.sync.Sink<T> }
+
+/// Several reserved places, taken together. They end in [[Slots.release]], which gives back what
+/// [[Slots.next]] did not take.
+///
+/// ```blood
+/// /// Sends both or none, and never one without the other because the queue was full.
+/// fn send_pair(tx: myaku.queue.Tx<u64>, a: u64, b: u64) -> bool needs { std.sys.Poll } {
+///     let two = tx.reserve_many(2) catch { myaku.Closed { .. } => return false, std.tasks.Cancelled { .. } => return false }
+///     let sent = true
+///     for v in [a, b] {
+///         match move two.next() { .Some(slot) => { if slot.send(v) is .Err(_) { sent = false } }, .None => sent = false }
+///     }
+///     two.release()
+///     sent
+/// }
+/// ```
+pub linear struct Slots<T> { priv st: Shared<Mutex<Places>>, priv q: std.sync.Sink<T>, priv left: u64 }
+
+/// What these queues add to an unbounded std channel, which carries the items: the count of free
+/// places, and who waits for what. An item is sent only by the holder of a place, so the channel never
+/// holds more than `capacity`.
+///
+/// The channel does not close with its last `Sink`, because a [[WeakTx]] holds one as well. The count of
+/// senders in here decides, and [[places_settle]] closes it.
+///
+/// Rejected: keeping the items under this lock as well. The compiler does not let a value of an unknown
+/// `T` in or out of a locked block, because it could hold a borrow; and std's channel already wakes a
+/// receive.
+priv linear struct Places {
+    capacity: u64,
+    /// Places nobody holds. 0 while a task waits in `waiting`: whoever joins the line takes what is left,
+    /// and a place that comes free goes to the head, so a later caller cannot overtake it.
+    free: u64,
+    /// Reserved places that are not used or given back yet, those included that a waiting task was handed
+    /// and has not picked up. An item can still come through each of them after [[Rx.close_sending]].
+    held: u64,
+    /// [[Tx]], [[Slot]] and [[Slots]] values. A slot counts because an item can still come through it.
+    senders: u64,
+    /// [[WeakTx]] values.
+    weak: u64,
+    /// Whether new places are handed out: neither [[Rx.close_sending]] nor [[Rx.close]] was called.
+    rx_open: bool,
+    /// Tasks waiting for places, first come first served.
+    waiting: Line,
+    /// Tasks in [[Tx.closed]]. They want no place; the line is used for its cheap way out of the middle.
+    leaving: Line,
+    /// Select arms bound with [[Rx.attach]]. They stay until their select drops them.
+    arms: Vec<std.sync.InboxSignal>,
+    /// The arms of the senders. Each ends with the handle it was made from.
+    room_arms: Vec<RoomArm>,
+    /// The `id` of the next [[Tx]].
+    next_id: u64,
+    /// How many items were put in and how many taken out, each counted right after it was done. Together with
+    /// `over` they say whether the arms are ready. Rejected: the length of the queue, which a sender cannot ask.
+    sent: u64,
+    got: u64,
+    /// The queue is closed: what is in it is all there will be.
+    over: bool,
+    /// Whether there is an item or the queue is over, for `arms`.
+    items_word: Option<Shared<Atomic<u32>>>,
+}
+/// A select arm of the sender with this `id`. `word` says whether there is a free place or no receiver. Rejected: one
+/// word for all, as `items_word` is for the one receiver there can be. It would keep an arm on after its sender was closed.
+priv struct RoomArm { id: u64, sig: std.sync.InboxSignal, word: Shared<Atomic<u32>> }
+
+/// The word that says whether a state holds, for the arms that read it. Made with the first arm, so a value that no
+/// select waits on pays nothing for it.
+priv fn queue_word(mut w: Option<Shared<Atomic<u32>>>, on: bool) -> Shared<Atomic<u32>> {
+    if w is .Some(s) { return s.share() }
+    let own = Shared.new_atomic<u32>(if on { 1 } else { 0 })
+    queue_word_drop(std.mem.replace(mut w, .Some(own.share())))
+    own
+}
+/// Sets the word. `true` if the state has begun with this, so that sleeping selects have to be woken: the word
+/// goes first and the signals second, or a select that wakes would read the old word and sleep again.
+priv fn queue_word_set(w: Option<Shared<Atomic<u32>>>, on: bool) -> bool {
+    let .Some(s) = w else { return false }
+    let before = Shared.with(s) { v => v.swap(if on { 1 } else { 0 }, std.sync.Ordering.SeqCst) }
+    on && before == 0
+}
+/// Lets go of the word with the object it belongs to. An arm that is still there is quiet from then on, or a loop
+/// that kept it on would never sleep again.
+priv fn queue_word_drop(move w: Option<Shared<Atomic<u32>>>) {
+    let _ = queue_word_set(w, false)
+    if move w is .Some(s) { Shared.release_atomic<u32>(move s) }
+}
+/// Brings the arms of the receiver in line. To be called after each change of `sent`, `got` and `over`.
+priv fn items_tell(mut c: Places) {
+    let news = queue_word_set(c.items_word, c.sent > c.got || c.over)
+    signal_all(mut c.arms, news)
+}
+/// The same for the arms of senders, after each change of `free` and `rx_open`. Drops those whose select is gone.
+priv fn room_tell(mut c: Places) {
+    let on = places_open(c)
+    let i: u64 = 0
+    while i < c.room_arms.len() {
+        if c.room_arms[i].sig.is_closed() { room_arm_out(mut c, i); continue }
+        if room_word_set(c.room_arms[i].word, on) { let _ = c.room_arms[i].sig.signal() }
+        i += 1
+    }
+}
+/// What the arms of senders stand for.
+priv fn places_open(c: Places) -> bool { c.free > 0 || !c.rx_open }
+priv fn room_word_set(word: Shared<Atomic<u32>>, on: bool) -> bool {
+    let before = Shared.with(word) { v => v.swap(if on { 1 } else { 0 }, std.sync.Ordering.SeqCst) }
+    on && before == 0
+}
+priv fn room_arm_out(mut c: Places, i: u64) {
+    match (try c.room_arms.swap_remove(i)) { .Ok(gone) => room_arm_drop(move gone), .Err(_) => () }
+}
+priv fn room_arm_drop(move a: RoomArm) {
+    let RoomArm { id, sig, word } = a
+    let _ = id
+    // Off for good, or a loop that kept the arm on would never sleep again.
+    let _ = room_word_set(word, false)
+    std.sync.InboxSignal.release(move sig)
+    Shared.release_atomic<u32>(move word)
+}
+/// Ends the arms of the sender `id`, which is given up.
+priv fn room_arms_leave(mut c: Places, id: u64) {
+    let i: u64 = 0
+    while i < c.room_arms.len() { if c.room_arms[i].id == id { room_arm_out(mut c, i) } else { i += 1 } }
+}
+
+/// "No node": the end of a line and of its free list.
+priv const LINE_NONE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// Waiting tasks, first in, first out: a doubly linked list through `nodes`, as in [[myaku.Semaphore]] and
+/// in Tokio's batch semaphore. A task that gives up leaves from the middle in one step. Rejected: a plain
+/// queue that is searched on every cancel, which makes the end of n waiting tasks cost n squared, all of it
+/// under the queue's lock.
+priv linear struct Line {
+    nodes: Vec<LineNode>,
+    head: u64,
+    tail: u64,
+    /// Places in `nodes` to use again, linked through `next`.
+    spare: u64,
+    /// The ticket of the next task. Tickets only go up, and the line is served in their order.
+    next_ticket: u64,
+    /// Every ticket below this one was served in full or has left. A task that is no longer in line reads
+    /// from it whether it was served or turned away.
+    served: u64,
+    /// How many nodes were ever joined, looked at or taken out. The tests count with it.
+    steps: u64,
+}
+
+/// One waiting task. `need` is what is still missing of the `want` places it asked for.
+priv linear struct LineNode { ticket: u64, want: u64, need: u64, prev: u64, next: u64, sig: Option<std.sync.InboxSignal> }
+
+/// A waiting task's own note of its place in a line.
+@derive(Copy) priv struct LineTicket { ticket: u64, at: u64 }
+
+priv fn line_new() -> Line {
+    Line { nodes: Vec.new_linear<LineNode>(), head: LINE_NONE, tail: LINE_NONE, spare: LINE_NONE, next_ticket: 0, served: 0, steps: 0 }
+}
+
+/// Puts a task at the end of the line.
+priv fn line_join(mut l: Line, want: u64, need: u64, move sig: std.sync.InboxSignal) -> LineTicket {
+    let ticket = l.next_ticket
+    l.next_ticket += 1
+    l.steps += 1
+    let node = LineNode { ticket, want, need, prev: l.tail, next: LINE_NONE, sig: .Some(move sig) }
+    let at = l.spare
+    if at == LINE_NONE {
+        at = l.nodes.len()
+        l.nodes.push_linear(move node)
+    } else {
+        l.spare = l.nodes[at].next
+        line_node_drop(std.mem.replace(mut l.nodes[at], move node))
+    }
+    if l.tail == LINE_NONE { l.head = at } else { l.nodes[l.tail].next = at }
+    l.tail = at
+    LineTicket { ticket, at }
+}
+
+priv fn line_node_drop(move node: LineNode) {
+    let LineNode { sig, .. } = move node
+    if move sig is .Some(own) { std.sync.InboxSignal.release(move own) }
+}
+
+/// Takes the task at `at` out of the line, and wakes it if `fire`.
+priv fn line_leave(mut l: Line, at: u64, fire: bool) {
+    l.steps += 1
+    let prev = l.nodes[at].prev
+    let next = l.nodes[at].next
+    if prev == LINE_NONE { l.head = next } else { l.nodes[prev].next = next }
+    if next == LINE_NONE { l.tail = prev } else { l.nodes[next].prev = prev }
+    l.nodes[at].ticket = LINE_NONE
+    l.nodes[at].next = l.spare
+    l.spare = at
+    if move l.nodes[at].sig.take() is .Some(own) {
+        if fire { let _ = own.signal() }
+        std.sync.InboxSignal.release(move own)
+    }
+}
+
+/// Whether the task with this ticket is still in line.
+priv fn line_has(l: Line, t: LineTicket) -> bool { l.nodes[t.at].ticket == t.ticket }
+
+/// Wakes the whole line and empties it. Returns how many places its tasks had been handed so far.
+priv fn line_turn_away(mut l: Line) -> u64 {
+    let back: u64 = 0
+    while l.head != LINE_NONE {
+        let at = l.head
+        back += l.nodes[at].want - l.nodes[at].need
+        line_leave(mut l, at, true)
+    }
+    back
+}
+
+priv fn line_drop(move l: Line) {
+    let Line { nodes, .. } = move l
+    nodes.drain_with { move node => line_node_drop(move node) }
+}
+
+/// How a call for places ended.
+@derive(Copy, Eq) priv enum Turn { Ready, Full, Closed, Cancelled }
+
+/// Takes `n` free places, if there are that many. `values` is how many handles the caller makes of them.
+priv fn places_take(mut c: Places, n: u64, values: u64) -> Turn {
+    if !c.rx_open { return Turn.Closed }
+    if n > c.free { return Turn.Full }
+    c.free -= n
+    c.held += n
+    c.senders += values
+    room_tell(mut c)
+    Turn.Ready
+}
+
+/// `n` places came free: they go to the tasks in line, or back to the pool.
+priv fn places_put(mut c: Places, n: u64) {
+    let rest = n
+    while rest > 0 && c.waiting.head != LINE_NONE {
+        let at = c.waiting.head
+        let need = c.waiting.nodes[at].need
+        if need > rest {
+            c.waiting.steps += 1
+            c.waiting.nodes[at].need = need - rest
+            return
+        }
+        rest -= need
+        // All it asked for is its own from here on, whether or not it has run yet.
+        c.held += c.waiting.nodes[at].want
+        c.waiting.served = c.waiting.nodes[at].ticket + 1
+        line_leave(mut c.waiting, at, true)
+    }
+    if rest == 0 { return }
+    c.free += rest
+    room_tell(mut c)
+}
+
+/// Closes the channel once no item can come any more. A receive then reads what is left and fails
+/// [[myaku.Closed]]. Called under the lock, after `senders` or `held` went down, so an [[Tx]] cannot be made
+/// from a weak one in between.
+priv fn places_settle<T: ?Discard + std.Portable>(mut c: Places, q: std.sync.Sink<T>) {
+    if c.senders > 0 && (c.rx_open || c.held > 0) { return }
+    q.close()
+    c.over = true
+    items_tell(mut c)
+}
+
+/// Stops handing out places and turns away everyone in line.
+priv fn places_shut(mut c: Places) {
+    c.rx_open = false
+    let part = line_turn_away(mut c.waiting)
+    c.free += part
+    let _ = line_turn_away(mut c.leaving)
+    room_tell(mut c)
+}
+
+/// Drops the arms whose select is gone, and wakes the others if there is news.
+priv fn signal_all(mut arms: Vec<std.sync.InboxSignal>, news: bool) {
+    if arms.len() == 0 { return }
+    drop_dead_arms(mut arms)
+    if !news { return }
+    for i in 0..arms.len() { let _ = arms[i].signal() }
+}
+/// Lets go of arms whose select is gone.
+priv fn drop_dead_arms(mut arms: Vec<std.sync.InboxSignal>) {
+    let i: u64 = 0
+    while i < arms.len() {
+        if !arms[i].is_closed() { i += 1; continue }
+        if arms.try_remove(i) is .Some(sig) { std.sync.InboxSignal.release(move sig) }
+    }
+}
+
+/// Ends a handle: `held` places it stood for are done with, and those in `unused` of them are free again.
+priv fn sender_gone<T: ?Discard + std.Portable>(move st: Shared<Mutex<Places>>, move q: std.sync.Sink<T>, held: u64, unused: u64, sent: bool) {
+    Shared.with_mutex(st) { mut c => {
+        c.senders -= 1
+        c.held -= held
+        places_put(mut c, unused)
+        if sent { c.sent += 1; items_tell(mut c) }
+        places_settle<T>(mut c, q)
+    } }
+    std.sync.Sink.release<T>(move q)
+    places_release(move st)
+}
+
+priv fn places_release(move st: Shared<Mutex<Places>>) {
+    Shared.release_mutex_with<Places>(move st) { move c => {
+        let Places { waiting, leaving, arms, room_arms, items_word, .. } = move c
+        queue_word_drop(move items_word)
+        line_drop(move waiting)
+        line_drop(move leaving)
+        for sig in move arms { std.sync.InboxSignal.release(move sig) }
+        room_arms.drain_with { move a => room_arm_drop(move a) }
+    } }
+}
+
+/// A wait set with one signal in it, for a task that waits inside this module.
+priv linear struct Park { slot: std.sync.IoSlot, src: std.sync.WaitSource, sig: std.sync.InboxSignal }
+priv fn park_new() -> Park {
+    let slot = std.sync.IoSlot.new()
+    let src = slot.inbox()
+    // `src` was made by this slot one line up, so there is a signal for it.
+    let sig = must<std.sync.InboxSignal>(slot.inbox_signal(src))
+    Park { slot, src, sig }
+}
+priv fn must<V: ?Discard>(move found: Option<V>) -> V {
+    match move found { .Some(v) => v, .None => { assert false; must<V>(.None) } }
+}
+priv fn park_wait(mut p: Park) -> bool needs { std.sys.Poll } { wait_one(mut p.slot, p.src) }
+priv fn park_end(move p: Park) needs { std.sys.Poll } {
+    let Park { slot, src, sig } = move p
+    let _ = src
+    std.sync.InboxSignal.release(move sig)
+    slot_close(move slot)
+}
+
+/// A queue of at most `capacity` items. A capacity of 0 traps, as in Tokio: nothing could ever be sent.
+/// Use a std channel unless you need what a [[Tx]] can do and a `Sink` cannot.
+pub fn bounded<T: ?Discard + std.Portable>(capacity: u64) -> (Tx<T>, Rx<T>) requires capacity >= 1 { queue_new<T>(capacity) }
+
+/// The places of an [[unbounded]] queue: more than there can be items, and small enough that adding to it
+/// does not overflow. Tokio's largest count of permits.
+priv const UNBOUNDED: u64 = 0x1FFF_FFFF_FFFF_FFFF
+
+/// A queue without a limit: [[Tx.send]] never waits for room and [[Tx.try_send]] is never `Full`. For a
+/// sender that may be weak ([[Tx.downgrade]]) or a receiver that closes and reads on ([[Rx.close_sending]]);
+/// `std.sync.Channel.unbounded` is the lighter queue without them.
+///
+/// ```blood
+/// fn never_full() -> u64 {
+///     let (tx, rx) = myaku.queue.unbounded<u64>()
+///     for i in 0u64..1000 { let _ = tx.try_send(i) }
+///     tx.close()
+///     rx.close().len()
+/// }
+/// ```
+pub fn unbounded<T: ?Discard + std.Portable>() -> (Tx<T>, Rx<T>) { queue_new<T>(UNBOUNDED) }
+
+priv fn queue_new<T: ?Discard + std.Portable>(capacity: u64) -> (Tx<T>, Rx<T>) {
+    let st = Shared.new_mutex<Places>(Places {
+        capacity, free: capacity, held: 0, senders: 1, weak: 0, rx_open: true,
+        waiting: line_new(), leaving: line_new(), arms: Vec.new_linear<std.sync.InboxSignal>(),
+        room_arms: Vec.new_linear<RoomArm>(), next_id: 1, sent: 0, got: 0, over: false, items_word: .None,
+    })
+    let q = std.sync.Channel.unbounded<T>()
+    let tx = Tx<T> { st: st.share(), q: q.sink(), id: 0 }
+    let items = q.with_receiver { r => r.share() }
+    (tx, Rx<T> { st, q, items })
+}
+
+/// Waits for a free place and takes it. Tasks get places in the order they asked. A wait that is
+/// cancelled gives up its turn, and a place it was just given goes to the next in line.
+pub fn Tx.reserve<T: ?Discard + std.Portable>(tx: Tx<T>) -> Slot<T> needs { std.sys.Poll } fails { myaku.Closed, std.tasks.Cancelled } {
+    places_wait<T>(tx, 1, 1)?
+    Slot<T> { st: tx.st.share(), q: tx.q.share() }
+}
+
+/// Waits for `n` places and takes them together. A large request at the head of the line holds up the
+/// smaller ones behind it, so it is never starved. 0 places are there at once, also in a full queue.
+///
+/// Fails [[myaku.Closed]] for more places than the queue has, too: the wait would never end. Tokio answers
+/// both with the same error.
+///
+/// ```blood
+/// fn reserve_three(tx: myaku.queue.Tx<u64>) -> u64 needs { std.sys.Poll } fails { myaku.Closed, std.tasks.Cancelled } {
+///     let three = tx.reserve_many(3)?
+///     let n = three.len()
+///     three.release()
+///     n
+/// }
+/// ```
+pub fn Tx.reserve_many<T: ?Discard + std.Portable>(tx: Tx<T>, n: u64) -> Slots<T> needs { std.sys.Poll } fails { myaku.Closed, std.tasks.Cancelled } {
+    // The turn and the look at the scope that [[places_wait]] starts with, for a call that does not get there.
+    if n > tx.max_capacity() { std.tasks.checkpoint()?; fail myaku.Closed {} }
+    places_wait<T>(tx, n, 1)?
+    Slots<T> { st: tx.st.share(), q: tx.q.share(), left: n }
+}
+
+/// [[places_wait_unmarked]] for a caller that fails when it is cancelled.
+priv fn places_wait<T: ?Discard + std.Portable>(tx: Tx<T>, n: u64, values: u64) needs { std.sys.Poll } fails { myaku.Closed, std.tasks.Cancelled } {
+    // As in [[recv]]: a loop that always finds a free place gives turns too.
+    std.tasks.checkpoint()?
+    match places_try<T>(tx, n, values) {
+        Turn.Ready => return,
+        Turn.Closed => fail myaku.Closed {},
+        _ => (),
+    }
+    match places_park<T>(tx, n, values) {
+        Turn.Ready => (),
+        Turn.Cancelled => { let _ = std.tasks.scope_cancelled(); fail std.tasks.Cancelled {} },
+        _ => fail myaku.Closed {},
+    }
+}
+
+/// Waits for `n` places without marking a cancel as told ([[wait_one]]).
+priv fn places_wait_unmarked<T: ?Discard + std.Portable>(tx: Tx<T>, n: u64, values: u64) -> Turn needs { std.sys.Poll } {
+    // Gives a turn. The shield keeps it from seeing the cancel, because it would mark it.
+    std.tasks.shielded() { std.tasks.checkpoint() catch { std.tasks.Cancelled { .. } => () } }
+    // A look at an empty list only tells whether the scope is cancelled.
+    let slot = std.sync.IoSlot.new()
+    let live = true
+    let _ = std.sync.wait_any_unmarked(mut slot, [], .Some(0)) catch {
+        std.tasks.Cancelled { .. } => { live = false; .None },
+        std.sys.IoError { .. } => .None,
+    }
+    slot_close(move slot)
+    if !live { return Turn.Cancelled }
+    let now = places_try<T>(tx, n, values)
+    if now == Turn.Full { places_park<T>(tx, n, values) } else { now }
+}
+
+priv fn places_try<T: ?Discard + std.Portable>(tx: Tx<T>, n: u64, values: u64) -> Turn { Shared.with_mutex(tx.st) { mut c => places_take(mut c, n, values) } }
+
+priv fn places_park<T: ?Discard + std.Portable>(tx: Tx<T>, n: u64, values: u64) -> Turn needs { std.sys.Poll } {
+    let p = park_new()
+    let end = places_line<T>(tx, n, values, mut p)
+    park_end(move p)
+    end
+}
+
+/// Waits in line until the places are handed over. Never answers `Full`.
+priv fn places_line<T: ?Discard + std.Portable>(tx: Tx<T>, n: u64, values: u64, mut p: Park) -> Turn needs { std.sys.Poll } {
+    // Looked at again under the lock that puts us in line, so a place cannot come free in between.
+    let (now, t) = Shared.with_mutex(tx.st) { mut c => {
+        let now = places_take(mut c, n, values)
+        if now != Turn.Full { (now, LineTicket { ticket: LINE_NONE, at: LINE_NONE }) }
+        else {
+            // What is free now is the first part of what it wants.
+            let need = n - c.free
+            c.free = 0
+            room_tell(mut c)
+            (now, line_join(mut c.waiting, n, need, p.sig.share()))
+        }
+    } }
+    if now != Turn.Full { return now }
+    loop {
+        let live = park_wait(mut p)
+        let turn = Shared.with_mutex(tx.st) { mut c => {
+            if line_has(c.waiting, t) {
+                if live { Turn.Full } else {
+                    let part = n - c.waiting.nodes[t.at].need
+                    line_leave(mut c.waiting, t.at, false)
+                    places_put(mut c, part)
+                    Turn.Cancelled
+                }
+            } else if t.ticket >= c.waiting.served {
+                // Turned away. What it had been handed was given back with that.
+                if live { Turn.Closed } else { Turn.Cancelled }
+            } else if live && c.rx_open {
+                c.senders += values
+                Turn.Ready
+            } else {
+                // Served, but cancelled or closed before this task got to run. Both win, as in Tokio, and the
+                // places go to the next in line. After a close this can be what the receiver waits for.
+                c.held -= n
+                places_put(mut c, n)
+                places_settle<T>(mut c, tx.q)
+                if live { Turn.Closed } else { Turn.Cancelled }
+            }
+        } }
+        if turn != Turn.Full { return turn }
+    }
+}
+
+/// Takes a place if one is free.
+pub fn Tx.try_reserve<T: ?Discard + std.Portable>(tx: Tx<T>) -> Option<Slot<T>> fails { myaku.Closed } {
+    match places_try<T>(tx, 1, 1) {
+        Turn.Ready => .Some(Slot<T> { st: tx.st.share(), q: tx.q.share() }),
+        Turn.Closed => fail myaku.Closed {},
+        _ => .None,
+    }
+}
+
+/// Takes `n` places if that many are free, and none if not. `None` also for more places than the queue has.
+///
+/// ```blood
+/// fn room_for_a_batch(tx: myaku.queue.Tx<u64>, n: u64) -> bool fails { myaku.Closed } {
+///     match move tx.try_reserve_many(n)? { .Some(places) => { places.release(); true }, .None => false }
+/// }
+/// ```
+pub fn Tx.try_reserve_many<T: ?Discard + std.Portable>(tx: Tx<T>, n: u64) -> Option<Slots<T>> fails { myaku.Closed } {
+    match places_try<T>(tx, n, 1) {
+        Turn.Ready => .Some(Slots<T> { st: tx.st.share(), q: tx.q.share(), left: n }),
+        Turn.Closed => fail myaku.Closed {},
+        _ => .None,
+    }
+}
+
+/// One of the places, or `None` when all were taken.
+///
+/// ```blood
+/// fn fill(tx: myaku.queue.Tx<u64>, n: u64) -> u64 needs { std.sys.Poll } fails { myaku.Closed, std.tasks.Cancelled } {
+///     let places = tx.reserve_many(n)?
+///     let sent: u64 = 0
+///     while move places.next() is .Some(slot) { if slot.send(sent) is .Ok(_) { sent += 1 } }
+///     places.release()
+///     sent
+/// }
+/// ```
+pub fn Slots.next<T: ?Discard + std.Portable>(mut s: Slots<T>) -> Option<Slot<T>> {
+    if s.left == 0 { return .None }
+    s.left -= 1
+    Shared.with_mutex(s.st) { mut c => { c.senders += 1 } }
+    .Some(Slot<T> { st: s.st.share(), q: s.q.share() })
+}
+
+/// How many places are left in it.
+///
+/// ```blood
+/// fn two_left(places: myaku.queue.Slots<u64>) -> bool { places.len() == 2 }
+/// ```
+pub fn Slots.len<T: ?Discard + std.Portable>(s: Slots<T>) -> u64 { s.left }
+
+/// Gives back the places that are left.
+///
+/// ```blood
+/// fn changed_my_mind(move places: myaku.queue.Slots<u64>) { places.release() }
+/// ```
+pub fn Slots.release<T: ?Discard + std.Portable>(move s: Slots<T>) {
+    let Slots { st, q, left } = move s
+    sender_gone<T>(move st, move q, left, left, false)
+}
+
+/// Fills the place and never waits. `Err(v)` hands the item back if the receiver has left since the
+/// place was reserved, as [[Tx.send]] does, so an item that must be used is not lost. A receiver that only
+/// called [[Rx.close_sending]] still gets it. Rejected: Tokio's way, which drops the item without a word;
+/// and keeping it in a queue that nobody reads.
+pub fn Slot.send<T: ?Discard + std.Portable>(move s: Slot<T>, move v: T) -> Result<(), T> {
+    let Slot { st, q } = move s
+    let back = item_put<T>(q, move v)
+    sender_gone<T>(move st, move q, 1, 0, back is .Ok(_))
+    back
+}
+
+/// Puts an item in the channel, for the holder of a place.
+priv fn item_put<T: ?Discard + std.Portable>(q: std.sync.Sink<T>, move v: T) -> Result<(), T> {
+    // The channel decides whether the receiver is still there: it closes and empties in one step, so an
+    // item is either in what [[Rx.close]] returns or comes back from here.
+    match move q.try_send(move v) {
+        .Ok(_) => .Ok(()),
+        // `Full` cannot happen: the channel has no limit of its own.
+        .Err(std.sync.SendError.Closed { item }) => .Err(move item),
+        .Err(std.sync.SendError.Full { item }) => .Err(move item),
+    }
+}
+
+/// Sends through a place that `tx` holds without a [[Slot]] for it.
+priv fn place_fill<T: ?Discard + std.Portable>(tx: Tx<T>, move v: T) -> Result<(), T> {
+    let back = item_put<T>(tx.q, move v)
+    let sent = back is .Ok(_)
+    Shared.with_mutex(tx.st) { mut c => {
+        c.held -= 1
+        if sent { c.sent += 1; items_tell(mut c) }
+        places_settle<T>(mut c, tx.q)
+    } }
+    back
+}
+
+/// Gives the place back unused.
+pub fn Slot.release<T: ?Discard + std.Portable>(move s: Slot<T>) {
+    let Slot { st, q } = move s
+    sender_gone<T>(move st, move q, 1, 1, false)
+}
+
+/// Waits for a place and sends. `Err(v)` hands the item back if the receiver is gone or takes no more. A
+/// wait that is cancelled drops the item, as a dropped `send` does in Tokio. So `T` must be a type that can
+/// be dropped. Where a lost item matters, call [[Tx.send_or_back]].
+pub fn Tx.send<T: std.Portable>(tx: Tx<T>, move v: T) -> Result<(), T> needs { std.sys.Poll } fails { std.tasks.Cancelled } {
+    places_wait<T>(tx, 1, 0) catch { myaku.Closed { .. } => return Result<(), T>.Err(move v), _ => ? }
+    place_fill<T>(tx, move v)
+}
+
+/// [[Tx.send]] that never loses the item: it comes back in [[Unsent.Cancelled]] if the wait was cancelled,
+/// and in [[Unsent.Closed]] if the receiver is gone or takes no more. `T` may be a value that must be used.
+///
+/// The cancel is in the answer and not a failure, because a failure cannot carry a value that must be used.
+/// The caller's next wait fails for it as usual. A deadline around the call does not count this answer as
+/// cut, so [[myaku.time.deadline_work_first]] hands the item on too.
+///
+/// ```blood
+/// /// Moves on to a second queue if the first has no room in time. The job is in one of them, or comes back.
+/// fn send_to_either(first: myaku.queue.Tx<u64>, second: myaku.queue.Tx<u64>, job: u64) -> Option<u64> needs { std.tasks.Tasks, std.sys.Poll } {
+///     let tried = myaku.time.deadline_work_first(myaku.time.Deadline.after(std.time.millis(5))) { first.send_or_back(job) }
+///     let left = match tried {
+///         .Some(.Ok(_)) => return .None,
+///         .Some(.Err(myaku.queue.Unsent.Closed { item })) => item,
+///         .Some(.Err(myaku.queue.Unsent.Cancelled { item })) => item,
+///         .None => job,
+///     }
+///     match second.try_send(left) {
+///         .Ok(_) => .None,
+///         .Err(std.sync.SendError.Full { item }) => .Some(item),
+///         .Err(std.sync.SendError.Closed { item }) => .Some(item),
+///     }
+/// }
+/// ```
+pub fn Tx.send_or_back<T: ?Discard + std.Portable>(tx: Tx<T>, move v: T) -> Result<(), Unsent<T>> needs { std.sys.Poll } {
+    match places_wait_unmarked<T>(tx, 1, 0) {
+        Turn.Ready => (),
+        Turn.Cancelled => return Result<(), Unsent<T>>.Err(Unsent<T>.Cancelled { item: move v }),
+        _ => return Result<(), Unsent<T>>.Err(Unsent<T>.Closed { item: move v }),
+    }
+    match move place_fill<T>(tx, move v) {
+        .Ok(_) => Result<(), Unsent<T>>.Ok(()),
+        .Err(item) => Result<(), Unsent<T>>.Err(Unsent<T>.Closed { item: move item }),
+    }
+}
+
+/// Sends if there is room now, and never waits. The item comes back in `SendError.Full`, or in
+/// `SendError.Closed` if the receiver is gone or takes no more. Tasks in [[Tx.reserve]] go first: while one
+/// waits, the queue is full for everyone else.
+///
+/// ```blood
+/// fn offer(tx: myaku.queue.Tx<u64>, v: u64) -> bool { tx.try_send(v) is .Ok(_) }
+/// ```
+pub fn Tx.try_send<T: ?Discard + std.Portable>(tx: Tx<T>, move v: T) -> Result<(), std.sync.SendError<T>> {
+    match places_try<T>(tx, 1, 0) {
+        Turn.Ready => (),
+        Turn.Closed => return Result<(), std.sync.SendError<T>>.Err(std.sync.SendError<T>.Closed { item: move v }),
+        _ => return Result<(), std.sync.SendError<T>>.Err(std.sync.SendError<T>.Full { item: move v }),
+    }
+    match move place_fill<T>(tx, move v) {
+        .Ok(_) => Result<(), std.sync.SendError<T>>.Ok(()),
+        .Err(item) => Result<(), std.sync.SendError<T>>.Err(std.sync.SendError<T>.Closed { item: move item }),
+    }
+}
+
+/// How many places are free now. 0 while a task waits for one, also when the head of the line has been
+/// handed only a part of what it asked for.
+///
+/// ```blood
+/// fn fill_level(tx: myaku.queue.Tx<u64>) -> u64 { tx.max_capacity() - tx.capacity() }
+/// ```
+pub fn Tx.capacity<T: ?Discard + std.Portable>(tx: Tx<T>) -> u64 { Shared.with_mutex(tx.st) { mut c => c.free } }
+
+/// How many places the queue has, taken or not.
+///
+/// ```blood
+/// fn is_idle(tx: myaku.queue.Tx<u64>) -> bool { tx.capacity() == tx.max_capacity() }
+/// ```
+pub fn Tx.max_capacity<T: ?Discard + std.Portable>(tx: Tx<T>) -> u64 { Shared.with_mutex(tx.st) { mut c => c.capacity } }
+
+/// How many senders the queue has: [[Tx]] handles, and each [[Slot]] or [[Slots]], which can send without
+/// one. The queue ends when this is 0.
+///
+/// ```blood
+/// fn am_i_the_last(tx: myaku.queue.Tx<u64>) -> bool { tx.sender_count() == 1 }
+/// ```
+pub fn Tx.sender_count<T: ?Discard + std.Portable>(tx: Tx<T>) -> u64 { Shared.with_mutex(tx.st) { mut c => c.senders } }
+
+/// How many [[WeakTx]] handles the queue has.
+///
+/// ```blood
+/// fn has_weak_ones(tx: myaku.queue.Tx<u64>) -> bool { tx.weak_count() > 0 }
+/// ```
+pub fn Tx.weak_count<T: ?Discard + std.Portable>(tx: Tx<T>) -> u64 { Shared.with_mutex(tx.st) { mut c => c.weak } }
+
+/// A weak sender for the same queue: it does not keep the queue open.
+///
+/// ```blood
+/// /// A worker that posts to its own queue. With a [[Tx]] it would keep the queue open for itself.
+/// fn own_queue(tx: myaku.queue.Tx<u64>) -> myaku.queue.WeakTx<u64> { tx.downgrade() }
+/// ```
+pub fn Tx.downgrade<T: ?Discard + std.Portable>(tx: Tx<T>) -> WeakTx<T> { weak_new<T>(tx.st, tx.q) }
+
+priv fn weak_new<T: ?Discard + std.Portable>(st: Shared<Mutex<Places>>, q: std.sync.Sink<T>) -> WeakTx<T> {
+    Shared.with_mutex(st) { mut c => { c.weak += 1 } }
+    WeakTx<T> { st: st.share(), q: q.share() }
+}
+
+/// A sender, or `None` once the last one is gone.
+///
+/// ```blood
+/// fn still_open(w: myaku.queue.WeakTx<u64>) -> bool {
+///     match move w.upgrade() { .Some(tx) => { tx.close(); true }, .None => false }
+/// }
+/// ```
+pub fn WeakTx.upgrade<T: ?Discard + std.Portable>(w: WeakTx<T>) -> Option<Tx<T>> {
+    let id = Shared.with_mutex(w.st) { mut c => if c.senders > 0 { sender_more(mut c) } else { 0 } }
+    // 0 is the first sender's, so nobody gets it again.
+    if id > 0 { .Some(Tx<T> { st: w.st.share(), q: w.q.share(), id }) } else { .None }
+}
+
+/// Another weak sender for the same queue.
+///
+/// ```blood
+/// fn one_each(w: myaku.queue.WeakTx<u64>) -> (myaku.queue.WeakTx<u64>, myaku.queue.WeakTx<u64>) { (w.share(), w.share()) }
+/// ```
+pub fn WeakTx.share<T: ?Discard + std.Portable>(w: WeakTx<T>) -> WeakTx<T> { weak_new<T>(w.st, w.q) }
+
+/// What [[Tx.sender_count]] answers. 0 means [[WeakTx.upgrade]] returns `None` from now on.
+///
+/// ```blood
+/// fn is_over(w: myaku.queue.WeakTx<u64>) -> bool { w.sender_count() == 0 }
+/// ```
+pub fn WeakTx.sender_count<T: ?Discard + std.Portable>(w: WeakTx<T>) -> u64 { Shared.with_mutex(w.st) { mut c => c.senders } }
+
+/// What [[Tx.weak_count]] answers.
+///
+/// ```blood
+/// fn only_weak_one(w: myaku.queue.WeakTx<u64>) -> bool { w.weak_count() == 1 }
+/// ```
+pub fn WeakTx.weak_count<T: ?Discard + std.Portable>(w: WeakTx<T>) -> u64 { Shared.with_mutex(w.st) { mut c => c.weak } }
+
+/// Gives this weak sender up. Nothing else changes: the queue did not count on it.
+///
+/// ```blood
+/// fn done_with(move w: myaku.queue.WeakTx<u64>) { w.release() }
+/// ```
+pub fn WeakTx.release<T: ?Discard + std.Portable>(move w: WeakTx<T>) {
+    let WeakTx { st, q } = move w
+    Shared.with_mutex(st) { mut c => { c.weak -= 1 } }
+    std.sync.Sink.release<T>(move q)
+    places_release(move st)
+}
+
+/// Returns once the receiver is gone, or takes no more ([[Rx.close_sending]]). In a scope that is cancelled already
+/// it fails, also when that is so.
+pub fn Tx.closed<T: ?Discard + std.Portable>(tx: Tx<T>) needs { std.sys.Poll } fails { std.tasks.Cancelled } {
+    std.tasks.checkpoint()?
+    let p = park_new()
+    let t = Shared.with_mutex(tx.st) { mut c => if c.rx_open { Option<LineTicket>.Some(line_join(mut c.leaving, 0, 0, p.sig.share())) } else { Option<LineTicket>.None } }
+    // The line is woken once, when the receiver leaves, so one wait is enough.
+    let live = t is .None || park_wait(mut p)
+    if !live && t is .Some(own) { Shared.with_mutex(tx.st) { mut c => { if line_has(c.leaving, own) { line_leave(mut c.leaving, own.at, false) } } } }
+    park_end(move p)
+    if !live { let _ = std.tasks.scope_cancelled(); fail std.tasks.Cancelled {} }
+}
+/// Whether the receiver is gone or takes no more ([[Rx.close_sending]]). Neither is ever undone.
+pub fn Tx.is_closed<T: ?Discard + std.Portable>(tx: Tx<T>) -> bool { Shared.with_mutex(tx.st) { mut c => !c.rx_open } }
+/// Binds "a free place, or the receiver left" to a signal arm made earlier. It is ready on every wait for as
+/// long as that holds. So turn it off ([[myaku.Select.enable]]) while there is nothing to send, or the loop
+/// never sleeps. When it fires, call [[Tx.try_reserve]] or [[Tx.try_send]]: another sender can be faster, and
+/// an arm bound in this way may fire once more after the last place is gone. Tasks that wait in
+/// [[Tx.reserve]] go first: a place given to one of them does not fire the arm. Bind an arm once, before
+/// the loop; it stays bound until the select drops it or this sender is closed. So keep the sender for as long as
+/// you wait on its arm: once it is closed the arm is quiet, also while other senders are left.
+///
+/// Rejected: firing only when a full queue gets a place. A sender that waits for the arm without having seen the
+/// queue full would then sleep beside free places.
+pub fn Tx.attach<T: ?Discard + std.Portable>(tx: Tx<T>, sel: myaku.Select, a: myaku.Arm) {
+    let room = Shared.new_atomic<u32>(0)
+    sel.add_state(a, room)
+    room_bind<T>(tx, sel, a, move room)
+}
+/// Has the queue keep `word` up to date and fire `a` each time it is set.
+priv fn room_bind<T: ?Discard + std.Portable>(tx: Tx<T>, sel: myaku.Select, a: myaku.Arm, move word: Shared<Atomic<u32>>) {
+    let .Some(sig) = sel.wake_of(a) else { Shared.release_atomic<u32>(move word); return }
+    Shared.with_mutex(tx.st) { mut c => {
+        // Drops the arms whose select is gone; the others are in line already.
+        room_tell(mut c)
+        // No signal for what holds already: the select reads the word on its next look.
+        let _ = room_word_set(word, places_open(c))
+        c.room_arms.push_linear(RoomArm { id: tx.id, sig: sig.share(), word: word.share() })
+    } }
+    Shared.release_atomic<u32>(move word)
+    std.sync.InboxSignal.release(move sig)
+}
+/// Makes an arm for "a free place, or the receiver left" and binds it, as [[Tx.attach]] does. This one stops at
+/// the next look once the last place is gone.
+pub fn Tx.arm<T: ?Discard + std.Portable>(tx: Tx<T>, mut sel: myaku.Select) -> myaku.Arm {
+    let room = Shared.new_atomic<u32>(0)
+    let a = sel.state(room)
+    room_bind<T>(tx, sel, a, move room)
+    a
+}
+/// Another sender for the same queue.
+pub fn Tx.share<T: ?Discard + std.Portable>(tx: Tx<T>) -> Tx<T> {
+    let id = Shared.with_mutex(tx.st) { mut c => sender_more(mut c) }
+    Tx<T> { st: tx.st.share(), q: tx.q.share(), id }
+}
+/// Counts one [[Tx]] more and returns its `id`.
+priv fn sender_more(mut c: Places) -> u64 {
+    c.senders += 1
+    c.next_id += 1
+    c.next_id - 1
+}
+/// Gives this sender up. After the last one the receiver reads what is left and then gets
+/// [[myaku.Closed]]. A place that is still reserved counts as a sender; a [[WeakTx]] does not. The arms made
+/// from this sender are quiet from then on.
+pub fn Tx.close<T: ?Discard + std.Portable>(move tx: Tx<T>) {
+    let Tx { st, q, id } = move tx
+    Shared.with_mutex(st) { mut c => room_arms_leave(mut c, id) }
+    sender_gone<T>(move st, move q, 0, 0, false)
+}
+/// Waits for an item. A cancel leaves the items in the queue.
+pub fn Rx.recv<T: ?Discard + std.Portable>(rx: Rx<T>) -> T needs { std.sys.Poll } fails { myaku.Closed, std.tasks.Cancelled } {
+    let v = myaku.queue.recv<T>(rx.items)?
+    rx_took<T>(rx)
+    v
+}
+
+/// After a look at the channel: frees the place of an item that was taken, and keeps the arms true.
+/// Signals sent before an arm wins count as one, so an arm that stood for two items has to fire again
+/// for the second. This makes it behave like a std queue arm: ready while there is something to take.
+priv fn rx_took<T: ?Discard + std.Portable>(rx: Rx<T>) {
+    Shared.with_mutex(rx.st) { mut c => {
+        c.got += 1
+        places_put(mut c, 1)
+        items_tell(mut c)
+    } }
+}
+/// An item if there is one now.
+pub fn Rx.try_recv<T: ?Discard + std.Portable>(rx: Rx<T>) -> Option<T> fails { myaku.Closed } {
+    match move rx.items.try_recv() {
+        .Ok(v) => { rx_took<T>(rx); .Some(move v) },
+        .Err(std.sync.TryRecvError.Empty) => .None,
+        .Err(std.sync.TryRecvError.Closed) => fail myaku.Closed {},
+    }
+}
+/// Binds "an item, or closed" to a signal arm made earlier. The arm stays bound until the select drops it, and
+/// is ready on every wait while there is an item to take, and always once the queue is closed. So bind an arm
+/// once, and turn it off with [[myaku.Select.enable]] after [[myaku.Closed]]. An arm bound in this way may
+/// fire once more after the last item was taken; [[Rx.try_recv]] is then `None`.
+pub fn Rx.attach<T: ?Discard + std.Portable>(rx: Rx<T>, sel: myaku.Select, a: myaku.Arm) {
+    let items = items_word<T>(rx)
+    sel.add_state(a, items)
+    Shared.release_atomic<u32>(move items)
+    items_bind<T>(rx, sel, a)
+}
+priv fn items_word<T: ?Discard + std.Portable>(rx: Rx<T>) -> Shared<Atomic<u32>> {
+    Shared.with_mutex(rx.st) { mut c => { let on = c.sent > c.got || c.over; queue_word(mut c.items_word, on) } }
+}
+priv fn items_bind<T: ?Discard + std.Portable>(rx: Rx<T>, sel: myaku.Select, a: myaku.Arm) {
+    let .Some(sig) = sel.wake_of(a) else { return }
+    Shared.with_mutex(rx.st) { mut c => { drop_dead_arms(mut c.arms); c.arms.push(sig.share()) } }
+    std.sync.InboxSignal.release(move sig)
+}
+/// Makes an arm for "an item, or closed" and binds it. When it fires, call [[Rx.try_recv]].
+/// Something else can be bound to the arm as well, such as a [[myaku.Notify]]. It may then win once more after the queue is empty.
+pub fn Rx.arm<T: ?Discard + std.Portable>(rx: Rx<T>, mut sel: myaku.Select) -> myaku.Arm {
+    let items = items_word<T>(rx)
+    let a = sel.state(items)
+    Shared.release_atomic<u32>(move items)
+    items_bind<T>(rx, sel, a)
+    a
+}
+/// Stops new sends and reads on, which is what `close` on a receiver does in Tokio. From here on a call for a
+/// place answers [[myaku.Closed]], and tasks that wait in one, or in [[Tx.closed]], wake with it. What is in
+/// the queue can still be received, and so can what comes through places reserved before. [[Rx.recv]] fails
+/// [[myaku.Closed]] once all of them are used or given back and the queue is empty. The receiver still has to
+/// end in [[Rx.close]].
+///
+/// ```blood
+/// /// Takes no more work, and finishes all that was accepted.
+/// fn drain(rx: myaku.queue.Rx<u64>) -> u64 needs { std.sys.Poll } fails { std.tasks.Cancelled } {
+///     rx.close_sending()
+///     let sum: u64 = 0
+///     loop { sum += rx.recv() catch { myaku.Closed { .. } => break, _ => ? } }
+///     sum
+/// }
+/// ```
+pub fn Rx.close_sending<T: ?Discard + std.Portable>(rx: Rx<T>) {
+    Shared.with_mutex(rx.st) { mut c => {
+        if c.rx_open {
+            places_shut(mut c)
+            if c.held == 0 { rx.q.close(); c.over = true; items_tell(mut c) }
+        }
+    } }
+}
+
+/// How many items are in the queue now.
+///
+/// ```blood
+/// fn backlog(rx: myaku.queue.Rx<u64>) -> u64 { rx.len() }
+/// ```
+pub fn Rx.len<T: ?Discard + std.Portable>(rx: Rx<T>) -> u64 { rx.items.len() }
+
+/// Whether the queue holds no item now. One may still come; [[Rx.is_closed]] does not tell that either, as
+/// a place can be reserved.
+///
+/// ```blood
+/// fn caught_up(rx: myaku.queue.Rx<u64>) -> bool { rx.is_empty() }
+/// ```
+pub fn Rx.is_empty<T: ?Discard + std.Portable>(rx: Rx<T>) -> bool { rx.items.len() == 0 }
+
+/// Whether [[Rx.close_sending]] was called or every sender is gone. Items may be left, and after
+/// `close_sending` items may still come through reserved places: read until [[Rx.recv]] fails.
+///
+/// ```blood
+/// fn is_winding_down(rx: myaku.queue.Rx<u64>) -> bool { rx.is_closed() }
+/// ```
+pub fn Rx.is_closed<T: ?Discard + std.Portable>(rx: Rx<T>) -> bool { Shared.with_mutex(rx.st) { mut c => !c.rx_open || c.senders == 0 } }
+
+/// What [[Tx.sender_count]] answers.
+///
+/// ```blood
+/// fn has_senders(rx: myaku.queue.Rx<u64>) -> bool { rx.sender_count() > 0 }
+/// ```
+pub fn Rx.sender_count<T: ?Discard + std.Portable>(rx: Rx<T>) -> u64 { Shared.with_mutex(rx.st) { mut c => c.senders } }
+
+/// What [[Tx.weak_count]] answers.
+///
+/// ```blood
+/// fn has_weak_senders(rx: myaku.queue.Rx<u64>) -> bool { rx.weak_count() > 0 }
+/// ```
+pub fn Rx.weak_count<T: ?Discard + std.Portable>(rx: Rx<T>) -> u64 { Shared.with_mutex(rx.st) { mut c => c.weak } }
+
+/// Closes the queue and returns what was still in it, oldest first, so items that must be used are not
+/// lost. Tasks in [[Tx.reserve]] and [[Tx.closed]] wake. An item sent later through a place that is still
+/// reserved goes back to its sender; to receive those as well, call [[Rx.close_sending]] and read on first.
+/// The receiver's arms are quiet from then on.
+pub fn Rx.close<T: ?Discard + std.Portable>(move rx: Rx<T>) -> Vec<T> {
+    let Rx { st, q, items } = move rx
+    let left = std.sync.Channel.into_vec<T>(move q)
+    std.sync.Receiver.release<T>(move items)
+    Shared.with_mutex(st) { mut c => {
+        if c.rx_open { places_shut(mut c) }
+        // The word goes with the receiver. Left in here, the last sender to leave would set it again.
+        queue_word_drop(std.mem.replace(mut c.items_word, .None))
+        while c.arms.try_pop() is .Some(sig) { std.sync.InboxSignal.release(move sig) }
+    } }
+    places_release(move st)
+    left
+}

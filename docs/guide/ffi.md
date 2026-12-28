@@ -19,6 +19,7 @@ C code to build and link goes in the `Ffi` fields `common`, `macos`, `linux` and
 
 - Exported `[T]`/`mut [T]` pass `(ptr, size_t)`; `(NULL, 0)` is empty, `(NULL, n>0)` traps; `mut` regions disjoint. No slice returns: use `std.ffi.Ptr<u8>` + `mut u32`, or pack `u64`.
 - `@c_fn` marks C callbacks. Only one marked `signal_safe: true` can be a signal handler; never install a plain `@export` or `@c_fn` as one.
+- A closure literal handed to a function of an `extern service` captures no local and uses no Blood service of the function around it (`view_escapes`): C may call it after that function returned. If C only calls it before it returns, vouch with `std.Unsafe` in `needs` or a `provide` around the call. Not checked for a named `fn` with `needs`: hand C one only when its layers outlive the callback.
 
 ## `abi.C`, `bind.Pack`
 

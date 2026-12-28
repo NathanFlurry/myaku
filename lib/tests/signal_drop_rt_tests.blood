@@ -1,0 +1,27 @@
+/// Translated from tests/signal_drop_rt.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 1 test: 1 translated, 0 dropped. The head of `signal_helpers_tests.blood` says what stands for Tokio's calls and why each
+/// body runs in a child process.
+///
+/// Two runtimes are two scopes here, each with a watcher of its own, one inside the other so that the first can end
+/// while the second goes on. A watcher is used by the task that opened it.
+namespace myaku_tokio_tests
+
+test "signal_drop_rt: dropping_loops_does_not_cause_starvation" {
+    provide { std.sys.Host, std.os.Libc, std.test.TrapChild, std.tasks.PoolTasks } {
+        std.r#test.expect_clean() {
+            scope {
+                let second = signal_open(.Usr1)
+                scope {
+                    let first = signal_open(.Usr1)
+                    signal_send(.Usr1)
+                    assert signal_next(first) is .Some(std.sys.Signal.Usr1)
+                    signal_close(move first)
+                }
+                signal_send(.Usr1)
+                assert signal_next(second) is .Some(std.sys.Signal.Usr1)
+                signal_close(move second)
+            }
+        }
+    }
+}

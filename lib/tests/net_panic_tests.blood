@@ -1,0 +1,11 @@
+/// Translated from tests/net_panic.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 8 tests, all dropped.
+///
+/// Dropped:
+/// - udp_socket_from_std_panic_caller, tcp_listener_from_std_panic_caller, tcp_stream_from_std_panic_caller,
+///   unix_listener_bind_panic_caller, unix_listener_from_std_panic_caller, unix_stream_from_std_panic_caller,
+///   unix_datagram_from_std_panic_caller: each checks the place that a panic names when a socket is opened in a runtime
+///   without I/O. A socket is not bound to a runtime, so there is no such panic.
+/// - server_options_max_instances_panic_caller: Windows only.
+namespace myaku_tokio_tests

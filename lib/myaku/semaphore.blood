@@ -1,0 +1,470 @@
+/// `Semaphore`: a fair count of permits that can be closed.
+///
+/// The waiting line follows Tokio's `src/sync/batch_semaphore.rs`, version 1.55.0 (MIT, see NOTICE):
+/// new permits go to the head of the line, which keeps what it was handed until its request is
+/// complete, and nobody passes it. What differs: the free count lives under the same lock as the line
+/// instead of in an atomic beside it. That leaves one state to reason about and no window between the
+/// two. The price is a short lock on a take that does not have to wait.
+///
+/// Why not `std.sync.Semaphore`: that one cannot be closed, cannot be a select arm, and a cancel does
+/// not end its wait.
+///
+/// ```blood
+/// fn limited(sem: myaku.Semaphore) -> bool needs { std.sys.Poll } {
+///     let p = sem.acquire(1) catch { myaku.Closed { .. } => return false, std.tasks.Cancelled { .. } => return false }
+///     p.release()
+///     true
+/// }
+/// ```
+namespace myaku
+
+/// A count of permits, handed out first come, first served. Every handle must end in
+/// [[Semaphore.release]].
+///
+/// ```blood
+/// fn shut_down(s: myaku.Semaphore, mut sel: myaku.Select) -> u64 needs { std.sys.Poll } fails { myaku.Closed } {
+///     s.add(2)
+///     let first = sel.signal()
+///     s.attach(1, sel, first)
+///     let _ = s.arm(1, mut sel)
+///     let before = s.available()
+///     if s.try_acquire(1)? is .Some(p) { p.release() }
+///     s.close()
+///     before
+/// }
+/// ```
+///
+/// `id` tells the handles of one semaphore apart, for the arms that end with theirs.
+pub struct Semaphore { priv st: Shared<Mutex<SemState>>, priv id: u64 }
+
+/// Permits taken from a semaphore. A value that moves between tasks and must be given back with
+/// [[Permit.release]]; Tokio needs an owned variant for that.
+///
+/// A task that ends in a trap runs no `defer`, so its permits do not come back by themselves. Where a trap is contained,
+/// in a task set opened with `isolate`, `std.tasks.trap_guard_of<myaku.Permit>(myaku.Permit.release, move p)` keeps the permit
+/// and gives it back then.
+///
+/// ```blood
+/// fn two_at_once() -> u64 needs { std.sys.Poll } fails { myaku.Closed } {
+///     let s = myaku.Semaphore.new(2)
+///     defer myaku.Semaphore.release(move s)
+///     let other = s.share()
+///     defer myaku.Semaphore.release(move other)
+///     match other.try_acquire(2)? {
+///         .Some(p) => { let n = p.count(); p.release(); n },
+///         .None => 0,
+///     }
+/// }
+/// ```
+pub linear struct Permit { priv st: Shared<Mutex<SemState>>, priv n: u64 }
+
+/// "No node": the end of the line and of the free list.
+priv const SEM_NONE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// Everything a semaphore knows, under one lock. While anyone is in line, `free` is 0: whoever joins
+/// the line takes what is left, and what comes back goes to the head. So `free` alone tells whether a
+/// request may be served at once, and nobody can pass the line.
+priv struct SemState {
+    free: u64,
+    closed: bool,
+    /// The line: a doubly linked list through `nodes`, so a waiter that gives up leaves from the
+    /// middle at a fixed cost. Rejected: a plain queue searched on every cancel, which makes a mass
+    /// timeout of n waiters cost n squared.
+    nodes: Vec<SemNode>,
+    head: u64,
+    tail: u64,
+    /// Places in `nodes` to use again, linked through `next`.
+    spare: u64,
+    /// The ticket of the next waiter. Tickets only go up, and the line is served in their order.
+    next_ticket: u64,
+    /// Every ticket below this one has been served in full or has left. A waiter that is no longer in
+    /// line reads from it whether it was served or turned away by a close.
+    served: u64,
+    watches: Vec<SemWatch>,
+    /// The `id` of the next handle.
+    next_id: u64,
+    /// How many watches to hold before looking for dead ones.
+    sweep_at: u64,
+}
+
+/// One waiter. `need` is what is still missing of its `want` permits.
+priv struct SemNode { ticket: u64, want: u64, need: u64, prev: u64, next: u64, sig: Option<std.sync.InboxSignal> }
+
+/// A select arm that wants to hear when `n` permits are free, made from the handle `id`. It ends with that handle.
+priv struct SemWatch { id: u64, n: u64, sig: std.sync.InboxSignal, word: Shared<Atomic<u32>> }
+
+/// A waiter's own note of its place.
+@derive(Copy) priv struct SemTicket { ticket: u64, at: u64 }
+
+@derive(Copy) priv enum SemTurn { Waiting, Served, Closed }
+
+/// A semaphore with `permits` to hand out.
+pub fn Semaphore.new(permits: u64) -> Semaphore {
+    Semaphore { st: Shared.new_mutex<SemState>(SemState {
+        free: permits, closed: false, nodes: Vec.new_linear<SemNode>(), head: SEM_NONE, tail: SEM_NONE, spare: SEM_NONE,
+        next_ticket: 0, served: 0, watches: Vec.new_linear<SemWatch>(), next_id: 1, sweep_at: 8,
+    }), id: 0 }
+}
+
+/// Another handle to the same semaphore.
+pub fn Semaphore.share(s: Semaphore) -> Semaphore {
+    let id = Shared.with_mutex(s.st) { mut l => { l.next_id += 1; l.next_id - 1 } }
+    Semaphore { st: s.st.share(), id }
+}
+
+/// Gives this handle up. Permits already taken stay valid.
+pub fn Semaphore.release(move s: Semaphore) {
+    let Semaphore { st, id } = s
+    Shared.with_mutex(st) { mut l => {
+        let i = l.watches.len()
+        while i > 0 {
+            i -= 1
+            if l.watches[i].id == id { sem_watch_drop(l.watches.swap_remove(i) ?? break) }
+        }
+    } }
+    sem_let_go(move st)
+}
+
+/// Drops one hold on the state; the last one frees what is left in it.
+priv fn sem_let_go(move st: Shared<Mutex<SemState>>) {
+    Shared.release_mutex_with<SemState>(move st) { move l => {
+        let SemState { nodes, watches, .. } = l
+        nodes.drain_with { move node => {
+            let SemNode { sig, .. } = node
+            if move sig is .Some(own) { std.sync.InboxSignal.release(move own) }
+        } }
+        watches.drain_with { move w => sem_watch_drop(move w) }
+    } }
+}
+
+/// Permits free now. It is 0 while anyone waits in line, also when the head of the line has been
+/// handed only a part of what it asked for.
+pub fn Semaphore.available(s: Semaphore) -> u64 { Shared.with_mutex(s.st) { mut l => l.free } }
+
+/// Takes `n` permits if they are free and nobody waits in line. `None` if not.
+pub fn Semaphore.try_acquire(s: Semaphore, n: u64) -> Option<Permit> fails { Closed } {
+    let now = Shared.with_mutex(s.st) { mut l => sem_take(mut l, n) }
+    match now {
+        SemTurn.Served => .Some(Permit { st: s.st.share(), n }),
+        SemTurn.Waiting => .None,
+        SemTurn.Closed => fail Closed {},
+    }
+}
+
+/// Takes `n` permits, waiting in line for them. A large request at the head of the line holds up the
+/// smaller ones behind it, so it is never starved. A cancelled wait gives back what it was handed.
+///
+/// A close wins over permits that were handed over but not picked up yet: they go back, and the wait
+/// fails with [[Closed]]. In a scope that is already cancelled it fails without taking anything, as
+/// every wait does.
+pub fn Semaphore.acquire(s: Semaphore, n: u64) -> Permit needs { std.sys.Poll } fails { Closed, std.tasks.Cancelled } {
+    // Fails if the scope is cancelled, and counts as a wait: a loop that always finds its permits free gives
+    // other tasks of its core a turn.
+    std.tasks.checkpoint()?
+    let now = Shared.with_mutex(s.st) { mut l => sem_take(mut l, n) }
+    match now {
+        SemTurn.Served => return Permit { st: s.st.share(), n },
+        SemTurn.Closed => fail Closed {},
+        SemTurn.Waiting => (),
+    }
+    sem_wait(s, n)?
+    Permit { st: s.st.share(), n }
+}
+
+/// Adds `n` new permits.
+pub fn Semaphore.add(s: Semaphore, n: u64) { sem_put(s.st, n) }
+
+/// Closes the semaphore: everyone in line, and everyone who asks later, gets [[Closed]]. Permits
+/// already taken stay valid and can still be given back. Closing twice does nothing.
+pub fn Semaphore.close(s: Semaphore) { sem_close(s.st) }
+priv fn sem_close(st: Shared<Mutex<SemState>>) {
+    let wakes = Shared.with_mutex(st) { mut l => {
+        let wakes = Vec.new_linear<std.sync.InboxSignal>()
+        l.closed = true
+        while l.head != SEM_NONE {
+            let at = l.head
+            // What the waiter had been handed so far is free again. `served` stays where it is, which
+            // is how the waiter learns that it was turned away.
+            l.free += l.nodes[at].want - l.nodes[at].need
+            if sem_unlink(mut l, at) is .Some(sig) { wakes.push_linear(move sig) }
+        }
+        sem_tell(mut l)
+        wakes
+    } }
+    sem_fire(move wakes)
+}
+
+/// Whether [[Semaphore.close]] was called.
+pub fn Semaphore.is_closed(s: Semaphore) -> bool { Shared.with_mutex(s.st) { mut l => l.closed } }
+
+/// Takes up to `n` free permits away for good and says how many it took. It never waits, and it takes
+/// nothing from tasks in line or from permits already handed out. Works on a closed semaphore too.
+pub fn Semaphore.forget(s: Semaphore, n: u64) -> u64 {
+    Shared.with_mutex(s.st) { mut l => {
+        let gone = if n < l.free { n } else { l.free }
+        l.free -= gone
+        sem_tell(mut l)
+        gone
+    } }
+}
+
+/// How many permits this value holds.
+pub fn Permit.count(p: Permit) -> u64 { p.n }
+
+/// Gives the permits back.
+pub fn Permit.release(move p: Permit) {
+    let Permit { st, n } = p
+    sem_put(st, n)
+    sem_let_go(move st)
+}
+
+/// Ends the permit without giving anything back: the semaphore has that many fewer from now on.
+pub fn Permit.forget(move p: Permit) {
+    let Permit { st, .. } = p
+    sem_let_go(move st)
+}
+
+/// Adds what `other` holds to `p`, to be given back in one go. Both must come from the same semaphore:
+/// anything else is a mistake in the program and traps, as in Tokio, because the permits would go back
+/// to the wrong one.
+///
+/// ```blood
+/// fn regroup(s: myaku.Semaphore) -> u64 needs { std.sys.Poll } fails { myaku.Closed, std.tasks.Cancelled } {
+///     let all = s.acquire(3)?
+///     if all.split(1) is .Some(one) { all.merge(move one) }
+///     if all.split(1) is .Some(used_up) { used_up.forget() }
+///     all.release()
+///     if s.is_closed() { 0 } else { s.forget(2) }
+/// }
+/// ```
+pub fn Permit.merge(mut p: Permit, move other: Permit) {
+    let permits_of_one_semaphore = sem_same(p.st, other.st)
+    let more = other.n
+    other.forget()
+    assert permits_of_one_semaphore
+    p.n += more
+}
+
+/// A permit for nothing, which only leads to the semaphore.
+priv fn sem_none(s: Semaphore) -> Permit { Permit { st: s.st.share(), n: 0 } }
+/// Moves `n` of the permits into a value of their own. `None`, and no change, if `p` holds fewer.
+pub fn Permit.split(mut p: Permit, n: u64) -> Option<Permit> {
+    if n > p.n { return .None }
+    p.n -= n
+    .Some(Permit { st: p.st.share(), n })
+}
+
+/// Whether two holds are on one semaphore. std has no comparison for shared values, so this takes the
+/// lock of one and asks whether this task now holds the lock of the other. No code here waits or calls
+/// out while it holds the lock, so neither this task nor its thread can hold it for another reason.
+priv fn sem_same(a: Shared<Mutex<SemState>>, b: Shared<Mutex<SemState>>) -> bool {
+    Shared.with_mutex(a) { mut _l => Shared.with(b) { m => m.is_held_by_current_task() } }
+}
+
+/// Binds "`n` permits are free, or the semaphore is closed" to a signal arm made earlier. It is ready on
+/// every wait for as long as that holds. So turn it off ([[Select.enable]]) while there is nothing to take
+/// permits for, or the loop never sleeps. When it fires, call [[Semaphore.try_acquire]]: another task can
+/// still be faster, and an arm bound in this way may fire once more after the permits are gone.
+///
+/// An arm is not in line: tasks that wait in [[Semaphore.acquire]] go first. Bind an arm once, before
+/// the loop. The binding ends with the arm, or with this handle: keep the handle for as long as you wait on its
+/// arm. Once it is released the arm is quiet, also while other handles are left.
+pub fn Semaphore.attach(s: Semaphore, n: u64, sel: Select, a: Arm) {
+    let word = Shared.new_atomic<u32>(0)
+    sel.add_state(a, word)
+    sem_watch(s, n, sel, a, move word)
+}
+
+/// Makes an arm for "`n` permits are free, or the semaphore is closed" and binds it, as [[Semaphore.attach]]
+/// does. This one stops at the next look once the permits are gone.
+pub fn Semaphore.arm(s: Semaphore, n: u64, mut sel: Select) -> Arm {
+    let word = Shared.new_atomic<u32>(0)
+    let a = sel.state(word)
+    sem_watch(s, n, sel, a, move word)
+    a
+}
+
+/// Has the semaphore keep `word` up to date and fire `a` each time it is set.
+priv fn sem_watch(s: Semaphore, n: u64, sel: Select, a: Arm, move word: Shared<Atomic<u32>>) {
+    let .Some(sig) = sel.wake_of(a) else { Shared.release_atomic<u32>(move word); return }
+    Shared.with_mutex(s.st) { mut l => {
+        if l.watches.len() >= l.sweep_at { sem_sweep(mut l) }
+        // No signal for what holds already: the select reads the word on its next look.
+        let _ = sem_word_set(word, l.closed || n <= l.free)
+        l.watches.push_linear(SemWatch { id: s.id, n, sig: sig.share(), word: word.share() })
+    } }
+    Shared.release_atomic<u32>(move word)
+    std.sync.InboxSignal.release(move sig)
+}
+
+priv fn sem_watch_drop(move w: SemWatch) {
+    let SemWatch { sig, word, .. } = w
+    // With its handle gone the arm is quiet, or a loop that kept it on would never sleep again.
+    let _ = sem_word_set(word, false)
+    std.sync.InboxSignal.release(move sig)
+    Shared.release_atomic<u32>(move word)
+}
+
+/// Sets the word of an arm. `true` if its state has begun with this.
+priv fn sem_word_set(word: Shared<Atomic<u32>>, on: bool) -> bool {
+    let before = Shared.with(word) { v => v.swap(if on { 1 } else { 0 }, std.sync.Ordering.SeqCst) }
+    on && before == 0
+}
+
+/// Takes `n` permits if nobody has to wait for them. `Waiting` means they are not free.
+priv fn sem_take(mut l: SemState, n: u64) -> SemTurn {
+    if l.closed { return SemTurn.Closed }
+    if n > l.free { return SemTurn.Waiting }
+    l.free -= n
+    if n > 0 { sem_tell(mut l) }
+    SemTurn.Served
+}
+
+/// Hands `n` permits to the line, then to the free count, and wakes whoever is served.
+priv fn sem_put(st: Shared<Mutex<SemState>>, n: u64) {
+    if n == 0 { return }
+    sem_fire(Shared.with_mutex(st) { mut l => sem_hand_out(mut l, n) })
+}
+
+/// Hands out `n` permits under the lock. The signals to fire come back to be fired outside it, so a
+/// woken task does not run straight into the lock.
+priv fn sem_hand_out(mut l: SemState, n: u64) -> Vec<std.sync.InboxSignal> {
+    let wakes = Vec.new_linear<std.sync.InboxSignal>()
+    let rest = n
+    while rest > 0 && l.head != SEM_NONE {
+        let at = l.head
+        let need = l.nodes[at].need
+        let part = if need < rest { need } else { rest }
+        rest -= part
+        l.nodes[at].need = need - part
+        if part < need { break }
+        l.served = l.nodes[at].ticket + 1
+        if sem_unlink(mut l, at) is .Some(sig) { wakes.push_linear(move sig) }
+    }
+    if rest > 0 {
+        l.free += rest
+        sem_tell(mut l)
+    }
+    wakes
+}
+
+priv fn sem_fire(move wakes: Vec<std.sync.InboxSignal>) {
+    wakes.drain_with { move sig => {
+        let _ = sig.signal()
+        std.sync.InboxSignal.release(move sig)
+    } }
+}
+
+/// Tells every arm whether its request could be served now. To be called after each change of `free` and
+/// `closed`. It fires all arms for which that has begun, not only as many as there are permits for: an arm
+/// that is woken need not take anything.
+priv fn sem_tell(mut l: SemState) {
+    for i in 0..l.watches.len() {
+        // The word first, the signal second: a select that wakes reads the word.
+        if sem_word_set(l.watches[i].word, l.closed || l.watches[i].n <= l.free) { let _ = l.watches[i].sig.signal() }
+    }
+}
+
+/// Drops the watches whose arm is gone. Nothing tells the semaphore when a select closes, so it looks
+/// each time their number has doubled, which keeps the cost per binding fixed.
+priv fn sem_sweep(mut l: SemState) {
+    let i = l.watches.len()
+    while i > 0 {
+        i -= 1
+        if l.watches[i].sig.is_closed() {
+            sem_watch_drop(l.watches.swap_remove(i) ?? break)
+        }
+    }
+    l.sweep_at = l.watches.len() * 2 + 8
+}
+
+/// Puts a waiter for `n` permits, more than are free, at the end of the line, with what is free now as its first part.
+priv fn sem_join(mut l: SemState, n: u64, move sig: std.sync.InboxSignal) -> SemTicket {
+    let ticket = l.next_ticket
+    l.next_ticket += 1
+    let need = n - l.free
+    l.free = 0
+    sem_tell(mut l)
+    let node = SemNode { ticket, want: n, need, prev: l.tail, next: SEM_NONE, sig: .Some(move sig) }
+    let at = l.spare
+    if at == SEM_NONE {
+        at = l.nodes.len()
+        l.nodes.push_linear(move node)
+    } else {
+        l.spare = l.nodes[at].next
+        let SemNode { sig: old, .. } = std.mem.replace(mut l.nodes[at], move node)
+        if move old is .Some(own) { std.sync.InboxSignal.release(move own) }
+    }
+    if l.tail == SEM_NONE { l.head = at } else { l.nodes[l.tail].next = at }
+    l.tail = at
+    SemTicket { ticket, at }
+}
+
+/// Takes the waiter in place `at` out of the line and gives its signal back.
+priv fn sem_unlink(mut l: SemState, at: u64) -> Option<std.sync.InboxSignal> {
+    let prev = l.nodes[at].prev
+    let next = l.nodes[at].next
+    if prev == SEM_NONE { l.head = next } else { l.nodes[prev].next = next }
+    if next == SEM_NONE { l.tail = prev } else { l.nodes[next].prev = prev }
+    l.nodes[at].ticket = SEM_NONE
+    l.nodes[at].next = l.spare
+    l.spare = at
+    l.nodes[at].sig.take()
+}
+
+/// Where a waiter stands after a wake.
+priv fn sem_turn(l: SemState, t: SemTicket) -> SemTurn {
+    if l.nodes[t.at].ticket == t.ticket { return SemTurn.Waiting }
+    if t.ticket < l.served { SemTurn.Served } else { SemTurn.Closed }
+}
+
+/// [[sem_turn]] for a waiter that is about to take what it was handed.
+priv fn sem_pick_up(mut l: SemState, t: SemTicket, n: u64) -> SemTurn {
+    let turn = sem_turn(l, t)
+    // Served, but closed before this task got to run: the close wins, as in Tokio. Nobody is in line
+    // after a close, so the permits go straight to the free count.
+    if turn is SemTurn.Served && l.closed {
+        l.free += n
+        return SemTurn.Closed
+    }
+    turn
+}
+
+/// Waits in line until `n` permits have been handed over.
+priv fn sem_wait(s: Semaphore, n: u64) needs { std.sys.Poll } fails { Closed, std.tasks.Cancelled } {
+    let sel = Select.new()
+    defer Select.close(move sel)
+    let a = sel.signal()
+    // `a` is a signal arm, so there is a handle. Failing is the answer that cannot make up permits.
+    let .Some(sig) = sel.signal_of(a) else { fail Closed {} }
+    let joined = Shared.with_mutex(s.st) { mut l => {
+        // Permits may have come back, or the semaphore closed, since the first look.
+        let now = sem_take(mut l, n)
+        (now, if now is SemTurn.Waiting { sem_join(mut l, n, sig.share()) } else { SemTicket { ticket: SEM_NONE, at: SEM_NONE } })
+    } }
+    std.sync.InboxSignal.release(move sig)
+    let (first, t) = joined
+    let turn = first
+    while turn is SemTurn.Waiting {
+        let _ = sel.wait() catch { std.tasks.Cancelled { .. } => { sem_leave(s, t, n); fail std.tasks.Cancelled {} } }
+        turn = Shared.with_mutex(s.st) { mut l => sem_pick_up(mut l, t, n) }
+    }
+    if turn is SemTurn.Closed { fail Closed {} }
+}
+
+/// A cancelled waiter leaves: whatever it was handed, all or a part, goes to the next in line.
+priv fn sem_leave(s: Semaphore, t: SemTicket, n: u64) {
+    sem_fire(Shared.with_mutex(s.st) { mut l => {
+        let back = match sem_turn(l, t) {
+            SemTurn.Served => n,
+            // The close has given its part back already.
+            SemTurn.Closed => 0,
+            SemTurn.Waiting => {
+                let part = n - l.nodes[t.at].need
+                if sem_unlink(mut l, t.at) is .Some(sig) { std.sync.InboxSignal.release(move sig) }
+                part
+            },
+        }
+        sem_hand_out(mut l, back)
+    } })
+}

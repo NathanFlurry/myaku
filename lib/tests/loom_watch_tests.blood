@@ -1,0 +1,126 @@
+/// Translated from src/sync/tests/loom_watch.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 4 tests: 4 translated. A test runs once for each of 1,000 seeds, and the seed picks which task goes next.
+/// **That explores the order of tasks on one scheduler, not the order of memory between cores**, which loom
+/// does explore. The last test runs the same rounds on real cores, in the orders that chance gives. See
+/// loom_notify_tests.blood, which also has the helpers.
+///
+/// `borrow` is `get`, and what the source drops is closed.
+namespace myaku_tokio_tests
+
+/// `tx.send(v).unwrap()`.
+priv fn loom_watch_send<T: std.Portable>(tx: myaku.watch.Sender<T>, move v: T) {
+    loom_turn()
+    let r = try tx.send(move v)
+    assert r is .Ok(_)
+}
+
+// loom_watch.rs: smoke
+priv fn loom_watch_smoke_round() needs { std.tasks.Tasks, std.sys.Poll } {
+    let (tx, rx1) = myaku.watch.new<u64>(1)
+    let rxs: Vec<myaku.watch.Receiver<u64>> = []
+    for _ in 0..4 { rxs.push(rx1.share()) }
+    rxs.push(move rx1)
+    scope {
+        let th = fork { loom_watch_send<u64>(tx, 2) }
+        for i in 0..rxs.len() {
+            loom_turn()
+            loom_check(sync_watch_changed<u64>(mut rxs[i]) == SyncWatchEnd.Ok)
+            loom_check(rxs[i].get() == 2)
+        }
+        th.join_ok()
+    }
+    for rx in move rxs { rx.close() }
+    tx.close()
+}
+test "loom_watch: smoke" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { loom_model() { => loom_watch_smoke_round() } }
+}
+
+/// An edit that changes nothing, twice. It still counts as news.
+priv fn loom_watch_touch_twice(tx: myaku.watch.Sender<bool>) {
+    for _ in 0..2 {
+        loom_turn()
+        assert tx.modify { mut _v => true }
+    }
+}
+priv fn loom_watch_wait_true(mut rx: myaku.watch.Receiver<bool>) -> bool needs { std.sys.Poll } {
+    rx.wait_for { v => v } catch { myaku.Closed { .. } => false, std.tasks.Cancelled { .. } => false }
+}
+
+// loom_watch.rs: wait_for_test
+priv fn loom_watch_wait_for_test_round() needs { std.tasks.Tasks, std.sys.Poll } {
+    let (tx, rx) = myaku.watch.new<bool>(false)
+    scope {
+        let th1 = fork { loom_watch_touch_twice(tx) }
+        let th2 = fork { loom_watch_send<bool>(tx, true) }
+        loom_turn()
+        loom_check(loom_watch_wait_true(mut rx))
+        th1.join_ok()
+        th2.join_ok()
+    }
+    rx.close()
+    tx.close()
+}
+test "loom_watch: wait_for_test" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { loom_model() { => loom_watch_wait_for_test_round() } }
+}
+
+/// Stops at the first value that the check is asked about, and notes it.
+priv fn loom_watch_first(mut rx: myaku.watch.Receiver<u64>, stopped_at: Atomic<u64>) -> u64 needs { std.sys.Poll } {
+    rx.wait_for { v => { stopped_at.store(v, std.sync.Ordering.SeqCst); true } } catch { myaku.Closed { .. } => 99, std.tasks.Cancelled { .. } => 99 }
+}
+
+// loom_watch.rs: wait_for_returns_correct_value
+priv fn loom_watch_wait_for_returns_correct_value_round() needs { std.tasks.Tasks, std.sys.Poll } {
+    let (tx, rx) = myaku.watch.new<u64>(0)
+    let stopped_at = Atomic.new<u64>(std.u64.MAX)
+    scope {
+        let th = fork { for v in 1..=3 { loom_watch_send<u64>(tx, v) } }
+        loom_turn()
+        // The value that comes back is the one the check said yes to.
+        loom_check(loom_watch_first(mut rx, stopped_at) == stopped_at.load(std.sync.Ordering.SeqCst))
+        th.join_ok()
+    }
+    rx.close()
+    tx.close()
+}
+test "loom_watch: wait_for_returns_correct_value" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { loom_model() { => loom_watch_wait_for_returns_correct_value_round() } }
+}
+
+priv fn loom_watch_drop_tx(hand: std.sync.Channel<myaku.watch.Sender<u64>>) {
+    loom_turn()
+    loom_take<myaku.watch.Sender<u64>>(hand).close()
+}
+
+// loom_watch.rs: multiple_sender_drop_concurrently
+priv fn loom_watch_multiple_sender_drop_concurrently_round() needs { std.tasks.Tasks } {
+    let (tx1, rx) = myaku.watch.new<u64>(0)
+    let hand = loom_hand<myaku.watch.Sender<u64>>(tx1.share())
+    scope {
+        let th = fork { loom_watch_drop_tx(hand) }
+        loom_turn()
+        loom_check((try rx.has_changed()) is .Ok(_))
+        loom_turn()
+        tx1.close()
+        th.join_ok()
+    }
+    // All senders are gone, and the watch knows it.
+    loom_check((try rx.has_changed()) is .Err(_))
+    rx.close()
+    loom_empty<myaku.watch.Sender<u64>>(move hand)
+}
+test "loom_watch: multiple_sender_drop_concurrently" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { loom_model() { => loom_watch_multiple_sender_drop_concurrently_round() } }
+}
+
+// The same rounds without a seed: on several cores if the run has them, in whatever order they get.
+test "loom_watch: without a seed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        loom_free() { => loom_watch_smoke_round() }
+        loom_free() { => loom_watch_wait_for_test_round() }
+        loom_free() { => loom_watch_wait_for_returns_correct_value_round() }
+        loom_free() { => loom_watch_multiple_sender_drop_concurrently_round() }
+    }
+}

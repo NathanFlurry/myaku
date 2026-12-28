@@ -1,0 +1,105 @@
+/// Translated from tests/io_lines.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 6 tests: 6 translated. Lines are read with `std.io.FdLineReader`, which owns a descriptor, so the bytes come through a
+/// pipe. The io failure in the middle of Tokio's scripts is a read that would have to wait, on a pipe set to
+/// non-blocking.
+///
+/// lines_invalid_utf8_line_errors_once_and_advances: std's failure does not hold the bytes of the line. That the call for
+/// raw bytes gives them is checked with a second reader.
+///
+/// lines_next_line_is_cancel_safe: Tokio cuts the call for a line with a timeout. Here the wait for the descriptor is
+/// cut, and the reader keeps the first part of the line.
+namespace myaku_tokio_tests
+
+test "io_lines: lines_inherent" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, PipeSys } {
+        let r = line_all(b"hello\r\nworld\n\n", std.io.Options {})
+        let got: Vec<LineGot> = []
+        for _ in 0u64..4 { got.push(line_next(mut r)) }
+        r.close_quiet()
+        assert got == [LineGot.Line("hello"), LineGot.Line("world"), LineGot.Line(""), LineGot.End]
+    }
+}
+
+/// Reads `first`, meets a failure, and then reads `second` to its end: what the failure was, and three more calls.
+priv fn lines_over_failure(first: [u8], second: [u8]) -> Vec<LineGot> needs { PipeSys, std.os.Libc, std.sys.Net, std.sys.Fs } {
+    let (w, r) = line_pipe(std.io.Options {})
+    line_put(w, first)
+    let got: Vec<LineGot> = [line_next(mut r)]
+    line_put(w, second)
+    std.sys.Net.close_quiet(move w)
+    for _ in 0u64..3 { got.push(line_next(mut r)) }
+    r.close_quiet()
+    got
+}
+
+test "io_lines: lines_keeps_partial_line_after_io_error" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, PipeSys } {
+        assert lines_over_failure(b"abc", b"def\nghi\n") == [LineGot.Failed, LineGot.Line("abcdef"), LineGot.Line("ghi"), LineGot.End]
+    }
+}
+
+test "io_lines: lines_keeps_truncated_multibyte_char_after_io_error" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, PipeSys } {
+        assert lines_over_failure(b"ab\xc3", b"\xa9cd\nghi\n") == [LineGot.Failed, LineGot.Line("abécd"), LineGot.Line("ghi"), LineGot.End]
+    }
+}
+
+test "io_lines: lines_invalid_utf8_line_errors_once_and_advances" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, PipeSys } {
+        let r = line_all(b"ok\n\xff\xfe\nnext\n", std.io.Options {})
+        let got: Vec<LineGot> = []
+        for _ in 0u64..4 { got.push(line_next(mut r)) }
+        r.close_quiet()
+        assert got == [LineGot.Line("ok"), LineGot.NotText, LineGot.Line("next"), LineGot.End]
+
+        let raw = line_all(b"ok\n\xff\xfe\nnext\n", std.io.Options {})
+        defer std.io.FdLineReader.close_quiet(move raw)
+        let _ = raw.next_line_bytes()?
+        let bytes = raw.next_line_bytes()?
+        assert bytes is .Some(b) && b.view_of() == b"\xff\xfe"
+    }
+}
+
+test "io_lines: lines_invalid_utf8_at_eof_does_not_loop_forever" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, PipeSys } {
+        let r = line_all(b"ok\n\xff", std.io.Options {})
+        let got: Vec<LineGot> = []
+        for _ in 0u64..3 { got.push(line_next(mut r)) }
+        r.close_quiet()
+        assert got == [LineGot.Line("ok"), LineGot.NotText, LineGot.End]
+    }
+}
+
+/// The next line, waiting for it. "cut" if the scope is cancelled first.
+priv fn lines_wait(mut r: std.io.FdLineReader, mut sel: myaku.Select) -> str needs { std.sys.Fs, std.sys.Poll } {
+    loop {
+        match r.try_next_line_bytes() catch { _ => return "failed" } {
+            .Line { bytes } => return std.text.from_utf8(bytes) catch { std.Malformed { .. } => "not text" },
+            .Eof => return "end",
+            .NeedMore => { let _ = sel.wait() catch { std.tasks.Cancelled { .. } => return "cut" } },
+        }
+    }
+}
+
+test "io_lines: lines_next_line_is_cancel_safe" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, PipeSys } {
+        let (w, rd) = pipe_ends()
+        net_set_nonblocking(rd, true)
+        let sel = myaku.Select.new()
+        assert async_fd_watch(mut sel, rd.borrow())
+        let r = std.io.FdLineReader.new(move rd, "lines", std.io.Options {})
+        line_put(w, b"hello")
+        // Long enough for the first part to be taken from the pipe. On a machine too busy for that the test checks less.
+        let cut = myaku.time.timeout(std.time.millis(50)) { lines_wait(mut r, mut sel) } ?? "cut"
+        line_put(w, b"\nworld\n")
+        let one = lines_wait(mut r, mut sel)
+        let two = lines_wait(mut r, mut sel)
+        std.sys.Net.close_quiet(move w)
+        let end = lines_wait(mut r, mut sel)
+        sel.close()
+        r.close_quiet()
+        assert cut == "cut"
+        assert (one, two, end) == ("hello", "world", "end")
+    }
+}

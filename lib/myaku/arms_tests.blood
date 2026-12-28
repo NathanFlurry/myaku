@@ -1,0 +1,968 @@
+/// Every arm the library makes, in one table: an arm for a state that lasts is ready on every wait while the
+/// state holds and stops when it is over. The table is held against the sources, so an arm without a row fails.
+namespace myaku
+
+/// How often each arm is looked at in each state.
+priv const ARMS_LOOKS: u64 = 1000
+
+/// What an arm stands for. `Bound` is a state that is bound to a signal arm made earlier: a signal that came while
+/// the select did not sleep may show once more after the state is over.
+@derive(Copy, std.Eq) priv enum ArmsKind { Lasts, Bound, OnceEach }
+
+priv struct ArmsRow { name: str, kind: ArmsKind }
+
+priv fn arms_rows() -> Vec<ArmsRow> {
+    let rows: Vec<ArmsRow> = []
+    for n in ["myaku.Cancel.arm", "myaku.Counter.arm", "myaku.Deferred.arm", "myaku.Gate.arm", "myaku.RecvArm.arm", "myaku.Select.io", "myaku.Select.recv", "myaku.Select.state", "myaku.Select.state_by",
+        "myaku.Select.timer", "myaku.Semaphore.arm", "myaku.body.Reader.arm", "myaku.body.Writer.arm", "myaku.broadcast.Receiver.arm",
+        "myaku.broadcast.Sender.arm_closed", "myaku.io.PipeEnd.arm_readable", "myaku.io.PipeEnd.arm_writable", "myaku.oneshot.Receiver.arm",
+        "myaku.oneshot.Sender.arm", "myaku.queue.Rx.arm", "myaku.queue.Tx.arm", "myaku.task.Keyed.arm", "myaku.task.Work.arm",
+        "myaku.watch.Receiver.arm", "myaku.watch.Sender.arm_closed"] { rows.push(ArmsRow { name: n.clone(), kind: .Lasts }) }
+    for n in ["myaku.Cancel.attach", "myaku.Counter.attach", "myaku.Deferred.attach", "myaku.Gate.attach", "myaku.Semaphore.attach", "myaku.body.Reader.attach", "myaku.body.Writer.attach",
+        "myaku.broadcast.Receiver.attach", "myaku.broadcast.Sender.attach_closed", "myaku.io.PipeEnd.attach_readable",
+        "myaku.io.PipeEnd.attach_writable", "myaku.oneshot.Receiver.attach", "myaku.oneshot.Sender.attach", "myaku.queue.Rx.attach",
+        "myaku.queue.Tx.attach", "myaku.task.Keyed.attach", "myaku.watch.Receiver.attach", "myaku.watch.Sender.attach_closed"] {
+        rows.push(ArmsRow { name: n.clone(), kind: .Bound })
+    }
+    // A wake is used up by the wait that shows it.
+    for n in ["myaku.Notify.arm", "myaku.Notify.attach", "myaku.Select.signal"] { rows.push(ArmsRow { name: n.clone(), kind: .OnceEach }) }
+    rows
+}
+
+/// How many of [[ARMS_LOOKS]] looks in a row show `a`.
+priv fn arms_seen(mut sel: Select, a: Arm) -> u64 needs { std.sys.Poll } {
+    let n: u64 = 0
+    for _ in 0..ARMS_LOOKS {
+        if arms_now(mut sel, a) { n += 1 }
+    }
+    n
+}
+priv fn arms_now(mut sel: Select, a: Arm) -> bool needs { std.sys.Poll } {
+    (sel.wait_until(.Some(0)) catch { std.tasks.Cancelled { .. } => .None }) == .Some(a)
+}
+/// Waits, for a state that another task brings about.
+priv fn arms_wait(mut sel: Select, a: Arm) needs { std.sys.Poll } {
+    let hit = sel.wait() catch { std.tasks.Cancelled { .. } => return }
+    assert hit == a
+}
+
+/// Looks once more after what the arm belongs to was given up: it is quiet then, as with a state that is over.
+priv fn arms_gone(mut seen: Vec<u64>, mut sel: Select, a: Arm) needs { std.sys.Poll } {
+    if seen.len() % 2 == 0 { seen.push(ARMS_LOOKS) }
+    seen.push(arms_seen(mut sel, a))
+}
+
+// Each case puts its state on, off, on and so on, and returns what was seen in each. `early`: the arm was made before.
+
+priv fn arms_counter(early: bool, mut sel: Select) -> Vec<u64> needs { std.sys.Poll } {
+    let c = Counter.new()
+    let a = if early { let a = sel.signal(); c.attach(sel, a); a } else { c.arm(mut sel) }
+    let seen: Vec<u64> = [arms_seen(mut sel, a)]
+    c.add(2)
+    seen.push(arms_seen(mut sel, a))
+    c.sub(2)
+    seen.push(arms_seen(mut sel, a))
+    c.release()
+    arms_gone(mut seen, mut sel, a)
+    seen
+}
+/// A token stays cancelled, so there is no end to look at, but a look before the cancel.
+priv fn arms_cancel(early: bool, mut sel: Select) -> Vec<u64> needs { std.sys.Poll } {
+    let c = Cancel.new()
+    let a = if early { let a = sel.signal(); c.attach(sel, a); a } else { c.arm(mut sel) }
+    let before = arms_seen(mut sel, a)
+    c.cancel()
+    let seen: Vec<u64> = [arms_seen(mut sel, a), before]
+    c.release()
+    seen
+}
+priv fn arms_gate(early: bool, mut sel: Select) -> Vec<u64> needs { std.sys.Poll } {
+    let g = Gate.new(true)
+    let a = if early { let a = sel.signal(); g.attach(sel, a); a } else { g.arm(mut sel) }
+    let seen: Vec<u64> = [arms_seen(mut sel, a)]
+    g.shut()
+    seen.push(arms_seen(mut sel, a))
+    g.open()
+    seen.push(arms_seen(mut sel, a))
+    g.shut()
+    seen.push(arms_seen(mut sel, a))
+    g.release()
+    seen
+}
+priv fn arms_deferred(early: bool, mut sel: Select) -> Vec<u64> needs { std.sys.Poll } {
+    let d = Deferred.new<u64>()
+    let a = if early { let a = sel.signal(); d.attach(sel, a); a } else { d.arm(mut sel) }
+    let before = arms_seen(mut sel, a)
+    let _ = d.complete(1)
+    let seen: Vec<u64> = [arms_seen(mut sel, a), before]
+    d.release()
+    arms_gone(mut seen, mut sel, a)
+    seen
+}
+/// One permit is free, then two, then none, then the semaphore is closed.
+priv fn arms_semaphore(early: bool, mut sel: Select) -> Vec<u64> needs { std.sys.Poll } {
+    let s = Semaphore.new(1)
+    let a = if early { let a = sel.signal(); s.attach(1, sel, a); a } else { s.arm(1, mut sel) }
+    let one = arms_seen(mut sel, a)
+    s.add(1)
+    let seen: Vec<u64> = [std.num.min(one, arms_seen(mut sel, a))]
+    let _ = s.forget(2)
+    seen.push(arms_seen(mut sel, a))
+    s.close()
+    seen.push(arms_seen(mut sel, a))
+    s.release()
+    arms_gone(mut seen, mut sel, a)
+    seen
+}
+priv fn arms_reader(early: bool, mut sel: Select) -> Vec<u64> needs { std.sys.Poll } {
+    let (w, r) = myaku.body.new(4)
+    let a = if early { let a = sel.signal(); r.attach(sel, a); a } else { r.arm(mut sel) }
+    let _ = w.try_write([1])
+    let seen: Vec<u64> = [arms_seen(mut sel, a)]
+    let _ = r.try_next()
+    seen.push(arms_seen(mut sel, a))
+    w.end(myaku.body.End.Finished)
+    seen.push(arms_seen(mut sel, a))
+    r.leave()
+    arms_gone(mut seen, mut sel, a)
+    seen
+}
+/// Room for one chunk, then for two, then for none, then the reader leaves.
+priv fn arms_writer(early: bool, mut sel: Select) -> Vec<u64> needs { std.sys.Poll } {
+    let (w, r) = myaku.body.new(2)
+    let a = if early { let a = sel.signal(); w.attach(sel, a); a } else { w.arm(mut sel) }
+    let _ = w.try_write([1])
+    let one = arms_seen(mut sel, a)
+    let _ = r.try_next()
+    let seen: Vec<u64> = [std.num.min(one, arms_seen(mut sel, a))]
+    for _ in 0u64..2 { let _ = w.try_write([1]) }
+    seen.push(arms_seen(mut sel, a))
+    r.leave()
+    seen.push(arms_seen(mut sel, a))
+    w.end(myaku.body.End.ReaderLeft)
+    arms_gone(mut seen, mut sel, a)
+    seen
+}
+priv fn arms_heard(early: bool, mut sel: Select) -> Vec<u64> needs { std.sys.Poll } {
+    let tx = myaku.broadcast.new<u64>(4)
+    let rx = tx.subscribe()
+    let a = if early { let a = sel.signal(); rx.attach(sel, a); a } else { rx.arm(mut sel) }
+    let _ = try tx.send(1)
+    let seen: Vec<u64> = [arms_seen(mut sel, a)]
+    let _: Option<Option<u64>> = try rx.try_recv()
+    seen.push(arms_seen(mut sel, a))
+    tx.close()
+    seen.push(arms_seen(mut sel, a))
+    rx.close()
+    arms_gone(mut seen, mut sel, a)
+    seen
+}
+priv fn arms_unheard(early: bool, mut sel: Select) -> Vec<u64> needs { std.sys.Poll } {
+    let tx = myaku.broadcast.new<u64>(4)
+    let a = if early { let a = sel.signal(); tx.attach_closed(sel, a); a } else { tx.arm_closed(mut sel) }
+    let seen: Vec<u64> = [arms_seen(mut sel, a)]
+    let rx = tx.subscribe()
+    seen.push(arms_seen(mut sel, a))
+    rx.close()
+    seen.push(arms_seen(mut sel, a))
+    tx.close()
+    arms_gone(mut seen, mut sel, a)
+    seen
+}
+priv fn arms_readable(early: bool, mut sel: Select) -> Vec<u64> needs { std.sys.Poll } {
+    let (near, far) = myaku.io.pipe(4)
+    let a = if early { let a = sel.signal(); near.attach_readable(sel, a); a } else { near.arm_readable(mut sel) }
+    let _ = try far.try_write(b"ab")
+    let into = std.bytes.Bytes.new()
+    let two = arms_seen(mut sel, a)
+    let _ = near.try_read(mut into, 1)
+    let seen: Vec<u64> = [std.num.min(two, arms_seen(mut sel, a))]
+    let _ = near.try_read(mut into, 1)
+    seen.push(arms_seen(mut sel, a))
+    far.finish()
+    seen.push(arms_seen(mut sel, a))
+    near.close()
+    arms_gone(mut seen, mut sel, a)
+    far.close()
+    seen
+}
+priv fn arms_writable(early: bool, mut sel: Select) -> Vec<u64> needs { std.sys.Poll } {
+    let (near, far) = myaku.io.pipe(4)
+    let a = if early { let a = sel.signal(); near.attach_writable(sel, a); a } else { near.arm_writable(mut sel) }
+    let _ = try near.try_write(b"abc")
+    let seen: Vec<u64> = [arms_seen(mut sel, a)]
+    let _ = try near.try_write(b"d")
+    seen.push(arms_seen(mut sel, a))
+    let into = std.bytes.Bytes.new()
+    let _ = far.try_read(mut into, 1)
+    let one = arms_seen(mut sel, a)
+    let _ = far.try_read(mut into, 1)
+    seen.push(std.num.min(one, arms_seen(mut sel, a)))
+    let _ = try near.try_write(b"ef")
+    seen.push(arms_seen(mut sel, a))
+    far.close()
+    seen.push(arms_seen(mut sel, a))
+    near.close()
+    arms_gone(mut seen, mut sel, a)
+    seen
+}
+priv fn arms_answered(early: bool, mut sel: Select) -> Vec<u64> needs { std.sys.Poll } {
+    let (tx, rx) = myaku.oneshot.new<u64>()
+    let a = if early { let a = sel.signal(); rx.attach(sel, a); a } else { rx.arm(mut sel) }
+    let _ = tx.send(1)
+    let full = arms_seen(mut sel, a)
+    let _: Option<Option<u64>> = try rx.try_recv()
+    let seen: Vec<u64> = [std.num.min(full, arms_seen(mut sel, a))]
+    let _ = rx.close()
+    seen.push(arms_seen(mut sel, a))
+    seen
+}
+priv fn arms_unwanted(early: bool, mut sel: Select) -> Vec<u64> needs { std.sys.Poll } {
+    let (tx, rx) = myaku.oneshot.new<u64>()
+    let a = if early { let a = sel.signal(); tx.attach(sel, a); a } else { tx.arm(mut sel) }
+    let before = arms_seen(mut sel, a)
+    let _ = rx.close()
+    let seen: Vec<u64> = [arms_seen(mut sel, a), before]
+    tx.abandon()
+    arms_gone(mut seen, mut sel, a)
+    seen
+}
+priv fn arms_items(early: bool, mut sel: Select) -> Vec<u64> needs { std.sys.Poll } {
+    let (tx, rx) = myaku.queue.bounded<u64>(4)
+    let a = if early { let a = sel.signal(); rx.attach(sel, a); a } else { rx.arm(mut sel) }
+    for i in 0u64..2 { let _ = tx.try_send(i) }
+    let two = arms_seen(mut sel, a)
+    let _: Option<Option<u64>> = try rx.try_recv()
+    let seen: Vec<u64> = [std.num.min(two, arms_seen(mut sel, a))]
+    let _: Option<Option<u64>> = try rx.try_recv()
+    seen.push(arms_seen(mut sel, a))
+    tx.close()
+    seen.push(arms_seen(mut sel, a))
+    let _ = rx.close()
+    arms_gone(mut seen, mut sel, a)
+    seen
+}
+/// One place is free, then two, then none, then the receiver leaves.
+priv fn arms_places(early: bool, mut sel: Select) -> Vec<u64> needs { std.sys.Poll } {
+    let (tx, rx) = myaku.queue.bounded<u64>(2)
+    let a = if early { let a = sel.signal(); tx.attach(sel, a); a } else { tx.arm(mut sel) }
+    let _ = tx.try_send(0)
+    let one = arms_seen(mut sel, a)
+    let _: Option<Option<u64>> = try rx.try_recv()
+    let seen: Vec<u64> = [std.num.min(one, arms_seen(mut sel, a))]
+    for i in 0u64..2 { let _ = tx.try_send(i) }
+    seen.push(arms_seen(mut sel, a))
+    let _ = rx.close()
+    seen.push(arms_seen(mut sel, a))
+    tx.close()
+    arms_gone(mut seen, mut sel, a)
+    seen
+}
+/// The news of a watch is a change, which shows once. Closed is what lasts.
+priv fn arms_watched(early: bool, mut sel: Select) -> Vec<u64> needs { std.sys.Poll } {
+    let (tx, rx) = myaku.watch.new<u64>(0)
+    let a = if early { let a = sel.signal(); rx.attach(sel, a); a } else { rx.arm(mut sel) }
+    let _ = tx.replace(1)
+    let change = arms_seen(mut sel, a)
+    tx.close()
+    let seen: Vec<u64> = [arms_seen(mut sel, a), change - 1]
+    rx.close()
+    arms_gone(mut seen, mut sel, a)
+    seen
+}
+priv fn arms_unwatched(early: bool, mut sel: Select) -> Vec<u64> needs { std.sys.Poll } {
+    let (tx, rx) = myaku.watch.new<u64>(0)
+    rx.close()
+    let a = if early { let a = sel.signal(); tx.attach_closed(sel, a); a } else { tx.arm_closed(mut sel) }
+    let seen: Vec<u64> = [arms_seen(mut sel, a)]
+    let again = tx.subscribe()
+    seen.push(arms_seen(mut sel, a))
+    let more = again.share()
+    again.close()
+    seen[1] = std.num.max(seen[1], arms_seen(mut sel, a))
+    more.close()
+    seen.push(arms_seen(mut sel, a))
+    tx.close()
+    arms_gone(mut seen, mut sel, a)
+    seen
+}
+priv fn arms_keyed(early: bool, mut sel: Select) -> Vec<u64> needs { std.tasks.Tasks, std.sys.Poll } {
+    myaku.task.Keyed.run<u64, u64, u64, Vec<u64>>(myaku.task.SetOpts {}, { move n: u64 => n }) { set =>
+        let a = if early { let a = sel.signal(); set.attach(sel, a); a } else { set.arm(mut sel) }
+        for k in 0u64..2 { let _ = set.start(k, k) }
+        set.wait_idle() catch { std.tasks.Cancelled { .. } => () }
+        let two = arms_seen(mut sel, a)
+        let _: Option<(u64, std.tasks.TaskEnd<u64>)> = try set.next()
+        let seen: Vec<u64> = [std.num.min(two, arms_seen(mut sel, a))]
+        let _: Option<(u64, std.tasks.TaskEnd<u64>)> = try set.next()
+        seen.push(arms_seen(mut sel, a))
+        seen
+    }
+}
+priv fn arms_work(mut sel: Select) -> Vec<u64> needs { std.tasks.Tasks, std.sys.Poll } {
+    myaku.task.WorkSet.run<u64, u64, Vec<u64>>(myaku.task.SetOpts {}, { move n: u64 => n }) { set =>
+        match move myaku.task.work<u64, u64>(set, 7, mut sel) {
+            .Ok(w) => {
+                let a = w.arm()
+                arms_wait(mut sel, a)
+                let _ = w.take()
+                let seen: Vec<u64> = [arms_seen(mut sel, a)]
+                let _ = w.finish()
+                seen.push(arms_seen(mut sel, a))
+                seen
+            },
+            .Err(_) => [],
+        }
+    }
+}
+priv fn arms_state(mut sel: Select) -> Vec<u64> needs { std.sys.Poll } {
+    let word = Shared.new_atomic<u32>(1)
+    let a = sel.state(word)
+    let seen: Vec<u64> = [arms_seen(mut sel, a)]
+    Shared.with(word) { w => w.store(0, std.sync.Ordering.SeqCst) }
+    seen.push(arms_seen(mut sel, a))
+    Shared.release_atomic<u32>(move word)
+    seen
+}
+/// Each wake but the first comes when the state is over already.
+priv fn arms_state_by(mut sel: Select) -> Vec<u64> needs { std.sys.Poll } {
+    let word = Shared.new_atomic<u32>(1)
+    let n = Notify.new()
+    let a = sel.state_by(word, n)
+    n.notify_all()
+    let seen: Vec<u64> = [arms_seen(mut sel, a)]
+    Shared.with(word) { w => w.store(0, std.sync.Ordering.SeqCst) }
+    n.notify_all()
+    seen.push(arms_seen(mut sel, a))
+    Shared.release_atomic<u32>(move word)
+    n.release()
+    seen
+}
+priv fn arms_timer(mut sel: Select) -> Vec<u64> needs { std.sys.Poll } {
+    let a = sel.timer()
+    sel.set_timer(a, 1)
+    let seen: Vec<u64> = [arms_seen(mut sel, a)]
+    sel.clear_timer(a)
+    seen.push(arms_seen(mut sel, a))
+    seen
+}
+/// std's own queue. The first item goes with the first `take`, the close stays.
+priv fn arms_recv(mut sel: Select) -> Vec<u64> needs { std.sys.Poll } {
+    let ch = std.sync.Channel.new<u64>(4)
+    let rx = ch.with_receiver() { r => r.share() }
+    let r = sel.recv<u64>(rx)
+    let _ = ch.try_send(1)
+    let seen: Vec<u64> = [arms_seen(mut sel, r.arm())]
+    let _ = sel.take<u64>(r)
+    seen.push(arms_seen(mut sel, r.arm()))
+    ch.close()
+    seen.push(arms_seen(mut sel, r.arm()))
+    let _ = sel.drop_recv<u64>(move r)
+    std.sync.Receiver.release<u64>(move rx)
+    std.sync.Channel.release<u64>(move ch)
+    seen
+}
+priv fn arms_io(mut sel: Select) -> Vec<u64> needs { std.sys.Poll, std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+    let (near, far) = std.sys.Unix.pair_nonblocking()?
+    let a = sel.io(near.borrow(), std.sys.Interest.of(.Readable)) catch { std.sys.IoError { .. } => sel.timer() }
+    std.sys.Net.send(far, b"x") catch { std.sys.IoError { .. } => () }
+    let seen: Vec<u64> = [arms_seen(mut sel, a)]
+    let into = std.bytes.Bytes.new()
+    let _ = std.sys.Net.recv_upto(near, mut into, 8) catch { std.sys.IoError { .. } => 0 }
+    // A look that finds nothing polls with no wait.
+    seen.push(arms_seen(mut sel, a))
+    let _ = sel.remove(a)
+    std.sys.Net.close_quiet(move near)
+    std.sys.Net.close_quiet(move far)
+    seen
+}
+/// The arms that show each event once: how often it was seen, of one.
+priv fn arms_once(name: str, mut sel: Select) -> Vec<u64> needs { std.sys.Poll } {
+    let early = name.ends_with(".attach")
+    if name == "myaku.Select.signal" {
+        let a = sel.signal()
+        if sel.signal_of(a) is .Some(s) { let _ = s.signal(); std.sync.InboxSignal.release(move s) }
+        return [arms_seen(mut sel, a)]
+    }
+    let n = Notify.new()
+    let a = if early { let a = sel.signal(); n.attach(sel, a); a } else { n.arm(mut sel) }
+    n.notify_one()
+    let seen: Vec<u64> = [arms_seen(mut sel, a)]
+    n.release()
+    seen
+}
+
+/// Runs the case of one row. Empty if there is none.
+priv fn arms_run(row: ArmsRow) -> Vec<u64> needs { std.tasks.Tasks, std.sys.Poll, std.sys.Unix, std.sys.Net } {
+    let sel = Select.new()
+    // An arm of lower priority that is always ready would hide nothing, one of higher priority would: none here.
+    let early = row.kind == .Bound
+    let n = row.name
+    let seen: Vec<u64> = if row.kind == .OnceEach { arms_once(n, mut sel) }
+        else if n.starts_with("myaku.Cancel.") { arms_cancel(early, mut sel) }
+        else if n.starts_with("myaku.Gate.") { arms_gate(early, mut sel) }
+        else if n.starts_with("myaku.Counter.") { arms_counter(early, mut sel) }
+        else if n.starts_with("myaku.Deferred.") { arms_deferred(early, mut sel) }
+        else if n.starts_with("myaku.Semaphore.") { arms_semaphore(early, mut sel) }
+        else if n.starts_with("myaku.body.Reader.") { arms_reader(early, mut sel) }
+        else if n.starts_with("myaku.body.Writer.") { arms_writer(early, mut sel) }
+        else if n.starts_with("myaku.broadcast.Receiver.") { arms_heard(early, mut sel) }
+        else if n.starts_with("myaku.broadcast.Sender.") { arms_unheard(early, mut sel) }
+        else if n.ends_with("_readable") { arms_readable(early, mut sel) }
+        else if n.ends_with("_writable") { arms_writable(early, mut sel) }
+        else if n.starts_with("myaku.oneshot.Receiver.") { arms_answered(early, mut sel) }
+        else if n.starts_with("myaku.oneshot.Sender.") { arms_unwanted(early, mut sel) }
+        else if n.starts_with("myaku.queue.Rx.") { arms_items(early, mut sel) }
+        else if n.starts_with("myaku.queue.Tx.") { arms_places(early, mut sel) }
+        else if n.starts_with("myaku.task.Keyed.") { arms_keyed(early, mut sel) }
+        else if n == "myaku.task.Work.arm" { arms_work(mut sel) }
+        else if n.starts_with("myaku.watch.Receiver.") { arms_watched(early, mut sel) }
+        else if n.starts_with("myaku.watch.Sender.") { arms_unwatched(early, mut sel) }
+        else if n == "myaku.Select.state" { arms_state(mut sel) }
+        else if n == "myaku.Select.state_by" { arms_state_by(mut sel) }
+        else if n == "myaku.Select.timer" { arms_timer(mut sel) }
+        else if n == "myaku.Select.recv" || n == "myaku.RecvArm.arm" { arms_recv(mut sel) }
+        else if n == "myaku.Select.io" { arms_io(mut sel) catch { std.sys.IoError { .. } => [] } }
+        else { [] }
+    sel.close()
+    seen
+}
+
+/// What is wrong with what a row showed, or nothing.
+priv fn arms_fault(row: ArmsRow, seen: Vec<u64>) -> Option<str> {
+    let bad = seen.len() == 0
+    for i in 0..seen.len() {
+        if row.kind == .OnceEach {
+            if seen[i] != 1 { bad = true }
+        } else if i % 2 == 0 { if seen[i] != ARMS_LOOKS { bad = true } }
+        // A watch arm shows a change with a signal, and the last sender's close sends one as well.
+        else if seen[i] > (if row.kind == .Bound || row.name.contains(".watch.Receiver.") { 1 } else { 0 }) { bad = true }
+    }
+    if !bad { return .None }
+    let out = "${row.name}:"
+    for n in seen { out.push(" $n") }
+    .Some(out)
+}
+
+/// The arms the sources export: public functions that return an arm, but for the waits, and those that bind one.
+priv fn arms_exported() -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out: Vec<str> = []
+    for f in std.sys.Fs.list("myaku")? {
+        if f.name.starts_with(".") || !f.name.ends_with(".blood") || f.name.ends_with("_tests.blood") { continue }
+        let space = ""
+        for line in std.sys.Fs.read_text("myaku/${f.name}")?.lines() {
+            if line.starts_with("namespace ") { space = line.split(" ")[1].trim() }
+            if arms_name(line) is .Some(name) { out.push("$space.$name") }
+        }
+    }
+    out.sort()
+    out
+}
+priv fn arms_name(line: str) -> Option<str> {
+    let at = line.find("pub fn ") catch { _ => return .None }
+    // An attribute may stand before it on the same line, a comment may not.
+    if at > 0 && !line.starts_with("@") { return .None }
+    let name = line.split("pub fn ")[1].split("(")[0].split("<")[0].clone()
+    let last = name.split(".")
+    let makes = line.contains("-> Arm ") || line.contains("-> myaku.Arm ") || line.contains("-> RecvArm<") || line.contains("-> myaku.RecvArm<")
+    if last[last.len() - 1].starts_with("attach") || (makes && !name.starts_with("Select.wait")) { .Some(name) } else { .None }
+}
+
+test "arms: every public arm has a row in the table, and every row an arm" {
+    provide { std.sys.Host } {
+        let there = arms_exported()?
+        let rows: Vec<str> = []
+        for r in arms_rows() { rows.push(r.name.clone()) }
+        rows.sort()
+        let lost: Vec<str> = []
+        for n in there { if !rows.contains(n) { lost.push("no row for $n") } }
+        for n in rows { if !there.contains(n) { lost.push("no arm for $n") } }
+        assert std.text.join(lost, ", ") == ""
+        assert there == rows
+    }
+}
+
+test "arms: a state that lasts wins 1,000 of 1,000 waits, and none once it is over" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let faults: Vec<str> = []
+        for r in arms_rows() { if arms_fault(r, arms_run(r)) is .Some(f) { faults.push(f) } }
+        assert std.text.join(faults, "; ") == ""
+    }
+}
+
+/// Adds to and takes from the count, and subscribes to and leaves the watch, all in pairs.
+priv fn arms_churn(c: Counter, tx: myaku.watch.Sender<u64>, turns: u64) {
+    for i in 0..turns {
+        c.add(1)
+        let rx = tx.subscribe()
+        if i % 3 == 0 { std.tasks.fiber_yield() }
+        c.sub(1)
+        rx.close()
+    }
+}
+test "arms: tasks that change a count and a watch at the same moment leave both arms right" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let c = Counter.new()
+        let (tx, first) = myaku.watch.new<u64>(0)
+        first.close()
+        let sel = Select.new()
+        let idle = c.arm(mut sel)
+        let sel2 = Select.new()
+        let alone = tx.arm_closed(mut sel2)
+        for round in 0u64..300 {
+            // Held at one on every other round, so that the arms have to end up off as well.
+            let held = round % 2 == 1
+            let keep: Option<myaku.watch.Receiver<u64>> = if held { c.add(1); .Some(tx.subscribe()) } else { .None }
+            scope {
+                let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+                for _ in 0u64..4 { tasks.push_linear(fork { arms_churn(c, tx, 20) }) }
+                for t in move tasks { t.join_ok() }
+            }
+            assert arms_now(mut sel, idle) == !held
+            assert arms_now(mut sel2, alone) == !held
+            if move keep is .Some(rx) { rx.close(); c.sub(1) }
+        }
+        sel.close()
+        sel2.close()
+        c.release()
+        tx.close()
+    }
+}
+
+priv fn arms_send(move tx: myaku.queue.Tx<u64>, n: u64) needs { std.sys.Poll } {
+    let sel = Select.new()
+    let room = tx.arm(mut sel)
+    let sent: u64 = 0
+    while sent < n {
+        // One send for each win, and no look at the queue before the wait.
+        let hit = sel.wait() catch { std.tasks.Cancelled { .. } => break }
+        if hit == room && tx.try_send(1) is .Ok(_) { sent += 1 }
+    }
+    sel.close()
+    tx.close()
+}
+priv fn arms_hand<T: ?Discard + std.Portable>(q: std.sync.Channel<T>) -> T { loop { if q.try_recv() is .Ok(v) { return v } } }
+test "arms: senders and a receiver that only wait on arms pass on every item" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = myaku.queue.bounded<u64>(2)
+        let got: u64 = 0
+        let q = std.sync.Channel.unbounded<myaku.queue.Tx<u64>>()
+        for _ in 0u64..3 { match q.send(tx.share()) { .Ok(_) => (), .Err(.Closed { item }) => item.close(), .Err(.Full { item }) => item.close() } }
+        tx.close()
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for _ in 0u64..3 { tasks.push_linear(fork { arms_send(arms_hand<myaku.queue.Tx<u64>>(q), 5_000) }) }
+            let sel = Select.new()
+            let item = rx.arm(mut sel)
+            loop {
+                let hit = sel.wait() catch { std.tasks.Cancelled { .. } => break }
+                assert hit == item
+                let one = rx.try_recv() catch { Closed { .. } => break }
+                got += one ?? 0
+            }
+            sel.close()
+            for t in move tasks { t.join_ok() }
+        }
+        assert got == 15_000
+        std.sync.Channel.close_drain<myaku.queue.Tx<u64>>(move q) { move left => left.close() }
+        let _ = rx.close()
+    }
+}
+
+// An arm belongs to the handle it was made from. Each case makes an arm from two handles to one thing, gives the first
+// handle up, brings the state about, and returns how often each arm was seen then.
+
+priv fn arms_two(mut sel: Select, given_up: Arm, kept: Arm) -> (u64, u64) needs { std.sys.Poll } {
+    // One at a time: the older arm would hide the other.
+    sel.enable(kept, false)
+    let gone = arms_seen(mut sel, given_up)
+    sel.enable(given_up, false)
+    sel.enable(kept, true)
+    (gone, arms_seen(mut sel, kept))
+}
+priv fn arms_left_counter(early: bool, mut sel: Select) -> (u64, u64) needs { std.sys.Poll } {
+    let c = Counter.new()
+    c.add(1)
+    let other = c.share()
+    let a = if early { let a = sel.signal(); c.attach(sel, a); a } else { c.arm(mut sel) }
+    let b = other.arm(mut sel)
+    c.release()
+    other.sub(1)
+    let seen = arms_two(mut sel, a, b)
+    other.release()
+    seen
+}
+priv fn arms_left_deferred(early: bool, mut sel: Select) -> (u64, u64) needs { std.sys.Poll } {
+    let d = Deferred.new<u64>()
+    let other = d.share()
+    let a = if early { let a = sel.signal(); d.attach(sel, a); a } else { d.arm(mut sel) }
+    let b = other.arm(mut sel)
+    d.release()
+    let _ = other.complete(1)
+    let seen = arms_two(mut sel, a, b)
+    other.release()
+    seen
+}
+priv fn arms_left_semaphore(early: bool, mut sel: Select) -> (u64, u64) needs { std.sys.Poll } {
+    let s = Semaphore.new(0)
+    let other = s.share()
+    let a = if early { let a = sel.signal(); s.attach(1, sel, a); a } else { s.arm(1, mut sel) }
+    let b = other.arm(1, mut sel)
+    s.release()
+    other.add(1)
+    let seen = arms_two(mut sel, a, b)
+    other.release()
+    seen
+}
+/// The receiver leaves with two senders there, then one of them goes. The other sender's arm says that it left.
+priv fn arms_left_items(early: bool, mut sel: Select) -> (u64, u64) needs { std.sys.Poll } {
+    let (tx, rx) = myaku.queue.bounded<u64>(1)
+    let other = tx.share()
+    let _ = tx.try_send(1)
+    let a = if early { let a = sel.signal(); rx.attach(sel, a); a } else { rx.arm(mut sel) }
+    let b = other.arm(mut sel)
+    let _ = rx.close()
+    tx.close()
+    let seen = arms_two(mut sel, a, b)
+    other.close()
+    seen
+}
+priv fn arms_left_places(early: bool, mut sel: Select) -> (u64, u64) needs { std.sys.Poll } {
+    let (tx, rx) = myaku.queue.bounded<u64>(1)
+    let other = tx.share()
+    let _ = tx.try_send(1)
+    let a = if early { let a = sel.signal(); tx.attach(sel, a); a } else { tx.arm(mut sel) }
+    let b = other.arm(mut sel)
+    tx.close()
+    let _: Option<Option<u64>> = try rx.try_recv()
+    let seen = arms_two(mut sel, a, b)
+    let _ = rx.close()
+    other.close()
+    seen
+}
+priv fn arms_left_watched(early: bool, mut sel: Select) -> (u64, u64) needs { std.sys.Poll } {
+    let (tx, rx) = myaku.watch.new<u64>(0)
+    let other = rx.share()
+    let a = if early { let a = sel.signal(); rx.attach(sel, a); a } else { rx.arm(mut sel) }
+    let b = other.arm(mut sel)
+    rx.close()
+    let _ = tx.replace(1)
+    tx.close()
+    let seen = arms_two(mut sel, a, b)
+    other.close()
+    seen
+}
+priv fn arms_left_unwatched(early: bool, mut sel: Select) -> (u64, u64) needs { std.sys.Poll } {
+    let (tx, rx) = myaku.watch.new<u64>(0)
+    let other = tx.share()
+    let a = if early { let a = sel.signal(); tx.attach_closed(sel, a); a } else { tx.arm_closed(mut sel) }
+    let b = other.arm_closed(mut sel)
+    tx.close()
+    rx.close()
+    let seen = arms_two(mut sel, a, b)
+    other.close()
+    seen
+}
+priv fn arms_left_heard(early: bool, mut sel: Select) -> (u64, u64) needs { std.sys.Poll } {
+    let tx = myaku.broadcast.new<u64>(4)
+    let rx = tx.subscribe()
+    let other = tx.subscribe()
+    let a = if early { let a = sel.signal(); rx.attach(sel, a); a } else { rx.arm(mut sel) }
+    let b = other.arm(mut sel)
+    rx.close()
+    let _ = try tx.send(1)
+    tx.close()
+    let seen = arms_two(mut sel, a, b)
+    other.close()
+    seen
+}
+priv fn arms_left_unheard(early: bool, mut sel: Select) -> (u64, u64) needs { std.sys.Poll } {
+    let tx = myaku.broadcast.new<u64>(4)
+    let rx = tx.subscribe()
+    let other = tx.share()
+    let a = if early { let a = sel.signal(); tx.attach_closed(sel, a); a } else { tx.arm_closed(mut sel) }
+    let b = other.arm_closed(mut sel)
+    tx.close()
+    rx.close()
+    let seen = arms_two(mut sel, a, b)
+    other.close()
+    seen
+}
+priv fn arms_left_keyed(early: bool, mut sel: Select) -> (u64, u64) needs { std.tasks.Tasks, std.sys.Poll } {
+    myaku.task.Keyed.run<u64, u64, u64, (u64, u64)>(myaku.task.SetOpts {}, { move n: u64 => n }) { set =>
+        let mine = set.share()
+        let a = if early { let a = sel.signal(); mine.attach(sel, a); a } else { mine.arm(mut sel) }
+        let b = set.arm(mut sel)
+        mine.release()
+        let _ = set.start(1, 1)
+        set.wait_idle() catch { std.tasks.Cancelled { .. } => () }
+        arms_two(mut sel, a, b)
+    }
+}
+priv fn arms_left_run(which: u64, early: bool, mut sel: Select) -> (str, (u64, u64)) needs { std.tasks.Tasks, std.sys.Poll } {
+    if which == 0 { ("Counter", arms_left_counter(early, mut sel)) }
+    else if which == 1 { ("Deferred", arms_left_deferred(early, mut sel)) }
+    else if which == 2 { ("Semaphore", arms_left_semaphore(early, mut sel)) }
+    else if which == 3 { ("queue.Rx", arms_left_items(early, mut sel)) }
+    else if which == 4 { ("queue.Tx", arms_left_places(early, mut sel)) }
+    else if which == 5 { ("watch.Receiver", arms_left_watched(early, mut sel)) }
+    else if which == 6 { ("watch.Sender", arms_left_unwatched(early, mut sel)) }
+    else if which == 7 { ("broadcast.Receiver", arms_left_heard(early, mut sel)) }
+    else if which == 8 { ("broadcast.Sender", arms_left_unheard(early, mut sel)) }
+    else { ("task.Keyed", arms_left_keyed(early, mut sel)) }
+}
+test "arms: an arm is quiet once its own handle is given up, and those of the other handles go on" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let faults: Vec<str> = []
+        for early in [false, true] {
+            for which in 0u64..10 {
+                let sel = Select.new()
+                let (name, seen) = arms_left_run(which, early, mut sel)
+                sel.close()
+                // A signal may show once on an arm made earlier. A state may not, on either.
+                if seen.0 > (if early { 1 } else { 0 }) || seen.1 != ARMS_LOOKS { faults.push("$name $early: ${seen.0} ${seen.1}") }
+            }
+        }
+        assert std.text.join(faults, "; ") == ""
+    }
+}
+
+test "arms: a sender that takes the last places as a part of what it waits for turns the room arms off" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = myaku.queue.bounded<u64>(3)
+        let _ = tx.try_send(1)
+        let sel = Select.new()
+        let a = tx.arm(mut sel)
+        let during: u64 = 0
+        scope {
+            let t = fork { let s: Option<myaku.queue.Slots<u64>> = try tx.reserve_many(3); if move s is .Some(x) { x.release() } }
+            while tx.capacity() > 0 { std.tasks.fiber_yield() }
+            during = arms_seen(mut sel, a)
+            let _: Option<Option<u64>> = try rx.try_recv()
+            t.join_ok()
+        }
+        let after = arms_seen(mut sel, a)
+        sel.close()
+        let _ = rx.close()
+        tx.close()
+        assert during == 0
+        assert after == ARMS_LOOKS
+    }
+}
+test "arms: a task that takes the last permits as a part of what it waits for turns the permit arms off" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let s = Semaphore.new(2)
+        let sel = Select.new()
+        let a = s.arm(1, mut sel)
+        let during: u64 = 0
+        scope {
+            let t = fork { let p: Option<Permit> = try s.acquire(3); if move p is .Some(x) { x.release() } }
+            while s.available() > 0 { std.tasks.fiber_yield() }
+            during = arms_seen(mut sel, a)
+            s.add(1)
+            t.join_ok()
+        }
+        let after = arms_seen(mut sel, a)
+        sel.close()
+        s.release()
+        assert during == 0
+        assert after == ARMS_LOOKS
+    }
+}
+/// The end of the count and the next beginning meet: the one that writes last has to see the count as it is then.
+test "arms: an add that meets the end of the count and stays leaves the arm off" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let c = Counter.new()
+        let sel = Select.new()
+        let a = c.arm(mut sel)
+        let wrong: u64 = 0
+        for _ in 0u64..5000 {
+            c.add(1)
+            scope {
+                let t = fork { c.sub(1) }
+                while c.get() != 0 { std.tasks.fiber_yield() }
+                c.add(1)
+                t.join_ok()
+            }
+            if arms_now(mut sel, a) { wrong += 1 }
+            c.sub(1)
+            if !arms_now(mut sel, a) { wrong += 1 }
+        }
+        sel.close()
+        c.release()
+        assert wrong == 0
+    }
+}
+/// The usual end of a worker: it takes itself off the count and gives its handle up at once.
+priv fn arms_worker(move mine: Counter, turns: u64) {
+    for _ in 0..turns { std.tasks.fiber_yield() }
+    mine.sub(1)
+    mine.release()
+}
+test "arms: a waiter that keeps its handle sees the end of workers that give theirs up at once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let seen: u64 = 0
+        for round in 0u64..500 {
+            let c = Counter.new()
+            c.add(2)
+            let sel = Select.new()
+            let a = c.arm(mut sel)
+            scope {
+                let one = fork { arms_worker(c.share(), round % 3) }
+                let two = fork { arms_worker(c.share(), round % 2) }
+                let hit = sel.wait_until(.Some(std.sync.wait_clock_ns() + 10_000_000_000)) catch { std.tasks.Cancelled { .. } => .None }
+                if hit == .Some(a) && c.get() == 0 { seen += 1 }
+                one.join_ok()
+                two.join_ok()
+            }
+            sel.close()
+            c.release()
+        }
+        assert seen == 500
+    }
+}
+
+/// What fires an arm of a type besides the type itself.
+@derive(Copy, std.Eq) priv enum ArmsPlain { Wake, Change, Handle }
+
+priv fn arms_fire(kind: ArmsPlain, n: Notify, tx: myaku.watch.Sender<u64>, sig: Option<std.sync.InboxSignal>) {
+    match kind {
+        .Wake => n.notify_one(),
+        .Change => { let _ = tx.replace(1) },
+        .Handle => { if sig is .Some(s) { let _ = s.signal() } },
+    }
+}
+
+/// Binds `kind` to `a`, an arm whose own state is off, and fires it. Counts what goes wrong: a win before the signal, a
+/// signal that is not seen, and one that is seen twice. `asleep` fires it from another task while the select sleeps.
+priv fn arms_plain(mut sel: Select, a: Arm, kind: ArmsPlain, asleep: bool) -> u64 needs { std.tasks.Tasks, std.sys.Poll } {
+    let n = Notify.new()
+    let (tx, rx) = myaku.watch.new<u64>(0)
+    let sig: Option<std.sync.InboxSignal> = if kind == .Handle { sel.signal_of(a) } else { .None }
+    if kind == .Wake { n.attach(sel, a) }
+    if kind == .Change { rx.attach(sel, a) }
+    let bad: u64 = if arms_now(mut sel, a) { 1 } else { 0 }
+    if asleep {
+        let end = std.sync.wait_clock_ns() + 5_000_000_000
+        scope {
+            let t = fork { let _ = try std.tasks.sleep(std.time.millis(5)); arms_fire(kind, n, tx, sig) }
+            if (sel.wait_until(.Some(end)) catch { std.tasks.Cancelled { .. } => .None }) != .Some(a) { bad += 1 }
+            let _ = t.join_ok()
+        }
+    } else {
+        arms_fire(kind, n, tx, sig)
+        if !arms_now(mut sel, a) { bad += 1 }
+    }
+    if arms_now(mut sel, a) { bad += 1 }
+    match move sig { .Some(s) => std.sync.InboxSignal.release(move s), .None => {} }
+    // The watch would show its close on the arm from here on, so the caller is done with the arm.
+    rx.close()
+    tx.close()
+    n.release()
+    bad
+}
+
+/// Runs [[arms_plain]] on the arm of `name`, whose own state is off. `None` if there is no such arm.
+priv fn arms_plain_on(name: str, kind: ArmsPlain, asleep: bool) -> Option<u64> needs { std.tasks.Tasks, std.sys.Poll } {
+    let sel = Select.new()
+    let bad: Option<u64> = match name {
+        "Cancel" => { let c = Cancel.new(); let a = c.arm(mut sel); let n = arms_plain(mut sel, a, kind, asleep); c.release(); .Some(n) },
+        "Gate" => { let g = Gate.new(false); let a = g.arm(mut sel); let n = arms_plain(mut sel, a, kind, asleep); g.release(); .Some(n) },
+        "Counter" => {
+            let c = Counter.new()
+            c.add(1)
+            let a = c.arm(mut sel)
+            let n = arms_plain(mut sel, a, kind, asleep)
+            c.sub(1)
+            c.release()
+            .Some(n)
+        },
+        "Deferred" => { let d = Deferred.new<u64>(); let a = d.arm(mut sel); let n = arms_plain(mut sel, a, kind, asleep); d.release(); .Some(n) },
+        "Semaphore" => { let s = Semaphore.new(0); let a = s.arm(1, mut sel); let n = arms_plain(mut sel, a, kind, asleep); s.release(); .Some(n) },
+        "body.Reader" => {
+            let (w, r) = myaku.body.new(4)
+            let a = r.arm(mut sel)
+            let n = arms_plain(mut sel, a, kind, asleep)
+            r.leave()
+            w.end(myaku.body.End.ReaderLeft)
+            .Some(n)
+        },
+        "broadcast.Receiver" => {
+            let tx = myaku.broadcast.new<u64>(4)
+            let rx = tx.subscribe()
+            let a = rx.arm(mut sel)
+            let n = arms_plain(mut sel, a, kind, asleep)
+            rx.close()
+            tx.close()
+            .Some(n)
+        },
+        "broadcast.Sender" => {
+            let tx = myaku.broadcast.new<u64>(4)
+            let rx = tx.subscribe()
+            let a = tx.arm_closed(mut sel)
+            let n = arms_plain(mut sel, a, kind, asleep)
+            rx.close()
+            tx.close()
+            .Some(n)
+        },
+        "io.readable" | "io.writable" => {
+            let (near, far) = myaku.io.pipe(4)
+            let _ = try near.try_write(b"abcd")
+            let a = if name == "io.readable" { near.arm_readable(mut sel) } else { near.arm_writable(mut sel) }
+            let n = arms_plain(mut sel, a, kind, asleep)
+            near.close()
+            far.close()
+            .Some(n)
+        },
+        "oneshot.Receiver" | "oneshot.Sender" => {
+            let (tx, rx) = myaku.oneshot.new<u64>()
+            let a = if name == "oneshot.Receiver" { rx.arm(mut sel) } else { tx.arm(mut sel) }
+            let n = arms_plain(mut sel, a, kind, asleep)
+            let _ = rx.close()
+            tx.abandon()
+            .Some(n)
+        },
+        "queue.Rx" | "queue.Tx" => {
+            let (tx, rx) = myaku.queue.bounded<u64>(1)
+            if name == "queue.Tx" { let _ = tx.try_send(0) }
+            let a = if name == "queue.Rx" { rx.arm(mut sel) } else { tx.arm(mut sel) }
+            let n = arms_plain(mut sel, a, kind, asleep)
+            let _ = rx.close()
+            tx.close()
+            .Some(n)
+        },
+        "watch.Receiver" | "watch.Sender" => {
+            let (tx, rx) = myaku.watch.new<u64>(0)
+            let a = if name == "watch.Receiver" { rx.arm(mut sel) } else { tx.arm_closed(mut sel) }
+            let n = arms_plain(mut sel, a, kind, asleep)
+            rx.close()
+            tx.close()
+            .Some(n)
+        },
+        "task.Keyed" => .Some(myaku.task.Keyed.run<u64, u64, u64, u64>(myaku.task.SetOpts {}, { move n: u64 => n }) { set =>
+            let a = set.arm(mut sel)
+            arms_plain(mut sel, a, kind, asleep)
+        }),
+        _ => .None,
+    }
+    sel.close()
+    bad
+}
+
+test "arms: the arm of every type also shows a wake, a change and a signal that are bound to it, once each" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let faults: Vec<str> = []
+        for name in ["Cancel", "Gate", "Counter", "Deferred", "Semaphore", "body.Reader", "broadcast.Receiver", "broadcast.Sender", "io.readable",
+            "io.writable", "oneshot.Receiver", "oneshot.Sender", "queue.Rx", "queue.Tx", "watch.Receiver", "watch.Sender", "task.Keyed"] {
+            for kind in [ArmsPlain.Wake, ArmsPlain.Change, ArmsPlain.Handle] {
+                for asleep in [false, true] {
+                    // A signal that is lost costs a sleep of seconds, and one look has shown it by then.
+                    if asleep && faults.len() > 0 { continue }
+                    let bad = arms_plain_on(name, kind, asleep) ?? 9
+                    if bad != 0 { faults.push("$name $asleep: $bad") }
+                }
+            }
+        }
+        assert std.text.join(faults, "; ") == ""
+    }
+}

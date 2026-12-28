@@ -51,3 +51,42 @@ test "test policy: root, nested, backslash, and dot-slash test paths match only 
     assert !test_file_path("./")
     assert !test_file_path("")
 }
+
+priv fn tp_choice(name: str, engine: blood.runner.TestEngine) -> K2Choice {
+    let o = blood.runner.TestObservation { engine, stop: .Complete, ran: 1 }
+    K2Choice { name: name.clone(), id: name.clone(), depth: 0, reason: .Direct, engine: .Some(engine), tier: .Some(.Pure), cases: 1, observation: .Some(o) }
+}
+
+test "test policy: --require-run refuses a success in which no test ran" {
+    let skipped = k2_reduce(K2Receipt { exclusions: [K2Notice { name: "later", why: "not built" }] })
+    assert skipped.ok && skipped.exit_code == 0 && skipped.skipped == 1
+    k2_require_run(mut skipped)
+    assert !skipped.ok && skipped.exit_code == 2 && skipped.refused == 1
+    assert k2_render(skipped, .Compact).text.contains("refused selection: --require-run: no test ran (skipped=1)")
+
+    let ran = k2_reduce(K2Receipt { choices: [tp_choice("a", .Vm)] })
+    k2_require_run(mut ran)
+    assert ran.ok && ran.exit_code == 0 && ran.refused == 0
+
+    // A remembered pass is the verdict of a run of this very code.
+    let kept = tp_choice("a", .Vm)
+    kept.cached = true
+    let cached = k2_reduce(K2Receipt { choices: [kept] })
+    k2_require_run(mut cached)
+    assert cached.ok && cached.cached == 1
+
+    // A failure keeps its own exit code.
+    let failed = k2_reduce(K2Receipt {})
+    let before = failed.exit_code
+    k2_require_run(mut failed)
+    assert failed.exit_code == before && failed.refused == 1
+}
+
+test "test policy: the summary says how many tests each engine answered" {
+    let r = k2_reduce(K2Receipt { choices: [tp_choice("a", .Vm), tp_choice("b", .Native), tp_choice("c", .Native)] })
+    assert k2_engine_counts(r) == "vm=1 native=2"
+    let text = k2_render(r, .Compact).text
+    assert text.contains("ok listed=0 picked=3 executed=3 passed=3")
+    assert text.ends_with(" vm=1 native=2\n")
+    assert k2_engine_counts(K2Receipt {}) == ""
+}

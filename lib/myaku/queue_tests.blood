@@ -1,0 +1,1182 @@
+/// What this module promises. Every test runs on the task layer the test command picks; see the README.
+///
+/// The cases on places, on the last sender and on the weak sink follow tokio 1.55.0,
+/// tests/sync_mpsc.rs and tests/sync_mpsc_weak.rs (MIT, see NOTICE).
+namespace myaku.queue
+
+/// A value that must be used: the compiler refuses to drop it.
+priv linear struct Ticket { n: u64 }
+priv fn spend(move t: Ticket) -> u64 { let Ticket { n } = t; n }
+priv fn spend_all(move left: Vec<Ticket>) -> u64 {
+    let sum: u64 = 0
+    for t in move left { sum += spend(move t) }
+    sum
+}
+
+priv fn nap(ms: i64) needs { std.tasks.Tasks } { let _ = try std.tasks.sleep(std.time.millis(ms)) }
+/// How many tasks stand in this line.
+priv fn line_len(l: Line) -> u64 {
+    let n: u64 = 0
+    let at = l.head
+    while at != LINE_NONE { n += 1; at = l.nodes[at].next }
+    n
+}
+/// Waits until `n` tasks stand in line for a place. A test that slept instead would only hope so.
+priv fn line_is(tx: Tx<u64>, n: u64) needs { std.tasks.Tasks } {
+    loop {
+        let there = Shared.with_mutex(tx.st) { mut c => line_len(c.waiting) }
+        if there == n { return }
+        nap(1)
+    }
+}
+/// The same for tasks in [[Tx.closed]].
+priv fn leaving_is(tx: Tx<u64>, n: u64) needs { std.tasks.Tasks } {
+    loop {
+        let there = Shared.with_mutex(tx.st) { mut c => line_len(c.leaving) }
+        if there == n { return }
+        nap(1)
+    }
+}
+priv fn free_places(tx: Tx<u64>) -> u64 { Shared.with_mutex(tx.st) { mut c => c.free } }
+
+// What a call answered, as a number, because a failure passed on with `?` would leave handles
+// unclosed, which the compiler refuses.
+priv const CLOSED: u64 = 1001
+priv const CANCELLED: u64 = 1002
+priv const NOTHING: u64 = 1003
+priv fn std_next(rx: std.sync.Receiver<u64>) -> u64 needs { std.sys.Poll } {
+    myaku.queue.recv<u64>(rx) catch { myaku.Closed { .. } => CLOSED, std.tasks.Cancelled { .. } => CANCELLED }
+}
+priv fn next(rx: Rx<u64>) -> u64 needs { std.sys.Poll } {
+    rx.recv() catch { myaku.Closed { .. } => CLOSED, std.tasks.Cancelled { .. } => CANCELLED }
+}
+priv fn now(rx: Rx<u64>) -> u64 {
+    let got = rx.try_recv() catch { myaku.Closed { .. } => return CLOSED }
+    got ?? NOTHING
+}
+priv fn put(tx: Tx<u64>, v: u64) -> u64 needs { std.sys.Poll } {
+    let r = tx.send(v) catch { std.tasks.Cancelled { .. } => return CANCELLED }
+    if r is .Ok(_) { 0 } else { CLOSED }
+}
+/// Reserves and sends `v`: 0, or why not.
+priv fn reserve_put(tx: Tx<u64>, v: u64) -> u64 needs { std.sys.Poll } {
+    let slot = tx.reserve() catch { myaku.Closed { .. } => return CLOSED, std.tasks.Cancelled { .. } => return CANCELLED }
+    if slot.send(v) is .Ok(_) { 0 } else { CLOSED }
+}
+priv fn try_slot(tx: Tx<u64>) -> Option<Slot<u64>> { tx.try_reserve() catch { myaku.Closed { .. } => .None } }
+/// Whether a place was free. It is given back at once.
+priv fn has_room(tx: Tx<u64>) -> bool {
+    match move try_slot(tx) { .Some(s) => { s.release(); true }, .None => false }
+}
+priv fn hits(mut sel: myaku.Select, a: myaku.Arm) -> bool needs { std.sys.Poll } {
+    let hit = sel.wait_until(.Some(0)) catch { std.tasks.Cancelled { .. } => return false }
+    hit is .Some(h) && h == a
+}
+// ---- recv on a std channel ----
+
+test "recv returns items, then Closed once drained" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let q = std.sync.Channel.new<u64>(4)
+        let rx = q.with_receiver { r => r.share() }
+        let tx = q.sink()
+        assert tx.try_send(1) is .Ok(_)
+        assert tx.try_send(2) is .Ok(_)
+        assert std_next(rx) == 1
+        std.sync.Sink.release(move tx)
+        assert std_next(rx) == 2
+        assert std_next(rx) == CLOSED
+        assert std_next(rx) == CLOSED
+        std.sync.Receiver.release(move rx)
+        std.sync.Channel.release(move q)
+    }
+}
+
+test "recv waits for an item that comes later, and for a close that comes later" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let q = std.sync.Channel.new<u64>(1)
+        let rx = q.with_receiver { r => r.share() }
+        let sum = scope {
+            let reader = fork { std_next(rx) * 10 + (if std_next(rx) == CLOSED { 1 } else { 0 }) }
+            nap(10)
+            let _ = q.try_send(7)
+            nap(10)
+            q.close()
+            reader.join_ok()
+        }
+        assert sum == 71
+        std.sync.Receiver.release(move rx)
+        std.sync.Channel.release(move q)
+    }
+}
+
+/// `recv` in a scope that ends after `ms`: the answer, or [[CANCELLED]].
+priv fn std_next_within(rx: std.sync.Receiver<u64>, ms: i64) -> u64 needs { std.tasks.Tasks, std.sys.Poll } {
+    let r = try { with_timeout(std.time.millis(ms)) { std_next(rx) } }
+    match r { .Ok(v) => v, .Err(_) => CANCELLED }
+}
+
+test "recv ends with Cancelled when the scope is cancelled" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let q = std.sync.Channel.new<u64>(1)
+        let rx = q.with_receiver { r => r.share() }
+        let seen = Atomic.new<u64>(0)
+        let t0 = std.sync.wait_clock_ns()
+        let _ = try { with_timeout(std.time.millis(20)) { seen.store(std_next(rx), std.sync.Ordering.SeqCst) } }
+        assert std.sync.wait_clock_ns() - t0 < 1_000_000_000
+        // The failure itself, not only the end of the scope.
+        assert seen.load(std.sync.Ordering.SeqCst) == CANCELLED
+        // The queue is as good as before.
+        let _ = q.try_send(5)
+        assert std_next_within(rx, 1000) == 5
+        std.sync.Receiver.release(move rx)
+        std.sync.Channel.release(move q)
+    }
+}
+
+test "recv: several receivers share the items and all learn of the close" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let q = std.sync.Channel.new<u64>(2)
+        let rx = q.with_receiver { r => r.share() }
+        let sum = Atomic.new<u64>(0)
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for _ in 0..4 {
+                let t = fork {
+                    loop {
+                        let v = std_next(rx)
+                        if v == CLOSED { break }
+                        let _ = sum.fetch_add(v, std.sync.Ordering.SeqCst)
+                    }
+                }
+                tasks.push_linear(move t)
+            }
+            for i in 1..=500 { let _ = q.send(i % 100) }
+            q.close()
+            for t in move tasks { t.join_ok() }
+        }
+        assert sum.load(std.sync.Ordering.SeqCst) == 24_750
+        std.sync.Receiver.release(move rx)
+        std.sync.Channel.release(move q)
+    }
+}
+
+/// Reads until the channel is closed or the scope is cut, and adds up what it got.
+priv fn std_sum(rx: std.sync.Receiver<u64>, total: Atomic<u64>) needs { std.sys.Poll } {
+    loop {
+        let v = std_next(rx)
+        if v == CLOSED || v == CANCELLED { break }
+        let _ = total.fetch_add(v, std.sync.Ordering.SeqCst)
+    }
+}
+
+test "recv: a cancel that lands together with a send loses no item" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let q = std.sync.Channel.unbounded<u64>()
+        let rx = q.with_receiver { r => r.share() }
+        let total = Atomic.new<u64>(0)
+        scope {
+            let sender = fork { for _ in 0..60 { let _ = q.send(1); nap(1) } }
+            // Each reader is cut after a few milliseconds, about when an item arrives.
+            for _ in 0..20 { let _ = try { with_timeout(std.time.millis(3)) { std_sum(rx, total) } } }
+            sender.join_ok()
+        }
+        q.close()
+        std_sum(rx, total)
+        assert total.load(std.sync.Ordering.SeqCst) == 60
+        std.sync.Receiver.release(move rx)
+        std.sync.Channel.release(move q)
+    }
+}
+
+/// One receive under a deadline that the item comes close to. `true` if the item is where it has to be: with
+/// the caller, and then the block counts, or still in the queue.
+///
+/// The sender sleeps for `send_ns` and then gives `turns` turns, so the item can come before the cut, between
+/// the cut and the receiver's next turn, or after both.
+priv fn meets_deadline(own: bool, first: bool, end_ns: u64, send_ns: u64, turns: u64) -> bool needs { std.tasks.Tasks, std.sys.Poll } {
+    let (tx, rx) = bounded<u64>(1)
+    let q = std.sync.Channel.new<u64>(1)
+    // Kept to the end: a std channel closes with its last receiver, and a late send has to find it open.
+    let std_rx = q.with_receiver { r => r.share() }
+    let (v, counted) = scope {
+        let reader = fork { take_by(own, first, myaku.time.Deadline.after(std.time.nanos(end_ns)), std_rx, rx) }
+        let _ = try std.tasks.sleep(std.time.nanos(send_ns))
+        for _ in 0..turns { std.tasks.fiber_yield() }
+        if own { let _ = put(tx, 9) } else { let _ = q.send(9) }
+        reader.join_ok()
+    }
+    let left = if own { now(rx) } else { q.try_recv().ok() ?? 0 }
+    tx.close()
+    let _ = rx.close()
+    std.sync.Receiver.release(move std_rx)
+    std.sync.Channel.release(move q)
+    if v == 9 { left != 9 && counted } else { v == CANCELLED && left == 9 && !counted }
+}
+/// What the block got, and whether the deadline let it count. A block that `deadline` did not start, because its
+/// time was over by then, took nothing, as one that was cut.
+priv fn take_by(own: bool, first: bool, d: myaku.time.Deadline, std_rx: std.sync.Receiver<u64>, rx: Rx<u64>) -> (u64, bool) needs { std.tasks.Tasks, std.sys.Poll } {
+    let v = CANCELLED
+    let got = if first { myaku.time.deadline_work_first(d) { v = take_one(own, std_rx, rx) } } else { myaku.time.deadline(d) { v = take_one(own, std_rx, rx) } }
+    (v, got is .Some(_))
+}
+priv fn take_one(own: bool, std_rx: std.sync.Receiver<u64>, rx: Rx<u64>) -> u64 needs { std.sys.Poll } {
+    if own { next(rx) } else { std_next(std_rx) }
+}
+
+test "recv: an item sent at the instant of a deadline is received and counts, or stays, in 2000 orders" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert myaku.testkit.sweep(2000) { s => meets_deadline(s % 2 == 1, s % 8 < 6, 1_000_000, 1_000_000, s / 8 % 5) } is .None
+    }
+}
+
+test "recv: under a deadline that has passed the item stays in the queue, in both orders" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for own in [false, true] { for first in [false, true] { assert meets_deadline(own, first, 0, 1_000_000, 0) } }
+    }
+}
+
+test "recv: an item sent at about the time of a deadline is received and counts, or stays, on the real clock" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let wrong: u64 = 0
+        for i in 0..4000 {
+            if !meets_deadline(i % 2 == 1, true, 100_000, (80 + i / 2 % 60) * 1000, 0) { wrong += 1 }
+        }
+        assert wrong == 0
+    }
+}
+
+test "recv takes items that must be used" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let q = std.sync.Channel.new<Ticket>(2)
+        let rx = q.with_receiver { r => r.share() }
+        match move q.try_send(Ticket { n: 4 }) {
+            .Ok(_) => (),
+            .Err(std.sync.SendError.Full { item }) => { let _ = spend(move item) },
+            .Err(std.sync.SendError.Closed { item }) => { let _ = spend(move item) },
+        }
+        let got = try { spend(myaku.queue.recv<Ticket>(rx)?) } catch { myaku.Closed { .. } => 0, std.tasks.Cancelled { .. } => 0 }
+        assert got == 4
+        std.sync.Receiver.release(move rx)
+        std.sync.Channel.close_drain(move q) { move t => { let _ = spend(move t) } }
+    }
+}
+
+// ---- the weak sink ----
+
+priv fn weak_send(w: WeakSink<u64>, v: u64) -> bool {
+    match move w.upgrade() {
+        .Some(tx) => { let sent = tx.try_send(v) is .Ok(_); std.sync.Sink.release(move tx); sent },
+        .None => false,
+    }
+}
+
+test "a weak sink upgrades until clear, and clear lets the queue close" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let q = std.sync.Channel.new<u64>(4)
+        let rx = q.with_receiver { r => r.share() }
+        let tx = q.sink()
+        let w = weak<u64>(tx)
+        assert weak_send(w, 1)
+        std.sync.Sink.release(move tx)
+        // The last sender is gone; the weak one still holds the queue open.
+        assert !q.is_closed()
+        assert weak_send(w, 2)
+        w.clear()
+        assert q.is_closed()
+        assert !weak_send(w, 3)
+        w.clear()
+        assert std_next(rx) == 1 && std_next(rx) == 2 && std_next(rx) == CLOSED
+        w.release()
+        std.sync.Receiver.release(move rx)
+        std.sync.Channel.release(move q)
+    }
+}
+
+test "a weak sink: a sender it handed out keeps the queue open past clear" {
+    let q = std.sync.Channel.new<u64>(4)
+    let tx = q.sink()
+    let w = weak<u64>(tx)
+    std.sync.Sink.release(move tx)
+    let strong = w.upgrade()
+    w.clear()
+    w.release()
+    assert !q.is_closed()
+    match move strong { .Some(s) => std.sync.Sink.release(move s), .None => { assert false } }
+    assert q.is_closed()
+    std.sync.Channel.release(move q)
+}
+
+test "a weak sink that is released without clear lets the queue close" {
+    let q = std.sync.Channel.new<u64>(4)
+    let tx = q.sink()
+    let w = weak<u64>(tx)
+    std.sync.Sink.release(move tx)
+    w.release()
+    assert q.is_closed()
+    std.sync.Channel.release(move q)
+}
+
+test "a weak sink: clear from another task ends a receiver that waits" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let q = std.sync.Channel.new<u64>(4)
+        let rx = q.with_receiver { r => r.share() }
+        let tx = q.sink()
+        let w = weak<u64>(tx)
+        std.sync.Sink.release(move tx)
+        let last = scope {
+            let reader = fork { std_next(rx) }
+            nap(10)
+            w.clear()
+            reader.join_ok()
+        }
+        assert last == CLOSED
+        w.release()
+        std.sync.Receiver.release(move rx)
+        std.sync.Channel.release(move q)
+    }
+}
+
+// ---- bounded ----
+
+test "bounded: send waits when full and goes on after a recv" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = bounded<u64>(2)
+        assert put(tx, 1) == 0 && put(tx, 2) == 0
+        let sent = Atomic.new<u64>(0)
+        scope {
+            let writer = fork { let r = put(tx, 3); sent.store(1, std.sync.Ordering.SeqCst); r }
+            line_is(tx, 1)
+            assert sent.load(std.sync.Ordering.SeqCst) == 0
+            assert next(rx) == 1
+            assert writer.join_ok() == 0
+        }
+        assert next(rx) == 2 && next(rx) == 3
+        assert now(rx) == NOTHING
+        tx.close()
+        assert rx.close().len() == 0
+    }
+}
+
+test "bounded: items arrive in order, then Closed after the last sender" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = bounded<u64>(3)
+        let in_order = scope {
+            let writer = fork {
+                let mine = tx.share()
+                for i in 0..500 { let _ = put(mine, i) }
+                mine.close()
+            }
+            let ok = true
+            for i in 0..500 { if next(rx) != i { ok = false } }
+            writer.join_ok()
+            ok
+        }
+        assert in_order
+        assert now(rx) == NOTHING
+        assert put(tx, 9) == 0
+        tx.close()
+        assert next(rx) == 9
+        assert next(rx) == CLOSED && now(rx) == CLOSED
+        assert rx.close().len() == 0
+    }
+}
+
+test "bounded: a reserved slot keeps its place and never waits" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = bounded<u64>(2)
+        let slot = try_slot(tx)
+        assert put(tx, 1) == 0
+        // One item and one reserved place: full, although the queue holds one item.
+        assert !has_room(tx)
+        match move slot { .Some(s) => { assert s.send(2) is .Ok(_) }, .None => { assert false } }
+        assert next(rx) == 1 && next(rx) == 2
+        assert has_room(tx)
+        assert free_places(tx) == 2
+        tx.close()
+        let _ = rx.close()
+    }
+}
+
+test "bounded: a slot sent after the receiver left hands back an item that must be used" {
+    let (tx, rx) = bounded<Ticket>(1)
+    let slot = tx.try_reserve() catch { myaku.Closed { .. } => .None }
+    let left = rx.close()
+    for t in move left { let _ = spend(move t) }
+    let back = match move slot {
+        .Some(s) => match s.send(Ticket { n: 7 }) { .Ok(_) => 0, .Err(t) => spend(move t) },
+        .None => 0,
+    }
+    tx.close()
+    assert back == 7
+}
+
+test "bounded: a released slot goes to the next in line" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = bounded<u64>(1)
+        let slot = try_slot(tx)
+        scope {
+            let waiter = fork { reserve_put(tx, 5) }
+            line_is(tx, 1)
+            match move slot { .Some(s) => s.release(), .None => { assert false } }
+            // The place is the waiter's from this moment, whether or not it has run yet.
+            assert !has_room(tx)
+            assert waiter.join_ok() == 0
+        }
+        assert next(rx) == 5
+        tx.close()
+        let _ = rx.close()
+    }
+}
+
+test "bounded: places go to waiting tasks in the order they asked" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = bounded<u64>(1)
+        assert put(tx, 100) == 0
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<u64, std.tasks.NoError>>()
+            for i in 0..20 {
+                let v: u64 = i
+                let t = fork { reserve_put(tx, v) }
+                tasks.push_linear(move t)
+                line_is(tx, i + 1)
+            }
+            assert next(rx) == 100
+            // One place at a time, so the order of the items is the order of the places.
+            for i in 0..20 { assert next(rx) == i }
+            for t in move tasks { assert t.join_ok() == 0 }
+        }
+        assert free_places(tx) == 1
+        tx.close()
+        let _ = rx.close()
+    }
+}
+
+test "bounded: a cancelled reserve gives up its turn and the rest of the line moves on" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = bounded<u64>(1)
+        assert put(tx, 100) == 0
+        let cut = Atomic.new<u64>(0)
+        scope {
+            let first = fork { reserve_put(tx, 1) }
+            line_is(tx, 1)
+            let second = fork {
+                let _ = try { with_timeout(std.time.millis(30)) { cut.store(reserve_put(tx, 2), std.sync.Ordering.SeqCst) } }
+            }
+            line_is(tx, 2)
+            let third = fork { reserve_put(tx, 3) }
+            line_is(tx, 3)
+            second.join_ok()
+            assert cut.load(std.sync.Ordering.SeqCst) == CANCELLED
+            line_is(tx, 2)
+            assert next(rx) == 100 && next(rx) == 1 && next(rx) == 3
+            assert first.join_ok() == 0
+            assert third.join_ok() == 0
+        }
+        assert free_places(tx) == 1
+        tx.close()
+        let _ = rx.close()
+    }
+}
+
+test "bounded: places are not lost when reserves are cancelled just as places come free" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = bounded<u64>(2)
+        let sent = Atomic.new<u64>(0)
+        let got = Atomic.new<u64>(0)
+        scope {
+            let mine = tx.share()
+            let reader = fork { while next(rx) != CLOSED { let _ = got.fetch_add(1, std.sync.Ordering.SeqCst); nap(1) } }
+            scope {
+                let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+                for _ in 0..4 {
+                    let t = fork {
+                        for _ in 0..15 {
+                            let _ = try { with_timeout(std.time.millis(2)) {
+                                while reserve_put(mine, 1) == 0 { let _ = sent.fetch_add(1, std.sync.Ordering.SeqCst) }
+                            } }
+                        }
+                    }
+                    tasks.push_linear(move t)
+                }
+                for t in move tasks { t.join_ok() }
+            }
+            mine.close()
+            // Everything read: every place is back.
+            loop { if free_places(tx) == 2 { break }; nap(1) }
+            tx.close()
+            reader.join_ok()
+        }
+        assert sent.load(std.sync.Ordering.SeqCst) > 0
+        assert got.load(std.sync.Ordering.SeqCst) == sent.load(std.sync.Ordering.SeqCst)
+        let _ = rx.close()
+    }
+}
+
+/// 0 when the receiver left, [[CANCELLED]] when the scope was cancelled first.
+priv fn until_gone(tx: Tx<u64>) -> u64 needs { std.sys.Poll } {
+    tx.closed() catch { std.tasks.Cancelled { .. } => return CANCELLED }
+    0
+}
+
+test "bounded: closed returns when the receiver leaves" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = bounded<u64>(1)
+        scope {
+            let a = fork { until_gone(tx) }
+            let b = fork { until_gone(tx) }
+            leaving_is(tx, 2)
+            let _ = rx.close()
+            assert a.join_ok() == 0
+            assert b.join_ok() == 0
+        }
+        // And at once when it left before.
+        assert until_gone(tx) == 0
+        assert put(tx, 1) == CLOSED
+        assert reserve_put(tx, 1) == CLOSED
+        tx.close()
+    }
+}
+
+test "bounded: a cancelled closed says so and leaves nothing behind" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = bounded<u64>(1)
+        let seen = Atomic.new<u64>(0)
+        let _ = try { with_timeout(std.time.millis(20)) { seen.store(until_gone(tx), std.sync.Ordering.SeqCst) } }
+        assert seen.load(std.sync.Ordering.SeqCst) == CANCELLED
+        leaving_is(tx, 0)
+        tx.close()
+        let _ = rx.close()
+    }
+}
+
+test "bounded: the receiver leaving wakes everyone in line with Closed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = bounded<u64>(1)
+        assert put(tx, 1) == 0
+        scope {
+            let a = fork { reserve_put(tx, 2) }
+            let b = fork { put(tx, 3) }
+            line_is(tx, 2)
+            let left = rx.close()
+            assert left.len() == 1 && left[0] == 1
+            assert a.join_ok() == CLOSED
+            assert b.join_ok() == CLOSED
+        }
+        tx.close()
+    }
+}
+
+test "bounded: Rx.close returns what was queued" {
+    let (tx, rx) = bounded<Ticket>(3)
+    for i in 1..=3 {
+        match move (tx.try_reserve() catch { myaku.Closed { .. } => .None }) {
+            .Some(s) => match s.send(Ticket { n: i }) { .Ok(_) => (), .Err(t) => { let _ = spend(move t) } },
+            .None => { assert false },
+        }
+    }
+    let left = rx.close()
+    assert left.len() == 3
+    assert left[0].n == 1 && left[1].n == 2 && left[2].n == 3
+    assert spend_all(move left) == 6
+    tx.close()
+}
+
+test "bounded: a cancelled recv leaves the queue whole" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = bounded<u64>(1)
+        let seen = Atomic.new<u64>(0)
+        let _ = try { with_timeout(std.time.millis(20)) { seen.store(next(rx), std.sync.Ordering.SeqCst) } }
+        assert seen.load(std.sync.Ordering.SeqCst) == CANCELLED
+        assert put(tx, 8) == 0
+        assert next(rx) == 8
+        tx.close()
+        let _ = rx.close()
+    }
+}
+
+test "bounded: a reserved place keeps the queue open after the last sender, by send and by release" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for send in [true, false] {
+            let (tx, rx) = bounded<u64>(1)
+            let slot = try_slot(tx)
+            tx.close()
+            assert now(rx) == NOTHING
+            let first = scope {
+                let reader = fork { next(rx) }
+                nap(5)
+                match move slot { .Some(s) => if send { let _ = s.send(6) } else { s.release() }, .None => { assert false } }
+                reader.join_ok()
+            }
+            assert first == (if send { 6 } else { CLOSED })
+            assert next(rx) == CLOSED
+            let _ = rx.close()
+        }
+    }
+}
+
+test "bounded: the receiver's arm fires on an item and on closed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = bounded<u64>(4)
+        let sel = myaku.Select.new()
+        let item = rx.arm(mut sel)
+        assert !hits(mut sel, item)
+        assert put(tx, 1) == 0 && put(tx, 2) == 0
+        // Two items, one signal: the arm fires again while something is left.
+        assert hits(mut sel, item) && now(rx) == 1
+        assert hits(mut sel, item) && now(rx) == 2
+        assert !hits(mut sel, item)
+        tx.close()
+        assert hits(mut sel, item) && now(rx) == CLOSED
+        assert hits(mut sel, item) && now(rx) == CLOSED
+        sel.close()
+        let _ = rx.close()
+    }
+}
+
+test "bounded: an arm bound late sees what is there, and a select that is gone is forgotten" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = bounded<u64>(4)
+        assert put(tx, 1) == 0
+        for _ in 0..50 {
+            let sel = myaku.Select.new()
+            let item = rx.arm(mut sel)
+            assert hits(mut sel, item)
+            sel.close()
+            // Not a list that grows with every select that ever looked.
+            assert Shared.with_mutex(rx.st) { mut c => c.arms.len() } == 1
+        }
+        assert put(tx, 2) == 0
+        assert Shared.with_mutex(rx.st) { mut c => c.arms.len() } == 0
+        tx.close()
+        assert rx.close().len() == 2
+    }
+}
+
+test "bounded: a loop over the arm reads every item of several senders" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = bounded<u64>(4)
+        let sum: u64 = 0
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for _ in 0..4 {
+                let t = fork {
+                    let mine = tx.share()
+                    for i in 1..=250 { let _ = put(mine, i) }
+                    mine.close()
+                }
+                tasks.push_linear(move t)
+            }
+            let sel = myaku.Select.new()
+            let item = rx.arm(mut sel)
+            let n: u64 = 0
+            while n < 1000 {
+                let hit = sel.wait() catch { std.tasks.Cancelled { .. } => break }
+                if hit != item { continue }
+                let v = now(rx)
+                if v != NOTHING { sum += v; n += 1 }
+            }
+            sel.close()
+            for t in move tasks { t.join_ok() }
+        }
+        assert sum == 125_500
+        assert free_places(tx) == 4
+        tx.close()
+        let _ = rx.close()
+    }
+}
+
+test "bounded: when the receiver leaves mid-stream, every item is read, returned by close, or handed back" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for round in 0..20 {
+            let (tx, rx) = bounded<u64>(4)
+            let accepted = Atomic.new<u64>(0)
+            let read: u64 = 0
+            scope {
+                let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+                for _ in 0..4 {
+                    let t = fork { while put(tx, 1) == 0 { let _ = accepted.fetch_add(1, std.sync.Ordering.SeqCst) } }
+                    tasks.push_linear(move t)
+                }
+                for _ in 0..round * 7 { read += next(rx) }
+                read += rx.close().len()
+                for t in move tasks { t.join_ok() }
+            }
+            assert accepted.load(std.sync.Ordering.SeqCst) == read
+            tx.close()
+        }
+    }
+}
+
+test "bounded: the sender's arm fires on a free place, not on one a waiting task gets, and on closed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = bounded<u64>(1)
+        let sel = myaku.Select.new()
+        assert (tx.send(1) ?? .Err(0)) is .Ok(_)
+        let room = tx.arm(mut sel)
+        assert (sel.wait_until(.Some(0)) ?? .None) is .None
+        let sent = scope {
+            let t = fork { (tx.send(2) ?? .Err(0)) is .Ok(_) }
+            while (Shared.with_mutex(tx.st) { mut c => line_len(c.waiting) }) == 0 { let _ = try std.tasks.sleep(std.time.millis(1)) }
+            assert (rx.try_recv() ?? .None) == .Some(1)
+            t.join_ok()
+        }
+        assert sent
+        // The place went to the task in line.
+        assert (sel.wait_until(.Some(0)) ?? .None) is .None
+        assert (rx.try_recv() ?? .None) == .Some(2)
+        assert (sel.wait_until(.Some(0)) ?? .None) == .Some(room)
+        // A place given back unused counts as well.
+        match tx.try_reserve() ?? .None { .Some(s) => s.release(), .None => { assert false } }
+        assert (sel.wait_until(.Some(0)) ?? .None) == .Some(room)
+        assert !tx.is_closed()
+        let _ = rx.close()
+        assert tx.is_closed()
+        assert (sel.wait_until(.Some(0)) ?? .None) == .Some(room)
+        sel.close()
+        tx.close()
+    }
+}
+
+// ---- a send that gives the item back ----
+
+/// 0 if it was sent, the item's number + [[CANCELLED]] or + [[CLOSED]] times 1000 if it came back.
+priv fn ticket_back(tx: Tx<Ticket>, n: u64) -> u64 needs { std.sys.Poll } {
+    match move tx.send_or_back(Ticket { n }) {
+        .Ok(_) => 0,
+        .Err(Unsent.Closed { item }) => CLOSED * 1000 + spend(move item),
+        .Err(Unsent.Cancelled { item }) => CANCELLED * 1000 + spend(move item),
+    }
+}
+
+test "send_or_back: an item that must be used is sent, or comes back from a cancel and from a close" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = bounded<Ticket>(1)
+        assert ticket_back(tx, 1) == 0
+        // Waits for room, and is cut there.
+        let cut = myaku.time.deadline_work_first(myaku.time.Deadline.after(std.time.millis(10))) { ticket_back(tx, 2) }
+        assert cut == .Some(CANCELLED * 1000 + 2)
+        // Two in one deadline: the second begins when the cancel is there already. Both come back.
+        let both = myaku.time.deadline_work_first(myaku.time.Deadline.after(std.time.millis(10))) { (ticket_back(tx, 5), ticket_back(tx, 6)) }
+        assert both == .Some((CANCELLED * 1000 + 5, CANCELLED * 1000 + 6))
+        assert tx.capacity() == 0
+        assert spend_all(move rx.close()) == 1
+        assert ticket_back(tx, 3) == CLOSED * 1000 + 3
+        tx.close()
+    }
+}
+
+priv fn has_place(tx: Tx<Ticket>) -> u64 needs { std.sys.Poll } {
+    let slot = tx.reserve() catch { myaku.Closed { .. } => return CLOSED, std.tasks.Cancelled { .. } => return CANCELLED }
+    slot.release()
+    0
+}
+
+test "send_or_back: a scope that is cancelled before the call gets the item back, though there is room" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = bounded<Ticket>(1)
+        let first: u64 = 0
+        let second: u64 = 0
+        let _ = myaku.time.deadline(myaku.time.Deadline.after(std.time.millis(5))) {
+            // Returns when the deadline cancels the scope.
+            let _ = try std.tasks.sleep(std.time.seconds(60))
+            first = ticket_back(tx, 4)
+            // The cancel stays: the next wait fails for it.
+            second = has_place(tx)
+        }
+        assert first == CANCELLED * 1000 + 4
+        assert second == CANCELLED
+        assert tx.capacity() == 1
+        tx.close()
+        assert spend_all(move rx.close()) == 0
+    }
+}
+
+/// A small random number generator: the same seed gives the same numbers.
+@overflow(wrap)
+priv fn queue_random(mut x: u64) -> u64 { x = x ^ (x << 13); x = x ^ (x >> 7); x = x ^ (x << 17); x }
+
+/// What the senders of a storm count.
+priv struct Storm { back: Atomic<u64>, back_sum: Atomic<u64>, sent: Atomic<u64>, dropped: Atomic<u64> }
+priv fn storm_new() -> Storm { Storm { back: Atomic.new<u64>(0), back_sum: Atomic.new<u64>(0), sent: Atomic.new<u64>(0), dropped: Atomic.new<u64>(0) } }
+priv fn storm_add(a: Atomic<u64>, n: u64) { let _ = a.fetch_add(n, std.sync.Ordering.SeqCst) }
+priv fn storm_read(a: Atomic<u64>) -> u64 { a.load(std.sync.Ordering.SeqCst) }
+
+/// Calls `send` for the numbers from `lo` to `hi`, each under a deadline of its own that comes after 0 to 200
+/// microseconds. `send` answers the number it got back, or `None` if it was sent.
+@inline
+priv fn storm_sends(s: Storm, lo: u64, hi: u64, send: |u64| -> Option<u64> from { send }) needs { std.tasks.Tasks, std.sys.Poll } {
+    let seed = lo * 2 + 1
+    for v in lo..hi {
+        let started = false
+        let r = myaku.time.deadline_work_first(myaku.time.Deadline.after(std.time.nanos((queue_random(mut seed) % 200_000)))) { started = true; send(v) }
+        match r {
+            .Some(.None) => storm_add(s.sent, 1),
+            .Some(.Some(back)) => { storm_add(s.back, 1); storm_add(s.back_sum, back) },
+            // A deadline that passed before the block began leaves the item where it was.
+            .None => if started { storm_add(s.dropped, 1) } else { storm_add(s.back, 1); storm_add(s.back_sum, v) },
+        }
+    }
+}
+priv const STORM_SENDS: u64 = 20_000
+priv const STORM_TASKS: u64 = 8
+/// Every number was read once or came back once, and both happened often enough to mean something.
+priv fn storm_check(s: Storm, read: u64, read_sum: u64) {
+    assert storm_read(s.dropped) == 0
+    assert read + storm_read(s.back) == STORM_SENDS
+    assert storm_read(s.sent) == read
+    assert read_sum + storm_read(s.back_sum) == STORM_SENDS * (STORM_SENDS - 1) / 2
+    assert read > 100 && storm_read(s.back) > 100
+}
+
+priv fn storm_queue(s: Storm, tx: Tx<u64>, lo: u64, hi: u64) needs { std.tasks.Tasks, std.sys.Poll } {
+    storm_sends(s, lo, hi) { v => match tx.send_or_back(v) {
+        .Ok(_) => .None,
+        .Err(Unsent.Cancelled { item }) => .Some(item),
+        .Err(Unsent.Closed { item }) => .Some(item),
+    } }
+}
+
+test "send_or_back: of 20,000 sends cancelled at random, each is read once or comes back once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = bounded<u64>(2)
+        let s = storm_new()
+        let read: u64 = 0
+        let sum: u64 = 0
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for i in 0..STORM_TASKS {
+                let each = STORM_SENDS / STORM_TASKS
+                let lo = i * each
+                tasks.push_linear(fork { storm_queue(s, tx, lo, lo + each) })
+            }
+            let ender = fork { while storm_read(s.sent) + storm_read(s.back) + storm_read(s.dropped) < STORM_SENDS { nap(1) }; rx.close_sending() }
+            loop {
+                // Not [[next]]: its answers for the failures are numbers of items here.
+                let v = rx.recv() catch { _ => break }
+                read += 1
+                sum += v
+                if read % 16 == 0 { nap(1) }
+            }
+            ender.join_ok()
+            for t in move tasks { t.join_ok() }
+        }
+        assert tx.capacity() == 2
+        tx.close()
+        assert rx.close().len() == 0
+        storm_check(s, read, sum)
+    }
+}
+
+/// One send that is cancelled, one read, in an order the seed picks. `true` if the item is in one place and
+/// no place was lost.
+priv fn back_or_read(n: u64) -> bool needs { std.tasks.Tasks, std.sys.Poll } {
+    let (tx, rx) = bounded<u64>(1)
+    let stop = myaku.Cancel.new()
+    let _ = tx.try_send(100)
+    let (first, back) = scope {
+        let sender = fork {
+            // Still there if the token is cancelled before the block begins.
+            let got: u64 = 7
+            // `scope` answers `None` for a token that was cancelled, so the answer goes out by hand.
+            let _ = stop.scope() { got = match tx.send_or_back(7) { .Ok(_) => 0, .Err(Unsent.Cancelled { item }) => item, .Err(Unsent.Closed { .. }) => 1000 } }
+            got
+        }
+        let ender = fork { for _ in 0..n % 5 { std.tasks.fiber_yield() }; stop.cancel() }
+        for _ in 0..n / 5 % 5 { std.tasks.fiber_yield() }
+        let first = next(rx)
+        ender.join_ok()
+        (first, sender.join_ok())
+    }
+    stop.release()
+    let left = now(rx)
+    let whole = tx.capacity() == 1
+    tx.close()
+    let _ = rx.close()
+    first == 100 && whole && ((back == 7 && left == NOTHING) || (back == 0 && left == 7))
+}
+
+test "send_or_back: a cancel together with a free place gives the item back or sends it, in 2000 orders" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert myaku.testkit.sweep(2000) { s => back_or_read(s) } is .None
+    }
+}
+
+test "send_or_back: a loop that always finds room still ends with its deadline" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = bounded<u64>(1)
+        let end = std.sync.wait_clock_ns() + 2_000_000_000
+        let cut = false
+        let _ = myaku.time.timeout(std.time.millis(5)) {
+            while !cut && std.sync.wait_clock_ns() < end {
+                if tx.send_or_back(1) is .Err(Unsent.Cancelled { .. }) { cut = true }
+                let _ = now(rx)
+            }
+        }
+        tx.close()
+        let _ = rx.close()
+        assert cut
+    }
+}
+
+// ---- several places at once ----
+
+priv fn many(tx: Tx<u64>, n: u64) -> u64 needs { std.sys.Poll } {
+    let s = tx.reserve_many(n) catch { myaku.Closed { .. } => return CLOSED, std.tasks.Cancelled { .. } => return CANCELLED }
+    let got = s.len()
+    s.release()
+    got
+}
+
+test "reserve_many: a large request is handed places as they come and is not overtaken" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = bounded<u64>(3)
+        for i in 0u64..3 { assert put(tx, i) == 0 }
+        let done = Atomic.new<u64>(0)
+        scope {
+            let big = fork { let r = many(tx, 3); done.store(1, std.sync.Ordering.SeqCst); r }
+            line_is(tx, 1)
+            let small = fork { reserve_put(tx, 50) }
+            line_is(tx, 2)
+            assert next(rx) == 0 && next(rx) == 1
+            // Two of three: they belong to the head of the line, so nobody else gets one.
+            assert tx.capacity() == 0 && !has_room(tx)
+            assert tx.try_send(9) is .Err(std.sync.SendError.Full { .. })
+            nap(5)
+            assert done.load(std.sync.Ordering.SeqCst) == 0
+            assert next(rx) == 2
+            assert big.join_ok() == 3
+            assert small.join_ok() == 0
+        }
+        assert next(rx) == 50
+        assert tx.capacity() == 3
+        tx.close()
+        let _ = rx.close()
+    }
+}
+
+test "reserve_many: a large request that joins the line takes the places that are free then with it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // One item in a queue of three: two places are free, which is some but not enough.
+        let (tx, rx) = bounded<u64>(3)
+        assert put(tx, 0) == 0
+        scope {
+            let big = fork { many(tx, 3) }
+            line_is(tx, 1)
+            // The two belong to the request now, so nobody else gets one. Asserted after the join, so that a
+            // failure is a failed assert and not a hang.
+            let free = tx.capacity()
+            let full = tx.try_send(9) is .Err(std.sync.SendError.Full { .. })
+            assert next(rx) == 0
+            assert big.join_ok() == 3
+            assert free == 0 && full
+        }
+        assert tx.capacity() == 3
+        tx.close()
+        let _ = rx.close()
+    }
+}
+
+test "reserve_many: one that is cancelled gives back what it had been handed, and the next in line gets it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = bounded<u64>(3)
+        for i in 0u64..3 { assert put(tx, i) == 0 }
+        let stop = myaku.Cancel.new()
+        scope {
+            let big = fork { let r: u64 = 0; let _ = stop.scope() { r = many(tx, 3) }; r }
+            line_is(tx, 1)
+            let small = fork { reserve_put(tx, 50) }
+            line_is(tx, 2)
+            assert next(rx) == 0
+            stop.cancel()
+            assert big.join_ok() == CANCELLED
+            assert small.join_ok() == 0
+        }
+        stop.release()
+        assert next(rx) == 1 && next(rx) == 2 && next(rx) == 50
+        assert tx.capacity() == 3
+        tx.close()
+        let _ = rx.close()
+    }
+}
+
+// ---- close, then read on ----
+
+test "close_sending: what was accepted is read, also through places reserved before, and nothing else" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for round in 0..20 {
+            let (tx, rx) = bounded<u64>(4)
+            let accepted = Atomic.new<u64>(0)
+            let read: u64 = 0
+            scope {
+                let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+                for i in 0u64..4 {
+                    tasks.push_linear(fork {
+                        // Half of them hold a place over a pause, so some are out when the receiver closes.
+                        loop {
+                            let slot = tx.reserve() catch { _ => break }
+                            if i % 2 == 0 { nap(1) }
+                            if slot.send(1) is .Ok(_) { let _ = accepted.fetch_add(1, std.sync.Ordering.SeqCst) }
+                        }
+                    })
+                }
+                for _ in 0..round * 3 { read += next(rx) }
+                rx.close_sending()
+                assert rx.is_closed() && tx.is_closed()
+                assert put(tx, 1) == CLOSED
+                loop { let v = next(rx); if v == CLOSED { break }; read += v }
+                // Closed means that no place is left either.
+                assert now(rx) == CLOSED && Shared.with_mutex(rx.st) { mut c => c.held } == 0
+                for t in move tasks { t.join_ok() }
+            }
+            assert accepted.load(std.sync.Ordering.SeqCst) == read
+            tx.close()
+            assert rx.close().len() == 0
+        }
+    }
+}
+
+test "close_sending: a receiver and its arm learn that the last place was given back" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = bounded<u64>(2)
+        let slot = try_slot(tx)
+        let sel = myaku.Select.new()
+        let item = rx.arm(mut sel)
+        rx.close_sending()
+        assert !hits(mut sel, item)
+        let last = scope {
+            let reader = fork { next(rx) }
+            nap(5)
+            match move slot { .Some(s) => s.release(), .None => { assert false } }
+            reader.join_ok()
+        }
+        assert last == CLOSED
+        assert hits(mut sel, item) && now(rx) == CLOSED
+        sel.close()
+        tx.close()
+        let _ = rx.close()
+    }
+}
+
+// ---- the weak sender ----
+
+test "a weak sender: the queue ends with the last strong one while others upgrade, and nothing is lost" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for _ in 0..200 {
+            let (tx, rx) = unbounded<u64>()
+            let w = tx.downgrade()
+            let accepted = Atomic.new<u64>(0)
+            let read = scope {
+                let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+                for _ in 0..3 {
+                    tasks.push_linear(fork {
+                        while move w.upgrade() is .Some(mine) {
+                            if mine.try_send(1) is .Ok(_) { let _ = accepted.fetch_add(1, std.sync.Ordering.SeqCst) }
+                            mine.close()
+                            std.tasks.fiber_yield()
+                        }
+                    })
+                }
+                let reader = fork { let n: u64 = 0; while next(rx) != CLOSED { n += 1 }; n }
+                tx.close()
+                for t in move tasks { t.join_ok() }
+                reader.join_ok()
+            }
+            assert read == accepted.load(std.sync.Ordering.SeqCst)
+            assert w.sender_count() == 0
+            w.release()
+            assert rx.close().len() == 0
+        }
+    }
+}
+
+// ---- the cost of a line ----
+
+test "the line: 100,000 waiting tasks leave it from the middle in at most 200,000 steps" {
+    let l = line_new()
+    let slot = std.sync.IoSlot.new()
+    let src = slot.inbox()
+    let sig = must<std.sync.InboxSignal>(slot.inbox_signal(src))
+    let tickets = Vec.new<LineTicket>()
+    for _ in 0..100_000 { tickets.push(line_join(mut l, 1, 1, sig.share())) }
+    let before = l.steps
+    // The even ones from the back, then the odd ones from the front: a line that is searched, or shifted, pays for both.
+    for i in 0..50_000 { line_leave(mut l, tickets[99_998 - 2 * i].at, false) }
+    for i in 0..50_000 { line_leave(mut l, tickets[2 * i + 1].at, false) }
+    let steps = l.steps - before
+    let empty = l.head == LINE_NONE && l.tail == LINE_NONE
+    line_drop(move l)
+    std.sync.InboxSignal.release(move sig)
+    provide { std.sys.Host } { slot_close(move slot) }
+    assert empty
+    assert steps <= 200_000
+}
+
+priv fn turned_away(tx: Tx<u64>, up: Atomic<u64>, turned: Atomic<u64>) needs { std.sys.Poll } {
+    let _ = up.fetch_add(1, std.sync.Ordering.SeqCst)
+    if reserve_put(tx, 2) != 0 { let _ = turned.fetch_add(1, std.sync.Ordering.SeqCst) }
+}
+
+/// How many threads this process has.
+priv fn threads_now() -> u64 needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("/proc/self/status") catch { _ => "" }
+    for line in text.lines() {
+        if line.starts_with("Threads:") { return std.num.parse_u64(line.replace("Threads:", "").trim()) ?? 0 }
+    }
+    0
+}
+
+test "bounded: ending 100,000 tasks that wait for a place takes at most 200,000 steps in the line" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for by_close in [false, true] {
+            let (tx, rx) = bounded<u64>(1)
+            assert put(tx, 1) == 0
+            let turned = Atomic.new<u64>(0)
+            let up = Atomic.new<u64>(0)
+            let before: u64 = 0
+            let n: u64 = 200
+            scope {
+                let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+                for _ in 0..n { tasks.push_linear(fork { turned_away(tx, up, turned) }) }
+                line_is(tx, n)
+                // A process cannot have 100,000 threads. 200 waiting tasks without 200 threads are cheap ones.
+                if threads_now() < 200 {
+                    for _ in n..100_000 { tasks.push_linear(fork { turned_away(tx, up, turned) }) }
+                    n = 100_000
+                    // First the cheap look: [[line_is]] holds the lock over all of them, and they need it.
+                    while up.load(std.sync.Ordering.SeqCst) < n { nap(1) }
+                    line_is(tx, n)
+                }
+                before = Shared.with_mutex(tx.st) { mut c => c.waiting.steps }
+                if by_close {
+                    rx.close_sending()
+                    for t in move tasks { t.join_ok() }
+                } else {
+                    // The end of the scope waits for them.
+                    for t in move tasks { t.cancel() }
+                }
+            }
+            let steps = Shared.with_mutex(tx.st) { mut c => c.waiting.steps } - before
+            assert turned.load(std.sync.Ordering.SeqCst) == n
+            assert steps <= 2 * n
+            assert next(rx) == 1
+            assert tx.capacity() == 1
+            tx.close()
+            let _ = rx.close()
+        }
+    }
+}
+
+test "unbounded: never full, and its end works as on a bounded queue" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = unbounded<u64>()
+        for i in 0u64..1000 { assert tx.try_send(i) is .Ok(_) }
+        assert rx.len() == 1000 && tx.max_capacity() - tx.capacity() == 1000
+        for i in 0u64..1000 { assert next(rx) == i }
+        assert rx.is_empty() && tx.capacity() == tx.max_capacity()
+        rx.close_sending()
+        assert tx.try_send(1) is .Err(std.sync.SendError.Closed { .. })
+        assert next(rx) == CLOSED
+        tx.close()
+        let _ = rx.close()
+    }
+}

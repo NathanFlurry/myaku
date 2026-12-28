@@ -1,0 +1,257 @@
+/// Translated from tests/io_copy_bidirectional.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 9 tests: 7 translated, 2 dropped. `copy_bidirectional` is `myaku.io.TwoWay`: `copy_sockets` where Tokio uses
+/// sockets, and `run` with blocks where it uses its mock.
+///
+/// A scripted stream has one owner, so each side of Tokio's mock is two scripts here, one that is read and one
+/// that is written.
+///
+/// In retry_on_io_interrupted the caller goes on after a failure: the copy does not know what the failures of its
+/// blocks mean.
+///
+/// Dropped:
+/// - copy_bidirectional_with_sizes_panics_on_zero_a_to_b_buffer,
+///   copy_bidirectional_with_sizes_panics_on_zero_b_to_a_buffer: the copy takes no buffer size.
+namespace myaku_tokio_tests
+
+/// Copies both ways until both ended. Gives how many bytes went from `a` to `b` and from `b` to `a`.
+priv fn bidi_copy(a: std.os.Fd, b: std.os.Fd) -> (u64, u64) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, std.tasks.Cancelled } {
+    let w = myaku.io.TwoWay.new()
+    w.copy_sockets(a, b)?
+}
+
+/// Two ends of one TCP connection.
+priv fn bidi_socketpair() -> (std.os.Fd, std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+    defer std.sys.Net.close_quiet(move listener)
+    // The kernel completes a connection before it is accepted, so one task can do both.
+    let near = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), .None)?
+    errdefer std.sys.Net.close_quiet(move near)
+    let far = std.sys.Net.accept(listener)?
+    (move near, move far)
+}
+
+/// Writes until no more fits for 10 ms. Returns how many bytes went in.
+priv fn bidi_block_write(s: std.os.Fd) -> u64 needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
+    let block = std.bytes.Bytes.zeroed(2048)
+    let copied: u64 = 0
+    let full = false
+    std.sys.Net.set_nonblocking(s, true)?
+    loop {
+        let n = std.sys.Net.send_from(s, block, 0) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => 0,
+            e => fail e,
+        }
+        copied += n
+        if n > 0 { full = false; continue }
+        if full { break }
+        full = true
+        let _ = try std.tasks.sleep(std.time.millis(10))
+    }
+    std.sys.Net.set_nonblocking(s, false)?
+    copied
+}
+
+/// Exactly `n` bytes.
+priv fn bidi_exact(s: std.os.Fd, n: u64) -> str needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.new()
+    myaku.io.read_exact({ b, max => std.sys.Net.recv_upto(s, mut b, max)? }, mut buf, n) catch {
+        myaku.Closed { .. } => return "short",
+        std.sys.IoError { .. } => return "socket failure",
+    }
+    buf.to_str() catch { std.Malformed { .. } => "not text" }
+}
+/// How many bytes come until the end.
+priv fn bidi_to_end(s: std.os.Fd) -> u64 needs { std.sys.Net } fails { std.sys.IoError } {
+    myaku.io.copy({ buf, max => std.sys.Net.recv_upto(s, mut buf, max)? }, { _data => () })?
+}
+
+@derive(Copy) priv enum BidiCase { Basic, AfterClose, OneSideBlocked }
+
+/// What a test does with its two sockets while the copy runs between their peers. Returns the counts that
+/// the copy has to give once both are closed.
+priv fn bidi_play(case: BidiCase, a: std.os.Fd, b: std.os.Fd) -> (u64, u64) needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
+    match case {
+        .Basic => {
+            std.sys.Net.send(a, b"test")?
+            assert bidi_exact(b, 4) == "test"
+            (4, 0)
+        },
+        .AfterClose => {
+            std.sys.Net.shutdown_write(a)?
+            assert bidi_to_end(b)? == 0
+            std.sys.Net.send(b, b"quux")?
+            assert bidi_exact(a, 4) == "quux"
+            (0, 4)
+        },
+        .OneSideBlocked => {
+            let sent = bidi_block_write(a)?
+            std.sys.Net.send(b, b"quux")?
+            assert bidi_exact(a, 4) == "quux"
+            std.sys.Net.shutdown_write(a)?
+            let got = bidi_to_end(b)?
+            assert got == sent
+            (got, 4)
+        },
+    }
+}
+
+/// Plays `case` with `a` and `b` while their peers are copied into each other. Whether the copy gave the
+/// counts it had to.
+priv fn bidi_round(case: BidiCase, a1: std.os.Fd, b1: std.os.Fd, move a: std.os.Fd, move b: std.os.Fd) -> bool needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+    scope {
+        let t = fork { bidi_copy(a1, b1) catch { _ => (9999u64, 9999u64) } }
+        let want = try bidi_play(case, a, b)
+        // Closed before the join, also after a failure: the copy ends when they are.
+        std.sys.Net.close_quiet(move a)
+        std.sys.Net.close_quiet(move b)
+        let got = t.join_ok()
+        want is .Ok(w) && got == w
+    }
+}
+
+/// Runs `case` twice, with the two sockets given to the copy in either order, to see that the order does
+/// not matter.
+priv fn bidi_symmetric(case: BidiCase) -> bool needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { std.sys.IoError } {
+    for swapped in [false, true] {
+        let (a, a1) = bidi_socketpair()?
+        defer std.sys.Net.close_quiet(move a1)
+        errdefer std.sys.Net.close_quiet(move a)
+        let (b, b1) = bidi_socketpair()?
+        defer std.sys.Net.close_quiet(move b1)
+        let good = if swapped { bidi_round(case, b1, a1, move b, move a) } else { bidi_round(case, a1, b1, move a, move b) }
+        if !good { return false }
+    }
+    true
+}
+
+test "io_copy_bidirectional: test_basic_transfer" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert bidi_symmetric(.Basic)? }
+}
+
+test "io_copy_bidirectional: test_transfer_after_close" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert bidi_symmetric(.AfterClose)? }
+}
+
+test "io_copy_bidirectional: blocking_one_side_does_not_block_other" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert bidi_symmetric(.OneSideBlocked)? }
+}
+
+priv const BIDI_PAYLOAD: str = "here, take this"
+
+/// One way of a scripted pair: what its reader and its writer do.
+@derive(Copy) priv enum BidiSide {
+    /// The payload arrives and is written.
+    Works,
+    /// The payload arrives and the write fails.
+    WriteFails,
+    /// The first read fails.
+    ReadFails,
+    /// Nothing arrives, ever.
+    Silent,
+}
+priv fn bidi_scripts(side: BidiSide) -> (myaku.testkit.Script, myaku.testkit.Script) {
+    let from = myaku.testkit.Script.new()
+    let to = myaku.testkit.Script.new()
+    match side {
+        .Works => { from.read(BIDI_PAYLOAD); to.write(BIDI_PAYLOAD) },
+        .WriteFails => { from.read(BIDI_PAYLOAD); to.fail() },
+        .ReadFails => from.fail(),
+        .Silent => (),
+    }
+    (move from, move to)
+}
+priv fn bidi_write(mut s: myaku.testkit.Script, data: [u8]) -> u64 needs { std.tasks.Tasks } fails { myaku.testkit.Broken, std.tasks.Cancelled } {
+    s.play_write(data)?
+    data.len()
+}
+/// The only wait: a turn for the others, and a millisecond if there is nothing to do.
+priv fn bidi_wait(ready: bool) needs { std.tasks.Tasks } fails { std.tasks.Cancelled } {
+    if std.tasks.scope_cancelled() { fail std.tasks.Cancelled {} }
+    if ready { std.tasks.fiber_yield() } else { std.tasks.sleep(std.time.millis(1))? }
+}
+/// How a pair ends.
+priv fn bidi_pair(up: BidiSide, down: BidiSide) -> str needs { std.tasks.Tasks } {
+    let (from_a, to_b) = bidi_scripts(up)
+    let (from_b, to_a) = bidi_scripts(down)
+    let w = myaku.io.TwoWay.new()
+    let (sent, back) = w.run(
+        { buf, max => if up is BidiSide.Silent { .None } else { .Some(from_a.play_read(mut buf, max)?) } }, { data => bidi_write(mut to_a, data)? }, { => () },
+        { buf, max => if down is BidiSide.Silent { .None } else { .Some(from_b.play_read(mut buf, max)?) } }, { data => bidi_write(mut to_b, data)? }, { => () },
+        { on => bidi_wait(on.ready)? },
+    ) catch {
+        myaku.testkit.Broken { .. } => return "broken",
+        std.tasks.Cancelled { .. } => return "cancelled",
+    }
+    if sent == BIDI_PAYLOAD.len() && back == BIDI_PAYLOAD.len() { "copied" } else { "wrong count" }
+}
+/// Whether a pair with one failing side ends though the other side is silent for ever, whichever comes first.
+priv fn bidi_ends_at_once(failing: BidiSide) -> bool needs { std.tasks.Tasks } {
+    bidi_pair(failing, .Silent) == "broken" && bidi_pair(.Silent, failing) == "broken"
+}
+
+// In Tokio's two tests both sides fail at once. The second line of each adds a side that stays silent, so
+// that "immediate" is tested too.
+
+test "io_copy_bidirectional: immediate_exit_on_write_error" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert bidi_pair(.WriteFails, .WriteFails) == "broken"
+        assert bidi_ends_at_once(.WriteFails)
+    }
+}
+
+test "io_copy_bidirectional: immediate_exit_on_read_error" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert bidi_pair(.ReadFails, .ReadFails) == "broken"
+        assert bidi_ends_at_once(.ReadFails)
+    }
+}
+
+/// Runs pairs of copies that never wait, over and over. Returns 0 once it is cancelled.
+priv fn bidi_hog() -> u64 needs { std.tasks.Tasks } {
+    loop {
+        let how = bidi_pair(.Works, .Works)
+        if how == "cancelled" { return 0 }
+        if how != "copied" { return 9999 }
+    }
+}
+
+test "io_copy_bidirectional: copy_bidirectional_is_cooperative" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let winner = race {
+            bidi_hog(),
+            1u64,
+        }
+        assert winner == 1
+    }
+}
+
+test "io_copy_bidirectional: retry_on_io_interrupted" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let from_a = myaku.testkit.Script.new()
+        from_a.fail()
+        from_a.read("ab")
+        let to_a = myaku.testkit.Script.new()
+        to_a.fail()
+        to_a.write("cd")
+        let from_b = myaku.testkit.Script.new()
+        from_b.fail()
+        from_b.read("cd")
+        let to_b = myaku.testkit.Script.new()
+        to_b.fail()
+        to_b.write("ab")
+        let w = myaku.io.TwoWay.new()
+        let failures: u64 = 0
+        while !w.is_done() && failures < 10 {
+            let _: Option<(u64, u64)> = try w.run(
+                { buf, max => .Some(from_a.play_read(mut buf, max)?) }, { data => bidi_write(mut to_a, data)? }, { => () },
+                { buf, max => .Some(from_b.play_read(mut buf, max)?) }, { data => bidi_write(mut to_b, data)? }, { => () },
+                { on => bidi_wait(on.ready)? },
+            )
+            if !w.is_done() { failures += 1 }
+        }
+        let (there, back) = w.copied()
+        assert failures == 4 && there == 2 && back == 2
+        assert from_a.is_done() && to_a.is_done() && from_b.is_done() && to_b.is_done()
+    }
+}

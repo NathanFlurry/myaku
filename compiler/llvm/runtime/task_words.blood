@@ -1,0 +1,56 @@
+/// The thread-locals of the compiler that belong to a stackful task, for the switch of `std.tasks.FiberTasks`.
+///
+/// `std` cannot name them: they are the emitted code's own. So the runtime unit defines one function that saves
+/// them for the task that leaves and loads those of the next one, and puts its address into the runtime's root
+/// block at [[TASK_WORDS_ROOT]]. A program from a compiler without this file keeps `0` there, and `std` then
+/// switches what it can name itself. That is why it is an address in the block and no symbol: `std` would not
+/// link with such a compiler.
+namespace compiler;
+
+/// Where the root block keeps the address: a word only Darwin uses. `std/rt/fiber.blood` reads it there.
+pub const TASK_WORDS_ROOT: u64 = std.rt.ROOT_ULOCK_FP
+
+/// Whether a runtime unit for `target` has the function. Stackful tasks run on x86-64 Linux only.
+pub fn has_task_words(target: LlvmTarget) -> bool { target is LlvmTarget.X86_64Linux }
+
+/// A heap copy of the trap a task is handling: its code, then the text of [[EXPORT_ERR_BYTES]] at 16.
+priv const TASK_TRAP_BYTES: u64 = 16 + EXPORT_ERR_BYTES
+
+/// `i64 @blood_rt_task_words(i64 save, i64 load)`: six words each, `0` for none. Answers `1` while a drop of this
+/// thread drains, whose list stays with the thread: such a task must not move.
+///
+/// 0. `@__blood_steps_left`, the step budget of the block the task runs
+/// 1. `@__blood_export_jmp`, 2. `@__blood_export_frame`, 3. `@__blood_ctx_restore_head`,
+/// 4. `@__blood_stack_cap_head`: chains on the task's stack, in images with `exports`
+/// 5. `0`, or a copy of `@__blood_trap_code` and `@__blood_export_err` while the task handles a trap
+///    (`@__blood_in_trap`): the unwind joins scopes, which may wait. Rare, so the copy is on the heap.
+pub fn push_task_words(mut out: str, link: str, exports: bool) {
+    let cells: Vec<str> = if exports {
+        ["@__blood_export_jmp", "@__blood_export_frame", "@__blood_ctx_restore_head", "@__blood_stack_cap_head"]
+    } else { [] }
+    out.push("define ${link}i64 @blood_rt_task_words(i64 %save, i64 %load) noinline nounwind #0 {\nentry:\n")
+    out.push("  %dp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_draining)\n  %d = load i1, ptr %dp, align 1\n  %dz = zext i1 %d to i64\n  %no_save = icmp eq i64 %save, 0\n  br i1 %no_save, label %saved, label %save_it\nsave_it:\n  %s = inttoptr i64 %save to ptr\n")
+    out.push("  %slp = call ptr @llvm.threadlocal.address.p0(ptr @$STEPS_LEFT_GLOBAL)\n  %sl = load i64, ptr %slp, align 8\n  store i64 %sl, ptr %s, align 8\n")
+    for k in 0..cells.len() {
+        let sym = cells[k]
+        let w = k + 1
+        out.push("  %sp$w = call ptr @llvm.threadlocal.address.p0(ptr $sym)\n  %sv$w = load i64, ptr %sp$w, align 8\n  %sq$w = getelementptr inbounds i64, ptr %s, i64 $w\n  store i64 %sv$w, ptr %sq$w, align 8\n")
+    }
+    if exports {
+        out.push("  %s5 = getelementptr inbounds i64, ptr %s, i64 5\n  store i64 0, ptr %s5, align 8\n  %itp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_in_trap)\n  %it = load i8, ptr %itp, align 1\n  %idle = icmp eq i8 %it, 0\n  br i1 %idle, label %saved, label %save_trap\nsave_trap:\n")
+        out.push("  %b = call ptr @malloc(i64 $TASK_TRAP_BYTES)\n  %oom = icmp eq ptr %b, null\n  br i1 %oom, label %die, label %copy\ndie:\n  call void @_exit(i32 101)\n  unreachable\ncopy:\n")
+        out.push("  %stp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_trap_code)\n  %st = load i32, ptr %stp, align 4\n  store i32 %st, ptr %b, align 4\n  %bt = getelementptr inbounds i8, ptr %b, i64 16\n  %sep = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_err)\n  call void @llvm.memcpy.p0.p0.i64(ptr align 8 %bt, ptr align 8 %sep, i64 $EXPORT_ERR_BYTES, i1 false)\n  %bi = ptrtoint ptr %b to i64\n  store i64 %bi, ptr %s5, align 8\n")
+    }
+    out.push("  br label %saved\nsaved:\n  %no_load = icmp eq i64 %load, 0\n  br i1 %no_load, label %done, label %load_it\nload_it:\n  %l = inttoptr i64 %load to ptr\n")
+    out.push("  %lsl = load i64, ptr %l, align 8\n  %lslp = call ptr @llvm.threadlocal.address.p0(ptr @$STEPS_LEFT_GLOBAL)\n  store i64 %lsl, ptr %lslp, align 8\n")
+    for k in 0..cells.len() {
+        let sym = cells[k]
+        let w = k + 1
+        out.push("  %lq$w = getelementptr inbounds i64, ptr %l, i64 $w\n  %lv$w = load i64, ptr %lq$w, align 8\n  %lp$w = call ptr @llvm.threadlocal.address.p0(ptr $sym)\n  store i64 %lv$w, ptr %lp$w, align 8\n")
+    }
+    if exports {
+        out.push("  %l5 = getelementptr inbounds i64, ptr %l, i64 5\n  %lt = load i64, ptr %l5, align 8\n  %calm = icmp eq i64 %lt, 0\n  %litv = select i1 %calm, i8 0, i8 1\n  %litp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_in_trap)\n  store i8 %litv, ptr %litp, align 1\n  br i1 %calm, label %done, label %load_trap\nload_trap:\n")
+        out.push("  %c = inttoptr i64 %lt to ptr\n  %cc = load i32, ptr %c, align 4\n  %ltp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_trap_code)\n  store i32 %cc, ptr %ltp, align 4\n  %ct = getelementptr inbounds i8, ptr %c, i64 16\n  %lep = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_err)\n  call void @llvm.memcpy.p0.p0.i64(ptr align 8 %lep, ptr align 8 %ct, i64 $EXPORT_ERR_BYTES, i1 false)\n  store i64 0, ptr %l5, align 8\n  call void @free(ptr %c)\n")
+    }
+    out.push("  br label %done\ndone:\n  ret i64 %dz\n}\n")
+}

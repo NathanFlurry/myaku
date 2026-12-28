@@ -301,6 +301,23 @@ impl Model<u8, u8> for LinTestNoInit {
     fn step(_m: Self, _s: u8, _a: u8) -> Option<u8> { Option.None }
 }
 
+test "internal lasso_lifts takes an empty cycle only where no legal step comes from inside" {
+    let by_itself = verify.tests.Arc { from: 0u8, to: 1u8, tag: 0u8 }
+    let from_outside = verify.tests.Arc { from: 0u8, to: 1u8, tag: 1u8 }
+    let stops: Lasso<verify.tests.Hop> = Lasso { stem: [], cycle: [] }
+    let start = verify.tests.Node { at: 0u8 }
+    let orders: Vec<Vec<verify.tests.Arc>> = [[by_itself, from_outside], [from_outside, by_itself]]
+    for arcs in orders {
+        let moves = verify.tests.GraphModel { arcs: arcs.clone(), p: 0u64, q: 0u64, outside: 2u64 }
+        assert !lasso_lifts<verify.tests.GraphModel, verify.tests.Node, verify.tests.Hop>(moves, start, stops)
+        let waits = verify.tests.GraphModel { arcs: arcs.clone(), p: 0u64, q: 0u64, outside: 3u64 }
+        assert lasso_lifts<verify.tests.GraphModel, verify.tests.Node, verify.tests.Hop>(waits, start, stops)
+        // The step from inside is offered and never legal.
+        let refuses = verify.tests.GraphModel { arcs: arcs.clone(), p: 0u64, q: 0u64, outside: 2u64, refused: 1u64 }
+        assert lasso_lifts<verify.tests.GraphModel, verify.tests.Node, verify.tests.Hop>(refuses, start, stops)
+    }
+}
+
 test "HistoryJudge rejects budget exhaustion so campaign excludes it and shrink cannot adopt it" {
     let pair: Vec<Call<LinTestAdd>> = [
         Call.completed<LinTestAdd>(0u16, 0u64, 1u64, 0u64, LinTestAdd { got: 0u64 }),

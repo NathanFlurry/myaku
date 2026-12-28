@@ -1,0 +1,460 @@
+/// Small faults of the scheduler: a wake for a scheduler that has stopped, a deadline's job that waits, a loop of forks
+/// that never gives way, a thread that looks at a word for ever, a wake for a thread that C made, and the clock that
+/// every wait goes by.
+namespace std.rt
+
+/// A thread of its own, as C makes them: the pool does not know it, and it has no scheduler.
+@target(os = "linux")
+priv shareable extern service SmallThreadSys {
+    @c_symbol("blood_rt_small_test_thread") fn entry() -> std.ffi.CFn<u64>;
+    fn run_job(code: u64, env: u64) = "blood_rt_run_job";
+}
+
+priv fn small_job_parts(job: || -> ()) -> (u64, u64, u64) = @intrinsic("rt_job_parts")
+
+/// Runs the job whose words are at `at` and then makes the word behind them 1.
+@c_fn("blood_rt_small_test_thread")
+pub fn small_thread_entry(at: u64) -> u64 {
+    if at == 0 { return 0 }
+    provide { ThreadSys } { ThreadSys.thread_init() }
+    provide { SmallThreadSys } { SmallThreadSys.run_job(rt_load_u64(at, 0), rt_load_u64(at, 8)) }
+    std.rt.atomic_store_at<u64>(at + 16, 1, std.sync.Ordering.SeqCst)
+    0
+}
+
+/// Runs `body` while a thread of its own runs `job`, and waits for both.
+priv fn small_beside(job: || -> (), body: || -> ()) {
+    let (code, env, _) = small_job_parts(job)
+    let at = rt_alloc_host(24)
+    rt_store_u64(at, 0, code)
+    rt_store_u64(at, 8, env)
+    rt_store_u64(at, 16, 0)
+    let attr_a = rt_alloc(THREAD_ATTR_BYTES)
+    let attr = thread_ptr(attr_a)
+    assert at != 0 && attr_a != 0 && provide { ThreadAttrSys } { ThreadAttrSys.init(attr) } == 0
+    assert pool_posix_create_and_commit(attr_a, provide { SmallThreadSys } { SmallThreadSys.entry() }.raw(), at, 0, 0, 0)
+    provide { ThreadAttrSys } { ThreadAttrSys.destroy(attr) }
+    rt_free(attr_a)
+    body()
+    while std.rt.atomic_load_at<u64>(at + 16, std.sync.Ordering.SeqCst) == 0 { small_nap(1) }
+    rt_free_host(at)
+}
+
+/// Stops the calling thread, and not only its task, for `ms`.
+priv fn small_nap(ms: u64) {
+    let word = std.sync.Atomic.new(0u64)
+    std.rt.park_u32_timeout_raw(atomic_addr<u64>(word), 0, ms * 1_000_000)
+}
+
+/// What the machine's clock says, whatever the clock of the waits does.
+priv fn small_now() -> u64 { rt_clock_ns(1).to_u64() }
+
+/// How long this thread has computed, in ns.
+priv fn small_cpu() -> u64 { rt_clock_ns(3).to_u64() }
+
+priv fn small_ms_since(from: u64) -> u64 { small_now().saturating_sub(from) / 1_000_000 }
+
+priv fn small_get(a: std.sync.Atomic<u64>) -> u64 { a.load(std.sync.Ordering.SeqCst) }
+
+/// Runs `body` in a scope of cheap tasks, where there are any.
+priv fn small_scope(body: || -> ()) {
+    if !fiber_supported() { return }
+    provide { std.tasks.Tasks = std.tasks.FiberTasks } { scope { body() } }
+}
+
+test "a poll wake that met a scheduler whose scope had closed does not swallow the next one" {
+    small_scope(|| -> () {
+        let closed = std.sync.Atomic.new(0u64)
+        small_beside(|| -> () {
+            provide { std.tasks.Tasks = std.tasks.FiberTasks } { scope { closed.store(tls_get(TLS_DET_SCHED), std.sync.Ordering.SeqCst) } }
+        }, || -> () {})
+        let own = fiber_sched_here()
+        let task = fiber_sched_task()
+        assert small_get(closed) != 0 && small_get(closed) != own
+        // What a wake finds that comes while that scope closes.
+        fb_set(task, FB_SCHED, small_get(closed))
+        fiber_poll_post(0, task)
+        fb_set(task, FB_SCHED, own)
+        let _ = det_sched_dispatch(FIBER_OP_POLL_FD, own, 0xFFFF_FFFF, 1, 1_000_000)
+        let from = small_now()
+        small_beside(|| -> () { small_nap(50); fiber_poll_wake(task) }, || -> () {
+            let _ = det_sched_dispatch(FIBER_OP_POLL_FD, own, 0xFFFF_FFFF, 1, 3_000_000_000)
+        })
+        assert small_ms_since(from) < 1_500
+    })
+}
+
+/// Adds a deadline in `ms` whose job is `job`. The caller removes it before what `job` uses goes.
+priv fn small_deadline(ms: u64, job: || -> ()) -> u64 {
+    let (code, env, _) = small_job_parts(job)
+    fiber_deadline_add(monotonic_ns() + ms * 1_000_000, code, env)
+}
+
+test "a deadline's job that waits holds up no other deadline of its core" {
+    small_scope(|| -> () {
+        let gate = std.sync.Latch.new(1)
+        let slow = std.sync.Atomic.new(0u64)
+        let ran = std.sync.Atomic.new(0u64)
+        let from = small_now()
+        // Five that wait, and so five times in the way of what comes after.
+        let waits: std.Vec<u64> = [small_deadline(5, || -> () { gate.wait(); let _ = slow.fetch_add(1, std.sync.Ordering.SeqCst) }) for _ in 0..5u64]
+        let quick: std.Vec<u64> = [small_deadline(6, || -> () { let _ = ran.fetch_add(1, std.sync.Ordering.SeqCst) }) for _ in 0..100u64]
+        while small_get(ran) < 100 && small_ms_since(from) < 2_000 { let _ = det_sched_dispatch(DET_OP_SLEEP, det_sched_slot(), 1_000_000, 0, 0) }
+        let (done, over) = (small_get(ran), small_get(slow))
+        gate.count_down()
+        for b in waits { fiber_deadline_remove(b) }
+        for b in quick { fiber_deadline_remove(b) }
+        assert done == 100 && over == 0
+        assert small_get(slow) == 5
+    })
+}
+
+test "the tasks that ran the jobs of deadlines end when another has taken their place" {
+    small_scope(|| -> () {
+        let s = fiber_sched_here()
+        let before = fb_get(s, FS_STACKS)
+        let met = std.sync.Atomic.new(0u64)
+        for _ in 0..200u64 {
+            let gate = std.sync.Latch.new(1)
+            let both = std.sync.Latch.new(2)
+            // The first ends only once the second has run, so a second task has to run that one.
+            let first = small_deadline(0, || -> () { gate.wait(); both.count_down() })
+            let next = small_deadline(0, || -> () { let _ = met.fetch_add(1, std.sync.Ordering.SeqCst); gate.count_down(); both.count_down() })
+            // Removing one that has not come yet would run neither.
+            both.wait()
+            fiber_deadline_remove(first)
+            fiber_deadline_remove(next)
+        }
+        assert small_get(met) == 200
+        assert fb_get(s, FS_STACKS) - before <= 4
+    })
+}
+
+priv fn small_sleep(ns: u64) { let _ = det_sched_dispatch(DET_OP_SLEEP, det_sched_slot(), ns, 0, 0) }
+
+test "a thousand short jobs due at one moment need one task" {
+    small_scope(|| -> () {
+        let s = fiber_sched_here()
+        let ran = std.sync.Atomic.new(0u64)
+        let last = std.sync.Atomic.new(0u64)
+        let changes = std.sync.Atomic.new(0u64)
+        // Giving way is no wait: the scheduler looks at the list during every job, and the job is ready each time.
+        let blocks: std.Vec<u64> = [small_deadline(1, || -> () {
+            fiber_yield_now()
+            let task = fiber_sched_task()
+            if last.swap(task, std.sync.Ordering.SeqCst) != task { let _ = changes.fetch_add(1, std.sync.Ordering.SeqCst) }
+            let _ = ran.fetch_add(1, std.sync.Ordering.SeqCst)
+        }) for _ in 0..1_000u64]
+        let first = fb_get(s, FS_DUE_TASK)
+        while small_get(ran) < 1_000 { small_sleep(100_000) }
+        for b in blocks { fiber_deadline_remove(b) }
+        assert small_get(changes) == 1
+        assert small_get(last) == first && fb_get(s, FS_DUE_TASK) == first
+    })
+}
+
+/// Walks the list of tasks whose pages `s` looks at. Answers how many it holds, at most 10,000, and how many of them do
+/// not point back at the one before or are not marked as on it.
+priv fn small_ran_list(s: u64) -> (u64, u64) {
+    std.rt.mutex_lock_raw(s + FS_RAN_LOCK)
+    let n = 0u64
+    let bad = 0u64
+    let prev = 0u64
+    let f = fb_get(s, FS_RAN)
+    while f != 0 && n < 10_000 {
+        if fb_get(f, FB_LPREV) != prev || fb_get(f, FB_RAN) == 0 || fb_get(f, FB_RAN_ON) != s { bad += 1 }
+        prev = f
+        f = fb_get(f, FB_LNEXT)
+        n += 1
+    }
+    std.rt.mutex_unlock_raw(s + FS_RAN_LOCK)
+    (n, bad)
+}
+
+/// Forks a task that waits for `gate`, and lets it run up to there.
+priv fn small_waiter(word: u64, gate: std.sync.Latch, up: std.sync.Atomic<u64>) {
+    let want = small_get(up) + 1
+    let (code, env, pay) = small_job_parts(|| -> () { let _ = up.fetch_add(1, std.sync.Ordering.SeqCst); gate.wait() })
+    let _ = fiber_fork(word, code, env, pay)
+    while small_get(up) < want { small_sleep(10_000) }
+}
+
+test "a task that ran deadlines leaves the list of tasks to look at whole when it ends" {
+    small_scope(|| -> () {
+        let s = fiber_sched_here()
+        let up = std.sync.Atomic.new(0u64)
+        let live = std.sync.Atomic.new(4u64)
+        let word = atomic_addr<u64>(live)
+        let ran = std.sync.Atomic.new(0u64)
+        let (a, x, b, c) = (std.sync.Latch.new(1), std.sync.Latch.new(1), std.sync.Latch.new(1), std.sync.Latch.new(1))
+        let (gate, gate2) = (std.sync.Latch.new(1), std.sync.Latch.new(1))
+        // On the list in this order, the last one first.
+        small_waiter(word, a, up)
+        small_waiter(word, x, up)
+        small_waiter(word, b, up)
+        let first = small_deadline(0, || -> () { gate.wait() })
+        small_sleep(2_000_000)
+        // The one in the middle ends, and the second task for deadlines takes its stack.
+        x.count_down()
+        while small_get(live) != 3 { small_sleep(10_000) }
+        let second = small_deadline(0, || -> () { gate2.wait() })
+        small_sleep(2_000_000)
+        // Its old neighbour ends as well, and a new task takes that stack.
+        a.count_down()
+        while small_get(live) != 2 { small_sleep(10_000) }
+        small_waiter(word, c, up)
+        let next = small_deadline(0, || -> () { let _ = ran.fetch_add(1, std.sync.Ordering.SeqCst) })
+        while small_get(ran) == 0 { small_sleep(10_000) }
+        gate2.count_down()
+        gate.count_down()
+        for d in [first, second, next] { fiber_deadline_remove(d) }
+        small_sleep(1_000_000)
+        let (n, bad) = small_ran_list(s)
+        c.count_down()
+        b.count_down()
+        while small_get(live) != 0 { small_sleep(10_000) }
+        assert n < 10_000
+        assert bad == 0
+    })
+}
+
+test "a deadline due behind a job that waits asks for no stack where the host has none" {
+    small_scope(|| -> () {
+        let maps = fiber_stacks_mapped() * 2 + 80
+        fiber_stacks_room_test(maps)
+        defer { fiber_stacks_room_test(0) }
+        let gate = std.sync.Latch.new(1)
+        let ran = std.sync.Atomic.new(0u64)
+        let live = std.sync.Atomic.new(0u64)
+        let word = atomic_addr<u64>(live)
+        let first = small_deadline(1, || -> () { gate.wait(); let _ = ran.fetch_add(1, std.sync.Ordering.SeqCst) })
+        // Asks for room before each fork, as a caller should. Where guards cost no maps the room is larger than `maps`.
+        let (code, env, pay) = small_job_parts(|| -> () { gate.wait() })
+        while det_sched_dispatch(FIBER_OP_ROOM, det_sched_slot(), 0, 0, 0) > 0 && (fiber_stacks_mapped() + 2) * 2 <= maps {
+            let _ = live.fetch_add(1, std.sync.Ordering.SeqCst)
+            let _ = fiber_fork(word, code, env, pay)
+        }
+        let more: std.Vec<u64> = [small_deadline(1, || -> () { gate.wait(); let _ = ran.fetch_add(1, std.sync.Ordering.SeqCst) }) for _ in 0..60u64]
+        small_sleep(20_000_000)
+        let early = small_get(ran)
+        gate.count_down()
+        while small_get(live) != 0 || small_get(ran) != 61 { small_sleep(100_000) }
+        fiber_deadline_remove(first)
+        for b in more { fiber_deadline_remove(b) }
+        assert early == 0
+    })
+}
+
+test "a scheduler that runs its first task where the host has no stack left goes without the look at unused stacks" {
+    small_scope(|| -> () {
+        let s = fiber_sched_here()
+        let up = std.sync.Atomic.new(0u64)
+        let live = std.sync.Atomic.new(0u64)
+        let word = atomic_addr<u64>(live)
+        let gate = std.sync.Latch.new(1)
+        let maps = fiber_stacks_mapped() * 2 + 12
+        fiber_stacks_room_test(maps)
+        defer { fiber_stacks_room_test(0) }
+        // Forked and not run yet: the last stack is gone before any scheduler has run a task and looks after its stacks.
+        let (code, env, pay) = small_job_parts(|| -> () { let _ = up.fetch_add(1, std.sync.Ordering.SeqCst); gate.wait() })
+        while (fiber_stacks_mapped() + 1) * 2 <= maps {
+            let _ = live.fetch_add(1, std.sync.Ordering.SeqCst)
+            let _ = fiber_fork(word, code, env, pay)
+        }
+        let n = small_get(live)
+        small_sleep(20_000_000)
+        let without = fb_get(s, FS_KEEPER) == 0
+        let ran = small_get(up)
+        // With room again the next new task here makes up for it, though the list of waiting tasks never was empty.
+        fiber_stacks_room_test(0)
+        for _ in 0..1_000u64 {
+            if fb_get(s, FS_KEEPER) != 0 { break }
+            let _ = live.fetch_add(1, std.sync.Ordering.SeqCst)
+            let _ = fiber_fork(word, code, env, pay)
+            small_sleep(10_000)
+        }
+        let kept = fb_get(s, FS_KEEPER) != 0
+        gate.count_down()
+        while small_get(live) != 0 { small_sleep(10_000) }
+        assert n > 1 && ran == n
+        assert without
+        assert kept
+    })
+}
+
+/// Forks `n` tasks that end at once from one loop, beside a task that only gives way; with `far` as the members of a task
+/// set are forked. Answers how often that one had a turn, the most forks between two of them, the longest time between two
+/// in us, and how often the loop used up its budget and gave way.
+priv fn small_fork_loop(n: u64, far: bool) -> (u64, u64, u64, u64) {
+    let spent = std.sync.Atomic.new(0u64)
+    let forks = std.sync.Atomic.new(0u64)
+    let most = std.sync.Atomic.new(0u64)
+    let longest = std.sync.Atomic.new(0u64)
+    let turns = std.sync.Atomic.new(0u64)
+    let live = std.sync.Atomic.new(n + 1)
+    small_scope(|| -> () {
+        let home = fiber_sched_here()
+        let (code, env, pay) = small_job_parts(|| -> () {
+            let at = 0u64
+            let last = small_now()
+            while small_get(forks) < n {
+                let (seen, now) = (small_get(forks), small_now())
+                if now - last > small_get(longest) { longest.store(now - last, std.sync.Ordering.SeqCst) }
+                let _ = turns.fetch_add(1, std.sync.Ordering.SeqCst)
+                if seen - at > small_get(most) { most.store(seen - at, std.sync.Ordering.SeqCst) }
+                at = seen
+                last = now
+                fiber_yield_now()
+            }
+        })
+        let word = atomic_addr<u64>(live)
+        let _ = fiber_fork(word, code, env, pay)
+        fiber_yield_now()
+        let (code, env, pay) = small_job_parts(|| -> () {})
+        let before = fb_get(home, FS_BUDGET_YIELDS)
+        for _ in 0..n {
+            if far { fiber_fork_far(word, code, env, pay, 0, false) } else { let _ = fiber_fork(word, code, env, pay) }
+            let _ = forks.fetch_add(1, std.sync.Ordering.SeqCst)
+        }
+        spent.store(fb_get(home, FS_BUDGET_YIELDS) - before, std.sync.Ordering.SeqCst)
+        loop {
+            let left = small_get(live)
+            if left == 0 { break }
+            park_point(word, left.to_u32(), .None)
+        }
+    })
+    (small_get(turns), small_get(most), small_get(longest) / 1_000, small_get(spent))
+}
+
+test "a task that forks in a loop gives way" {
+    if !fiber_supported() { return }
+    for far in [false, true] {
+        let (turns, most, longest, spent) = small_fork_loop(100_000, far)
+        let _ = longest
+        assert spent >= 400
+        assert turns > 100
+        // With more schedulers the neighbour may be on its way to another one, or there: its turns say nothing of the loop.
+        if fiber_workers() == 1 { assert most <= 256 }
+    }
+}
+
+test "a thread that waits for another's registration of a descriptor sleeps" {
+    small_scope(|| -> () {
+        let s = fiber_sched_here()
+        if !fiber_io_open(s) { fiber_io_start(s) }
+        // The number of a descriptor that nobody has.
+        let e = fiber_fd_entry(900)
+        let from = small_cpu()
+        fb_set(e, FD_STATE, FD_WATCHING)
+        small_beside(|| -> () { small_nap(300); std.rt.atomic_store_at<u64>(e + FD_STATE, 0, std.sync.Ordering.SeqCst) }, || -> () {
+            let _ = fiber_fd_watch(s, 900, e)
+        })
+        let watch = small_cpu() - from
+        let word = std.sync.Atomic.new(0u64)
+        let claim = atomic_addr<u64>(word)
+        fb_set(e, FD_CLAIM, claim | 1)
+        small_beside(|| -> () { small_nap(300); std.rt.atomic_store_at<u64>(e + FD_CLAIM, claim, std.sync.Ordering.SeqCst) }, || -> () {
+            fiber_fd_unlink_on(900, claim)
+        })
+        let unlink = small_cpu() - from - watch
+        assert fb_get(e, FD_CLAIM) == 0
+        assert watch < 150_000_000
+        assert unlink < 150_000_000
+    })
+}
+
+test "a cheap task wakes a thread that C made, in a process without a thread pool" {
+    small_scope(|| -> () {
+        // What a process looks like in which nothing has used the pool.
+        let pool = std.rt.atomic_swap_at<u64>(root_at(ROOT_POOL_PAGE), 0, std.sync.Ordering.SeqCst)
+        let words = std.sync.Atomic.new(0u64)
+        let at = atomic_addr<u64>(words)
+        let heard = std.sync.Atomic.new(0u64)
+        for all in [false, true] {
+            words.store(0, std.sync.Ordering.SeqCst)
+            heard.store(0, std.sync.Ordering.SeqCst)
+            let from = small_now()
+            small_beside(|| -> () {
+                while small_get(words) == 0 { park_point(at, 0, .None) }
+                heard.store(small_ms_since(from), std.sync.Ordering.SeqCst)
+            }, || -> () {
+                small_nap(50)
+                words.store(1, std.sync.Ordering.SeqCst)
+                if all { std.rt.wake_all_u32(at) } else { std.rt.wake_one_u32(at) }
+                small_nap(1_000)
+                // So that a thread nobody woke ends too.
+                std.rt.wake_all_u32_raw(at)
+            })
+            assert small_get(heard) < 900
+        }
+        std.rt.atomic_store_at<u64>(root_at(ROOT_POOL_PAGE), pool, std.sync.Ordering.SeqCst)
+    })
+}
+
+/// Whether `wait`, which is to last 50 ms, lasts 50 to 250 ms. Three tries, for a machine that is busy: only too long is
+/// tried again.
+priv fn small_lasts(wait: || -> ()) -> bool {
+    for _ in 0..3u64 {
+        let from = small_now()
+        wait()
+        let took = small_now() - from
+        if took < 50_000_000 { return false }
+        if took <= 250_000_000 { return true }
+    }
+    false
+}
+
+/// Every kind of timed wait of std, on a machine that has slept for an hour: a deadline made on one clock and compared on
+/// another would come an hour late, or at once.
+priv fn small_waits() {
+    let ms: u64 = 1_000_000
+    let sem = std.sync.Semaphore.new(0)
+    let latch = std.sync.Latch.new(1)
+    let flag = std.sync.WaitFlag.new()
+    let word = std.sync.Atomic.new(0u64)
+    let at = atomic_addr<u64>(word)
+    assert small_lasts() { let _ = sem.acquire_timeout(1, std.time.millis(50)) }
+    assert small_lasts() { let _ = latch.wait_timeout(std.time.millis(50)) }
+    assert small_lasts() { let _ = flag.wait_timeout(50 * ms) }
+    assert small_lasts() { let _ = flag.wait_cancel(.Some(50 * ms)) }
+    assert small_lasts() { park_point(at, 0, .Some(50 * ms)) }
+    assert small_lasts() { park_u32_timeout(at, 0, 50 * ms) }
+}
+
+/// The deadline of a `wait_any`, and a timer among its sources.
+priv fn small_any_lasts() -> bool {
+    provide { std.sys.Poll.Test } {
+        let s = std.sync.IoSlot.new()
+        let ok = small_lasts() { let _ = std.sync.wait_any(mut s, [], .Some(std.sync.wait_clock_ns() + 50_000_000)) ?? .None }
+            && small_lasts() { let t = s.timer(std.sync.wait_clock_ns() + 50_000_000); let _ = std.sync.wait_any(mut s, [t], .None) ?? .None }
+        let closed = try std.sync.IoSlot.close(move s)
+        ok && closed.is_ok()
+    }
+}
+
+priv fn small_recv_lasts() -> bool {
+    let ch = std.sync.Channel.new<u64>(1)
+    let ok = small_lasts() { let _ = ch.recv_timeout(50_000_000) }
+    std.sync.Channel.release(move ch)
+    ok
+}
+
+test "every timed wait goes by one clock, on a machine that has slept" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        fiber_boot_ahead(3_600_000_000_000)
+        // Without this the rest would pass with a switch that does nothing.
+        let plain = small_now()
+        assert monotonic_ns() - plain >= 3_600_000_000_000 && std.perf.now_ns() - plain >= 3_600_000_000_000
+        scope {
+            assert small_lasts() { let _ = try std.tasks.sleep(std.time.millis(50)) }
+            assert small_lasts() { let _ = std.tasks.with_deadline(std.sync.wait_clock_ns() + 50_000_000) { try std.tasks.sleep(std.time.seconds(5)) } }
+            assert small_lasts() { std.sys.Clock.sleep(std.time.millis(50)) }
+            let here = fiber_sched_here()
+            if here != 0 { assert small_lasts() { let _ = det_sched_dispatch(FIBER_OP_POLL_FD, here, 0xFFFF_FFFF, 1, 50_000_000) } }
+            small_waits()
+            assert small_recv_lasts()
+            assert small_any_lasts()
+        }
+        fiber_boot_ahead(0)
+    }
+}

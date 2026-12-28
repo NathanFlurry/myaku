@@ -806,6 +806,86 @@ fn k2_has_group_reported_issue(issues: [blood.query.QueryIssue]) -> bool {
     false
 }
 
+/// Whether a check, clean or not, answered `product` with `facet`: a product that reaches refused
+/// code has no answer. A fault while the answer is read counts as "not answered" too, and both callers
+/// then report the test as refused: it never passes on an answer nobody could read.
+fn k2_root_answered(mut cs: blood.query.QuerySession, product: blood_core.Product, facet: blood_core.Facet) -> bool needs { std.sys.Fs } {
+    let answer = try { cs.output_digest(product, facet)? } catch { _ => return false }
+    answer is .Some(_)
+}
+
+/// What each refused test `ids[i]` reports out of one check that refused several: its own mistake,
+/// else the refused definitions it reaches, else every cause of the check. Asking each test alone
+/// would say the same at the price of one check a test.
+fn k2_root_refusals(mut disk: blood.drive_core.Disk, owner: blood.store_v2.Session, pin: blood_core.PublishFence, mut cs: blood.query.QuerySession, mut h: K2TestHost, ids: Vec<blood_core.DefId>) -> Vec<str> needs { std.os.Libc, std.sys.Fs } {
+    let all = k2_dirty_choice_refusal(mut disk, owner, pin, mut cs, mut h)
+    let causes = blood.query.reported_issues(cs.result.issues.view_of())
+    let causes_of = Map.new<blood_core.DefId, Vec<u64>>()
+    for i in 0..causes.len() {
+        if causes[i].member_id() is .Some(id) { causes_of.push_entry<blood_core.DefId, u64>(id, i) }
+    }
+    if causes_of.len() <= 1 { return [all.clone() for _ in ids] }
+    let contexts = query_issue_contexts(mut cs, h.sites)
+    let callers = k2_callers_of_causes(mut cs, ids, causes_of)
+    let found: Map<blood_core.DefId, Vec<u64>> = Map.new()
+    for bad in causes_of.keys_view() {
+        let .Some(rows) = causes_of.get_view(bad) else { continue }
+        let seen = Set.new<blood_core.DefId>()
+        let work: Vec<blood_core.DefId> = [bad]
+        while work.len() > 0 {
+            let id = work.pop() ?? break
+            if !seen.insert(id) { continue }
+            for row in rows.view_of() { found.push_entry<blood_core.DefId, u64>(id, row) }
+            if callers.get_view(id) is .Some(up) { for c in up.view_of() { work.push(c) } }
+        }
+    }
+    let out: Vec<str> = Vec.with_capacity(ids.len())
+    for id in ids {
+        let .Some(rows) = found.get_view(id) else { out.push(all.clone()); continue }
+        let own: Vec<blood.query.QueryIssue> = [causes[row].clone() for row in rows.view_of()]
+        out.push(match qv2_messages(own.view_of(), contexts) {
+            .Some(lines) => std.text.join(lines, "\n")
+            .None => all.clone()
+        })
+    }
+    out
+}
+
+/// Callers by callee, over everything the refused tests `ids` reach and stopping at each cause. A
+/// checked definition names what it calls. One that is itself held up by a refusal has no checked
+/// body, so its parsed references stand in. `std` holds no cause and is not walked.
+priv fn k2_callers_of_causes(mut cs: blood.query.QuerySession, ids: Vec<blood_core.DefId>, causes_of: Map<blood_core.DefId, Vec<u64>>) -> Map<blood_core.DefId, Vec<blood_core.DefId>> needs { std.sys.Fs } {
+    let callers = Map.new<blood_core.DefId, Vec<blood_core.DefId>>()
+    let seen = Set.new<blood_core.DefId>()
+    let work = ids.clone()
+    while work.len() > 0 {
+        let id = work.pop() ?? break
+        if !seen.insert(id) || causes_of.contains(id) { continue }
+        if cs.binding(id) is .Some(name) && name.pkg == "std" { continue }
+        let raw = try { cs.output_nocache(blood.query.member_product(id, .Check), .TypedCore)? } catch { _ => .None }
+        let edges: Vec<(blood_core.DefId, K2Reason)> = []
+        if raw is .Some(bytes) {
+            let _ = try k2_output_edges(blood_core.Output { facet: .TypedCore, answer: .Ready(bytes.clone()) }, mut edges)
+        } else if cs.form(id) is .Some(body) {
+            for dep in body.slots { edges.push((dep, .TransitiveDef)) }
+        }
+        for (dep, _) in edges {
+            callers.push_entry<blood_core.DefId, blood_core.DefId>(dep, id)
+            work.push(dep)
+        }
+    }
+    callers
+}
+
+/// Say on stderr why the check refused, before anything more is asked: which tests still run may
+/// take a further check or two of a large package, and the reader waits for the cause, not for that.
+priv fn k2_say_cause(why: str, mut h: K2TestHost) {
+    if why == "" || !h.causes_said.insert(why.clone()) { return }
+    provide { std.sys.SystemStdio } {
+        std.sys.Stdio.eprintln("$why\nrefused code: looking for the tests that do not reach it")
+    }
+}
+
 /// Read-only inputs of dirty-cohort isolation; mutable receipt, cache and profile cursors stay explicit.
 priv struct K2DirtyCohortEnv {
     pin: blood_core.PublishFence
@@ -814,15 +894,21 @@ priv struct K2DirtyCohortEnv {
     cold: bool
     root_info: view Map<blood_core.DefId, K2CohortRoot>
     g: view K2LinkCohort
-    already_split_failed: bool
     files_len: u64
 }
 
-/// Isolate clean picks of a dirty cohort when the root-cause diagnostic lives in a shared helper
-/// rather than a test root. A dirty cohort can never seal its canonical full roster, so probing
-/// is restricted strictly to `g.picks`, `<= 1` picked roots go straight to `singleton_picks`,
-/// dirty singleton probes record their refusal in place instead of re-splitting in
-/// `k2_execute_singleton`, and a sole remaining clean probe executes directly without reopening.
+/// Tests asked side by side in one check of a dirty cohort. Each one keeps its own link rows while
+/// the check is open, so a selection of thousands is asked in slices.
+const K2_PROBE_SLICE: u64 = 256
+
+/// Isolate the clean picks of a dirty cohort when the cause lies in a shared helper rather than a
+/// test root. A dirty cohort can never seal its canonical full roster, so only `env.g.picks` are
+/// asked, and `<= 1` picked root goes straight to `singleton_picks`.
+///
+/// One check asks every picked test as a cohort of its own, so its answer says which tests reach
+/// refused code. A dirty check installs nothing, so every further check costs as much as the first:
+/// halving the list took `2 * bad * log(n / bad)` of them, 50 for 60 tests with 6 bad ones, and
+/// minutes without a line on a large package.
 fn k2_resolve_dirty_cohort(
     owner: blood.store_v2.Session,
     base_q: blood.query.QueryRequest,
@@ -853,68 +939,42 @@ fn k2_resolve_dirty_cohort(
         for i in env.g.picks { singleton_picks.push(i) }
         return
     }
-    let work: Vec<Vec<K2CohortRoot>> = []
-    if env.already_split_failed && picked_roots.len() == env.g.roots.len() {
-        let mid = picked_roots.len() / 2
-        work.push([picked_roots[i].clone() for i in mid..picked_roots.len()])
-        work.push([picked_roots[i].clone() for i in 0..mid])
-    } else {
-        work.push(picked_roots)
-    }
     let clean_roots: Vec<K2CohortRoot> = []
     let clean_ids = Set.new<blood_core.DefId>()
     let handled = Set.new<u64>()
-    let ran_clean = false
-    while work.len() > 0 {
-        if r.stopped { return }
-        let slice = work.pop() ?? break
-        if slice.len() == 0 { continue }
-        if !k2_live(owner, env.pin) { return }
-        let probe_g = K2LinkCohort { roots: slice.clone(), picks: [], ..env.g.to_owned() }
-        let opened = try k2_cohort_open_groups(owner, env.pin, base_q, cohort_cache, borrow_dir, env.use_inspect, [probe_g], env.files_len, mut prof, mut phase)
-        match move opened {
-            .Ok((probed, probe_products)) => {
-                defer probed.close()
-                r.exec_checks += probed.result.stats.checks
-                r.exec_producers += probed.result.stats.producers
-                if probed.is_clean() {
-                    let was_empty = clean_roots.len() == 0
-                    for item in slice {
-                        if clean_ids.insert(item.id) { clean_roots.push(item.clone()) }
-                    }
-                    if work.len() == 0 && was_empty {
-                        let clean_picks: Vec<u64> = [i for i in env.g.picks if clean_ids.contains(env.selection.plan.picks[i].id)]
-                        if clean_picks.len() > 0 && k2_live(owner, env.pin) {
-                            let final_g = K2LinkCohort { roots: move slice, picks: clean_picks, ..env.g.to_owned() }
-                            k2_run_cohort_session(mut disk, owner, env.selection, mut probed, [final_g], probe_products, env.cold, mut h, mut r, mut native_memo, env.root_info, mut cohorts, mut singleton_picks, mut prof, mut phase)
-                            ran_clean = true
-                        }
-                        break
-                    }
-                } else if slice.len() == 1 {
-                    if !k2_has_group_reported_issue(probed.result.issues.view_of()) {
-                        let why = k2_dirty_choice_refusal(mut disk, owner, env.pin, mut probed, mut h)
-                        if picks_by_id.get_view(slice[0].id) is .Some(idxs) {
-                            for k in 0..idxs.len() {
-                                let idx = idxs[k]
-                                r.choices[idx].refusal = .Some(why.clone())
-                                let _ = handled.insert(idx)
-                            }
-                        }
-                    }
-                } else {
-                    let bad = k2_non_blocked_members(probed.result.issues.view_of())
-                    let kept: Vec<K2CohortRoot> = [item.clone() for item in slice if !bad.contains(item.id)]
-                    if kept.len() < slice.len() {
-                        if kept.len() > 0 { work.push(kept) }
-                    } else {
-                        let mid = slice.len() / 2
-                        work.push([slice[i].clone() for i in mid..slice.len()])
-                        work.push([slice[i].clone() for i in 0..mid])
-                    }
+    let at: u64 = 0
+    while at < picked_roots.len() {
+        if r.stopped || !k2_live(owner, env.pin) { return }
+        let end = if picked_roots.len() - at > K2_PROBE_SLICE { at + K2_PROBE_SLICE } else { picked_roots.len() }
+        let slice: Vec<K2CohortRoot> = [picked_roots[i].clone() for i in at..end]
+        at = end
+        let alone: Vec<K2LinkCohort> = [K2LinkCohort { roots: [item.clone()], picks: [], ..env.g.to_owned() } for item in slice]
+        let opened = try k2_cohort_open_groups(owner, env.pin, base_q, cohort_cache, borrow_dir, env.use_inspect, alone, env.files_len, mut prof, mut phase)
+        let (probed, products) = match move opened {
+            .Ok(pair) => move pair
+            .Err(_) => continue
+        }
+        defer probed.close()
+        r.exec_checks += probed.result.stats.checks
+        r.exec_producers += probed.result.stats.producers
+        let refused: Vec<blood_core.DefId> = []
+        for i in 0..slice.len() {
+            if probed.is_clean() || k2_root_answered(mut probed, products[i], .TestManifest) {
+                if clean_ids.insert(slice[i].id) { clean_roots.push(slice[i].clone()) }
+            } else { refused.push(slice[i].id) }
+        }
+        // Only a link names a group. It has no source line, so the test is asked alone, where the
+        // message carries the test's own.
+        if refused.len() == 0 || k2_has_group_reported_issue(probed.result.issues.view_of()) { continue }
+        let whys = k2_root_refusals(mut disk, owner, env.pin, mut probed, mut h, refused)
+        for i in 0..refused.len() {
+            if picks_by_id.get_view(refused[i]) is .Some(idxs) {
+                for k in 0..idxs.len() {
+                    let idx = idxs[k]
+                    r.choices[idx].refusal = .Some(whys[i].clone())
+                    let _ = handled.insert(idx)
                 }
             }
-            .Err(_) => ()
         }
     }
     let clean_picks: Vec<u64> = []
@@ -922,7 +982,7 @@ fn k2_resolve_dirty_cohort(
         if clean_ids.contains(env.selection.plan.picks[i].id) { clean_picks.push(i) }
         else if !handled.contains(i) { singleton_picks.push(i) }
     }
-    if ran_clean || r.stopped || clean_picks.len() == 0 || clean_roots.len() == 0 || !k2_live(owner, env.pin) { return }
+    if r.stopped || clean_picks.len() == 0 || clean_roots.len() == 0 || !k2_live(owner, env.pin) { return }
     let final_g = K2LinkCohort { roots: clean_roots, picks: clean_picks.clone(), ..env.g.to_owned() }
     let (cs, products) = try { k2_cohort_open_groups(owner, env.pin, base_q, cohort_cache, borrow_dir, env.use_inspect, [final_g.clone()], env.files_len, mut prof, mut phase)? } catch {
         blood.query.QueryFault.Cache(_)
@@ -1232,7 +1292,8 @@ fn k2_execute_cohort(
             k2_run_cohort_session(mut disk, owner, env.selection, mut cs, groups, products, cold, mut h, mut r, mut native_memo, env.root_info, mut cohorts, mut singleton_picks, mut prof, mut phase)
             break
         }
-        // Fast-drop any broken test root in one retry before falling back to binary split.
+        k2_say_cause(k2_dirty_choice_refusal(mut disk, owner, env.pin, mut cs, mut h), mut h)
+        // Drop the broken test roots and ask once more, before the tests are asked one by one.
         let bad = k2_non_blocked_members(cs.result.issues.view_of())
         let dropped_any = false
         let next_groups: Vec<K2LinkCohort> = Vec.with_capacity(groups.len())
@@ -1257,7 +1318,6 @@ fn k2_execute_cohort(
             continue
         }
         cs.close()
-        let single = next_groups.len() == 1
         for g in next_groups {
             if r.stopped { break }
             let dirty_env = K2DirtyCohortEnv {
@@ -1267,7 +1327,6 @@ fn k2_execute_cohort(
                 cold
                 root_info: env.root_info
                 g
-                already_split_failed: single
                 files_len: env.files_len
             }
             k2_resolve_dirty_cohort(owner, base_q, cohort_cache, borrow_dir, dirty_env, mut disk, mut h, mut r, mut native_memo, mut cohorts, mut singleton_picks, mut prof, mut phase)
@@ -1280,10 +1339,11 @@ fn k2_execute_cohort(
 fn k2_execute_singleton(mut disk: blood.drive_core.Disk, owner: blood.store_v2.Session, pin: blood_core.PublishFence, selection: K2Selection, move q: blood.query.QueryRequest, borrow_ws: bool, mut h: K2TestHost, mut r: K2Receipt, mut native_memo: Map<(str, str), blood.emit.NativeLinkSpec>, root_info: Map<blood_core.DefId, K2CohortRoot>, files_len: u64, pick_indices: Vec<u64>, mut prof: blood.drive_core.RunProfile, mut phase: blood.drive_core.ProfileSpan) needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
     if pick_indices.len() == 0 { return }
     if !(q.mode is .Cold) && !borrow_ws { std.sys.Fs.make_dir_all(q.cache_dir) ?? () }
-    let pending: Vec<(u64, u64)> = [(0, pick_indices.len())]
+    let pending: Vec<Vec<u64>> = [pick_indices.clone()]
     while pending.len() > 0 {
         if r.stopped { break }
-        let (first, end) = pending.pop() ?? break
+        let pick_indices = pending.pop() ?? break
+        let (first, end) = (0u64, pick_indices.len())
         if first == end { continue }
         if !k2_live(owner, pin) { break }
         q.scope = .Roots([blood.query.member_product(selection.plan.picks[pick_indices[k]].id, .Test) for k in first..end])
@@ -1308,11 +1368,26 @@ fn k2_execute_singleton(mut disk: blood.drive_core.Disk, owner: blood.store_v2.S
         if !cs.is_clean() {
             if end == first + 1 {
                 r.choices[pick_indices[first]].refusal = .Some(k2_dirty_choice_refusal(mut disk, owner, pin, mut cs, mut h))
-            } else {
-                let mid = first + (end - first) / 2
-                pending.push((mid, end))
-                pending.push((first, mid))
+                continue
             }
+            k2_say_cause(k2_dirty_choice_refusal(mut disk, owner, pin, mut cs, mut h), mut h)
+            // This check answered every test of the list, refused or not.
+            let clean: Vec<u64> = []
+            let refused: Vec<u64> = []
+            for i in pick_indices {
+                if k2_root_answered(mut cs, blood.query.member_product(selection.plan.picks[i].id, .Test), .Verdict) { clean.push(i) }
+                else { refused.push(i) }
+            }
+            if refused.len() == 0 || k2_has_group_reported_issue(cs.result.issues.view_of()) {
+                // No test is named, so the list is cut. Every part is smaller, so this ends.
+                let mid = end / 2
+                pending.push([pick_indices[k] for k in mid..end])
+                pending.push([pick_indices[k] for k in first..mid])
+                continue
+            }
+            let whys = k2_root_refusals(mut disk, owner, pin, mut cs, mut h, [selection.plan.picks[i].id for i in refused])
+            for k in 0..refused.len() { r.choices[refused[k]].refusal = .Some(whys[k].clone()) }
+            pending.push(clean)
             continue
         }
         let ctx = try { k2_close_inputs(mut cs, q, blood.query.member_product(selection.plan.picks[pick_indices[first]].id, .Test))? } catch {
@@ -1362,7 +1437,7 @@ priv fn k2_build_root_info(roots: [K2TestRoot]) -> Map<blood_core.DefId, K2Cohor
 }
 
 /// QuerySession cannot release products of a dirty group. Split the *pure query*
-/// on rejection, in pick order. A dispatched test never re-enters this worklist.
+/// on rejection into refused and clean tests, in pick order. A dispatched test never re-enters this worklist.
 fn k2_execute(mut disk: blood.drive_core.Disk, owner: blood.store_v2.Session, selection: K2Selection, move q: blood.query.QueryRequest, mut h: K2TestHost, mut r: K2Receipt, mut prof: blood.drive_core.RunProfile, mut phase: blood.drive_core.ProfileSpan) needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
     let pin = selection.plan.fence
     let root_info = k2_build_root_info(selection.roots.view_of())

@@ -1,0 +1,109 @@
+/// The limits the ownership stage stops at, each met by a real walk or solve: the refusal carries
+/// the limit that was met, and the type where the stage knows its slot.
+namespace blood.own;
+
+/// `u64` inside `n` tuples, the outermost last.
+priv fn bl_nest(n: u64) -> blood.Types {
+    let nodes: Vec<blood.TyNode> = [blood.TyNode.Int { signed: false, bits: 64 }]
+    for i in 0..n { nodes.push(blood.TyNode.Tuple { items: [blood.Ordinal.of(i)] }) }
+    blood.Types { nodes }
+}
+
+/// The refusal of one question about the outermost type of `types`, walked from depth 0.
+priv fn bl_walk(types: blood.Types, q: TypeQ) -> Option<blood.Unsupported> {
+    let env = blood.Sigs { slot: [], defs: [], sigs: [], edges: [] }
+    let grants = type_grants(blood.zero_hash(), types, env, [], [])
+    let memo = type_memo_new()
+    let stack: Vec<StackFrame> = [StackFrame { id: 0u32, q: CrossingQ.Portable, guards: 0u32 }]
+    let top: blood.TyId = blood.Ordinal.of(types.nodes.len() - 1)
+    try {
+        let _ = tm_walk_basic(grants, types, env, 7u32, q, mut memo, mut stack, 0u32, top, 0u32, 0u32)?
+        .None
+    } catch { gap => .Some(gap) }
+}
+
+priv fn bl_cross(types: blood.Types) -> Option<blood.Unsupported> {
+    let env = blood.Sigs { slot: [], defs: [], sigs: [], edges: [] }
+    let ctx = type_ctx_new(blood.zero_hash(), types.clone(), env, [])
+    let memo = type_memo_new()
+    let bounds: Vec<blood.SlotBound> = []
+    let top: blood.TyId = blood.Ordinal.of(types.nodes.len() - 1)
+    try {
+        let _ = tm_walk_crossing(ctx, 7u32, CrossingQ.Portable, mut memo, mut bounds, [], 0u32, top, 0u32, 0u32)?
+        .None
+    } catch { gap => .Some(gap) }
+}
+
+test "a type nested past the walk's depth is refused with the limit of a type walk" {
+    let within = bl_nest(MAX_TYPE_DEPTH.to_u64() - 1)
+    let past = bl_nest(MAX_TYPE_DEPTH.to_u64() + 1)
+    for q in [TypeQ.Kind, TypeQ.Reference] {
+        assert bl_walk(within, q) is .None
+        let gap = bl_walk(past, q) ?? fail std.NotFound {}
+        assert blood.budget_rule_limit(gap.rule) is .Some(blood.BudgetLimit.TypeWalk)
+        assert blood.budget_rule_slot(gap.rule) is .None
+        // `Reference` keeps the feature its callers read as "may hold a borrow".
+        assert if q is TypeQ.Reference { gap.feature is blood.Feature.Region } else { gap.feature is blood.Feature.Budget }
+    }
+    assert bl_cross(within) is .None
+    let gap = bl_cross(past) ?? fail std.NotFound {}
+    assert gap.feature is blood.Feature.Budget && blood.budget_rule_limit(gap.rule) is .Some(blood.BudgetLimit.TypeWalk)
+}
+
+/// A cycle of four functions whose first stores more borrowed parameters than the solver follows.
+priv fn bl_view_ring() -> Vec<SccMemberInput> fails { std.Malformed, NotFound, blood.Rejected, blood.Unsupported } {
+    let (params, args, stores) = ("mut out: [view str]", "", "")
+    for i in 0..(MAX_VIEW_PATHS + 2) {
+        params.push(", p$i: view str")
+        args.push(", \"\"")
+        stores.push(" out[0u64] = p$i;")
+    }
+    let src = "fn next_stub(k: i64) -> i64 { k }\n"
+    src.push("fn f0($params, k: i64) -> i64 { if out.len > 0u64 {$stores }\n if k > 0i64 { next_stub(k - 1i64) } else { 0i64 } }\n")
+    src.push("fn f1(k: i64) -> i64 { next_stub(k) }\nfn f2(k: i64) -> i64 { next_stub(k) }\n")
+    src.push("fn f3(k: i64) -> i64 { let o: [view str] = []\n f0(mut o$args, k) }\n")
+    sw_ring_inputs(src, [".f0", ".f1", ".f2", ".f3"])?
+}
+
+test "too many borrowed views are refused with that limit, in the block rounds and in the serial sweep" {
+    let ring = bl_view_ring()?
+    // Fallback round 0 runs the serial sweep from the start; the default runs the blocks first.
+    for (width, fallback) in [(1u64, SCC_GS_FALLBACK_ROUND), (4u64, SCC_GS_FALLBACK_ROUND), (1u64, 0u64)] {
+        let gap = try {
+            let _ = solve_scc_sigs_with_options(ring.clone(), width, fallback, true)?
+            Option<blood.Unsupported>.None
+        } catch {
+            SccGap { member, gap } => { assert member == 0u64; Option<blood.Unsupported>.Some(gap) }
+            SccRejected { .. } => Option<blood.Unsupported>.None
+            blood.Unsupported { .. } => Option<blood.Unsupported>.None
+        }
+        let met = gap ?? fail std.NotFound {}
+        assert met.feature is blood.Feature.Budget
+        assert blood.budget_rule_limit(met.rule) is .Some(blood.BudgetLimit.ViewPaths)
+    }
+}
+
+/// The refusal of a call that may fail with an error whose type, at `path`, was too large to follow.
+priv fn bl_raise(move path: blood.SlotPath) -> Option<blood.Unsupported> {
+    let edge = blood.cfg.Catch { row: blood.Ordinal.of(1), def: blood.SlotPath { slots: [0u16] }, to: blood.Ordinal.of(3), error: blood.Ordinal.of(1) }
+    let g = mt_admit_cfg([], blood.cfg.Term.Fallible { ok: blood.Ordinal.of(2), failures: [move edge] })
+    let ty = blood.Ordinal.index(g.temp_ty(blood.Ordinal.of(1)))
+    g.types.nodes[ty] = blood.TyNode.Named { slot: move path, args: [] }
+    let d = mt_domains()
+    d.type_own = Vec.filled(g.types.nodes.len(), mt_owner_type())
+    d.type_own[ty] = mt_admit_own(Option.Some(blood.Feature.Budget), false, false, false)
+    try {
+        let _ = mode_admit_fails(g, blood.Sigs { slot: [], defs: [], sigs: [], edges: [] }, d)?
+        .None
+    } catch { gap => .Some(gap) }
+}
+
+test "an error type too large to follow is refused with the limit and its own slot" {
+    let gap = bl_raise(move blood.SlotPath { slots: [5u16] }) ?? fail std.NotFound {}
+    assert gap.feature is blood.Feature.Budget
+    assert blood.budget_rule_limit(gap.rule) is .Some(blood.BudgetLimit.TypeWalk)
+    assert blood.budget_rule_slot(gap.rule) == Option<u32>.Some(5u32)
+    // A longer path may start at a function the type came out of: the limit alone.
+    let far = bl_raise(move blood.SlotPath { slots: [5u16, 6u16] }) ?? fail std.NotFound {}
+    assert blood.budget_rule_limit(far.rule) is .Some(blood.BudgetLimit.TypeWalk) && blood.budget_rule_slot(far.rule) is .None
+}

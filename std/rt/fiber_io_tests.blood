@@ -1,0 +1,1318 @@
+/// Descriptors under the public task syntax: registered once, forgotten when closed, and the same answers
+/// on both task layers. `BLOOD_TASKS` picks the layer.
+namespace std.rt.fiber_io_tests
+
+/// Echoes messages of `size` bytes until the peer closes; answers how many.
+priv fn echo(fd: std.os.Fd, size: u64) -> u64 needs { std.sys.Net } {
+    let b = std.bytes.Bytes.new()
+    loop (n: u64 = 0u64) {
+        b.clear()
+        let got = std.sys.Net.recv_upto(fd, mut b, size) catch { _ => 0u64 }
+        if got == 0u64 { break n }
+        std.sys.Net.send(fd, b) catch { _ => return n }
+        continue(n + 1u64)
+    }
+}
+
+/// Sends `rounds` messages, each after the answer to the last; answers how many came back whole.
+priv fn ask(fd: std.os.Fd, rounds: u64) -> u64 needs { std.sys.Net } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("sixteen bytes...")
+    let b = std.bytes.Bytes.new()
+    loop (n: u64 = 0u64) {
+        if n == rounds { break n }
+        std.sys.Net.send(fd, out) catch { _ => return n }
+        b.clear()
+        while b.len() < 16u64 {
+            let got = std.sys.Net.recv_upto(fd, mut b, 16u64 - b.len()) catch { _ => 0u64 }
+            if got == 0u64 { return n }
+        }
+        continue(n + 1u64)
+    }
+}
+
+/// The `epoll_ctl` calls of the process so far; `0` on threads.
+priv fn ctls() -> u64 { std.rt.fiber_fd_ctls() }
+
+/// `echo` and `ask` on a descriptor the task owns and closes: a job takes no linear value.
+priv fn echo_raw(raw: i32) -> u64 needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let n = echo(fd, 16u64)
+    std.sys.Net.close_quiet(move fd)
+    n
+}
+
+priv fn ask_raw(raw: i32, rounds: u64) -> u64 needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let n = ask(fd, rounds)
+    std.sys.Net.close_quiet(move fd)
+    n
+}
+
+/// A connection to `port`, whose listener is `l`: the client's end and the server's.
+priv linear struct Pair { a: std.os.Fd, b: std.os.Fd }
+
+priv fn pair(l: std.os.Fd, port: u16) -> Pair needs { std.sys.Net } fails { std.sys.IoError } {
+    let a = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    let b = std.sys.Net.accept(l) catch { std.sys.IoError { kind, path } => { std.sys.Net.close_quiet(move a); fail std.sys.IoError { kind, path } } }
+    Pair { a, b }
+}
+
+/// `rounds` messages over a new connection, each end in a task of its own and closed by it: how many were
+/// asked and echoed, and the `epoll_ctl` calls that took.
+priv fn talk(l: std.os.Fd, port: u16, rounds: u64) -> (u64, u64, u64) needs { std.tasks.Tasks, std.sys.Net } fails { std.sys.IoError } {
+    let Pair { a, b } = pair(l, port)?
+    let (ra, rb) = (std.os.into_raw(move a), std.os.into_raw(move b))
+    let before = ctls()
+    let (asked, echoed) = scope {
+        let server = fork { echo_raw(rb) }
+        let client = fork { ask_raw(ra, rounds) }
+        (client.join_ok(), server.join_ok())
+    }
+    (asked, echoed, ctls() - before)
+}
+
+/// Runs `talk` `times` times one after another; the sums.
+priv fn talks(times: u64, rounds: u64) -> (u64, u64, u64) needs { std.tasks.Tasks, std.sys.Net } fails { std.sys.IoError } {
+    let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+    defer std.sys.Net.close_quiet(move l)
+    let port = std.sys.Net.local_port(l)?
+    let (asked, echoed, calls) = (0u64, 0u64, 0u64)
+    for _ in 0u64..times {
+        let (x, y, z) = talk(l, port, rounds)?
+        asked += x
+        echoed += y
+        calls += z
+    }
+    (asked, echoed, calls)
+}
+
+/// `talks` inside a task, so that all of it is on one scheduler; zeros when a call failed.
+priv fn talks_in_task(times: u64, rounds: u64) -> (u64, u64, u64) needs { std.tasks.Tasks, std.sys.Net } {
+    scope {
+        let t = fork { talks(times, rounds) catch { _ => (0u64, 0u64, 0u64) } }
+        t.join_ok()
+    }
+}
+
+test "ten thousand messages over a connection register its two sockets once" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (asked, echoed, calls) = talks_in_task(1u64, 10_000u64)
+        assert asked == 10_000u64 && echoed == 10_000u64
+        // Each scheduler that waits for the first time adds its eventfd.
+        // A task that another scheduler took has its socket watched there: up to 100 times on an idle machine.
+        assert calls <= (if std.rt.fiber_steals() { 1_000u64 } else { 64u64 })
+        assert std.rt.fiber_gate() == (calls > 0u64)
+    }
+}
+
+test "a socket that gets the number of a closed one is waited on afresh" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (asked, echoed, _) = talks_in_task(200u64, 3u64)
+        assert asked == 600u64 && echoed == 600u64
+    }
+}
+
+test "sockets closed and opened on several cores at once are each waited on afresh" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        // The number one task gives back is the next one another task gets.
+        let sum = scope {
+            let tasks = Vec.new_linear<std.tasks.Task<u64, std.tasks.NoError>>()
+            for _ in 0..8 {
+                tasks.push_linear(fork {
+                    let (asked, echoed, _) = talks(200u64, 3u64) catch { _ => (0u64, 0u64, 0u64) }
+                    asked + echoed
+                })
+            }
+            join_all(move tasks)
+        }
+        assert sum == 8u64 * 200u64 * 6u64
+    }
+}
+
+priv fn serve(l: std.os.Fd, conns: u64) -> u64 needs { std.tasks.Tasks, std.sys.Net } {
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<u64, std.tasks.NoError>>()
+        for _ in 0u64..conns {
+            let b = std.sys.Net.accept(l) catch { _ => break }
+            let raw = std.os.into_raw(move b)
+            tasks.push_linear(fork { echo_raw(raw) })
+        }
+        join_all(move tasks)
+    }
+}
+
+priv fn call(port: u16) -> u64 needs { std.sys.Net } {
+    let a = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch { _ => return 0u64 }
+    ask_raw(std.os.into_raw(move a), 20u64)
+}
+
+priv fn call_all(port: u16, conns: u64) -> u64 needs { std.tasks.Tasks, std.sys.Net } {
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<u64, std.tasks.NoError>>()
+        for _ in 0u64..conns { tasks.push_linear(fork { call(port) }) }
+        join_all(move tasks)
+    }
+}
+
+priv fn join_all(move tasks: Vec<std.tasks.Task<u64, std.tasks.NoError>>) -> u64 needs { std.tasks.Tasks } {
+    let sum = 0u64
+    for t in move tasks { sum += std.tasks.Task.join_ok(move t) }
+    sum
+}
+
+test "a thousand connections echo at once" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        // Threads block one for each end, and the pool has a limit.
+        let conns = if std.rt.fiber_gate() { 1000u64 } else { 4u64 }
+        let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1024 })?
+        defer std.sys.Net.close_quiet(move l)
+        let port = std.sys.Net.local_port(l)?
+        let (asked, echoed) = scope {
+            let server = fork { serve(l, conns) }
+            let client = fork { call_all(port, conns) }
+            (client.join_ok(), server.join_ok())
+        }
+        assert asked == conns * 20u64 && echoed == conns * 20u64
+    }
+}
+
+test "closing a socket ends a read that waits on it" {
+    // A thread stays in its call.
+    if !std.rt.fiber_gate() { return }
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move l)
+        let Pair { a, b } = pair(l, std.sys.Net.local_port(l)?)?
+        defer std.sys.Net.close_quiet(move a)
+        let raw = std.os.into_raw(move b)
+        let failed = scope {
+            let reader = fork {
+                let fd = std.os.from_raw(raw)
+                let got = std.bytes.Bytes.new()
+                let failed = try { let _ = std.sys.Net.recv_upto(fd, mut got, 16u64)?; false } catch { std.sys.IoError { .. } => true }
+                let _ = std.os.into_raw(move fd)
+                failed
+            }
+            let closer = fork {
+                std.sys.Clock.sleep(std.time.millis(20))
+                std.sys.Net.close_quiet(move std.os.from_raw(raw))
+            }
+            closer.join_ok()
+            reader.join_ok()
+        }
+        assert failed
+    }
+}
+
+priv fn get(n: std.sync.Atomic<u64>) -> u64 { n.load(std.sync.Ordering.SeqCst) }
+priv fn add(n: std.sync.Atomic<u64>) { let _ = n.fetch_add(1u64, std.sync.Ordering.SeqCst) }
+
+/// Takes connections and closes them until one comes after `over` is set; `taken` counts them.
+priv fn take(l: std.os.Fd, over: std.sync.Atomic<u64>, taken: std.sync.Atomic<u64>) needs { std.sys.Net } {
+    loop {
+        let fd = std.sys.Net.accept(l) catch { _ => break }
+        std.sys.Net.close_quiet(move fd)
+        add(taken)
+        if get(over) != 0u64 { break }
+    }
+}
+
+/// Connects and waits until the other side has closed.
+priv fn visit(port: u16) needs { std.sys.Net } {
+    let b = std.bytes.Bytes.new()
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch { _ => return }
+    let _ = std.sys.Net.recv_upto(fd, mut b, 1u64) catch { _ => 0u64 }
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Counts in `beats` as long as its core runs tasks.
+priv fn beat(over: std.sync.Atomic<u64>, beats: std.sync.Atomic<u64>) needs { std.sys.Clock } {
+    while get(over) == 0u64 { add(beats); std.sys.Clock.sleep(std.time.nanos(200_000)) }
+}
+
+/// Whether `beats` moves within two seconds.
+priv fn beats_on(beats: std.sync.Atomic<u64>) -> bool needs { std.sys.Clock } {
+    let before = get(beats)
+    for _ in 0..20_000 {
+        if get(beats) != before { return true }
+        std.sys.Clock.sleep(std.time.nanos(100_000))
+    }
+    false
+}
+
+test "of the tasks that accept on one listener, those that lose a connection do not stop their core" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 64 })?
+        defer std.sys.Net.close_quiet(move l)
+        let port = std.sys.Net.local_port(l)?
+        let (over, taken, stuck) = (std.sync.Atomic.new<u64>(0u64), std.sync.Atomic.new<u64>(0u64), std.sync.Atomic.new<u64>(0u64))
+        let (b0, b1, b2, b3) = (std.sync.Atomic.new<u64>(0u64), std.sync.Atomic.new<u64>(0u64), std.sync.Atomic.new<u64>(0u64), std.sync.Atomic.new<u64>(0u64))
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<u64, std.tasks.NoError>>()
+            for _ in 0..8 { tasks.push_linear(fork { take(l, over, taken); 0u64 }) }
+            tasks.push_linear(fork { beat(over, b0); 0u64 })
+            tasks.push_linear(fork { beat(over, b1); 0u64 })
+            tasks.push_linear(fork { beat(over, b2); 0u64 })
+            tasks.push_linear(fork { beat(over, b3); 0u64 })
+            // Every connection wakes all who wait. The next one, which would free a core stuck in
+            // `accept`, comes only once every beat was seen.
+            for _ in 0..300 {
+                visit(port)
+                if !(beats_on(b0) && beats_on(b1) && beats_on(b2) && beats_on(b3)) { add(stuck) }
+                if get(stuck) != 0u64 { break }
+            }
+            over.store(1u64, std.sync.Ordering.SeqCst)
+            for _ in 0..8 { visit(port) }
+            let _ = join_all(move tasks)
+        }
+        assert get(stuck) == 0u64
+        assert get(taken) == 308u64
+    }
+}
+
+/// Waits on `rb` in a scope of this thread's own cheap tasks for a byte that comes later over `ra`.
+priv fn read_late(ra: i32, rb: i32) -> u64 needs { std.sys.Net, std.sys.Clock } {
+    provide { std.tasks.Tasks = std.tasks.FiberTasks } {
+        scope {
+            let r = fork {
+                let fd = std.os.from_raw(rb)
+                let got = std.bytes.Bytes.new()
+                let n = std.sys.Net.recv_upto(fd, mut got, 1u64) catch { _ => 0u64 }
+                let _ = std.os.into_raw(move fd)
+                n
+            }
+            std.sys.Clock.sleep(std.time.millis(20))
+            let fd = std.os.from_raw(ra)
+            let out = std.bytes.Bytes.new()
+            out.push_str("x")
+            std.sys.Net.send(fd, out) catch { _ => () }
+            let _ = std.os.into_raw(move fd)
+            r.join_ok()
+        }
+    }
+}
+
+test "a socket first waited on in a scope that has ended wakes a task of another thread" {
+    if !std.rt.fiber_supported() { return }
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move l)
+        let Pair { a, b } = pair(l, std.sys.Net.local_port(l)?)?
+        let (ra, rb) = (std.os.into_raw(move a), std.os.into_raw(move b))
+        let here = read_late(ra, rb)
+        // On threads this one keeps the scheduler that registered `rb` and no longer runs it. The sleep lets
+        // another thread take the job, which a join would run right here.
+        let there = scope { let t = fork { read_late(ra, rb) }; std.sys.Clock.sleep(std.time.millis(60)); t.join_ok() }
+        std.sys.Net.close_quiet(move std.os.from_raw(ra))
+        std.sys.Net.close_quiet(move std.os.from_raw(rb))
+        assert here == 1u64 && there == 1u64
+    }
+}
+
+pub fn raw_pair() -> (i32, i32) needs { std.sys.Unix } fails { std.sys.IoError } {
+    let (a, b) = std.sys.Unix.pair()?
+    (std.os.into_raw(move a), std.os.into_raw(move b))
+}
+
+/// Takes one byte from `raw` or gives it one, and leaves it open.
+pub fn byte_raw(raw: i32, give: bool) needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let b = std.bytes.Bytes.new()
+    if give {
+        b.push_str("x")
+        std.sys.Net.send(fd, b) catch { _ => () }
+    } else { let _ = std.sys.Net.recv_upto(fd, mut b, 1u64) catch { _ => 0u64 } }
+    let _ = std.os.into_raw(move fd)
+}
+
+/// `rounds` round trips between the ends in a scope of this thread's own cheap tasks; the `epoll_ctl` calls
+/// they took.
+priv fn trips(a: i32, b: i32, rounds: u64) -> u64 needs { std.sys.Net } {
+    provide { std.tasks.Tasks = std.tasks.FiberTasks } {
+        let before = ctls()
+        scope {
+            let r = fork { for _ in 0u64..rounds { byte_raw(a, false); byte_raw(a, true) } }
+            let w = fork { for _ in 0u64..rounds { byte_raw(b, true); byte_raw(b, false) } }
+            r.join_ok()
+            w.join_ok()
+        }
+        ctls() - before
+    }
+}
+
+test "a socket whose tasks moved to another thread is registered there once" {
+    if !std.rt.fiber_supported() { return }
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (a, b) = raw_pair()?
+        let here = trips(a, b, 1000u64)
+        let there = scope { let t = fork { trips(a, b, 1000u64) }; std.sys.Clock.sleep(std.time.millis(100)); t.join_ok() }
+        std.sys.Net.close_quiet(move std.os.from_raw(a))
+        std.sys.Net.close_quiet(move std.os.from_raw(b))
+        assert here <= 64u64
+        assert there <= 64u64
+    }
+}
+
+test "a socket that tasks on every core read is registered once" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (a, b) = raw_pair()?
+        let readers = if std.rt.fiber_gate() { 16u64 } else { 4u64 }
+        let before = ctls()
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<u64, std.tasks.NoError>>()
+            for _ in 0u64..readers { tasks.push_linear(fork { for _ in 0u64..200u64 { byte_raw(a, false) }; 1u64 }) }
+            let w = fork { for _ in 0u64..readers * 200u64 { byte_raw(b, true); std.sys.Clock.sleep(std.time.nanos(20_000)) } }
+            w.join_ok()
+            let _ = join_all(move tasks)
+        }
+        let made = ctls() - before
+        std.sys.Net.close_quiet(move std.os.from_raw(a))
+        std.sys.Net.close_quiet(move std.os.from_raw(b))
+        assert made <= 64u64
+    }
+}
+
+priv fn poll_ten_seconds(raw: i32) needs { std.sys.Poll } {
+    let q = std.sys.Poll.open() catch { _ => return () }
+    let _ = try std.sys.Poll.register(mut q, raw, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))
+    let out: Vec<std.sys.PollEvent> = []
+    let _ = try std.sys.Poll.wait(mut q, mut out, .Some(10_000_000_000u64))
+    let _ = try std.sys.Poll.close(mut q)
+}
+
+/// In a scope of this thread's cheap tasks one waits ten seconds in a poll of `raw` while another keeps the
+/// thread busy until `go` is `2`. Answers how many milliseconds later the poll ended.
+priv fn poll_beside_busy(raw: i32, go: std.sync.Atomic<u64>) -> u64 needs { std.sys.Poll } {
+    provide { std.tasks.Tasks = std.tasks.FiberTasks } {
+        scope {
+            let p = fork { poll_ten_seconds(raw); std.rt.monotonic_ns() }
+            let busy = fork {
+                add(go)
+                while get(go) != 2u64 { }
+                std.rt.monotonic_ns()
+            }
+            let free = busy.join_ok()
+            p.join_ok().saturating_sub(free) / 1_000_000u64
+        }
+    }
+}
+
+test "a cancel ends a timed poll at once when its scheduler lost count of the wakes" {
+    if !std.rt.fiber_supported() || std.rt.fiber_gate() { return }
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (a, b) = raw_pair()?
+        let go = std.sync.Atomic.new<u64>(0u64)
+        let took = std.sync.Atomic.new<u64>(77_777u64)
+        let word = std.rt.cell_alloc(16u64)
+        scope {
+            let tok = std.tasks.scope_token()
+            let t = fork { took.store(poll_beside_busy(a, go), std.sync.Ordering.SeqCst) }
+            while get(go) != 1u64 { std.sys.Clock.sleep(std.time.millis(1)) }
+            // More than a scheduler keeps while it runs one task.
+            for _ in 0u64..5000u64 { std.rt.wake_all_u32(word) }
+            tok.cancel()
+            add(go)
+            let _ = t.join()
+        }
+        std.rt.cell_free(word)
+        std.sys.Net.close_quiet(move std.os.from_raw(a))
+        std.sys.Net.close_quiet(move std.os.from_raw(b))
+        assert get(took) < 300u64
+    }
+}
+
+/// `dup2(from, to)` closes `to` and opens another file under its number, and std hears of neither.
+priv shareable extern service Behind {
+    @target(os = "linux", os = "macos") fn dup2(from: i32, to: i32) -> i32 = "dup2";
+    @target(os = "linux", os = "macos") fn close(fd: i32) -> i32 = "close";
+    @target(os = "linux", os = "macos") fn dup(fd: i32) -> i32 = "dup";
+    // As a program's own binding: std has none that sets a time limit, and does not hear of either change.
+    @target(os = "linux", os = "macos") fn fcntl(fd: i32, cmd: i32, ...arg: i32) -> i32 = "fcntl";
+    @target(os = "linux", os = "macos") fn setsockopt(fd: i32, level: i32, name: i32, value: std.os.SockValue, len: u32) -> i32 = "setsockopt";
+}
+
+/// The scheduler's own wait for `raw` to be readable, for at most two seconds.
+priv fn wait_raw(raw: i32, flags: u64) -> u64 {
+    std.rt.det_sched_dispatch(std.rt.FIBER_OP_WAIT_FD, std.rt.det_sched_slot(), raw.to_u64(), 1u64 | flags, 2_000_000_000u64)
+}
+
+priv fn refusal(code: i32) -> u64 { std.rt.FIBER_FD_ERRNO | code.to_u64() }
+
+/// Whether a poll queue tells that it cannot watch `raw`.
+priv fn poll_fails(raw: i32) -> bool needs { std.sys.Poll } {
+    let q = std.sys.Poll.open() catch { _ => return true }
+    let failed = try {
+        std.sys.Poll.register(mut q, raw, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+        let out: Vec<std.sys.PollEvent> = []
+        std.sys.Poll.wait(mut q, mut out, .Some(2_000_000_000u64))?
+        false
+    } catch { _ => true }
+    let _ = try std.sys.Poll.close(mut q)
+    failed
+}
+
+test "a wait whose descriptor the kernel refuses to watch fails, and the next one waits" {
+    if !std.rt.fiber_supported() { return }
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.FiberTasks } {
+        let (a, b) = raw_pair()?
+        std.rt.fiber_io_refuse(std.rt.FIBER_REFUSE_SET)
+        let no_set = scope { let t = fork { wait_raw(a, 0u64) }; t.join_ok() }
+        std.rt.fiber_io_refuse(std.rt.FIBER_REFUSE_WATCH)
+        let (plain, tried, polled) = scope {
+            let t = fork { (wait_raw(a, 0u64), wait_raw(a, std.rt.FIBER_FD_TRIED), poll_fails(a)) }
+            t.join_ok()
+        }
+        std.rt.fiber_io_refuse(0u64)
+        let late = scope {
+            let t = fork { wait_raw(a, 0u64) }
+            byte_raw(b, true)
+            t.join_ok()
+        }
+        std.sys.Net.close_quiet(move std.os.from_raw(a))
+        std.sys.Net.close_quiet(move std.os.from_raw(b))
+        assert no_set == refusal(std.os.EMFILE)
+        assert plain == refusal(std.os.ENOSPC)
+        assert tried == refusal(std.os.ENOSPC)
+        assert polled
+        assert late == 1u64
+    }
+}
+
+test "timed waits end on time where epoll_pwait2 is refused" {
+    if !std.rt.fiber_supported() { return }
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.FiberTasks } {
+        let (a, b) = raw_pair()?
+        std.rt.fiber_io_refuse(std.rt.FIBER_REFUSE_PWAIT2)
+        let t0 = std.rt.monotonic_ns()
+        let got = scope {
+            let t = fork { std.rt.det_sched_dispatch(std.rt.FIBER_OP_WAIT_FD, std.rt.det_sched_slot(), a.to_u64(), 1u64, 30_400_000u64) }
+            t.join_ok()
+        }
+        let took = std.rt.monotonic_ns() - t0
+        std.rt.fiber_io_refuse(0u64)
+        std.sys.Net.close_quiet(move std.os.from_raw(a))
+        std.sys.Net.close_quiet(move std.os.from_raw(b))
+        assert got == 0u64
+        assert took >= 30_400_000u64 && took < 1_000_000_000u64
+    }
+}
+
+test "a timed wait looks once or twice where epoll_pwait2 is refused, not over and over at its end" {
+    if !std.rt.fiber_supported() { return }
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.FiberTasks } {
+        let (a, b) = raw_pair()?
+        std.rt.fiber_io_refuse(std.rt.FIBER_REFUSE_PWAIT2)
+        let before = std.rt.fiber_io_ms_waits()
+        scope {
+            // Registers `a`, so that the scheduler sleeps in its epoll set.
+            let t = fork { for _ in 0u64..50u64 { let _ = std.rt.det_sched_dispatch(std.rt.FIBER_OP_WAIT_FD, std.rt.det_sched_slot(), a.to_u64(), 1u64, 5_700_000u64) } }
+            t.join_ok()
+        }
+        let made = std.rt.fiber_io_ms_waits() - before
+        std.rt.fiber_io_refuse(0u64)
+        std.sys.Net.close_quiet(move std.os.from_raw(a))
+        std.sys.Net.close_quiet(move std.os.from_raw(b))
+        // One for each wait, and some that look at descriptors in doubt (62 to 68 seen on one scheduler). With more only the
+        // poller sleeps in the set, and the one with the timer may be another. Rounded down, each wait ends in hundreds of
+        // empty looks.
+        if std.rt.fiber_workers() == 1u64 { assert made >= 50u64 }
+        assert made <= 130u64
+    }
+}
+
+test "a wait on a number that foreign code closed and gave out again is woken" {
+    if !std.rt.fiber_supported() { return }
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.FiberTasks, Behind } {
+        let missed = 0u64
+        for _ in 0u64..10u64 {
+            let (a, b) = raw_pair()?
+            let (c, d) = raw_pair()?
+            // Registers `a`.
+            scope { let t = fork { byte_raw(a, false) }; std.sys.Clock.sleep(std.time.millis(1)); byte_raw(b, true); t.join_ok() }
+            let _ = Behind.dup2(c, a)
+            let got = scope {
+                let t = fork { wait_raw(a, 0u64) }
+                std.sys.Clock.sleep(std.time.millis(1))
+                byte_raw(d, true)
+                t.join_ok()
+            }
+            if got != 1u64 { missed += 1u64 }
+            for raw in [a, b, c, d] { std.sys.Net.close_quiet(move std.os.from_raw(raw)) }
+        }
+        assert missed == 0u64
+    }
+}
+
+// ---- One set for all ---------------------------------------------------------------------------
+
+/// Computes for `ms` without a wait.
+priv fn compute(ms: u64) {
+    let end = std.rt.monotonic_ns() + ms * 1_000_000u64
+    while std.rt.monotonic_ns() < end {}
+}
+
+priv fn now_in(at: std.sync.Atomic<u64>) { at.store(std.rt.monotonic_ns(), std.sync.Ordering.SeqCst) }
+
+/// How long after `from` the moment `at` was, in microseconds; a minute if it never came.
+priv fn micros(from: std.sync.Atomic<u64>, at: std.sync.Atomic<u64>) -> u64 {
+    if get(at) == 0u64 { 60_000_000u64 } else { get(at).saturating_sub(get(from)) / 1000u64 }
+}
+
+/// The middle one of `rounds` results of `one`: another process may take the processor for a while.
+priv fn middle(rounds: u64, one: fn() -> u64) -> u64 {
+    let all: Vec<u64> = []
+    for _ in 0u64..rounds { all.push(one()) }
+    all.sort()
+    all[rounds / 2u64]
+}
+
+/// A task reads `a` first and then computes for 300 ms. The time from a byte for a second reader to its turn.
+priv fn heard_beside_first_reader() -> u64 {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.FiberTasks } {
+        let (a, b) = raw_pair() catch { _ => return 60_000_000u64 }
+        let (sent, heard) = (std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64))
+        scope {
+            let first = fork { byte_raw(a, false); compute(300u64) }
+            std.sys.Clock.sleep(std.time.millis(10))
+            byte_raw(b, true)
+            let second = fork { std.sys.Clock.sleep(std.time.millis(20)); byte_raw(a, false); now_in(heard) }
+            std.sys.Clock.sleep(std.time.millis(80))
+            now_in(sent)
+            byte_raw(b, true)
+            first.join_ok()
+            second.join_ok()
+        }
+        std.sys.Net.close_quiet(move std.os.from_raw(a))
+        std.sys.Net.close_quiet(move std.os.from_raw(b))
+        micros(sent, heard)
+    }
+}
+
+test "a socket is heard while the task that first read it computes" {
+    if !std.rt.fiber_supported() || std.rt.fiber_width(1u64) == 1u64 { return }
+    assert middle(9u64, heard_beside_first_reader) <= 20_000u64
+}
+
+/// Every scheduler sleeps for 120 ms. Then a byte wakes one task, which sends another task a byte and computes. The time to
+/// the turn of that other one, `0` if somebody slept in the set again when the first one began to compute. The helper that
+/// sends the first byte ends late, since its end wakes one more scheduler.
+priv fn heard_after_a_rest() -> u64 {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.FiberTasks } {
+        let (a, b) = raw_pair() catch { _ => return 60_000_000u64 }
+        let (c, d) = raw_pair() catch { _ => return 60_000_000u64 }
+        let (sent, heard) = (std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64))
+        let empty = scope {
+            let one = fork {
+                byte_raw(a, false)
+                let empty = std.rt.poll_test_empty()
+                now_in(sent)
+                byte_raw(d, true)
+                compute(80u64)
+                empty
+            }
+            let other = fork { byte_raw(c, false); now_in(heard) }
+            std.tasks.blocking() { std.rt.poll_test_nap(120_000_000u64); byte_raw(b, true); std.rt.poll_test_nap(100_000_000u64) }
+            other.join_ok()
+            one.join_ok()
+        }
+        for raw in [a, b, c, d] { std.sys.Net.close_quiet(move std.os.from_raw(raw)) }
+        if empty { micros(sent, heard) } else { 0u64 }
+    }
+}
+
+test "a socket is heard while the first task after a rest computes" {
+    if !std.rt.fiber_supported() || std.rt.fiber_width(1u64) == 1u64 { return }
+    let all: Vec<u64> = []
+    for _ in 0u64..60u64 {
+        if all.len() == 7u64 { break }
+        let took = heard_after_a_rest()
+        if took != 0u64 { all.push(took) }
+    }
+    // None if other work keeps a scheduler awake throughout: then there was no rest.
+    if all.len() == 0u64 { return }
+    all.sort()
+    assert all[all.len() / 2u64] <= 20_000u64
+}
+
+/// After a rest with a scheduler in the set, one task wakes, lets a second one set a timer of 5 ms on the same scheduler and
+/// computes. How long the second one slept.
+priv fn timer_beside_computing() -> u64 {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.FiberTasks } {
+        let (a, b) = raw_pair() catch { _ => return 60_000_000u64 }
+        let (set, over) = (std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64))
+        let to_second = std.sync.Semaphore.new(0u64)
+        let to_first = std.sync.Semaphore.new(0u64)
+        scope {
+            let first = fork { byte_raw(a, false); to_second.release(1u64); to_first.acquire(1u64); compute(300u64) }
+            let second = fork { to_second.acquire(1u64); to_first.release(1u64); now_in(set); std.sys.Clock.sleep(std.time.millis(5)); now_in(over) }
+            std.tasks.blocking() { std.rt.poll_test_nap(200_000_000u64); byte_raw(b, true); std.rt.poll_test_nap(150_000_000u64) }
+            first.join_ok()
+            second.join_ok()
+        }
+        for raw in [a, b] { std.sys.Net.close_quiet(move std.os.from_raw(raw)) }
+        micros(set, over)
+    }
+}
+
+test "a timer set beside a poller that sleeps for ever is not late when its scheduler computes" {
+    if !std.rt.fiber_supported() || std.rt.fiber_width(1u64) == 1u64 { return }
+    assert middle(9u64, timer_beside_computing) <= 30_000u64
+}
+
+/// One scheduler sleeps in the set for `rest` ms, but for its housekeeping every 2 s. Then a helper thread wakes a task on another one,
+/// which lets a second task set a timer of 5 ms there and computes for `busy` ms. How long the second one slept, `0` if the
+/// poller was not asleep when the timer was set.
+priv fn timer_beside_sleeping_poller(rest: u64, busy: u64) -> u64 {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.FiberTasks } {
+        let (a, b) = raw_pair() catch { _ => return 60_000_000u64 }
+        let (set, over) = (std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64))
+        let to_first = std.sync.Semaphore.new(0u64)
+        let to_second = std.sync.Semaphore.new(0u64)
+        let stayed = scope {
+            let reader = fork { byte_raw(a, false) }
+            let first = fork { to_first.acquire(1u64); to_second.release(1u64); to_first.acquire(1u64); compute(busy) }
+            let second = fork {
+                to_second.acquire(1u64)
+                let stayed = std.rt.poll_test_asleep_ms() >= 20u64
+                to_first.release(1u64)
+                now_in(set)
+                std.sys.Clock.sleep(std.time.millis(5))
+                now_in(over)
+                stayed
+            }
+            std.tasks.blocking() { std.rt.poll_test_nap(rest * 1_000_000u64); to_first.release(1u64); std.rt.poll_test_nap((busy + 50u64) * 1_000_000u64) }
+            first.join_ok()
+            let stayed = second.join_ok()
+            byte_raw(b, true)
+            reader.join_ok()
+            stayed
+        }
+        for raw in [a, b] { std.sys.Net.close_quiet(move std.os.from_raw(raw)) }
+        if stayed { micros(set, over) } else { 0u64 }
+    }
+}
+
+test "a timer set while another scheduler sleeps in the set is not late when its own computes" {
+    if !std.rt.fiber_supported() || std.rt.fiber_width(1u64) == 1u64 { return }
+    let all: Vec<u64> = []
+    for _ in 0u64..20u64 {
+        if all.len() == 5u64 { break }
+        let took = timer_beside_sleeping_poller(150u64, 200u64)
+        if took != 0u64 { all.push(took) }
+    }
+    assert all.len() == 5u64
+    all.sort()
+    assert all[2] <= 30_000u64
+}
+
+test "a task that connects in a loop lets the others have their turns" {
+    if !std.rt.fiber_supported() || std.rt.fiber_width(1u64) != 1u64 { return }
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.FiberTasks } {
+        let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 256 })?
+        let to = std.sys.SocketAddr.localhost(std.sys.Net.local_port(l) ?? 0)
+        let done = std.sync.Atomic.new<u64>(0)
+        let turns = scope {
+            let other = fork {
+                let n = 0u64
+                while done.load(.SeqCst) == 0u64 { n += 1u64; std.rt.fiber_yield_now() }
+                n
+            }
+            let dials = fork {
+                for _ in 0u64..100u64 {
+                    let fd = std.sys.Net.connect(to, .None) catch { _ => break }
+                    std.sys.Net.close_quiet(move fd)
+                }
+                done.store(1u64, .SeqCst)
+            }
+            dials.join_ok()
+            other.join_ok()
+        }
+        std.sys.Net.close_quiet(move l)
+        assert turns >= 100u64
+    }
+}
+
+test "the watch thread looks into the set while every scheduler computes" {
+    if !std.rt.fiber_supported() { return }
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.FiberTasks } {
+        let (a, b) = raw_pair()?
+        let n = std.rt.fiber_width(1u64)
+        let made = scope {
+            // Has the process use the set.
+            let t = fork { byte_raw(a, false) }
+            std.sys.Clock.sleep(std.time.millis(2))
+            byte_raw(b, true)
+            t.join_ok()
+            let before = std.rt.fiber_io_watch_looks()
+            let tasks = Vec.new_linear<std.tasks.Task<u64, std.tasks.NoError>>()
+            for _ in 1u64..n { tasks.push_linear(fork { compute(300u64); 1u64 }) }
+            compute(300u64)
+            let _ = join_all(move tasks)
+            std.rt.fiber_io_watch_looks() - before
+        }
+        for raw in [a, b] { std.sys.Net.close_quiet(move std.os.from_raw(raw)) }
+        // Every 10 ms: at least one after the first sleep of the watch thread, which may take 80 ms.
+        assert made >= 5u64
+    }
+}
+
+/// A task takes a byte from `a` and waits on it again without a deadline. Then a thread without a scheduler closes `a` past
+/// std, which no event tells. The time from there to the task's turn. That thread tells std of it 300 ms later, and so wakes
+/// the task: a wake lost before shows as that time.
+///
+/// The close comes once the task has its byte. Before that the event of the byte may still be in the set, which forgets it with
+/// the descriptor, and the wait that registered a descriptor is no wait in doubt: it would last for ever. So would one that
+/// was asked about before the close, 15 ms after it began at the earliest: such a round, of a machine too busy to close in
+/// time, answers 0.
+priv fn heard_of_foreign_close() -> u64 { heard_of_close_after(0u64) }
+
+/// [[heard_of_foreign_close]] with a sleep of `rest_ms` between the byte and the second wait.
+priv fn heard_of_close_after(rest_ms: u64) -> u64 {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.FiberTasks, Behind } {
+        let (a, b) = raw_pair() catch { _ => return 60_000_000u64 }
+        let (shut, heard, has) = (std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64))
+        scope {
+            let t = fork {
+                byte_raw(a, false)
+                if rest_ms != 0u64 { std.sys.Clock.sleep(std.time.millis(rest_ms.to_i64())) }
+                now_in(has)
+                let _ = std.rt.det_sched_dispatch(std.rt.FIBER_OP_WAIT_FD, std.rt.det_sched_slot(), a.to_u64(), 1u64, 0xFFFF_FFFF_FFFF_FFFFu64)
+                now_in(heard)
+            }
+            std.sys.Clock.sleep(std.time.millis(1))
+            byte_raw(b, true)
+            std.tasks.blocking() {
+                while get(has) == 0u64 { std.rt.poll_test_nap(1_000_000u64) }
+                std.rt.poll_test_nap(3_000_000u64)
+                now_in(shut)
+                let _ = Behind.close(a)
+                for _ in 0u64..30u64 { if get(heard) == 0u64 { std.rt.poll_test_nap(10_000_000u64) } }
+                std.rt.fiber_fd_forget(a)
+            }
+            t.join_ok()
+        }
+        std.sys.Net.close_quiet(move std.os.from_raw(b))
+        if micros(has, shut) > 12_000u64 { 0u64 } else { micros(shut, heard) }
+    }
+}
+
+test "a task whose descriptor foreign code closed runs although only its sleeping scheduler finds out" {
+    if !std.rt.fiber_supported() { return }
+    // Twice `FD_DOUBT_NS` at most, and room for a busy machine.
+    assert middle(9u64, heard_of_foreign_close) <= 100_000u64
+}
+
+test "a scheduler whose task waits on a doubtful descriptor looks itself if the poller sleeps for ever" {
+    if !std.rt.fiber_supported() { return }
+    // After the rest no descriptor is in doubt, and the scheduler that sleeps in the set mostly is another than the task's.
+    let late = 0u64
+    for _ in 0u64..40u64 { if heard_of_close_after(60u64) > 200_000u64 { late += 1u64 } }
+    assert late <= 2u64
+}
+
+test "messages that keep a socket busy do not wake the schedulers that have nothing to do" {
+    // Under forced moves a scheduler wakes to hand each task on, 100 times more than this allows.
+    if !std.rt.fiber_supported() || std.rt.poll_test_moved() { return }
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.FiberTasks } {
+        let (a, b) = raw_pair()?
+        let (sleeps, ms) = scope {
+            let t = fork { for _ in 0u64..100u64 { byte_raw(a, false) } }
+            // Work for all, so that they go to sleep again while the socket is in doubt.
+            let all = Vec.new_linear<std.tasks.Task<u64, std.tasks.NoError>>()
+            for _ in 0u64..8u64 { all.push_linear(fork { for _ in 0u64..12u64 { std.sys.Clock.sleep(std.time.millis(90)); compute(2u64) }; 1u64 }) }
+            let made = std.tasks.blocking() {
+                std.rt.poll_test_nap(50_000_000u64)
+                let (before, from) = (std.rt.poll_test_sleeps(), std.rt.monotonic_ns())
+                for _ in 0u64..100u64 { byte_raw(b, true); std.rt.poll_test_nap(14_000_000u64) }
+                (std.rt.poll_test_sleeps() - before, (std.rt.monotonic_ns() - from) / 1_000_000u64)
+            }
+            let _ = join_all(move all)
+            t.join_ok()
+            made
+        }
+        for raw in [a, b] { std.sys.Net.close_quiet(move std.os.from_raw(raw)) }
+        // The poller sleeps once for each message and once each 15 ms for the descriptors in doubt, and the eight tasks add
+        // some: 330 to 360 in 1.5 s on four schedulers. The three that are idle would add 200 if they looked at those too.
+        let _ = provide { std.os.Libc } { try std.os.eprint("schedulers slept ${sleeps} times in ${ms} ms\n") }
+        assert sleeps <= ms / 5u64 + 140u64
+    }
+}
+
+/// Every scheduler has a task that computes for `ns` and yields, again and again. `pause` after the start a thread without a
+/// scheduler sends a byte to one more task. How many turns those tasks took, for each of them, until that one had its own.
+/// Turns and not time: a machine with other work slows both alike.
+priv fn turns_to_hear(ns: u64, pause: u64) -> u64 {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.FiberTasks } {
+        let (a, b) = raw_pair() catch { _ => return 1_000_000u64 }
+        let n = std.rt.fiber_width(1u64)
+        let (turns, sent, heard, over) = (std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64))
+        scope {
+            let reader = fork { byte_raw(a, false); heard.store(get(turns), std.sync.Ordering.SeqCst); add(over) }
+            std.sys.Clock.sleep(std.time.millis(1))
+            let busy = Vec.new_linear<std.tasks.Task<u64, std.tasks.NoError>>()
+            for _ in 0u64..n {
+                busy.push_linear(fork {
+                    while get(over) == 0u64 {
+                        let end = std.rt.monotonic_ns() + ns
+                        while std.rt.monotonic_ns() < end {}
+                        add(turns)
+                        std.tasks.fiber_yield()
+                    }
+                    1u64
+                })
+            }
+            std.tasks.blocking() {
+                std.rt.poll_test_nap(pause)
+                sent.store(get(turns), std.sync.Ordering.SeqCst)
+                byte_raw(b, true)
+                std.rt.poll_test_nap(20_000_000u64)
+            }
+            reader.join_ok()
+            let _ = join_all(move busy)
+        }
+        for raw in [a, b] { std.sys.Net.close_quiet(move std.os.from_raw(raw)) }
+        get(heard).saturating_sub(get(sent)) / n
+    }
+}
+
+/// The middle one of 25 results of [[turns_to_hear]]. The byte comes at another moment between two looks of the watch
+/// thread, which are 10 ms apart, in each.
+priv fn middle_turns(ns: u64) -> u64 {
+    let all: Vec<u64> = []
+    for i in 0u64..25u64 { all.push(turns_to_hear(ns, 20_000_000u64 + i * 1_300_000u64)) }
+    all.sort()
+    all[12u64]
+}
+
+test "schedulers whose tasks keep yielding look into the set every few turns" {
+    if !std.rt.fiber_supported() { return }
+    // One look in 61 turns. Without it the watch thread hears of the byte, after thousands of these turns.
+    assert middle_turns(1_000u64) <= 200u64
+}
+
+test "schedulers whose tasks take long turns look into the set once it is a millisecond old" {
+    if !std.rt.fiber_supported() { return }
+    // 61 turns take 12 ms here and the watch thread comes after 5 ms on average, which are 25 turns.
+    assert middle_turns(200_000u64) <= 12u64
+}
+
+/// [[wait_raw]] for 500 ms at most.
+priv fn wait_some(raw: i32) -> u64 { std.rt.det_sched_dispatch(std.rt.FIBER_OP_WAIT_FD, std.rt.det_sched_slot(), raw.to_u64(), 1u64, 500_000_000u64) }
+
+/// One task registers `a` and is held up for `held` ns before the kernel call and after it. After `ms` `a` is closed, its number goes to another
+/// socket, and a second task registers and waits on that. Whether a byte wakes the second one.
+priv fn woken_beside_late_registration(held: u64, ms: i64) -> bool needs { Behind } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.FiberTasks } {
+        let (a, b) = raw_pair() catch { _ => return false }
+        let (c, d) = raw_pair() catch { _ => return false }
+        let got = scope {
+            std.rt.fiber_fd_watch_test(held)
+            let late = fork { let _ = wait_some(a) }
+            std.sys.Clock.sleep(std.time.millis(ms))
+            std.rt.fiber_fd_watch_test(0u64)
+            let _ = Behind.dup2(c, a)
+            std.rt.fiber_fd_forget(a)
+            let second = fork { wait_some(a) }
+            std.sys.Clock.sleep(std.time.millis(40))
+            byte_raw(d, true)
+            let got = second.join_ok()
+            late.join_ok()
+            got
+        }
+        for raw in [a, b, c, d] { std.sys.Net.close_quiet(move std.os.from_raw(raw)) }
+        got == 1u64
+    }
+}
+
+test "a number closed and given out again while a task registers it wakes its next waiter" {
+    if !std.rt.fiber_supported() || std.rt.fiber_width(1u64) == 1u64 { return }
+    provide { Behind } {
+        for _ in 0u64..10u64 {
+            // The kernel call comes after that of the second task.
+            assert woken_beside_late_registration(20_000_000u64, 3)
+            // It comes before the close, and what it did is noted after it.
+            assert woken_beside_late_registration(20_000_000u64, 30)
+            assert woken_beside_late_registration(0u64, 3)
+        }
+    }
+}
+
+/// What is known of `raw` out of blocking, reading for ever and writing for ever.
+priv fn knows(raw: i32) -> u64 {
+    let n = 0u64
+    for what in [std.rt.FD_BLOCKS, std.rt.FD_READS_FOR_EVER, std.rt.FD_WRITES_FOR_EVER] { if std.rt.fiber_fd_known(raw, what) { n += what.to_u64() } }
+    n
+}
+
+/// Whether a read of `raw`, on which there is nothing, fails instead of waiting.
+priv fn read_refused(raw: i32) -> bool needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let b = std.bytes.Bytes.new()
+    let failed = loop {
+        let _ = std.sys.Net.recv_upto(fd, mut b, 1u64) catch { _ => break true }
+        break false
+    }
+    let _ = std.os.into_raw(move fd)
+    failed
+}
+
+priv fn knows_through_changes() needs { std.sys.Net, std.sys.Unix } fails { std.sys.IoError } {
+    let (a, b) = raw_pair()?
+    let _ = trips(a, b, 50u64)
+    assert knows(a) == 3u64 && knows(b) == 3u64
+    // Of a duplicate, which shares the setting under a number of its own.
+    let twin = provide { Behind } { Behind.dup(a) }
+    let fd = std.os.from_raw(twin)
+    std.sys.Net.set_nonblocking(fd, true) catch { _ => () }
+    let after = knows(a) + knows(b)
+    // A read that must not wait does not, although the last one here could.
+    let refused = provide { std.tasks.Tasks = std.tasks.FiberTasks } {
+        scope { let t = fork { read_refused(a) }; t.join_ok() }
+    }
+    std.sys.Net.set_nonblocking(fd, false) catch { _ => () }
+    std.sys.Net.close_quiet(move fd)
+    assert after == 0u64
+    assert refused
+    let _ = trips(a, b, 50u64)
+    assert knows(a) == 3u64
+    for raw in [a, b] { std.sys.Net.close_quiet(move std.os.from_raw(raw)) }
+    assert knows(a) == 0u64 && knows(b) == 0u64
+}
+
+/// A pair of sockets whose first end takes the number of one that was known; what is known of that number once it is
+/// watched again, by a wait that asks nothing. `None` if another thread took the number.
+priv fn knows_after_reuse() -> Option<u64> needs { std.sys.Net, std.sys.Unix } fails { std.sys.IoError } {
+    let (a, b) = raw_pair()?
+    let _ = trips(a, b, 50u64)
+    let before = knows(a)
+    for raw in [a, b] { std.sys.Net.close_quiet(move std.os.from_raw(raw)) }
+    let (c, d) = raw_pair()?
+    let won = provide { std.tasks.Tasks = std.tasks.FiberTasks } {
+        scope {
+            let t = fork { wait_raw(c, 0u64) }
+            for _ in 0u64..20u64 { std.rt.fiber_yield_now() }
+            byte_raw(d, true)
+            t.join_ok()
+        }
+    }
+    let after = knows(c)
+    let watched = std.rt.fiber_fd_asks(c) != 0u32
+    for raw in [c, d] { std.sys.Net.close_quiet(move std.os.from_raw(raw)) }
+    assert before == 3u64 && won != 0u64 && watched
+    if c == a { .Some(after) } else { .None }
+}
+
+test "what is known of a socket does not pass to the next one with its number, also once that one is watched" {
+    if !std.rt.fiber_supported() { return }
+    provide { std.sys.Host } {
+        let same = 0u64
+        for _ in 0u64..20u64 {
+            if knows_after_reuse()? is .Some(after) {
+                assert after == 0u64
+                same += 1u64
+            }
+        }
+        assert same > 0u64
+    }
+}
+
+/// The settings a program changes behind std's back.
+priv enum Behinds { NonBlocking, ReadLimit, WriteLimit }
+
+/// How long a call on `a` takes, in ms, that has to wait, when its setting was changed after std had learned the old one:
+/// a byte comes, or the other end closes, only after 1 s. `twice` is how long the next one takes.
+priv fn behind_ms(what: Behinds) -> (u64, u64) needs { std.sys.Clock, std.sys.Net, std.sys.Unix, std.tasks.Tasks } fails { std.sys.IoError } {
+    let (a, b) = raw_pair()?
+    let writes = what is .WriteLimit
+    let limit_bit = if writes { std.rt.FD_WRITES_FOR_EVER } else { std.rt.FD_READS_FOR_EVER }
+    // A write waits only if the reader is slower, so this may take a few rounds.
+    for _ in 0u64..100u64 {
+        if std.rt.fiber_fd_known(a, std.rt.FD_BLOCKS) && std.rt.fiber_fd_known(a, limit_bit) { break }
+        if writes { provide { std.tasks.Tasks = std.tasks.FiberTasks } { scope { let w = fork { much_raw(a) }; let r = fork { std.sys.Clock.sleep(std.time.millis(5)); drain_raw(b, MUCH) }; w.join_ok(); r.join_ok() } } } else { let _ = trips(a, b, 50u64) }
+    }
+    assert std.rt.fiber_fd_known(a, std.rt.FD_BLOCKS)
+    assert std.rt.fiber_fd_known(a, limit_bit)
+    provide { Behind } {
+        if what is .NonBlocking { assert Behind.fcntl(a, std.os.F_SETFL, std.os.O_RDWR | std.os.O_NONBLOCK) == 0i32 } else {
+            let limit = std.os.SockValue { bytes: [0u8; 128] }
+            std.os.SockValue.put_u32_le(mut limit, 8u64, 50_000u32)
+            assert Behind.setsockopt(a, std.os.SOL_SOCKET, if writes { 21i32 } else { 20i32 }, limit, 16u32) == 0i32
+        }
+    }
+    let over = std.sync.Atomic.new(0u64)
+    let took = scope {
+        let t = fork {
+            let from = std.rt.monotonic_ns()
+            if writes { much_raw(a) } else { byte_raw(a, false) }
+            let mid = std.rt.monotonic_ns()
+            if writes { much_raw(a) } else { byte_raw(a, false) }
+            let _ = over.fetch_add(1u64, std.sync.Ordering.SeqCst)
+            ((mid - from) / 1_000_000u64, (std.rt.monotonic_ns() - mid) / 1_000_000u64)
+        }
+        let w = fork {
+            for _ in 0u64..100u64 { if over.load(std.sync.Ordering.SeqCst) != 0u64 { break }; std.sys.Clock.sleep(std.time.millis(10)) }
+            if writes { std.sys.Net.close_quiet(move std.os.from_raw(b)) } else { byte_raw(b, true); byte_raw(b, true) }
+        }
+        let took = t.join_ok()
+        w.join_ok()
+        took
+    }
+    std.sys.Net.close_quiet(move std.os.from_raw(a))
+    if !writes { std.sys.Net.close_quiet(move std.os.from_raw(b)) }
+    took
+}
+
+priv const MUCH: u64 = 4_000_000u64
+
+priv fn much_raw(raw: i32) needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let out = std.bytes.Bytes.new()
+    for _ in 0u64..MUCH / 100u64 { out.push_str("0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789") }
+    std.sys.Net.send(fd, out) catch { _ => () }
+    let _ = std.os.into_raw(move fd)
+}
+
+priv fn drain_raw(raw: i32, bytes: u64) needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let left = bytes
+    while left > 0u64 {
+        let b = std.bytes.Bytes.new()
+        let n = std.sys.Net.recv_upto(fd, mut b, 65_536u64) catch { _ => 0u64 }
+        if n == 0u64 { break }
+        left -= n
+    }
+    let _ = std.os.into_raw(move fd)
+}
+
+test "a setting changed behind std's back after the first wait still ends the next one" {
+    if !std.rt.fiber_supported() { return }
+    provide { std.sys.Host } {
+        for what in [Behinds.NonBlocking, Behinds.ReadLimit, Behinds.WriteLimit] {
+            let (first, second) = provide { std.tasks.Tasks = std.tasks.FiberTasks } { behind_ms(what)? }
+            let (thread, _) = provide { std.tasks.Tasks = std.tasks.PoolTasks } { behind_ms(what)? }
+            let _ = provide { std.os.Libc } { try std.os.eprint("changed behind std: ${first} ms, then ${second} ms, on PoolTasks ${thread} ms\n") }
+            assert first < 700u64 && second < 700u64 && thread < 700u64
+            // It ends by its limit and not before.
+            if !(what is .NonBlocking) { assert first >= 49u64 && second >= 49u64 && thread >= 49u64 }
+        }
+    }
+}
+
+test "a socket is asked once whether it blocks and has a time limit, and again after a change" {
+    if !std.rt.fiber_supported() { return }
+    provide { std.sys.Host } { knows_through_changes()? }
+}
+
+test "at rest nobody but the poller has to do with the set" {
+    if !std.rt.fiber_supported() { return }
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.FiberTasks } {
+        let (a, b) = raw_pair()?
+        let (looks, polls) = scope {
+            let t = fork { byte_raw(a, false) }
+            let made = std.tasks.blocking() {
+                std.rt.poll_test_nap(200_000_000u64)
+                let (looks, polls) = (std.rt.fiber_io_watch_looks(), std.rt.poll_test_polls())
+                std.rt.poll_test_nap(500_000_000u64)
+                (std.rt.fiber_io_watch_looks() - looks, std.rt.poll_test_polls() - polls)
+            }
+            byte_raw(b, true)
+            t.join_ok()
+            made
+        }
+        for raw in [a, b] { std.sys.Net.close_quiet(move std.os.from_raw(raw)) }
+        assert looks == 0u64
+        assert polls <= 2u64
+    }
+}
+
+namespace std.rt
+
+/// Whether nobody sleeps in the set and nobody is on the way to it.
+pub fn poll_test_empty() -> bool {
+    let g = fiber_shared()
+    fiber_io_deaf(g) && rt_atomic_load_u64(g, FG_COVER) == 0u64 && std.rt.atomic_load_at<u32>(g + FG_SEARCHING, std.sync.Ordering.SeqCst) == 0u32
+}
+
+/// Stops the calling thread for `ns`. For the body of a blocking call, where [[fiber_block_nap]] returns at once.
+@overflow(wrap)
+pub fn poll_test_nap(ns: u64) {
+    let _ = fiber_shared()
+    let end = monotonic_ns() + ns
+    loop {
+        let now = monotonic_ns()
+        if now >= end { break }
+        // A word that stays 1.
+        park_u32_timeout_raw(root_at(ROOT_FIBER_ONE), 1u32, end - now)
+    }
+}
+
+/// For how long the poller has slept, in milliseconds; `0` if there is none.
+pub fn poll_test_asleep_ms() -> u64 {
+    let s = rt_atomic_load_u64(fiber_shared(), FG_POLLER)
+    let from = if s == 0u64 { 0u64 } else { fb_get(s, FS_SLEEP_AT) }
+    if from == 0u64 { 0u64 } else { std.rt.monotonic_ns().saturating_sub(from) / 1_000_000u64 }
+}
+
+/// Looks into the set so far, of all schedulers.
+pub fn poll_test_polls() -> u64 { fiber_count(FS_POLLED) }
+
+/// Whether each wait sends its task to another scheduler.
+pub fn poll_test_moved() -> bool { fiber_env_has("BLOOD_FIBER_MIGRATE=1") }
+
+/// Sleeps so far, of all schedulers.
+pub fn poll_test_sleeps() -> u64 { fiber_count(FS_SLEEPS) }
+
+test "a look in passing leaves the wake of the poller where it is" {
+    if !fiber_supported() { return }
+    let g = fiber_shared()
+    let page = fiber_io_watch_page(g)
+    assert fiber_io_make(page) == 0i32
+    // No scheduler runs in this process yet, so nobody else reads the descriptor.
+    if fiber_workers() != 0u64 { return }
+    fiber_io_kick(0u64)
+    for _ in 0u64..3u64 { fiber_io_look(0u64, page, false, 0u64) }
+    assert fiber_io_collect(page, fiber_io_set(), false, 0u64) == 1i64
+    assert fb_get(page, 4u64) == FIBER_FOREVER
+    // The poller takes it, and its place is free after that.
+    std.rt.atomic_store_at<u64>(g + FG_POLLER, 1u64, std.sync.Ordering.SeqCst)
+    fiber_io_look(0u64, page, true, 1_000_000u64)
+    assert rt_atomic_load_u64(g, FG_POLLER) == 0u64
+    assert fiber_io_collect(page, fiber_io_set(), false, 0u64) == 0i64
+}
+
+/// Links the word at `word` to `raw` under `tag`, tells `linked`, and waits up to 10 s for an event to claim it; answers
+/// whether one did, by that tag.
+priv fn crowd_wait(raw: i32, word: u64, tag: u32, linked: std.sync.Atomic<u64>) -> u64 {
+    std.rt.atomic_store_at<u32>(word, 0, std.sync.Ordering.SeqCst)
+    if !fiber_fd_link(raw, word, tag) { return 0 }
+    let _ = linked.fetch_add(1, std.sync.Ordering.SeqCst)
+    park_point(word, 0, .Some(10_000_000_000))
+    fiber_fd_unlink(raw, word)
+    let got = std.rt.atomic_swap_at<u32>(word, CROWD_LEFT, std.sync.Ordering.SeqCst)
+    if got == tag { 1 } else { 0 }
+}
+
+/// What a waiter leaves in its word: no event may touch it any more.
+priv const CROWD_LEFT: u32 = 0xABCD;
+
+/// `n` tasks that all wait on `raw`, one byte into `other`, and how many of them it woke.
+priv fn crowd_round(raw: i32, other: i32, n: u64, words: u64) -> u64 needs { std.tasks.Tasks, std.sys.Net } {
+    let linked = std.sync.Atomic.new(0u64)
+    scope {
+        let ts: Vec<std.tasks.Task<u64, std.tasks.NoError>> = Vec.new_linear()
+        for i in 0..n { ts.push_linear(fork { crowd_wait(raw, words + i * 8, i.to_u32() + 1, linked) }) }
+        while linked.load(std.sync.Ordering.SeqCst) < n { fiber_yield_now() }
+        std.rt.fiber_io_tests.byte_raw(other, true)
+        let woken: u64 = 0
+        ts.drain_with { move t => woken += t.join_ok() }
+        woken
+    }
+}
+
+test "one event claims every waiter of a descriptor, and the places of the third and later ones are used again" {
+    if !fiber_supported() { return }
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.FiberTasks } {
+        let (a, b) = std.rt.fiber_io_tests.raw_pair()?
+        let words = rt_alloc_host(40 * 8)
+        scope {
+            // The registration itself reports that there is room to write, which claims whoever is there by then.
+            assert crowd_round(a, b, 1, words) == 1
+            fiber_sleep_test(20_000_000)
+            assert crowd_round(a, b, 40, words) == 40
+            let places = fiber_fd_places()
+            assert places >= 38
+            for _ in 0..20u64 { assert crowd_round(a, b, 40, words) == 40 }
+            assert fiber_fd_places() == places
+            // Nobody waits now.
+            std.rt.fiber_io_tests.byte_raw(b, true)
+            fiber_sleep_test(20_000_000)
+        }
+        for i in 0..40u64 { assert std.rt.atomic_load_at<u32>(words + i * 8, std.sync.Ordering.SeqCst) == CROWD_LEFT }
+        rt_free_host(words)
+        for raw in [a, b] { std.sys.Net.close_quiet(move std.os.from_raw(raw)) }
+    }
+}
+
+priv fn fiber_sleep_test(ns: u64) { let _ = det_sched_dispatch(DET_OP_SLEEP, det_sched_slot(), ns, 0, 0) }
+
+/// Links and unlinks `raw` over and over beside events; answers how often the word changed after an unlink.
+priv fn crowd_churn(raw: i32, word: u64, rounds: u64, going: std.sync.Atomic<u64>) -> u64 {
+    let touched: u64 = 0
+    for i in 0..rounds {
+        std.rt.atomic_store_at<u32>(word, 0, std.sync.Ordering.SeqCst)
+        if !fiber_fd_link(raw, word, 7) { touched += 1; continue }
+        if i % 3 == 0 { park_point(word, 0, .Some(50_000)) }
+        fiber_fd_unlink(raw, word)
+        // An event that comes late would find `0` here and claim it.
+        std.rt.atomic_store_at<u32>(word, 0, std.sync.Ordering.SeqCst)
+        pool_spin_pause(200)
+        if std.rt.atomic_load_at<u32>(word, std.sync.Ordering.SeqCst) != 0 { touched += 1 }
+    }
+    let _ = going.fetch_sub(1, std.sync.Ordering.SeqCst)
+    touched
+}
+
+test "no event touches the word of a waiter that has left, with eight that come and go on one descriptor" {
+    if !fiber_supported() { return }
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.FiberTasks } {
+        let (a, b) = std.rt.fiber_io_tests.raw_pair()?
+        let words = rt_alloc_host(8 * 64)
+        let going = std.sync.Atomic.new(8u64)
+        let touched = scope {
+            let ts: Vec<std.tasks.Task<u64, std.tasks.NoError>> = Vec.new_linear()
+            for i in 0..8u64 { ts.push_linear(fork { crowd_churn(a, words + i * 64, 3_000, going) }) }
+            while going.load(std.sync.Ordering.SeqCst) != 0 {
+                std.rt.fiber_io_tests.byte_raw(b, true)
+                std.rt.fiber_io_tests.byte_raw(a, false)
+                fiber_yield_now()
+            }
+            let sum: u64 = 0
+            ts.drain_with { move t => sum += t.join_ok() }
+            sum
+        }
+        assert touched == 0
+        rt_free_host(words)
+        for raw in [a, b] { std.sys.Net.close_quiet(move std.os.from_raw(raw)) }
+    }
+}
+
+priv fn outside_no_signal() -> std.sync.InboxSignal { fiber_check(false); outside_no_signal() }
+
+/// Waits outside every scope on an idle or soon readable `raw` and on an inbox, while a thread of its own signals the inbox
+/// (`signal`) or writes to `other`; answers whether the right one won, by that and not by the end of its time.
+priv fn outside_woken(raw: i32, other: i32, signal: bool) -> bool needs { std.sys.Host } {
+    let fd = std.os.from_raw(raw)
+    let s = std.sync.IoSlot.new()
+    let io = s.io(fd.borrow(), std.sys.Interest.of(.Readable)) catch { _ => std.sync.WaitSource.none() }
+    let inbox = s.inbox()
+    let sig = s.inbox_signal(inbox) ?? outside_no_signal()
+    let from = std.rt.monotonic_ns()
+    let won = std.sync.Atomic.new(9u64)
+    small_beside(|| -> () {
+        small_nap(3)
+        if signal { let _ = sig.signal() } else { provide { std.sys.Host } { std.rt.fiber_io_tests.byte_raw(other, true) } }
+    }, || -> () {
+        provide { std.sys.Host } {
+            let got = std.sync.wait_any(mut s, [io, inbox], .Some(std.sync.wait_clock_ns() + 20_000_000_000)) catch { _ => .None }
+            won.store(match got { .Some(i) => i.to_u64(), .None => 5 }, std.sync.Ordering.SeqCst)
+        }
+    })
+    std.sync.InboxSignal.release(move sig)
+    let _ = s.remove(io) catch { _ => false }
+    std.sync.IoSlot.close(move s) catch { _ => () }
+    let _ = std.os.into_raw(move fd)
+    if !signal { std.rt.fiber_io_tests.byte_raw(raw, false) }
+    won.load(std.sync.Ordering.SeqCst) == (if signal { 1u64 } else { 0u64 }) && std.rt.monotonic_ns() - from < 10_000_000_000
+}
+
+test "a thread outside every scope is woken by its socket and by its inbox" {
+    if !fiber_supported() || fiber_on() { return }
+    provide { std.sys.Host } {
+        provide { std.tasks.Tasks = std.tasks.FiberTasks } { scope { let t = fork { () }; t.join_ok() } }
+        let (a, b) = std.rt.fiber_io_tests.raw_pair()?
+        for i in 0..100u64 { assert outside_woken(a, b, i % 2 == 0) }
+        assert !fiber_on() && fiber_scopes_open() == 0
+        for raw in [a, b] { std.sys.Net.close_quiet(move std.os.from_raw(raw)) }
+    }
+}

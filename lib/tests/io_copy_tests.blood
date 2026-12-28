@@ -1,0 +1,162 @@
+/// Translated from tests/io_copy.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 6 tests: 6 translated. A reader and a writer are blocks here, so each type that implements `AsyncRead` or
+/// `AsyncWrite` in Tokio's file is a block and the state it uses.
+///
+/// - There is no `copy_buf`: a reader that owns a buffer is a block like any other. So proxy_buf and
+///   copy_buf_is_cooperative use `copy` with such a reader.
+/// - `copy` does not know the failures of its blocks, so it cannot tell an interrupted call from another one.
+///   In retry_on_io_interrupted the caller does: it goes on with the same `Copier`.
+namespace myaku_tokio_tests
+
+test "io_copy: copy" {
+    let more = true
+    let wr = std.bytes.Bytes.new()
+    let n = myaku.io.copy({ buf, _max => {
+        if more { more = false; buf.push_str("hello world"); 11 } else { 0 }
+    } }, { data => wr.push_bytes(data) })
+    assert n == 11
+    assert wr.view_of() == b"hello world"
+}
+
+/// A writer that keeps every byte until it is flushed.
+priv fn copy_kept(mut kept: std.bytes.Bytes, wd: myaku.io.PipeEnd, data: [u8]) needs { std.sys.Poll } fails { myaku.Closed, std.tasks.Cancelled } {
+    if data.len() > 0 { kept.push_bytes(data); return }
+    wd.write(kept.view_of())?
+    kept.clear()
+}
+/// Feeds a pipe from itself until 1024 bytes went around. 1: closed. 2: cancelled. If the copy did not flush
+/// before it reads again, the second read would wait for bytes that the writer still holds.
+priv fn copy_around(rd: myaku.io.PipeEnd, wd: myaku.io.PipeEnd) -> u64 needs { std.sys.Poll } {
+    let left: u64 = 1024
+    let kept = std.bytes.Bytes.new()
+    let n = myaku.io.copy({ buf, max => {
+        let n = rd.read(mut buf, std.num.min(max, left))?
+        left -= n
+        n
+    } }, { data => copy_kept(mut kept, wd, data)? }) catch { myaku.Closed { .. } => 1, std.tasks.Cancelled { .. } => 2 }
+    assert kept.len() == 0
+    n
+}
+/// The same with a reader that owns a buffer: it reads as much as there is, and hands it out in small pieces.
+priv fn copy_around_buffered(rd: myaku.io.PipeEnd, wd: myaku.io.PipeEnd) -> u64 needs { std.sys.Poll } {
+    let left: u64 = 1024
+    let own = std.bytes.Bytes.new()
+    let kept = std.bytes.Bytes.new()
+    myaku.io.copy({ buf, max => {
+        if own.len() == 0 && left > 0 { let _ = rd.read(mut own, 8192)? }
+        let n = std.num.min(std.num.min(max, left), std.num.min(own.len(), 100))
+        buf.push_bytes(own.view_range(0, n))
+        own.consume(n)
+        left -= n
+        n
+    } }, { data => copy_kept(mut kept, wd, data)? }) catch { myaku.Closed { .. } => 1, std.tasks.Cancelled { .. } => 2 }
+}
+
+test "io_copy: proxy" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (rd, wd) = myaku.io.pipe(1024)
+        // The bytes it starts with.
+        assert mem_put(wd, "B".repeat(512)) == 1
+        assert copy_around(rd, wd) == 1024
+        rd.close()
+        wd.close()
+    }
+}
+
+test "io_copy: proxy_buf" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (rd, wd) = myaku.io.pipe(1024)
+        assert mem_put(wd, "B".repeat(512)) == 1
+        assert copy_around_buffered(rd, wd) == 1024
+        rd.close()
+        wd.close()
+    }
+}
+
+/// Copies five bytes over and over. Returns 0 once it is cancelled.
+priv fn copy_hog(tx: myaku.io.PipeEnd, rx: myaku.io.PipeEnd) -> u64 needs { std.sys.Poll } {
+    loop {
+        if mem_put(tx, b"hello") != 1 { return 0 }
+        let left: u64 = 5
+        let writer = std.bytes.Bytes.new()
+        let n = myaku.io.copy({ buf, max => {
+            let n = rx.read(mut buf, std.num.min(max, left))?
+            left -= n
+            n
+        } }, { data => writer.push_bytes(data) }) catch { std.tasks.Cancelled { .. } => return 0 }
+        if n != 5 { return 9999 }
+    }
+}
+
+// Tokio's reader is a slice and its writer a `Vec`. Tokio counts the turns of a task across all its copies. Here
+// each copy counts its own, and one of five bytes is too short for a turn. So a pipe that always has bytes stands
+// in for the slice: no turn of this loop has to wait either.
+test "io_copy: copy_is_cooperative" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = myaku.io.pipe(64)
+        let winner = race {
+            copy_hog(tx, rx),
+            1u64,
+        }
+        assert winner == 1
+        tx.close()
+        rx.close()
+    }
+}
+
+/// One copy that never ends by itself, of a reader that owns a buffer and never waits. Returns 0 once
+/// `stop` is set.
+priv fn copy_buf_hog(stop: Atomic<bool>) -> u64 {
+    let own = std.bytes.Bytes.new()
+    let writer = std.bytes.Bytes.new()
+    myaku.io.copy({ buf, max => {
+        if stop.load(std.sync.Ordering.SeqCst) { 0 } else {
+            if own.len() == 0 { own.push_str("hello") }
+            let n = std.num.min(max, own.len())
+            buf.push_bytes(own.view_range(0, n))
+            own.consume(n)
+            n
+        }
+    } }, { data => { writer.clear(); writer.push_bytes(data) } })
+}
+
+// The other task ends the copy, so one that never gives its core away runs into the time limit of the test
+// command.
+test "io_copy: copy_buf_is_cooperative" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let stop = Atomic.new<bool>(false)
+        scope {
+            let other = fork { stop.store(true, std.sync.Ordering.SeqCst) }
+            assert copy_buf_hog(stop) % 5 == 0
+            other.join_ok()
+        }
+    }
+}
+
+test "io_copy: retry_on_io_interrupted" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let from = myaku.testkit.Script.new()
+        from.fail()
+        from.read("ab")
+        from.fail()
+        from.read("cd")
+        let to = myaku.testkit.Script.new()
+        to.fail()
+        to.write("a")
+        to.fail()
+        to.write("bcd")
+        let c = myaku.io.Copier.new()
+        let failures: u64 = 0
+        while !c.is_done() && failures < 10 {
+            let _ = c.run({ buf, max => from.play_read(mut buf, max)? }, { data => {
+                // One byte at a time, since the script's steps end inside what was read.
+                let n = std.num.min(1u64, data.len())
+                if n > 0 { to.play_write(data[0..n])? }
+                n
+            } }) catch { myaku.testkit.Broken { .. } => { failures += 1; 0u64 }, _ => return assert false }
+        }
+        assert failures == 4 && c.copied() == 4
+        assert from.is_done() && to.is_done()
+    }
+}

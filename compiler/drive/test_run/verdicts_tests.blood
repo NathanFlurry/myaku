@@ -66,7 +66,7 @@ test "K2 verdicts: an unchanged run replays every pass and an edited helper re-r
         assert (std.sys.Fs.exists("$dir/db/k2-verdicts") ?? false)
         let warm = kv_run(mut disk, dir, root, req, false)?
         assert warm.ok && warm.passed == 3 && warm.executed == 0 && warm.cached == 3
-        assert k2_render(warm, .Compact).text == "ok listed=0 picked=3 executed=0 passed=3 failed=0 skipped=0 refused=0 cached=3\n"
+        assert k2_render(warm, .Compact).text == "ok listed=0 picked=3 executed=0 passed=3 failed=0 skipped=0 refused=0 cached=3 native=3\n"
 
         // A one-token edit of one helper moves exactly the cones that reach it.
         kv_helpers(root, "40u64 + x", "x * 2u64")?

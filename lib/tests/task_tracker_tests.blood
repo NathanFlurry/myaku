@@ -1,0 +1,424 @@
+/// Translated from tests/task_tracker.rs of tokio-util 0.7.20 (MIT, see NOTICE).
+///
+/// 19 tests: 17 translated, 2 dropped. A `TaskTracker` is two things here:
+///
+/// - **The count** of what runs is a `std.tasks.TaskSet` without results. `spawn` is `Spawner.start`. A token
+///   is a task that holds on until the token is dropped: a set counts nothing but tasks.
+/// - **Whether it is closed** is a `myaku.Gate`. `close` opens the gate and `reopen` shuts it again.
+///   `wait` is `Gate.pass` and then `TaskSet.wait_idle`, which is `tracker_wait` below.
+///
+/// Where nothing is started after the close, and nothing reopened, `TaskSet.close` and `wait_idle` do. The
+/// tests that need no gate use those.
+///
+/// Differs from Tokio:
+/// - `TaskSet.close` is final and refuses every later start. A closed tracker still takes tasks. The tests
+///   that start one after the close leave the set open, and one checks that a closed set refuses.
+/// - `wait_idle` looks at the count when the waiting task runs, not when the count got to zero. If another task
+///   was started in between, it goes on waiting. There the wait is over. See notify_on_last_task_respawn.
+/// - A set cannot be dropped while its tasks run on. See spawn_then_drop.
+///
+/// A future that is polled by hand is a task that waits, with the helpers of polled_notify_tests.blood.
+///
+/// Dropped:
+/// - spawn_local::panic_outside_any_runtime, spawn_local::panic_in_multi_thread_runtime: a start in the
+///   wrong place panics. Here `TaskSet.run` needs `std.tasks.Tasks`, and the compiler refuses a call without.
+namespace myaku_tokio_tests
+
+/// The body of the task behind a token. It ends when the token, the other half of the pair, is dropped.
+priv fn tracker_body(move token: myaku.oneshot.Receiver<()>) needs { std.sys.Poll } {
+    let _: Option<()> = try token.recv()
+}
+/// `token`.
+priv fn tracker_token(set: std.tasks.TaskSet<myaku.oneshot.Receiver<()>, ()>) -> myaku.oneshot.Sender<()> {
+    let p = set.spawner()
+    let (tx, rx) = myaku.oneshot.new<()>()
+    match p.start(move rx) { .Ok(_) => {}, .Err(back) => { let _ = back.close(); polled_must(false) } }
+    p.release()
+    tx
+}
+/// Whether the count of `set` gets to `n` now that every other task has had its turn.
+priv fn tracker_len_gets_to(cheap: bool, set: std.tasks.TaskSet<myaku.oneshot.Receiver<()>, ()>, n: u64) -> bool needs { std.tasks.Tasks } {
+    polled_settle(cheap)
+    // On threads a task that must still end may take longer. One that never does runs into the time limit.
+    while !cheap && set.len() > n { polled_settle(cheap) }
+    set.len() == n
+}
+/// `wait`: over once the tracker is closed and nothing it counts runs.
+priv fn tracker_wait(closed: myaku.Gate, set: std.tasks.TaskSet<myaku.oneshot.Receiver<()>, ()>, end: Atomic<u64>) needs { std.sys.Poll } {
+    let passed = try closed.pass()
+    let idle = try set.wait_idle()
+    polled_set(end, if passed is .Ok(_) && idle is .Ok(_) { POLLED_READY } else { POLLED_CANCELLED })
+}
+/// Whether a wait still waits after every other task has had its turn.
+priv fn tracker_pending(cheap: bool, end: Atomic<u64>) -> bool needs { std.tasks.Tasks } {
+    polled_settle(cheap)
+    polled_now(end) == POLLED_PENDING
+}
+
+/// A tracker as the tests below open it: its gate, its set, and a wait that is not started yet.
+priv fn tracker_run(f: |bool, myaku.Gate, std.tasks.TaskSet<myaku.oneshot.Receiver<()>, ()>, Atomic<u64>| -> () from {}) needs { std.sys.Poll, std.tasks.Tasks } {
+    let cheap = polled_start()
+    let closed = myaku.Gate.new(false)
+    let end = Atomic.new<u64>(POLLED_PENDING)
+    std.tasks.TaskSet.run<myaku.oneshot.Receiver<()>, (), ()>(std.tasks.SetOpts { keep_results: false }, { move token => tracker_body(move token) }) { set => f(cheap, closed, set, end) }
+    closed.release()
+}
+
+priv fn tracker_empty(set: std.tasks.TaskSet<myaku.oneshot.Receiver<()>, ()>) -> bool { set.len() == 0 }
+test "task_tracker: open_close" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        tracker_run() { _cheap, closed, set, _end =>
+            polled_must(!closed.is_open() && tracker_empty(set))
+            closed.open()
+            polled_must(closed.is_open() && tracker_empty(set))
+            closed.shut()
+            polled_must(!closed.is_open())
+            closed.shut()
+            polled_must(!closed.is_open() && tracker_empty(set))
+            closed.open()
+            polled_must(closed.is_open())
+            closed.open()
+            polled_must(closed.is_open() && tracker_empty(set))
+        }
+    }
+}
+
+priv fn tracker_count_tokens(cheap: bool, set: std.tasks.TaskSet<myaku.oneshot.Receiver<()>, ()>) needs { std.tasks.Tasks } {
+    let tokens = Vec.new_linear<myaku.oneshot.Sender<()>>()
+    for i in 0..10u64 {
+        polled_must(set.len() == i)
+        tokens.push_linear(tracker_token(set))
+    }
+    polled_must(set.len() == 10)
+    let left = 10u64
+    tokens.drain_with { move token => {
+        token.abandon()
+        left -= 1
+        polled_must(tracker_len_gets_to(cheap, set, left))
+    } }
+}
+test "task_tracker: token_len" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        tracker_run() { cheap, _closed, set, _end => tracker_count_tokens(cheap, set) }
+    }
+}
+
+test "task_tracker: notify_immediately" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        tracker_run() { _cheap, closed, set, end =>
+            closed.open()
+            // Would wait for ever if it waited at all.
+            tracker_wait(closed, set, end)
+            polled_must(polled_now(end) == POLLED_READY)
+        }
+        // The same with the set's own close.
+        std.tasks.TaskSet.run<u64, (), ()>(std.tasks.SetOpts { keep_results: false }, { move _n => {} }) { set =>
+            set.close()
+            polled_must((try set.wait_idle()) is .Ok(_))
+        }
+    }
+}
+
+// The source makes its future while the tracker is closed and polls it after the reopen. The future is the
+// arm of a select here: it is made while the gate is open and looked at after the gate has shut. Only `attach` remembers
+// an opening that is over; an arm of `Gate.arm` is ready while the gate is open and no longer.
+test "task_tracker: notify_immediately_on_reopen" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        tracker_run() { _cheap, closed, set, _end =>
+            closed.open()
+            let sel = myaku.Select.new()
+            let wait = sel.signal()
+            closed.attach(sel, wait)
+            closed.shut()
+            let hit = sel.wait_until(.Some(0)) catch { std.tasks.Cancelled { .. } => .None }
+            polled_must(hit == .Some(wait))
+            sel.close()
+            polled_must((try set.wait_idle()) is .Ok(_))
+        }
+    }
+}
+
+test "task_tracker: notify_on_close" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        tracker_run() { cheap, closed, set, end =>
+            scope {
+                let wait = fork { tracker_wait(closed, set, end) }
+                polled_must(tracker_pending(cheap, end))
+                closed.open()
+                polled_must(polled_end(cheap, end) == POLLED_READY)
+                wait.join_ok()
+            }
+        }
+    }
+}
+
+test "task_tracker: notify_on_close_reopen" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        tracker_run() { cheap, closed, set, end =>
+            scope {
+                let wait = fork { tracker_wait(closed, set, end) }
+                polled_must(tracker_pending(cheap, end))
+                closed.open()
+                closed.shut()
+                polled_must(polled_end(cheap, end) == POLLED_READY)
+                wait.join_ok()
+            }
+        }
+    }
+}
+
+test "task_tracker: notify_on_last_task" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        tracker_run() { cheap, closed, set, end =>
+            closed.open()
+            let token = tracker_token(set)
+            scope {
+                let wait = fork { tracker_wait(closed, set, end) }
+                polled_must(tracker_pending(cheap, end))
+                token.abandon()
+                polled_must(polled_end(cheap, end) == POLLED_READY)
+                wait.join_ok()
+            }
+        }
+    }
+}
+
+// Two differences from Tokio in one place. A set that was closed takes no new task, so the source's second
+// token needs an open one. And there the wait is over although that token runs: here it goes on until that
+// task has ended too.
+test "task_tracker: notify_on_last_task_respawn" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        tracker_run() { cheap, closed, set, end =>
+            closed.open()
+            let token = tracker_token(set)
+            scope {
+                let wait = fork { tracker_wait(closed, set, end) }
+                polled_must(tracker_pending(cheap, end))
+                // The second task starts before the first one can end, so the count never gets to zero.
+                token.abandon()
+                let token2 = tracker_token(set)
+                // On threads the first may have ended before, and then the wait may be over.
+                if cheap { polled_must(tracker_pending(cheap, end) && set.len() == 1) }
+                token2.abandon()
+                polled_must(polled_end(cheap, end) == POLLED_READY)
+                wait.join_ok()
+            }
+        }
+    }
+}
+
+test "task_tracker: no_notify_on_respawn_if_open" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        tracker_run() { cheap, closed, set, end =>
+            let token = tracker_token(set)
+            scope {
+                let wait = fork { tracker_wait(closed, set, end) }
+                polled_must(tracker_pending(cheap, end))
+                token.abandon()
+                let token2 = tracker_token(set)
+                polled_must(tracker_pending(cheap, end))
+                token2.abandon()
+                // Not in the source: with nothing left that runs, an open tracker still keeps the wait.
+                polled_must(tracker_len_gets_to(cheap, set, 0) && tracker_pending(cheap, end))
+                closed.open()
+                polled_must(polled_end(cheap, end) == POLLED_READY)
+                wait.join_ok()
+            }
+        }
+    }
+}
+
+/// Five tokens are dropped one by one, and the tracker is closed before the one numbered `close_spot`, or
+/// after the last. The wait is over only when both have happened.
+priv fn tracker_close_at(cheap: bool, closed: myaku.Gate, set: std.tasks.TaskSet<myaku.oneshot.Receiver<()>, ()>, end: Atomic<u64>, close_spot: u64) needs { std.tasks.Tasks, std.sys.Poll } {
+    let tokens = Vec.new_linear<myaku.oneshot.Sender<()>>()
+    for _ in 0..5 { tokens.push_linear(tracker_token(set)) }
+    scope {
+        let wait = fork { tracker_wait(closed, set, end) }
+        let i = 0u64
+        tokens.drain_with { move token => {
+            polled_must(tracker_pending(cheap, end))
+            if i == close_spot {
+                closed.open()
+                polled_must(tracker_pending(cheap, end))
+            }
+            token.abandon()
+            i += 1
+        } }
+        if close_spot == 5 {
+            polled_must(tracker_pending(cheap, end))
+            closed.open()
+        }
+        polled_must(polled_end(cheap, end) == POLLED_READY)
+        wait.join_ok()
+    }
+}
+test "task_tracker: close_during_exit" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cheap = polled_start()
+        for close_spot in 0..6u64 {
+            let closed = myaku.Gate.new(false)
+            let end = Atomic.new<u64>(POLLED_PENDING)
+            std.tasks.TaskSet.run<myaku.oneshot.Receiver<()>, (), ()>(std.tasks.SetOpts { keep_results: false }, { move token => tracker_body(move token) }) { set => tracker_close_at(cheap, closed, set, end, close_spot) }
+            closed.release()
+        }
+    }
+}
+
+/// Ten waits for one close.
+priv fn tracker_wait_many(cheap: bool, closed: myaku.Gate, set: std.tasks.TaskSet<myaku.oneshot.Receiver<()>, ()>) needs { std.tasks.Tasks, std.sys.Poll } {
+    let over = Atomic.new<u64>(0)
+    scope {
+        let waits = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..10 { waits.push_linear(fork { tracker_wait_count(closed, set, over) }) }
+        polled_settle(cheap)
+        polled_must(polled_now(over) == 0)
+        closed.open()
+        // On cheap tasks the one close has woken all ten.
+        if cheap { polled_settle(cheap); polled_must(polled_now(over) == 10) }
+        waits.drain_with { move t => t.join_ok() }
+    }
+    polled_must(polled_now(over) == 10)
+}
+priv fn tracker_wait_count(closed: myaku.Gate, set: std.tasks.TaskSet<myaku.oneshot.Receiver<()>, ()>, over: Atomic<u64>) needs { std.sys.Poll } {
+    let end = Atomic.new<u64>(POLLED_PENDING)
+    tracker_wait(closed, set, end)
+    if polled_now(end) == POLLED_READY { let _ = over.fetch_add(1, std.sync.Ordering.SeqCst) }
+}
+test "task_tracker: notify_many" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        tracker_run() { cheap, closed, set, _end => tracker_wait_many(cheap, closed, set) }
+    }
+}
+
+/// Starts `n` tasks through `p`. Answers how many the set took.
+priv fn tracker_spawn(p: std.tasks.Spawner<u64>, n: u64) -> u64 {
+    let took = 0u64
+    for i in 0..n { if p.start(i) is .Ok(_) { took += 1 } }
+    took
+}
+/// Runs `owner` with a set whose tasks add one to `ran`.
+priv fn tracker_short(ran: Atomic<u64>, owner: |std.tasks.TaskSet<u64, ()>| -> () from {}) needs { std.tasks.Tasks } {
+    std.tasks.TaskSet.run<u64, (), ()>(std.tasks.SetOpts { keep_results: false }, { move _n => { let _ = ran.fetch_add(1, std.sync.Ordering.SeqCst) } }) { set => owner(set) }
+}
+/// Closes the set, waits, and checks that it is empty, closed, and that `n` tasks have run to their end.
+priv fn tracker_close_wait(set: std.tasks.TaskSet<u64, ()>, ran: Atomic<u64>, n: u64) needs { std.sys.Poll } {
+    set.close()
+    polled_must((try set.wait_idle()) is .Ok(_))
+    polled_must(set.len() == 0 && polled_now(ran) == n)
+    let p = set.spawner()
+    // Closed: the state comes back, and no task runs.
+    polled_must(p.start(77) is .Err(77) && set.len() == 0)
+    p.release()
+}
+
+// Both halves of the source start tasks on the runtime of the test. The second names it, which has no
+// counterpart: a set runs its tasks where it is.
+test "task_tracker: spawn::spawn_then_close" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let ran = Atomic.new<u64>(0)
+        tracker_short(ran) { set =>
+            let p = set.spawner()
+            polled_must(tracker_spawn(p, 8) == 8)
+            polled_must(tracker_spawn(p, 8) == 8)
+            p.release()
+            tracker_close_wait(set, ran, 16)
+        }
+    }
+}
+
+// A task that is bound to its thread is not a kind of its own here. This runs on one scheduler, where no
+// task has begun when the set is closed.
+test "task_tracker: spawn_local::spawn_then_close" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cheap = polled_start()
+        let ran = Atomic.new<u64>(0)
+        tracker_short(ran) { set =>
+            let p = set.spawner()
+            polled_must(tracker_spawn(p, 8) == 8)
+            p.release()
+            if cheap { polled_must(set.len() == 8 && polled_now(ran) == 0) }
+            tracker_close_wait(set, ran, 8)
+        }
+    }
+}
+
+/// Opens the gate of a tracker, which is its close, and starts tasks after that.
+priv fn tracker_spawn_closed(closed: myaku.Gate, set: std.tasks.TaskSet<u64, ()>, ran: Atomic<u64>) needs { std.tasks.Tasks, std.sys.Poll } {
+    closed.open()
+    let p = set.spawner()
+    polled_must(tracker_spawn(p, 8) == 8)
+    p.release()
+    polled_must((try closed.pass()) is .Ok(_) && (try set.wait_idle()) is .Ok(_))
+    polled_must(closed.is_open() && set.len() == 0 && polled_now(ran) == 8)
+}
+test "task_tracker: spawn_local::spawn_after_close" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let _ = polled_start()
+        let closed = myaku.Gate.new(false)
+        let ran = Atomic.new<u64>(0)
+        tracker_short(ran) { set => tracker_spawn_closed(closed, set, ran) }
+        closed.release()
+    }
+}
+
+// `spawn_local_on` starts a task from outside the runtime it runs on. Here another task than the owner of
+// the set starts them.
+priv fn tracker_spawn_elsewhere(set: std.tasks.TaskSet<u64, ()>) needs { std.tasks.Tasks } {
+    let p = set.spawner()
+    scope {
+        let t = fork { polled_must(tracker_spawn(p, 8) == 8) }
+        t.join_ok()
+    }
+    p.release()
+}
+test "task_tracker: spawn_local_on::local_runtime::spawn_then_close" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let ran = Atomic.new<u64>(0)
+        tracker_short(ran) { set =>
+            tracker_spawn_elsewhere(set)
+            tracker_close_wait(set, ran, 8)
+        }
+    }
+}
+
+/// Starts eight tasks that never end and hold a sink of `alive`, and gives every handle to the set up.
+priv fn tracker_let_go(cheap: bool, alive: std.sync.Channel<u64>, set: std.tasks.TaskSet<std.sync.Sink<u64>, ()>) needs { std.tasks.Tasks } {
+    let p = set.spawner()
+    for _ in 0..8 { match p.start(alive.sink()) { .Ok(_) => {}, .Err(back) => { std.sync.Sink.release(move back); polled_must(false) } } }
+    p.release()
+    polled_settle(cheap)
+    polled_must(set.len() == 8 && alive.try_recv() is .Err(.Empty))
+}
+// In the source the tasks outlive their tracker. Here giving up the handle that starts tasks leaves them
+// running as well, but the set itself ends them when its owner leaves.
+test "task_tracker: spawn_local_on::local_set::spawn_then_drop" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cheap = polled_start()
+        let never = myaku.Gate.new(false)
+        let alive = std.sync.Channel.unbounded<u64>()
+        std.tasks.TaskSet.run<std.sync.Sink<u64>, (), ()>(std.tasks.SetOpts { keep_results: false }, { move tx => {
+            let _ = try never.pass()
+            let _ = tx.send(1)
+            std.sync.Sink.release(move tx)
+        } }) { set => tracker_let_go(cheap, alive, set) }
+        // Every one of them ran to the end of its body.
+        assert alive.len() == 8
+        std.sync.Channel.release(move alive)
+        never.release()
+    }
+}
+
+test "task_tracker: spawn_local_on::local_set::close_then_spawn" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let closed = myaku.Gate.new(false)
+        let ran = Atomic.new<u64>(0)
+        tracker_short(ran) { set =>
+            closed.open()
+            tracker_spawn_elsewhere(set)
+            polled_must((try closed.pass()) is .Ok(_) && (try set.wait_idle()) is .Ok(_))
+            polled_must(closed.is_open() && set.len() == 0 && polled_now(ran) == 8)
+        }
+        closed.release()
+    }
+}

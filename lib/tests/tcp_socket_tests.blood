@@ -1,0 +1,100 @@
+/// Translated from tests/tcp_socket.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 13 tests: 11 translated, 2 dropped. Nine of them come from one macro that sets an option and reads it back.
+///
+/// `TcpSocket` is `std.sys.Net.socket`, a descriptor that is bound and connected in steps. Listening on such a socket,
+/// and most options, are only in std's C layer, which these tests ask for.
+///
+/// Dropped:
+/// - basic_linger, linger: std sets options that are one number, and a linger time is two.
+namespace myaku_tokio_tests
+
+/// Binds a socket to `at`, listens on it, and connects a second one, which is bound to `from` before if there is one.
+priv fn socket_connects(at: std.sys.SocketAddr, from: Option<std.sys.SocketAddr>) -> bool needs { std.sys.Net, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    let srv = std.sys.Net.socket(at.family(), .Stream)?
+    defer std.sys.Net.close_quiet(move srv)
+    std.sys.Net.bind(srv, at)?
+    let _ = std.os.Libc.listen(srv.borrow().raw_fd(), 128)?
+    let addr = at.with_port(std.sys.Net.local_port(srv)?)
+    let cli = std.sys.Net.socket(at.family(), .Stream)?
+    defer std.sys.Net.close_quiet(move cli)
+    let bound: u16 = 0
+    if from is .Some(f) {
+        std.sys.Net.bind(cli, f)?
+        bound = std.sys.Net.local_port(cli)?
+    }
+    std.sys.Net.connect_fd(cli, addr)?
+    let s = std.sys.Net.accept(srv)?
+    let caller = try std.sys.Net.peer_addr(s)
+    std.sys.Net.close_quiet(move s)
+    let port = std.sys.Net.local_port(cli)?
+    caller is .Ok(c) && c == at.with_port(port) && (from is .None || (bound != 0 && bound == port))
+}
+
+test "tcp_socket: basic_usage_v4" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert socket_connects(std.sys.SocketAddr.localhost(0), .None)? }
+}
+
+test "tcp_socket: basic_usage_v6" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert socket_connects(std.sys.SocketAddr.localhost_v6(0), .None)? }
+}
+
+test "tcp_socket: bind_before_connect" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        assert socket_connects(std.sys.SocketAddr.localhost(0), .Some(std.sys.SocketAddr.localhost(0)))?
+    }
+}
+
+/// Sets one option on a new socket and reads it back: it was something else before, and is `want` after.
+priv fn socket_option(family: std.sys.IpFamily, kind: std.sys.SockKind, level: i32, name: i32, value: i32, want: i32) -> bool needs { std.sys.Net, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    let s = std.sys.Net.socket(family, kind)?
+    defer std.sys.Net.close_quiet(move s)
+    let before = std.os.get_option(s, level, name)?
+    std.os.set_option(s, level, name, value)?
+    let after = std.os.get_option(s, level, name)?
+    before != want && after == want
+}
+/// The same on a TCP socket of each family.
+priv fn socket_option_both(level: i32, name: i32, value: i32, want: i32) -> bool needs { std.sys.Net, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    socket_option(.V4, .Stream, level, name, value, want)? && socket_option(.V6, .Stream, level, name, value, want)?
+}
+
+/// Linux's numbers for the options that std has no name for.
+priv const SOCKET_SO_KEEPALIVE: i32 = 9
+priv const SOCKET_IPPROTO_IP: i32 = 0
+priv const SOCKET_IP_TOS: i32 = 1
+priv const SOCKET_IPPROTO_IPV6: i32 = 41
+priv const SOCKET_IPV6_TCLASS: i32 = 67
+
+test "tcp_socket: keepalive" {
+    provide { std.sys.Host, std.os.Libc } { assert socket_option_both(std.os.SOL_SOCKET, SOCKET_SO_KEEPALIVE, 1, 1)? }
+}
+
+test "tcp_socket: reuseaddr" {
+    provide { std.sys.Host, std.os.Libc } { assert socket_option_both(std.os.SOL_SOCKET, std.os.SO_REUSEADDR, 1, 1)? }
+}
+
+test "tcp_socket: reuseport" {
+    provide { std.sys.Host, std.os.Libc } { assert socket_option_both(std.os.SOL_SOCKET, std.os.SO_REUSEPORT, 1, 1)? }
+}
+
+/// Linux doubles the size of a buffer for its own use, and says the doubled size.
+test "tcp_socket: send_buffer_size" {
+    provide { std.sys.Host, std.os.Libc } { assert socket_option_both(std.os.SOL_SOCKET, std.os.SO_SNDBUF, 4096, 8192)? }
+}
+
+test "tcp_socket: recv_buffer_size" {
+    provide { std.sys.Host, std.os.Libc } { assert socket_option_both(std.os.SOL_SOCKET, std.os.SO_RCVBUF, 4096, 8192)? }
+}
+
+test "tcp_socket: nodelay" {
+    provide { std.sys.Host, std.os.Libc } { assert socket_option_both(std.os.IPPROTO_TCP, std.os.TCP_NODELAY, 1, 1)? }
+}
+
+test "tcp_socket: tclass_v6" {
+    provide { std.sys.Host, std.os.Libc } { assert socket_option(.V6, .Stream, SOCKET_IPPROTO_IPV6, SOCKET_IPV6_TCLASS, 96, 96)? }
+}
+
+test "tcp_socket: tos_v4" {
+    provide { std.sys.Host, std.os.Libc } { assert socket_option(.V4, .Stream, SOCKET_IPPROTO_IP, SOCKET_IP_TOS, 96, 96)? }
+}

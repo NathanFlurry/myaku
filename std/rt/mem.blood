@@ -121,7 +121,7 @@ pub const std.rt.STATE_SLOTS: u8 = 18;
 pub struct RtRoot { priv words: [u64; 128] }
 
 /// Line 0: once-init latches, read on hot paths and written once.
-/// glibc's `mallopt` tuning (`u32`): `0` untried, `1` settled (`std/rt_buf.blood`).
+/// glibc's `mallopt` tuning (`u32`): `0` untried, `1` settled, `2` thresholds raised, `3` the trim threshold lowered again (`std/rt/buf.blood`). // fork:fiber
 /// Its unused high `u32` (`+4`) holds [[ROOT_LOCKDEP_STATE]] so `RtRoot` stays 1024 B.
 pub const ROOT_GLIBC_ONCE: u64 = 0u64;
 /// Opt-in lockdep once-init latch (`u32`, high half of [[ROOT_GLIBC_ONCE]]): low 3 bits hold
@@ -353,7 +353,7 @@ pub const TLS_PROF_STATE: u64 = 136u64;
 /// Per-thread opt-in lockdep state pointer (word 30; `std/rt/lockdep.blood`): `0` unsettled,
 /// `1` (`LOCKDEP_TLS_OFF`) disabled, else pointer to a 4 KiB `LockdepThreadState` whose word 0
 /// is `unwind_epoch` and word 1 is `unwind_min_depth` (updated by `@__blood_mutex_unwind`).
-/// Reserved slots in the widened 512-byte `RtTls` (words 31..39; words 40..63 are free):
+/// Reserved slots in the widened 512-byte `RtTls` (words 31..39; the fork takes 40..43, fork:fiber):
 /// - word 31 (`248u64`): `TLS_TEMP_SIGBLOCK`
 /// - word 32 (`256u64`): [[TLS_DET_SCHED]] (requires `rt_tls_has_ext512()`)
 /// - word 33 (`264u64`): `TLS_HELD_HOT_LEASE` (requires `rt_tls_has_ext512()`)
@@ -727,6 +727,207 @@ pub fn det_sched_slot() -> u64 {
     rt_load_u64(base, TLS_DET_SCHED)
 }
 
+// fork:fiber
+/// How many values of [[std.tasks.LocalKey]] a task has, and so how many keys there can be.
+pub const LOCAL_WORDS: u64 = 64u64;
+/// Where this thread's values are (word 43), `0` while all are 0. A cheap task has its values in its own block
+/// (`FB_LOCALS`), so they need no switch and follow it to another thread. Here are those of a plain thread, of a job on
+/// a pool or helper thread, and of the root task of a scheduler, which is such a thread and never moves.
+pub const TLS_LOCALS: u64 = 344u64;
+/// Keys handed out so far (`u32`, the unused high half of [[ROOT_RV_STATE]]).
+pub const ROOT_LOCAL_KEYS: u64 = 132u64;
+/// The values at one moment, to carry to a job that starts later.
+@derive(Copy)
+pub struct Locals { v: [u64; 64] }
+pub const LOCALS_NONE: Locals = Locals { v: [0u64; 64] };
+
+/// How many of the words can be other than 0: as many as there are keys. The words past them are 0 in every block, also
+/// in one that is used again, since nobody has a key to write them with.
+@inline
+pub fn locals_count() -> u64 {
+    let n = std.rt.atomic_load_at<u32>(root_at(ROOT_LOCAL_KEYS), std.sync.Ordering.Relaxed).to_u64()
+    if n < LOCAL_WORDS { n } else { LOCAL_WORDS }
+}
+
+/// For tests that write the words by number: goes on as if at least `n` keys were given out.
+pub fn locals_count_least(n: u64) {
+    let count = root_at(ROOT_LOCAL_KEYS)
+    loop (now: u32 = std.rt.atomic_load_at<u32>(count, std.sync.Ordering.SeqCst)) {
+        if now.to_u64() >= n { break }
+        let (was, won) = std.rt.atomic_cas_at<u32>(count, now, n.to_u32(), std.sync.Ordering.SeqCst, std.sync.Ordering.SeqCst)
+        if won { break }
+        continue(was)
+    }
+}
+
+/// The address of the caller's values, `0` for a thread that has none. Good until the caller waits.
+@inline
+@overflow(wrap)
+pub fn locals_at() -> u64 {
+    let s = det_sched_slot()
+    if s != 0u64 && rt_load_u64(s, DET_TLS_TURN_ADDR) == 0u64 {
+        let f = rt_load_u64(s, FS_CUR)
+        if f != s + FS_ROOT { return f + FB_LOCALS }
+    }
+    if rt_tls_has_ext512() { tls_get(TLS_LOCALS) } else { 0u64 }
+}
+
+/// The caller's value number `k`, below [[LOCAL_WORDS]].
+@inline
+@overflow(wrap)
+pub fn local_word(k: u64) -> u64 {
+    let at = locals_at()
+    if at == 0u64 { 0u64 } else { rt_load_u64(at, k * 8u64) }
+}
+
+/// Sets the caller's value number `k`, below [[LOCAL_WORDS]].
+@inline
+@overflow(wrap)
+pub fn local_word_set(k: u64, value: u64) {
+    let at = locals_at()
+    if at == 0u64 {
+        if value == 0u64 { return () }
+        at = locals_make()
+        if at == 0u64 { return () }
+    }
+    rt_store_u64(at, k * 8u64, value)
+}
+
+/// Gives a thread a block for its values. [[locals_write]] frees it once they are all 0, which every job on a pool or
+/// helper thread ends with. A plain thread that sets a value for good keeps its block, also past its end.
+@cold
+@overflow(wrap)
+priv fn locals_make() -> u64 {
+    if !rt_tls_has_ext512() { return 0u64 }
+    let at = rt_alloc_host(LOCAL_WORDS * 8u64)
+    there_is_memory_for_the_values_of_a_thread(at != 0u64)
+    for k in 0u64..LOCAL_WORDS { rt_store_u64(at, k * 8u64, 0u64) }
+    tls_set(TLS_LOCALS, at)
+    at
+}
+
+priv fn there_is_memory_for_the_values_of_a_thread(ok: bool) requires ok {}
+
+/// The caller's values.
+pub fn locals_read() -> Locals { locals_load(locals_at()) }
+
+/// The values at `at`, none if that is `0`.
+@overflow(wrap)
+pub fn locals_load(at: u64) -> Locals {
+    let l = LOCALS_NONE
+    if at != 0u64 { for k in 0u64..locals_count() { l.v[k] = rt_load_u64(at, k * 8u64) } }
+    l
+}
+
+/// Makes `l` the caller's values.
+@overflow(wrap)
+pub fn locals_write(l: Locals) {
+    let some = locals_any(l)
+    let at = locals_at()
+    if at == 0u64 {
+        if !some { return () }
+        at = locals_make()
+        if at == 0u64 { return () }
+    } else if !some && at == tls_get(TLS_LOCALS) {
+        tls_set(TLS_LOCALS, 0u64)
+        rt_free_host(at)
+        return ()
+    }
+    for k in 0u64..LOCAL_WORDS { rt_store_u64(at, k * 8u64, l.v[k]) }
+}
+
+pub fn locals_any(l: Locals) -> bool {
+    for k in 0u64..locals_count() { if l.v[k] != 0u64 { return true } }
+    false
+}
+/// Extra operation on the [[det_sched_dispatch]] hook: a wake from an OS thread that runs no tasks, of all
+/// waiters if `a1` is not 0.
+pub const FIBER_OP_WAKE_REMOTE: u64 = 32u64;
+/// Waits for the fiber task of an id [[TASK_ID_SCHED_FIBER]] tags.
+pub const FIBER_OP_JOIN: u64 = 33u64;
+/// Waits for descriptor `a0` to be ready for events `a1`, at most `a2` ns.
+pub const FIBER_OP_WAIT_FD: u64 = 34u64;
+/// Like [[FIBER_OP_WAIT_FD]] for a [[std.sys.Poller]]: [[fiber_poll_wake]] may end it with no events, and
+/// `u64.MAX` answers a descriptor that cannot be watched.
+pub const FIBER_OP_POLL_FD: u64 = 40u64;
+/// Ends the [[FIBER_OP_POLL_FD]] wait of task `a0`, if it is in one.
+pub const FIBER_OP_POLL_WAKE: u64 = 41u64;
+/// The scheduler's epoll descriptor, opened on first use.
+pub const FIBER_OP_EPOLL: u64 = 42u64;
+/// The running task.
+pub const FIBER_OP_TASK: u64 = 43u64;
+/// Wakes task `a1` if it waits on the word at `a0`; `a2` is 1 from a thread that runs no tasks.
+pub const FIBER_OP_WAKE_TASK: u64 = 44u64;
+/// The `u64` 1 a wake writes to a scheduler's `eventfd` (a Windows-only word otherwise).
+pub const ROOT_FIBER_ONE: u64 = 480u64;
+/// Head of the process's list of fiber schedulers: a word only Windows uses otherwise.
+pub const ROOT_FIBER_SCHEDS: u64 = 488u64;
+/// What the fiber schedulers share (`std/rt/fiber_sched.blood`), and the lock held while the workers start:
+/// words only Windows uses otherwise.
+pub const ROOT_FIBER_SHARED: u64 = 464u64;
+pub const ROOT_FIBER_START: u64 = 472u64;
+/// What [[fiber_gate]] read from the environment: `0` not yet, `1` threads, `2` stackful tasks. A
+/// word only Windows uses otherwise.
+pub const ROOT_FIBER_GATE: u64 = 504u64;
+/// The first fiber scheduler of the process (`std/rt/fiber.blood`), `0` before any.
+@inline
+pub fn fiber_sched_head() -> u64 {
+    if std.os.target_os() != 0u8 { return 0u64 }
+    rt_atomic_load_u64(root_at(ROOT_FIBER_SCHEDS), 0u64)
+}
+
+/// The fiber scheduler the caller is a task of, or `0`. A deterministic worker answers `0`.
+@inline
+pub fn fiber_sched_here() -> u64 {
+    let s = det_sched_slot()
+    if s == 0u64 || rt_load_u64(s, DET_TLS_TURN_ADDR) != 0u64 { 0u64 } else { s }
+}
+
+/// The epoll descriptor of the scheduler the caller is a task of.
+pub fn fiber_sched_epoll() -> u64 { det_sched_dispatch(FIBER_OP_EPOLL, fiber_sched_here(), 0u64, 0u64, 0u64) }
+
+/// The running task, for [[fiber_poll_wake]]; `0` outside a fiber scheduler.
+pub fn fiber_sched_task() -> u64 { det_sched_dispatch(FIBER_OP_TASK, fiber_sched_here(), 0u64, 0u64, 0u64) }
+
+/// Ends the [[FIBER_OP_POLL_FD]] wait of `task` with no events, from any thread. Does nothing when the
+/// task is not in one. From another thread it may land in a later wait of the same task, which the
+/// callers of a poll allow for.
+pub fn fiber_poll_wake(task: u64) {
+    if task == 0u64 { return }
+    let here = fiber_sched_here()
+    if here != 0u64 { let _ = det_sched_dispatch(FIBER_OP_POLL_WAKE, here, task, 0u64, 0u64); return }
+    let s = fiber_sched_head()
+    if s != 0u64 { let _ = det_sched_dispatch(FIBER_OP_WAKE_REMOTE, s, task | 2u64, 0u64, 0u64) }
+}
+
+/// Wakes `task` alone if it waits on the word at `addr`, from any thread. The caller has changed the word, and
+/// keeps the task from ending until this returns.
+pub fn fiber_wake_task(task: u64, addr: u64) {
+    let here = fiber_sched_here()
+    if here != 0u64 { let _ = det_sched_dispatch(FIBER_OP_WAKE_TASK, here, addr, task, 0u64); return }
+    let s = fiber_sched_head()
+    if s != 0u64 { let _ = det_sched_dispatch(FIBER_OP_WAKE_TASK, s, addr, task, 1u64) }
+}
+
+/// Lets the other ready tasks of a fiber scope run.
+pub fn fiber_yield_now() { let _ = det_sched_dispatch(DET_OP_YIELD, det_sched_slot(), 0u64, 0u64, 0u64) }
+
+/// The running task's identity for owner checks: the task's own inside a fiber scheduler, else
+/// the OS thread's (`os`).
+@inline
+pub fn fiber_self_id(os: u64) -> u64 {
+    let s = det_sched_slot()
+    if s == 0u64 || rt_load_u64(s, DET_TLS_TURN_ADDR) != 0u64 { return os }
+    rt_load_u64(s, DET_TLS_TASK_GEN)
+}
+
+priv fn lock_os_tid() -> u64 = @intrinsic("current_tid"); // fork:fiber
+/// Who the caller is in the owner word of a lock: a stackful task under its own number, else the thread. Unlike a
+/// thread's id it may be kept across a wait, after which a task may be on another thread. Out of line, so that the scan
+/// of the machine code (`tools/fork/tls-scan/`) knows the answer by the name of this function.
+@inline(never)
+pub fn lock_owner_id() -> u64 { fiber_self_id(lock_os_tid()) }
+
 /// Sends `op` to the deterministic runtime behind `slot_a` ([[det_sched_slot]]) and returns its
 /// answer, or `0` with no slot or hook, under the BIR VM, and on WASM. The indirect call keeps the
 /// scheduler out of every binary that never starts a deterministic run.
@@ -849,6 +1050,7 @@ pub fn rt_once_commit_u32(
         provide { JobSys } { JobSys.run(hook.0, at) };
     };
     let _ = std.u64.black_box(hook.1);
+    tls = rt_tls_addr<RtTls>(); // fork:fiber the job may have moved this task
     let raw_trap: u64 = rt_load_u64(tls, TLS_JOB_TRAP_CODE);
     if raw_trap != 0u64 { rt_store_u64(tls, TLS_JOB_TRAP_CODE, 0u64) };
     rt_store_u64(tls, TLS_PENDING_BOX, prev_pb);

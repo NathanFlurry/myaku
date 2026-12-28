@@ -1,0 +1,63 @@
+/// Translated from tests/tcp_into_split.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 3 tests: 2 translated, 1 dropped. There are no halves: one descriptor may be read by one task and written by
+/// another. Dropping the write half is `shutdown_write`. The two peeks of `split` are
+/// `std.sys.Net.readable`, which says how much there is and takes nothing away.
+///
+/// Dropped:
+/// - reunite: there are no halves to put together again.
+namespace myaku_tokio_tests
+
+test "tcp_into_split: split" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (stream1, stream2) = bidi_socketpair()?
+        let (far, wrote, near) = all {
+            {
+                let sent = try std.sys.Net.send(stream2, b"split")
+                if sent is .Ok(_) { bidi_exact(stream2, 5) } else { "send failed" }
+            },
+            { (try std.sys.Net.send(stream1, b"split")) is .Ok(_) },
+            {
+                let came = net_wait(stream1.borrow(), .Readable)
+                let one = net_queued(stream1)
+                let two = net_queued(stream1)
+                if came && one == 5 && two == 5 { bidi_exact(stream1, 5) } else { "wrong peek" }
+            },
+        }
+        std.sys.Net.close_quiet(move stream1)
+        std.sys.Net.close_quiet(move stream2)
+        assert wrote
+        assert far == "split" && near == "split"
+    }
+}
+
+/// Ending the write side while another task reads the same socket reaches the other end.
+test "tcp_into_split: drop_write" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (stream, peer) = bidi_socketpair()?
+        let (first, last, peer_end) = scope {
+            let far = fork {
+                // Writes, reads until the end, and closes its own side only then.
+                let ok = (try std.sys.Net.send(peer, b"split")) is .Ok(_)
+                let b = std.bytes.Bytes.new()
+                let n = std.sys.Net.recv_upto(peer, mut b, 32) catch { std.sys.IoError { .. } => 99 }
+                let _ = try std.sys.Net.shutdown_write(peer)
+                if ok { n } else { 98 }
+            }
+            let first = bidi_exact(stream, 5)
+            let ender = fork {
+                let _ = try std.tasks.sleep(std.time.millis(10))
+                let _ = try std.sys.Net.shutdown_write(stream)
+            }
+            let b = std.bytes.Bytes.new()
+            let last = net_recv(stream, mut b, 32)
+            ender.join_ok()
+            (first, last, far.join_ok())
+        }
+        std.sys.Net.close_quiet(move stream)
+        std.sys.Net.close_quiet(move peer)
+        assert first == "split"
+        assert last == 0
+        assert peer_end == 0
+    }
+}

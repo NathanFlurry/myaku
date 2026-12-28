@@ -1,0 +1,108 @@
+/// `fetch_max` and `fetch_min`: the value before, the value after, and many tasks at once.
+namespace std.extras_atomic_tests;
+
+test "fetch_max and fetch_min return the value before and keep the larger or the smaller" {
+    let a = std.sync.Atomic.new(5u64)
+    assert a.fetch_max(9, .AcqRel) == 5 && a.load(.Acquire) == 9
+    assert a.fetch_max(3, .Relaxed) == 9 && a.load(.Acquire) == 9
+    assert a.fetch_max(9, .SeqCst) == 9 && a.load(.Acquire) == 9
+    assert a.fetch_min(4, .Release) == 9 && a.load(.Acquire) == 4
+    assert a.fetch_min(6, .Acquire) == 4 && a.load(.Acquire) == 4
+}
+
+test "the order is that of the type: signed below zero, unsigned at the top" {
+    let i = std.sync.Atomic.new(-3i8)
+    assert i.fetch_max(-1i8, .AcqRel) == -3i8 && i.load(.Acquire) == -1i8
+    assert i.fetch_min(-128i8, .AcqRel) == -1i8 && i.load(.Acquire) == -128i8
+    let u = std.sync.Atomic.new(200u8)
+    assert u.fetch_max(255u8, .AcqRel) == 200u8 && u.load(.Acquire) == 255u8
+    let a = std.sync.Atomic.new(1u16)
+    let b = std.sync.Atomic.new(1u32)
+    let c = std.sync.Atomic.new(1i16)
+    let d = std.sync.Atomic.new(1i32)
+    let e = std.sync.Atomic.new(1i64)
+    let _ = a.fetch_max(2u16, .AcqRel)
+    let _ = b.fetch_max(2u32, .AcqRel)
+    let _ = c.fetch_min(-2i16, .AcqRel)
+    let _ = d.fetch_min(-2i32, .AcqRel)
+    let _ = e.fetch_min(-2i64, .AcqRel)
+    assert a.load(.Relaxed) == 2u16 && b.load(.Relaxed) == 2u32
+    assert c.load(.Relaxed) == -2i16 && d.load(.Relaxed) == -2i32 && e.load(.Relaxed) == -2i64
+}
+
+/// Eight tasks raise one value and lower another through `rounds` numbers that no two share. The
+/// gate starts them together. Each counts the times it found a value above its own last one's floor:
+/// a value that went back would show there, and a lost one at the end.
+priv fn storm(rounds: u64) -> (u64, u64, u64) needs { std.tasks.Tasks } {
+    let high = std.sync.Atomic.new(0u64)
+    let low = std.sync.Atomic.new(std.u64.MAX)
+    let back = std.sync.Atomic.new(0u64)
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for t in 0..8u64 {
+            let task: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let floor = 0u64
+                for r in 0..rounds {
+                    let mine: u64 = r * 8 + t + 1
+                    let was: u64 = high.fetch_max(mine, .AcqRel)
+                    if was < floor { let _ = back.fetch_add(1, .Relaxed) }
+                    floor = std.num.max(was, mine)
+                    let _ = low.fetch_min(std.u64.MAX - mine, .AcqRel)
+                    if r % 64 == 0 { let _ = try std.tasks.sleep(std.time.nanos(0)) }
+                }
+            }
+            tasks.push_linear(move task)
+        }
+        for task in move tasks { std.tasks.Task.join_ok<()>(move task) }
+    }
+    (high.load(.Acquire), std.u64.MAX - low.load(.Acquire), back.load(.Acquire))
+}
+
+test "eight tasks at once: no value goes back and the last one is the largest" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for _ in 0..20 { assert storm(5_000) == (40_000, 40_000, 0) }
+    }
+}
+
+/// Eight tasks raise, lower and add to one word. Each adds up by how much its own calls moved the word,
+/// as the value they return tells it: whatever the order, start plus all moves is the final value. A
+/// call that returned without having stored counts a move that never happened, in any round, not only
+/// in the last one. Returns the final value and what the moves say it must be, both wrapping.
+priv fn moves(rounds: u64) -> (u64, u64) needs { std.tasks.Tasks } {
+    let start: u64 = 500_000
+    let word = std.sync.Atomic.new(start)
+    let moved = std.sync.Atomic.new(0u64)
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for t in 0..8u64 {
+            let task: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let sum: u64 = 0
+                for r in 0..rounds {
+                    // Far apart, so that nearly every call changes the word; no two are the same.
+                    let high: u64 = 1_000_000 + r * 8 + t
+                    let low: u64 = 100_000 - r * 8 - t
+                    let a: u64 = word.fetch_max(high, .AcqRel)
+                    if high > a { sum = sum.wrapping_add(high - a) }
+                    let b: u64 = word.fetch_min(low, .AcqRel)
+                    if low < b { sum = sum.wrapping_sub(b - low) }
+                    let _ = word.fetch_add(3, .AcqRel)
+                    sum = sum.wrapping_add(3)
+                    if r % 64 == 0 { let _ = try std.tasks.sleep(std.time.nanos(0)) }
+                }
+                let _ = moved.fetch_add(sum, .AcqRel)
+            }
+            tasks.push_linear(move task)
+        }
+        for task in move tasks { std.tasks.Task.join_ok<()>(move task) }
+    }
+    (word.load(.Acquire), start.wrapping_add(moved.load(.Acquire)))
+}
+
+test "eight tasks at once: every rise and fall that a call reports has happened" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for _ in 0..20 {
+            let (last, told): (u64, u64) = moves(5_000)
+            assert last == told
+        }
+    }
+}

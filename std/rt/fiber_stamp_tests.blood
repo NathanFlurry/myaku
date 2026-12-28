@@ -1,0 +1,122 @@
+/// What [[fiber_reload_stamp]] reads, on headers made here: the answer for a real program depends on the compiler
+/// that built it.
+namespace std.rt;
+
+/// Headers of a program linked at 0 and mapped at the page: it covers 1024 bytes, with one note segment at 512.
+@overflow(wrap)
+priv fn stamp_page(note_bytes: u64) -> u64 {
+    let page = fiber_map(4096u64)
+    assert page != 0u64
+    rt_store_u64(page, 0u64, ELF_LOAD)
+    rt_store_u64(page, 40u64, 1024u64)
+    rt_store_u64(page, 56u64, ELF_NOTE)
+    rt_store_u64(page, 72u64, 512u64)
+    rt_store_u64(page, 96u64, note_bytes)
+    page
+}
+
+/// Another tool's note with a name of 4 and a description of 5 bytes at `at`, which takes 24.
+priv fn stamp_other(at: u64) {
+    rt_store_u64(at, 0u64, 4u64 | (5u64 << 32u64))
+    rt_store_u64(at, 8u64, 3u64 | (0x55_4e47u64 << 32u64))
+}
+
+/// A stamp of `version` at `at`, which takes 24 bytes.
+priv fn stamp_put(at: u64, version: u64) {
+    rt_store_u64(at, 0u64, 6u64 | (4u64 << 32u64))
+    rt_store_u64(at, 8u64, 1u64 | (0x6f6f_6c42u64 << 32u64))
+    rt_store_u64(at, 16u64, 0x64u64 | (version << 32u64))
+}
+
+@overflow(wrap)
+priv fn stamp_read(page: u64, code: u64) -> u64 { fiber_stamp_in(page, 56u64, 2u64, page, code) }
+
+test "a stamp is found behind another tool's note, and only by code of the same image" {
+    if std.os.target_os() == 0u8 {
+        let page = stamp_page(48u64)
+        stamp_other(page + 512u64)
+        stamp_put(page + 536u64, 7u64)
+        assert stamp_read(page, page) == 7u64
+        assert stamp_read(page, page + 1023u64) == 7u64
+        assert stamp_read(page, page + 1024u64) == 0u64
+        assert stamp_read(page, page - 1u64) == 0u64
+    }
+}
+
+test "a program with no note, another tool's note or a note cut short has no stamp" {
+    if std.os.target_os() == 0u8 {
+        assert stamp_read(stamp_page(0u64), 0u64) == 0u64
+        let other = stamp_page(24u64)
+        stamp_other(other + 512u64)
+        assert stamp_read(other, other) == 0u64
+        let short = stamp_page(20u64)
+        stamp_put(short + 512u64, 7u64)
+        assert stamp_read(short, short) == 0u64
+    }
+}
+
+/// `bytes` bytes of the file `b` at `at` as a number.
+@overflow(wrap)
+priv fn stamp_word(b: [u8], at: u64, bytes: u64) -> u64 {
+    let v = 0u64
+    for i in 0u64..bytes { v = v | (b[at + i].to_u64() << (i * 8u64)) }
+    v
+}
+
+/// The bytes of the program that runs this test.
+priv fn stamp_self() -> std.bytes.Bytes needs { std.os.Libc } fails { std.os.Errno } {
+    let b = std.bytes.Bytes.new()
+    std.os.read_file("/proc/self/exe", mut b)?
+    b
+}
+
+/// The version in the last `Blood` note of the 64-bit ELF file `b`, or `0`: found by the file's own offsets, with
+/// nothing of what the kernel or the loader says.
+priv fn stamp_of_file(b: [u8]) -> u64 {
+    let version = 0u64
+    let (table, entry, count) = (stamp_word(b, 32, 8), stamp_word(b, 54, 2), stamp_word(b, 56, 2))
+    for i in 0u64..count {
+        let ph = table + i * entry
+        if stamp_word(b, ph, 4) != 4 { continue }
+        let at = stamp_word(b, ph + 8, 8)
+        let end = at + stamp_word(b, ph + 32, 8)
+        while at < end {
+            let (name, desc) = (stamp_word(b, at, 4), stamp_word(b, at + 4, 4))
+            if name == 6 && b[at + 12..at + 18] == b"Blood\0" { version = stamp_word(b, at + 20, 4) }
+            at = at + 12 + (name + 3) / 4 * 4 + (desc + 3) / 4 * 4
+        }
+    }
+    version
+}
+
+// Which compiler built this program decides the answer, so the file is asked too. An answer that is wrong in a
+// program without a stamp would let started tasks move where their thread-locals do not follow.
+test "this program's own stamp is the one in its file" {
+    if std.os.target_os() == 0u8 {
+        let file = provide { std.os.Libc } { stamp_self()? }
+        assert fiber_reload_stamp() == stamp_of_file(file.view_of())
+    }
+}
+
+// Also in a program without a stamp, where a reader that looks in the wrong place gives the right answer.
+test "the headers that are read are the ones in this program's file" {
+    if std.os.target_os() == 0u8 {
+        let file = provide { std.os.Libc } { stamp_self()? }
+        let b = file.view_of()
+        let (table, entry, count, shift) = fiber_stamp_headers()
+        assert entry == stamp_word(b, 54, 2)
+        assert count == stamp_word(b, 56, 2)
+        let first = stamp_word(b, 32, 8)
+        for i in 0u64..count * entry / 8 { assert rt_load_u64(table, i * 8) == stamp_word(b, first + i * 8, 8) }
+        // The segment that holds the start of the file lies where the headers and the shift say.
+        let starts = 0u64
+        for i in 0u64..count {
+            let ph = first + i * entry
+            if stamp_word(b, ph, 4) == ELF_LOAD && stamp_word(b, ph + 8, 8) == 0 {
+                assert rt_load_u64(shift, stamp_word(b, ph + 16, 8)) == stamp_word(b, 0, 8)
+                starts += 1
+            }
+        }
+        assert starts == 1
+    }
+}

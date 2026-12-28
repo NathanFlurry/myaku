@@ -1,0 +1,52 @@
+/// Translated from tests/io_split.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 6 tests: 2 translated, 4 dropped. A stream has no halves: several tasks borrow one end, and one of them reads while
+/// another writes.
+///
+/// is_send_and_sync: Tokio asks the compiler. Here the test compiles only if two tasks may use one end at once.
+///
+/// Dropped:
+/// - split_stream_id, unsplit_ok, unsplit_err1, unsplit_err2: they check whether two halves belong together. The halves
+///   are made for reader and writer traits, whose methods cannot name the services a stream needs.
+namespace myaku_tokio_tests
+
+test "io_split: is_send_and_sync" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (a, b) = myaku.io.pipe(4)
+        assert mem_put(b, b"zz") == 1
+        scope {
+            let one = fork { mem_exact(a, 1) }
+            let two = fork { mem_exact(a, 1) }
+            let (x, y) = (one.join_ok(), two.join_ok())
+            assert x == "z" && y == "z"
+        }
+        a.close()
+        b.close()
+    }
+}
+
+// The task that reads waits first. It is woken by the answer to what the other task writes on the same end.
+test "io_split: method_delegation" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (a, b) = myaku.io.pipe(4)
+        let (read, echoed) = scope {
+            let reader = fork { mem_exact(a, 11) }
+            let peer = fork {
+                let n: Option<u64> = try myaku.io.copy({ buf, max => b.read(mut buf, max)? }, { data => b.write(data)? })
+                b.finish()
+                n.unwrap_or(0)
+            }
+            let writer = fork {
+                let sent = mem_put(a, b"hello world")
+                a.finish()
+                sent
+            }
+            assert writer.join_ok() == 1
+            (reader.join_ok(), peer.join_ok())
+        }
+        assert read == "hello world"
+        assert echoed == 11
+        a.close()
+        b.close()
+    }
+}

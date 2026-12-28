@@ -1,0 +1,257 @@
+/// Translated from tests/sync_watch.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// The 6 tests of that file that poll a future by hand, all translated. The other 17 are in
+/// sync_watch_tests.blood. `borrow` is `get`. The `polled_*` helpers are in polled_notify_tests.blood.
+///
+/// `changed` needs the receiver for itself, and a task can borrow what is outside of it only to read. So
+/// each receiver lies in a queue of one: a task takes it out, waits, and puts it back.
+namespace myaku_tokio_tests
+
+/// Puts a value in a queue that has the room.
+priv fn polled_put<T: ?Discard + std.Portable>(q: std.sync.Channel<T>, move v: T) {
+    match move q.try_send(move v) {
+        .Ok(_) => (),
+        // This ends the process. The call after it only uses the value up.
+        .Err(std.sync.SendError.Full { item }) => { polled_must(false); polled_put<T>(q, move item) },
+        .Err(std.sync.SendError.Closed { item }) => { polled_must(false); polled_put<T>(q, move item) },
+    }
+}
+/// Takes a value that is there.
+priv fn polled_take<T: ?Discard + std.Portable>(q: std.sync.Channel<T>) -> T {
+    match move q.try_recv() { .Ok(v) => v, .Err(_) => { polled_must(false); polled_take<T>(q) } }
+}
+/// A queue of one with `v` in it, for a task that needs `v` for itself.
+priv fn polled_handed<T: ?Discard + std.Portable>(move v: T) -> std.sync.Channel<T> {
+    let q = std.sync.Channel.new<T>(1)
+    polled_put<T>(q, move v)
+    q
+}
+
+/// `rx.changed().await`.
+priv fn polled_watch_changed(handed: std.sync.Channel<myaku.watch.Receiver<str>>, end: Atomic<u64>) needs { std.sys.Poll } {
+    let rx = polled_take<myaku.watch.Receiver<str>>(handed)
+    let how = sync_watch_changed<str>(mut rx)
+    polled_put<myaku.watch.Receiver<str>>(handed, move rx)
+    polled_set(end, match how {
+        SyncWatchEnd.Ok => POLLED_READY,
+        SyncWatchEnd.Closed => POLLED_CLOSED,
+        SyncWatchEnd.Cancelled => POLLED_CANCELLED,
+    })
+}
+/// `*rx.borrow()`, between two waits.
+priv fn polled_watch_get(handed: std.sync.Channel<myaku.watch.Receiver<str>>) -> str {
+    let rx = polled_take<myaku.watch.Receiver<str>>(handed)
+    let v = rx.get()
+    polled_put<myaku.watch.Receiver<str>>(handed, move rx)
+    v
+}
+priv fn polled_watch_close(move handed: std.sync.Channel<myaku.watch.Receiver<str>>) {
+    std.sync.Channel.close_drain(move handed) { move rx => rx.close() }
+}
+/// Two values, one after the other.
+priv fn polled_watch_two(handed: std.sync.Channel<myaku.watch.Receiver<u64>>, v1: Atomic<u64>, v2: Atomic<u64>) needs { std.sys.Poll } {
+    let rx = polled_take<myaku.watch.Receiver<u64>>(handed)
+    polled_must(sync_watch_changed<u64>(mut rx) == SyncWatchEnd.Ok)
+    polled_set(v1, rx.take())
+    polled_must(sync_watch_changed<u64>(mut rx) == SyncWatchEnd.Ok)
+    polled_set(v2, rx.take())
+    rx.close()
+}
+/// `tx.closed().await`.
+priv fn polled_watch_gone(tx: myaku.watch.Sender<str>, end: Atomic<u64>) needs { std.sys.Poll } {
+    let r = try tx.wait_closed()
+    polled_set(end, if r is .Ok(_) { POLLED_READY } else { POLLED_CANCELLED })
+}
+
+// sync_watch.rs: single_rx_recv
+test "polled_watch: single_rx_recv" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cheap = polled_start()
+        let (tx, rx) = myaku.watch.new<str>("one")
+        let rx = polled_handed<myaku.watch.Receiver<str>>(move rx)
+        let first = Atomic.new<u64>(0)
+        scope {
+            // Not told of the value it starts with.
+            let t = fork { polled_watch_changed(rx, first) }
+            assert polled_parked(cheap, 1) && polled_now(first) == POLLED_PENDING
+            t.cancel()
+        }
+        assert polled_now(first) == POLLED_CANCELLED
+        assert polled_watch_get(rx) == "one"
+        let second = Atomic.new<u64>(0)
+        scope {
+            let t = fork { polled_watch_changed(rx, second) }
+            assert polled_parked(cheap, 1) && polled_now(second) == POLLED_PENDING
+            assert (try tx.send("two")) is .Ok(_)
+            assert polled_end(cheap, second) == POLLED_READY
+            t.join_ok()
+        }
+        assert polled_watch_get(rx) == "two"
+        let third = Atomic.new<u64>(0)
+        scope {
+            let t = fork { polled_watch_changed(rx, third) }
+            assert polled_parked(cheap, 1) && polled_now(third) == POLLED_PENDING
+            tx.close()
+            assert polled_end(cheap, third) == POLLED_CLOSED
+            t.join_ok()
+        }
+        assert polled_watch_get(rx) == "two"
+        polled_watch_close(move rx)
+    }
+}
+
+// sync_watch.rs: multi_rx. The source keeps one future of the second receiver over two values, polled once
+// before them and once after. A task that is woken runs, so here that future is dropped after "two" and made
+// again: it must still be told of "three".
+test "polled_watch: multi_rx" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cheap = polled_start()
+        let (tx, rx1) = myaku.watch.new<str>("one")
+        let rx2 = polled_handed<myaku.watch.Receiver<str>>(rx1.share())
+        let rx1 = polled_handed<myaku.watch.Receiver<str>>(move rx1)
+        let one = Atomic.new<u64>(0)
+        let two = Atomic.new<u64>(0)
+        scope {
+            let t1 = fork { polled_watch_changed(rx1, one) }
+            let t2 = fork { polled_watch_changed(rx2, two) }
+            assert polled_parked(cheap, 2)
+            assert polled_now(one) == POLLED_PENDING && polled_now(two) == POLLED_PENDING
+            t1.cancel()
+            t2.cancel()
+        }
+        assert polled_watch_get(rx1) == "one"
+        assert polled_watch_get(rx2) == "one"
+        for v in ["two", "three", "four"] {
+            polled_set(one, POLLED_PENDING)
+            polled_set(two, POLLED_PENDING)
+            scope {
+                let t1 = fork { polled_watch_changed(rx1, one) }
+                let t2 = fork { polled_watch_changed(rx2, two) }
+                assert polled_parked(cheap, 2)
+                assert polled_now(one) == POLLED_PENDING && polled_now(two) == POLLED_PENDING
+                assert (try tx.send(v.clone())) is .Ok(_)
+                assert polled_end(cheap, one) == POLLED_READY
+                assert polled_end(cheap, two) == POLLED_READY
+                t1.join_ok()
+                t2.join_ok()
+            }
+            assert polled_watch_get(rx1) == v
+            assert polled_watch_get(rx2) == v
+        }
+        tx.close()
+        polled_watch_close(move rx1)
+        polled_watch_close(move rx2)
+    }
+}
+
+// sync_watch.rs: rx_observes_final_value
+test "polled_watch: rx_observes_final_value" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cheap = polled_start()
+        // The value it starts with.
+        let (tx, rx) = myaku.watch.new<str>("one")
+        let rx = polled_handed<myaku.watch.Receiver<str>>(move rx)
+        tx.close()
+        let first = Atomic.new<u64>(0)
+        scope {
+            let t = fork { polled_watch_changed(rx, first) }
+            assert polled_end(cheap, first) == POLLED_CLOSED
+            t.join_ok()
+        }
+        assert polled_watch_get(rx) == "one"
+        polled_watch_close(move rx)
+
+        // A value that was sent.
+        let (tx, rx) = myaku.watch.new<str>("one")
+        let rx = polled_handed<myaku.watch.Receiver<str>>(move rx)
+        assert (try tx.send("two")) is .Ok(_)
+        let second = Atomic.new<u64>(0)
+        scope {
+            let t = fork { polled_watch_changed(rx, second) }
+            assert polled_end(cheap, second) == POLLED_READY
+            t.join_ok()
+        }
+        assert polled_watch_get(rx) == "two"
+        let third = Atomic.new<u64>(0)
+        scope {
+            let t = fork { polled_watch_changed(rx, third) }
+            assert polled_parked(cheap, 1) && polled_now(third) == POLLED_PENDING
+            assert (try tx.send("three")) is .Ok(_)
+            tx.close()
+            assert polled_end(cheap, third) == POLLED_READY
+            t.join_ok()
+        }
+        assert polled_watch_get(rx) == "three"
+        let fourth = Atomic.new<u64>(0)
+        scope {
+            let t = fork { polled_watch_changed(rx, fourth) }
+            assert polled_end(cheap, fourth) == POLLED_CLOSED
+            t.join_ok()
+        }
+        assert polled_watch_get(rx) == "three"
+        polled_watch_close(move rx)
+    }
+}
+
+// sync_watch.rs: poll_close
+test "polled_watch: poll_close" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cheap = polled_start()
+        let (tx, rx) = myaku.watch.new<str>("one")
+        let end = Atomic.new<u64>(0)
+        scope {
+            let t = fork { polled_watch_gone(tx, end) }
+            assert polled_parked(cheap, 1) && polled_now(end) == POLLED_PENDING
+            rx.close()
+            assert polled_end(cheap, end) == POLLED_READY
+            t.join_ok()
+        }
+        assert (try tx.send("two")) is .Err(_)
+        tx.close()
+    }
+}
+
+// sync_watch.rs: multiple_sender
+test "polled_watch: multiple_sender" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cheap = polled_start()
+        let (tx1, rx) = myaku.watch.new<u64>(0)
+        let tx2 = tx1.share()
+        let handed = polled_handed<myaku.watch.Receiver<u64>>(move rx)
+        let v1 = Atomic.new<u64>(0)
+        let v2 = Atomic.new<u64>(0)
+        scope {
+            let t = fork { polled_watch_two(handed, v1, v2) }
+            assert (try tx1.send(1)) is .Ok(_)
+            assert polled_end(cheap, v1) == 1
+            assert polled_parked(cheap, 1) && polled_now(v2) == POLLED_PENDING
+            assert (try tx2.send(2)) is .Ok(_)
+            assert polled_end(cheap, v2) == 2
+            t.join_ok()
+        }
+        tx1.close()
+        tx2.close()
+        std.sync.Channel.close_drain(move handed) { move left => left.close() }
+    }
+}
+
+// sync_watch.rs: receiver_is_notified_when_last_sender_is_dropped
+test "polled_watch: receiver_is_notified_when_last_sender_is_dropped" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cheap = polled_start()
+        let (tx1, rx) = myaku.watch.new<str>("")
+        let tx2 = tx1.share()
+        let rx = polled_handed<myaku.watch.Receiver<str>>(move rx)
+        let end = Atomic.new<u64>(0)
+        scope {
+            let t = fork { polled_watch_changed(rx, end) }
+            assert polled_parked(cheap, 1) && polled_now(end) == POLLED_PENDING
+            tx1.close()
+            assert polled_parked(cheap, 1) && polled_now(end) == POLLED_PENDING
+            tx2.close()
+            assert polled_end(cheap, end) == POLLED_CLOSED
+            t.join_ok()
+        }
+        polled_watch_close(move rx)
+    }
+}

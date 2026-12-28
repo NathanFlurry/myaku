@@ -1,0 +1,41 @@
+/// Translated from tests/fs_file_join_error.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 1 test: 1 translated, 0 dropped. The source shuts the blocking pool down, so that each call on a file fails before it
+/// starts, and checks that the file stays usable. Nothing can shut the helper threads down here. The nearest thing is a
+/// cancelled scope: every call may fail there, none may trap, and afterwards the descriptor works. The head of `fs_helpers_tests.blood` says what
+/// stands for Tokio's calls.
+namespace myaku_tokio_tests
+
+/// Each call twice in a cancelled scope.
+priv fn files_calls_after_cancel(fd: std.os.Fd) needs { std.sys.Fs, std.tasks.Tasks } {
+    scope {
+        std.tasks.scope_token().cancel()
+        let into = std.bytes.Bytes.new()
+        for _ in 0u64..2 {
+            let _ = try std.sys.Fs.read_some_max(fd, mut into, 8)
+            let _ = try std.sys.Fs.read_at(fd, 0, 8, mut into)
+            let _ = try std.sys.Fs.truncate(fd, 0)
+            let _ = try std.sys.Fs.write_all(fd, "z")
+            let _ = try std.sys.Fs.sync(fd, .Ordered)
+        }
+    }
+}
+
+test "fs_file_join_error: file_ops_survive_join_error" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = files_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        scope {
+            let path = dir.join("f")?
+            files_put(path, Vec.filled<u8>(4096, 'x'))?
+            let fd = std.sys.Fs.open(path, .ReadWrite)?
+            defer std.sys.Fs.close_quiet(move fd)
+            files_calls_after_cancel(fd)
+            std.sys.Fs.truncate(fd, 0)?
+            assert std.sys.Fs.write_at(fd, 0, "after")? == 5
+            let got = std.bytes.Bytes.new()
+            assert std.sys.Fs.read_at(fd, 0, 8, mut got)? == 5
+            assert got.to_str()? == "after"
+        }
+    }
+}

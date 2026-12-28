@@ -1150,7 +1150,8 @@ priv fn ut_run_cancel_waiter(about: std.sync.Atomic<u32>, trackable: bool) -> i3
     let rc1: i32 = ring.submit_and_wait(1u32);
     let took1: u64 = std.perf.now_ns() - t0;
     if rc1 != -std.os.EINTR { return 5i32 }
-    if trackable && ring.cancel_wake_cell == 0u64 { return 6i32 }
+    // A cheap task waits on the ring's descriptor and needs no wake cell.
+    if trackable && ring.cancel_wake_cell == 0u64 && std.rt.fiber_sched_here() == 0u64 { return 6i32 } // fork:fiber
     if !trackable && ring.cancel_wake_cell != 0u64 { return 7i32 }
     if took1 < 25_000_000u64 || took1 >= 500_000_000u64 { return 8i32 }
     let leaked: std.sys.UringCqe = ring.pop_cqe();
@@ -1382,6 +1383,8 @@ test "Uring: submit_and_wait(0) skips enter_blocking and submit_and_wait(1) ente
 test "Uring: scope cancellation wakes submit_and_wait promptly (trackable and EXT_ARG sliced), throttles already-cancelled waits, and leaks no fds" {
     if !std.os.linux() { return }
     if !ut_uring_available() { return }
+    // fork:fiber The first cheap task makes the two descriptors of the process's epoll set, which stay.
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } { scope { let t = fork { () }; t.join_ok() } } // fork:fiber
     let low_before: i32 = ut_peek_low_fd();
     assert low_before >= 0;
 
@@ -1406,6 +1409,8 @@ test "Uring: scope cancellation wakes submit_and_wait promptly (trackable and EX
             let _ = ring.submit_and_wait(1u32);
             let _ = ring.pop_cqe();
             ring.commit_cq();
+            // A cheap task's wait makes no wake cell, so nothing can be left on one: made here for the rest. fork:fiber
+            if std.rt.fiber_sched_here() != 0u64 { assert ring.cancel_wake_cell == 0u64 && uring_make_wake_cell(mut ring, false) != 0u64 } // fork:fiber
         };
         assert ring.cancel_wake_cell != 0u64;
         std.rt.poll_cancel_wake(ring.cancel_wake_cell);

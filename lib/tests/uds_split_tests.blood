@@ -1,0 +1,23 @@
+/// Translated from tests/uds_split.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 1 test, translated. The halves are the one descriptor.
+namespace myaku_tokio_tests
+
+/// Sends `text`, ends the write side, and gives all that the other end sent.
+priv fn uds_split_exchange(s: std.os.Fd, text: str) -> str needs { std.sys.Net } {
+    net_send(s, text)
+    net_shut_write(s)
+    let buf = std.bytes.Bytes.new()
+    while net_recv(s, mut buf, 64) > 0 {}
+    buf.to_str() catch { std.Malformed { .. } => "not text" }
+}
+
+test "uds_split: split" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (a, b) = std.sys.Unix.pair()?
+        let (at_a, at_b) = all { uds_split_exchange(a, "A"), uds_split_exchange(b, "B") }
+        std.sys.Net.close_quiet(move a)
+        std.sys.Net.close_quiet(move b)
+        assert at_a == "B" && at_b == "A"
+    }
+}

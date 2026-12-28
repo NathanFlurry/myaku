@@ -1,0 +1,87 @@
+/// Fetches pages four at a time, keeps them in order, and sends them on as one body.
+namespace guide12
+
+/// Stands for a slow download. Page 3 does not exist.
+fn fetch(page: u64) -> Result<str, u64> needs { std.tasks.Tasks } {
+    // Early pages take longest, so they are ready in the wrong order.
+    let _ = try std.tasks.sleep(std.time.millis(20 - (page % 5 * 4).to_i64()))
+    if page == 3 { .Err(page) } else { .Ok("page $page\n") }
+}
+
+/// Writes pages as they come, and says how the body ended.
+fn write_pages(pages: std.sync.Receiver<Result<str, u64>>, move body: myaku.body.Writer) needs { std.sys.Poll } {
+    let how = myaku.body.End.Finished
+    loop {
+        let next = myaku.queue.recv<Result<str, u64>>(pages) catch { myaku.Closed { .. } => break, std.tasks.Cancelled { .. } => { how = myaku.body.End.Failed(0); break } }
+        match next {
+            .Err(page) => { how = myaku.body.End.Failed(page); break },
+            .Ok(text) => {
+                let sent = body.write(std.bytes.of_str(text)) catch { std.tasks.Cancelled { .. } => { how = myaku.body.End.Failed(0); break } }
+                if sent is .Err(_) { how = myaku.body.End.ReaderLeft; break }
+            },
+        }
+    }
+    body.end(how)
+}
+
+/// Reads the body to its end and reports text and ending.
+fn read_all(body: myaku.body.Reader) -> str needs { std.sys.Poll } {
+    let text = std.bytes.Bytes.new()
+    loop {
+        let next = body.next() catch { std.tasks.Cancelled { .. } => break }
+        let .Some(chunk) = next else { break }
+        text.push_bytes(chunk)
+    }
+    let all = text.to_str() catch { std.Malformed { .. } => "?" }
+    match body.end() {
+        .Some(.Finished) => "${all}complete",
+        .Some(.Failed(page)) => "${all}broke off at page $page",
+        _ => "${all}cancelled",
+    }
+}
+
+/// The stage in the middle: at most four pages in flight, results in the order they were asked for.
+fn fetch_all(wanted: std.sync.Channel<u64>, ready: std.sync.Channel<Result<str, u64>>) needs { std.tasks.Tasks } {
+    let out = ready.sink()
+    wanted.with_receiver { pages => myaku.stream.map_ordered<u64, Result<str, u64>>(pages, out, 4) { page => fetch(page) } }
+    // The map closes nothing, because a queue may have other senders. Here it has none.
+    out.close()
+    std.sync.Sink.release(move out)
+    wanted.close()
+}
+
+fn ask_for(last: u64, wanted: std.sync.Channel<u64>) {
+    for page in 1..=last { let _ = wanted.send(page) }
+    wanted.close()
+}
+
+/// Pages `1..=last`, as a reader at the far end sees them.
+fn download(last: u64) -> str needs { std.tasks.Tasks, std.sys.Poll } {
+    let wanted = std.sync.Channel.new<u64>(4)
+    let ready = std.sync.Channel.new<Result<str, u64>>(4)
+    let pages = ready.with_receiver { r => r.share() }
+    let (writer, reader) = myaku.body.new(2)
+    let seen = scope {
+        let asks = fork { ask_for(last, wanted) }
+        let maps = fork { fetch_all(wanted, ready) }
+        let reads = fork { read_all(reader) }
+        write_pages(pages, move writer)
+        // Closed also when the writer stopped early. Otherwise the stages before it would wait for room forever.
+        ready.close()
+        asks.join_ok()
+        maps.join_ok()
+        reads.join_ok()
+    }
+    reader.leave()
+    std.sync.Receiver.release(move pages)
+    std.sync.Channel.release(move wanted)
+    std.sync.Channel.release(move ready)
+    seen
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.FiberTasks } {
+        let _ = try std.sys.Stdio.write_out("${download(2)}\n\n${download(4)}\n")
+        0
+    }
+}

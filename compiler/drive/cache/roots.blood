@@ -75,7 +75,8 @@ priv const HOST_CACHE_TRASH_PREFIX: str = ".prune-trash-"
 
 @derive(Copy)
 pub enum CacheRequest {
-    Prune { max_gb: Option<u64> = Option.None, dry_run: bool = false }
+    /// `store`: only the project store, and `max_gb` is then the size of that whole store.
+    Prune { max_gb: Option<u64> = Option.None, dry_run: bool = false, store: bool = false }
 }
 
 /// Parsed `BLOOD_CACHE_MAX_GB` setting.

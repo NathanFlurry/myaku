@@ -1,0 +1,941 @@
+/// `Select`: wait on many things and take the first that is ready.
+///
+/// A select is a wait set. Make it once, add arms in priority order, then loop: set the guards,
+/// wait, handle the arm that won. An arm is a wait, never code, so a losing arm keeps everything: a
+/// queue item stays queued, a timer stays set, a signal stays fired.
+///
+/// Rejected: the language's `race { }` on every turn. It starts, cancels and joins a task per arm,
+/// and it loses whatever a losing arm had already taken.
+///
+/// ```blood
+/// fn count_jobs(jobs: std.sync.Receiver<u64>, idle_ns: u64) -> u64 needs { std.sys.Poll } fails { std.tasks.Cancelled } {
+///     let sel = myaku.Select.new()
+///     defer myaku.Select.close(move sel)
+///     let job = sel.recv<u64>(jobs)
+///     let idle = sel.timer()
+///     let done: u64 = 0
+///     loop {
+///         sel.set_timer(idle, std.sync.wait_clock_ns() + idle_ns)
+///         let hit = sel.wait() catch { std.tasks.Cancelled { .. } => idle }
+///         if hit == idle { break }
+///         if sel.take<u64>(job) is .Ok(_) { done += 1 } else { break }
+///     }
+///     let _ = sel.drop_recv<u64>(move job)
+///     done
+/// }
+/// ```
+namespace myaku
+
+/// Names one arm of a [[Select]]. A plain value: copy it, store it, compare it with what a wait
+/// returned. It means something only to the select that made it, and only until the arm is removed:
+/// after that it names nothing, also when a later arm gets the same number.
+///
+/// ```blood
+/// fn which(hit: myaku.Arm, stop: myaku.Arm) -> str { if hit == stop { "stop" } else { "arm ${hit.index()}" } }
+/// ```
+@derive(std.Eq, std.Show, Copy) pub struct Arm { priv i: u32, priv gen: u32 }
+
+/// The arm's number, for logs and tests. Arms are numbered from 0 as they are added; the number of a
+/// removed arm goes to a later one.
+pub fn Arm.index(a: Arm) -> u32 { a.i }
+
+/// A queue arm: the arm plus the select's own hold on the receiver. Linear, so the compiler makes
+/// you give it back with [[Select.drop_recv]].
+///
+/// ```blood
+/// /// Two queues, one loop: control messages go before data.
+/// fn next_message(mut sel: myaku.Select, control: myaku.RecvArm<u64>, data: myaku.RecvArm<u64>, paused: bool) -> Option<u64> needs { std.sys.Poll } fails { std.tasks.Cancelled } {
+///     sel.enable(data.arm(), !paused)
+///     let hit = sel.wait()?
+///     let got = if hit == control.arm() { sel.take<u64>(control) } else { sel.take<u64>(data) }
+///     got.ok()
+/// }
+/// ```
+pub linear struct RecvArm<T> { priv arm: Arm, priv src: std.sync.ChanSource<T> }
+
+/// The plain arm to compare with what a wait returned.
+pub fn RecvArm.arm<T: ?Discard + std.Portable>(r: RecvArm<T>) -> Arm { r.arm }
+
+/// A reusable set of waits. One task owns it; it is linear, so it must end in [[Select.close]].
+///
+/// Make the arms once, before the loop: a wait looks at every arm, so its cost grows with their
+/// number. Bind each arm once as well: a type may keep every binding its `attach` makes until the
+/// arm is gone, so binding again on every turn uses more memory each time. For a wait that comes and
+/// goes, turn one arm off and on ([[Select.enable]]). An arm that is no longer needed is given back
+/// with [[Select.remove]], or [[Select.drop_recv]] for a queue; its place is used again.
+///
+/// ```blood
+/// /// A signal arm, a socket arm and two timer arms. The signal is fired by whoever holds its handle.
+/// fn wait_for_socket(fd: std.os.BorrowedFd, mut seed: u64) -> bool needs { std.sys.Poll } fails { std.sys.IoError, std.tasks.Cancelled } {
+///     let sel = myaku.Select.new()
+///     defer myaku.Select.close(move sel)
+///     let stop = sel.signal()
+///     let readable = sel.io(fd, std.sys.Interest.of(std.sys.InterestFlag.Readable))?
+///     let slow = sel.timer()
+///     let give_up = sel.timer()
+///     sel.timer_at(give_up, .Some(std.sync.wait_clock_ns() + 1_000_000_000))
+///     if sel.signal_of(stop) is .Some(handle) {
+///         let _ = handle.signal()
+///         std.sync.InboxSignal.release(move handle)
+///     }
+///     sel.clear_timer(slow)
+///     let soon = sel.wait_until(.Some(std.sync.wait_clock_ns() + 1_000_000))?
+///     let fair = sel.wait_fair()?
+///     let picked = sel.wait_random(mut seed)?
+///     let _ = sel.remove(slow)
+///     soon is .Some(_) || fair == readable || picked == readable
+/// }
+/// ```
+pub linear struct Select {
+    /// One element, always: the select itself, on the heap. A task that waits keeps the frame its select stands in, and
+    /// half a kilobyte there, with a copy for each move, is what made a select take a second page of the stack.
+    /// Rejected: `std.Box`, which has no way to change its value in place.
+    priv b: Vec<SelectBody>,
+}
+
+priv linear struct SelectBody {
+    slot: std.sync.IoSlot,
+    arms: Vec<ArmState>,
+    /// The places in `arms` that are in use, in the order the arms were added, and those that are
+    /// free. Priority follows `order`, so an arm in a used-again place still comes last. Rejected:
+    /// never using a place again, which made every wait slower with every arm ever added.
+    order: Vec<u32>,
+    free: Vec<u32>,
+    /// Scratch for one wait: the live sources, and the arm each came from. Kept between turns so a
+    /// turn allocates nothing.
+    live: Vec<std.sync.WaitSource>,
+    back: Vec<u32>,
+    turn: u64,
+    /// The sockets of arms that hold more than one, without the first of each arm, which is in its `ArmState`.
+    socks: Vec<ArmSocket>,
+    /// The state words of arms, and how many entries that holds, so that a select without any takes no lock. In a lock for the
+    /// reason `ties` is.
+    words: Mutex<ArmWords>,
+    words_n: Atomic<u32>,
+    /// The bindings of signal arms to a [[Notify]], and which arms a handle was given out for. In a lock because
+    /// both are done with a select that is only borrowed; no other task ever takes it. Rejected: `mut` in every `attach`.
+    ties: Mutex<NotifyTies>,
+    /// An inbox nothing ever fires, made the first time a wait finds no arm to wait on.
+    never: std.sync.WaitSource,
+}
+
+@derive(Copy) priv struct ArmState {
+    src: std.sync.WaitSource,
+    /// Goes up when the arm in this place is removed, so an [[Arm]] kept past that matches nothing.
+    gen: u32,
+    /// The caller's guard.
+    on: bool,
+    /// Whether the source can fire at all: false for a timer that is not set. Such an arm is left out
+    /// of the wait, so no far-away deadline stands in for "not set" and a test clock that jumps to
+    /// the next deadline never sees one.
+    armed: bool,
+    /// Whether the arm is a socket, whose wait can fail.
+    io: bool,
+    /// What a socket arm waits for now: the descriptor and the interest of `src`. Unused unless
+    /// `armed`; kept so that [[Select.set_interest]] can tell a call that changes nothing.
+    fd: i32,
+    want: std.sys.Interest,
+    /// How many more sockets the arm holds, in `socks`.
+    more: u32,
+    /// The descriptor of the socket that made the arm win last.
+    hit_fd: i32,
+    /// Whether the state words alone decide, and a signal only makes the select read them again, unless the arm has
+    /// an [[ArmWord]] without a word.
+    state: bool,
+    /// How many wins of this arm used up what made it ready, so not those by a state. A [[Notify]] reads from it
+    /// whether its wake was seen.
+    won: u64,
+}
+
+/// One more socket of the arm in place `at`.
+@derive(Copy) priv struct ArmSocket { at: u32, src: std.sync.WaitSource, fd: i32, want: std.sys.Interest }
+
+/// The words that say whether the state an arm stands for holds. An arm may have several; one is enough.
+priv linear struct ArmWords {
+    list: Vec<ArmWord>,
+}
+/// Without a word it says that something else fires the arm for a state too, so a signal makes it win as well. That is
+/// kept here and not in `ArmState`, because a handle is given out by a select that is only borrowed. Rejected: a list of
+/// its own, which made [[SelectBody]] longer than 768 bytes, so every select took a block of the next size.
+priv linear struct ArmWord { arm: Arm, word: Option<Shared<Atomic<u32>>> }
+
+/// The state of an arm that is on. Only a socket arm has a descriptor.
+priv fn arm_state(src: std.sync.WaitSource, gen: u32, armed: bool) -> ArmState {
+    ArmState { src, gen, on: true, armed, io: false, fd: -1, want: std.sys.Interest.empty(), more: 0, hit_fd: -1, state: false, won: 0 }
+}
+
+/// An empty select.
+@inline(never)
+pub fn Select.new() -> Select {
+    // Room for one: a list that grows by itself, and one written as `[body]`, makes room for four.
+    let b = Vec.with_capacity<SelectBody>(1)
+    select_fill(mut b)
+    Select { b }
+}
+
+/// Puts the body into its room. Apart from [[Select.new]], because its frame holds the body twice: the allocation below
+/// such a frame, when it has to ask the system for memory, went past the first page of the task's stack.
+@inline(never)
+priv fn select_fill(mut b: Vec<SelectBody>) { b.push_linear(select_body()) }
+
+priv fn select_body() -> SelectBody {
+    SelectBody {
+        slot: std.sync.IoSlot.new(), arms: [], order: [], free: [], live: [], back: [], turn: 0, socks: [],
+        words: Mutex.new(ArmWords { list: Vec.new_linear<ArmWord>() }), words_n: Atomic.new<u32>(0), ties: Mutex.new(notify_ties_new()),
+        never: std.sync.WaitSource.none(),
+    }
+}
+
+@inline(never)
+priv fn select_add(mut s: Select, src: std.sync.WaitSource, armed: bool) -> Arm {
+    let i = match s.b[0].free.try_pop() {
+        .Some(old) => {
+            let gen = s.b[0].arms[old.to_u64()].gen
+            s.b[0].arms[old.to_u64()] = arm_state(src, gen, armed)
+            old
+        },
+        .None => {
+            s.b[0].arms.push(arm_state(src, 0, armed))
+            (s.b[0].arms.len() - 1).to_u32()
+        },
+    }
+    s.b[0].order.push(i)
+    arm_at(s, i)
+}
+
+// The compiler takes no closure and no atomic through an element of a list, so these three get the body itself.
+priv fn select_order_drop(mut b: SelectBody, i: u32) {
+    b.order.retain({ k => k != i })
+    b.socks.retain({ k => k.at != i })
+}
+priv fn select_no_words(b: SelectBody) -> bool { b.words_n.load(std.sync.Ordering.Relaxed) == 0 }
+priv fn select_words_count(b: SelectBody, more: u32, gone: u32) {
+    let _ = b.words_n.fetch_add(more, std.sync.Ordering.Relaxed)
+    let _ = b.words_n.fetch_sub(gone, std.sync.Ordering.Relaxed)
+}
+
+/// The arm in place `i` now.
+priv fn arm_at(s: Select, i: u32) -> Arm { Arm { i, gen: s.b[0].arms[i.to_u64()].gen } }
+
+/// The place of `a`, or `None` if it was removed.
+priv fn place_of(s: Select, a: Arm) -> Option<u64> {
+    let i = a.i.to_u64()
+    if i < s.b[0].arms.len() && s.b[0].arms[i].gen == a.gen { .Some(i) } else { .None }
+}
+
+/// The guard of `a` and how often it has won. `None` if it was removed.
+priv fn select_guard(s: Select, a: Arm) -> Option<(bool, u64)> {
+    let .Some(i) = place_of(s, a) else { return .None }
+    .Some((s.b[0].arms[i].on, s.b[0].arms[i].won))
+}
+
+/// Frees the place of `a`, whose source is gone from the slot.
+@inline(never)
+priv fn forget_arm(mut s: Select, a: Arm) {
+    let .Some(i) = place_of(s, a) else { return }
+    let gen = if a.gen == 0xFFFF_FFFF { 0 } else { a.gen + 1 }
+    s.b[0].arms[i] = arm_state(std.sync.WaitSource.none(), gen, false)
+    select_order_drop(mut s.b[0], a.i)
+    select_words_drop(s, a)
+    s.b[0].free.push(a.i)
+}
+
+/// Adds a timer arm, not set. Once set it stays set across turns, and stays due, until
+/// [[Select.set_timer]] or [[Select.clear_timer]].
+@inline(never)
+pub fn Select.timer(mut s: Select) -> Arm {
+    let src = s.b[0].slot.timer(0)
+    select_add(mut s, src, false)
+}
+
+/// Sets a timer arm to fire at `at_ns` on `std.sync.wait_clock_ns`. Does not touch its guard.
+/// Ignored on an arm that is not a timer or was removed.
+@inline(never)
+pub fn Select.set_timer(mut s: Select, a: Arm, at_ns: u64) {
+    let .Some(i) = place_of(s, a) else { return }
+    if s.b[0].slot.set_timer(s.b[0].arms[i].src, at_ns) { s.b[0].arms[i].armed = true }
+}
+
+/// Unsets a timer arm. It cannot fire until it is set again. Ignored on an arm that is not a timer or
+/// was removed.
+pub fn Select.clear_timer(mut s: Select, a: Arm) {
+    let .Some(i) = place_of(s, a) else { return }
+    if s.b[0].slot.set_timer(s.b[0].arms[i].src, 0) { s.b[0].arms[i].armed = false }
+}
+
+/// Sets a timer arm from an optional deadline: `Some` sets it and turns it on, `None` turns it off.
+pub fn Select.timer_at(mut s: Select, a: Arm, at_ns: Option<u64>) {
+    match at_ns {
+        .Some(at) => { s.set_timer(a, at); s.enable(a, true) },
+        .None => s.enable(a, false),
+    }
+}
+
+/// Adds a signal arm: ready once something fires the handle [[Select.signal_of]] returns. Every
+/// Myaku type that can be waited on binds itself to an arm like this one with its `arm` or `attach`.
+@inline(never)
+pub fn Select.signal(mut s: Select) -> Arm {
+    let src = s.b[0].slot.inbox()
+    select_add(mut s, src, true)
+}
+
+/// A handle that fires signal arm `a` from any task or thread. `None` if `a` is not a signal arm
+/// or was removed. Signals sent before the arm wins count as one.
+///
+/// The arm may be one that a type made for a state that lasts, with its `arm`. It then wins for the signal too, and may
+/// win once more after its own state is over. A handle that only tells of a change of the state is [[Select.wake_of]].
+@inline(never)
+pub fn Select.signal_of(s: Select, a: Arm) -> Option<std.sync.InboxSignal> {
+    select_hear(s, a)
+    s.wake_of(a)
+}
+
+/// Lets a signal make `a` win, if it is an arm for a state.
+priv fn select_hear(s: Select, a: Arm) {
+    let .Some(i) = place_of(s, a) else { return }
+    if !s.b[0].arms[i].state { return }
+    let new = s.b[0].words.with() { mut w => {
+        let new = !select_heard(w, a)
+        if new { w.list.push_linear(ArmWord { arm: a, word: .None }) }
+        new
+    } }
+    if new { select_words_count(s.b[0], 1, 0) }
+}
+
+/// A handle for whoever sets the word of a state ([[Select.state]], [[Select.add_state]]): fired after the word was
+/// set, it makes the select look. On an arm made by [[Select.state]], or by the `arm` of a type, it never makes the arm
+/// win by itself, so a state that is over again when the select looks shows nothing. On an arm made by [[Select.signal]]
+/// it is the same as [[Select.signal_of]]. `None` if `a` is not a signal arm or was removed.
+///
+/// Rejected: one kind of handle for both. The select cannot tell who fired it, so it had to drop either the news of a
+/// state that is over or a signal that somebody waits for.
+pub fn Select.wake_of(s: Select, a: Arm) -> Option<std.sync.InboxSignal> {
+    let .Some(i) = place_of(s, a) else { return .None }
+    let sig = s.b[0].slot.inbox_signal(s.b[0].arms[i].src)
+    // A `Notify` on the same arm can then no longer tell from the wins of the arm whether its wake was seen.
+    if sig is .Some(_) { s.b[0].ties.with() { mut ties => notify_ties_lend(mut ties, a) } }
+    sig
+}
+
+/// Adds an arm for a state that lasts, such as "cancelled", "closed" or "there is room": ready on every wait for as
+/// long as `word` is not 0. The select reads the word on each look, so the arm wins again and again while the
+/// state holds, and stops at the next look once it is over.
+///
+/// Whoever sets the word must also fire the arm, after setting it, or a select that sleeps does not look. Take the handle
+/// from [[Select.wake_of]], or use [[Select.state_by]]: such a wake never makes the arm win by itself. Anything else can
+/// be bound to the arm too, with its `attach` or through [[Select.signal_of]], and is seen; the arm may then win once
+/// more after the state is over. Rejected: a signal that is not used up by a win, which could not tell that a state has
+/// ended.
+///
+/// ```blood
+/// /// A stop that every later wait still sees.
+/// fn stoppable(jobs: std.sync.Receiver<u64>, stop: Shared<Atomic<u32>>) -> u64 needs { std.sys.Poll } fails { std.tasks.Cancelled } {
+///     let sel = myaku.Select.new()
+///     let stopped = sel.state(stop)
+///     let job = sel.recv<u64>(jobs)
+///     if sel.wake_of(stopped) is .Some(wake) {
+///         Shared.with(stop) { w => w.store(1, std.sync.Ordering.SeqCst) }
+///         let _ = wake.signal()
+///         std.sync.InboxSignal.release(move wake)
+///     }
+///     let seen: u64 = 0
+///     while seen < 3 && (try sel.wait()) is .Ok(hit) && hit == stopped { seen += 1 }
+///     let _ = sel.drop_recv<u64>(move job)
+///     sel.close()
+///     seen
+/// }
+/// ```
+@inline(never)
+pub fn Select.state(mut s: Select, word: Shared<Atomic<u32>>) -> Arm {
+    let a = s.signal()
+    s.b[0].arms[a.i.to_u64()].state = true
+    s.add_state(a, word)
+    a
+}
+
+/// Adds an arm for a state that lasts, like [[Select.state]], whose changes `n` tells: whoever sets the word calls
+/// [[Notify.notify_all]] or [[Notify.notify_one]] after it. A wake of `n` only makes the select look. To have an arm win for each wake,
+/// bind it with [[Notify.attach]].
+///
+/// ```blood
+/// /// Sleeps until `open` is set. Whoever sets it calls `changed.notify_all()` after that.
+/// fn wait_open(open: Shared<Atomic<u32>>, changed: myaku.Notify) needs { std.sys.Poll } fails { std.tasks.Cancelled } {
+///     let sel = myaku.Select.new()
+///     defer myaku.Select.close(move sel)
+///     let _ = sel.state_by(open, changed)
+///     let _ = sel.wait()?
+/// }
+/// ```
+pub fn Select.state_by(mut s: Select, word: Shared<Atomic<u32>>, n: Notify) -> Arm {
+    let a = s.state(word)
+    notify_attach_quiet(n, s, a)
+    a
+}
+
+/// Binds a state word to a signal arm made earlier, so the arm keeps the priority it was made with. It is then ready
+/// while the word is not 0, and for a signal as before. An arm may have several words; one that is not 0 is
+/// enough. Bind each once: every call adds one, and it stays until the arm is removed or nobody else holds the word.
+/// Ignored if `a` is not a signal arm or was removed.
+@inline(never)
+pub fn Select.add_state(s: Select, a: Arm, word: Shared<Atomic<u32>>) {
+    let .Some(i) = place_of(s, a) else { return }
+    if s.b[0].arms[i].src.kind() != std.sync.WaitKind.Inbox { return }
+    let gone = s.b[0].words.with() { mut w => {
+        let gone = select_words_sweep(mut w)
+        w.list.push_linear(ArmWord { arm: a, word: .Some(word.share()) })
+        gone
+    } }
+    select_words_count(s.b[0], 1, gone)
+}
+/// Lets go of the words that only this select still holds and that are 0. Nobody can set them again. Without this a
+/// loop that binds one arm to a new object on every turn would collect them.
+priv fn select_words_sweep(mut w: ArmWords) -> u32 {
+    let gone: u32 = 0
+    let i: u64 = 0
+    while i < w.list.len_linear() {
+        if select_word_kept(w.list[i]) { i += 1; continue }
+        if (try w.list.swap_remove(i)).ok() is .Some(x) { select_word_end(move x); gone += 1 }
+    }
+    gone
+}
+
+/// Whether somebody can still set the word, or has.
+priv fn select_word_kept(w: ArmWord) -> bool {
+    match w.word { .Some(s) => Shared.strong_count(s) > 1 || select_word_on(w), .None => true }
+}
+
+priv fn select_word_on(w: ArmWord) -> bool {
+    match w.word { .Some(s) => Shared.with(s) { v => v.load(std.sync.Ordering.SeqCst) != 0 }, .None => false }
+}
+
+/// Whether a signal makes `a`, an arm for a state, win.
+priv fn select_heard(w: ArmWords, a: Arm) -> bool {
+    for j in 0..w.list.len_linear() { if w.list[j].arm == a && w.list[j].word is .None { return true } }
+    false
+}
+
+priv fn select_word_end(move w: ArmWord) {
+    let ArmWord { arm, word } = w
+    let _ = arm
+    match move word { .Some(s) => Shared.release_atomic<u32>(move s), .None => {} }
+}
+
+/// Lets go of the state words of `a`, and of its place among the arms that hear signals.
+priv fn select_words_drop(s: Select, a: Arm) {
+    if select_no_words(s.b[0]) { return }
+    let gone = s.b[0].words.with() { mut w => select_words_take(mut w, a) }
+    select_words_count(s.b[0], 0, gone)
+}
+
+priv fn select_words_take(mut w: ArmWords, a: Arm) -> u32 {
+    let gone: u32 = 0
+    let i: u64 = 0
+    while i < w.list.len_linear() {
+        if w.list[i].arm != a { i += 1; continue }
+        // The last one moves into this place, so look at it again.
+        if (try w.list.swap_remove(i)).ok() is .Some(x) { select_word_end(move x); gone += 1 }
+    }
+    gone
+}
+
+/// Adds a queue arm: ready while `rx` has an item, or is closed. The item stays in the queue until
+/// [[Select.take]].
+@inline(never)
+pub fn Select.recv<T: ?Discard + std.Portable>(mut s: Select, rx: std.sync.Receiver<T>) -> RecvArm<T> {
+    let src = s.b[0].slot.chan<T>(rx)
+    let arm = select_add(mut s, src.source(), true)
+    RecvArm { arm, src }
+}
+
+/// Takes the item after a queue arm won. `Err(Empty)` means another receiver was faster: wait again.
+/// `Err(Closed)` means the queue is closed and drained.
+// Not inlined: the caller waits in the same loop, and the frame of a receive in it can cost each waiting task a page of its stack.
+@inline(never)
+pub fn Select.take<T: ?Discard + std.Portable>(mut s: Select, r: RecvArm<T>) -> Result<T, std.sync.TryRecvError> { s.b[0].slot.chan_recv<T>(r.src) }
+
+/// Removes a queue arm. An item the last wait had already moved into the select comes back, so it is
+/// never lost.
+@inline(never)
+pub fn Select.drop_recv<T: ?Discard + std.Portable>(mut s: Select, move r: RecvArm<T>) -> Option<T> {
+    let RecvArm { arm, src } = r
+    forget_arm(mut s, arm)
+    s.b[0].slot.remove_chan<T>(move src)
+}
+
+/// Removes a timer, signal or socket arm, whoever made it. Handles to a removed signal arm do
+/// nothing. `false`, and nothing changes, if the arm was removed before or is a queue arm, which
+/// ends in [[Select.drop_recv]] because it can hold an item. Remove a socket arm before closing its
+/// descriptor.
+///
+/// A wake that [[Notify.notify_one]] gave the arm and this select has not seen goes to another waiter.
+@inline(never)
+pub fn Select.remove(mut s: Select, a: Arm) -> bool needs { std.sys.Poll } {
+    let .Some(i) = place_of(s, a) else { return false }
+    let src = s.b[0].arms[i].src
+    if src.kind() == std.sync.WaitKind.Chan { return false }
+    if src.kind() == std.sync.WaitKind.Inbox { s.b[0].ties.with() { mut ties => notify_ties_drop(mut ties, a) } }
+    if s.b[0].arms[i].more > 0 {
+        for k in 0..s.b[0].socks.len() {
+            let e = s.b[0].socks[k]
+            if e.at == a.i { let _ = s.b[0].slot.remove(e.src) catch { std.sys.IoError { .. } => false } }
+        }
+    }
+    // This can only fail for a descriptor that is already closed, which the kernel has stopped
+    // watching by itself. The arm goes away either way.
+    let _ = s.b[0].slot.remove(src) catch { std.sys.IoError { .. } => false }
+    forget_arm(mut s, a)
+    true
+}
+
+/// Adds a socket arm: ready when `fd` can be read or written, as `interest` says. If the readiness
+/// queue itself fails, the first socket arm that is on is reported as ready, and the read or write
+/// that follows raises the real error. That keeps every wait at one failure type.
+///
+/// Ready is a hint. The other end closing and an error on the socket count as ready too, and another
+/// task may have taken the bytes. Put the socket in non-blocking mode and take `WouldBlock` as "wait
+/// again", or a read with nothing to read stops the whole loop.
+///
+/// A select takes each socket once: a second arm on the same descriptor fails `Exists`. To wait for
+/// reading always and for writing now and then, change what one arm waits for with
+/// [[Select.set_interest]]. One arm can stand for several sockets: [[Select.set_socket]] adds more.
+pub fn Select.io(mut s: Select, fd: std.os.BorrowedFd, interest: std.sys.Interest) -> Arm needs { std.sys.Poll } fails { std.sys.IoError } {
+    let src = s.b[0].slot.io(fd, interest)?
+    let a = select_add(mut s, src, true)
+    socket_state(mut s, a.i.to_u64(), src, fd.raw_fd(), interest)
+    a
+}
+
+/// Makes `src`, which watches `fd` for `want`, the source of the socket arm in place `i`.
+priv fn socket_state(mut s: Select, i: u64, src: std.sync.WaitSource, fd: i32, want: std.sys.Interest) {
+    let now = s.b[0].arms[i]
+    now.src = src
+    now.armed = true
+    now.io = true
+    now.fd = fd
+    now.want = want
+    s.b[0].arms[i] = now
+}
+
+/// Changes what socket arm `a` waits for. The arm, its guard and its place in the priority order stay.
+/// `None`, or an interest that asks for nothing, stops watching the socket until the next call. A call
+/// that changes nothing returns at once, so a loop can state on every turn what it waits for, as it
+/// does with guards.
+///
+/// In a select with several sockets, prefer `None` to [[Select.enable]] for one that may be ready while
+/// its arm is off. An arm that is off is still watched, and a ready socket nobody waits on makes a wait
+/// on the other sockets look again every millisecond. Rejected: an arm for each direction, because the
+/// readiness queue takes a descriptor once.
+///
+/// If the call fails, the arm waits for nothing until a later call succeeds, except when the old
+/// registration could not be taken back: then nothing changed. Ignored on an arm that is not a socket
+/// or was removed. `fd` may be another socket than before. Pass `None`, or remove the arm, before
+/// closing the old one. An arm that holds several sockets then holds this one alone.
+///
+/// ```blood
+/// /// One turn of a connection: read always, write only while there is something to send.
+/// fn turn(mut sel: myaku.Select, conn: myaku.Arm, fd: std.os.BorrowedFd, queued: u64) -> bool needs { std.sys.Poll } fails { std.sys.IoError, std.tasks.Cancelled } {
+///     let read = std.sys.Interest.of(.Readable)
+///     sel.set_interest(conn, fd, .Some(if queued > 0 { read.with(.Writable) } else { read }))?
+///     sel.wait()? == conn
+/// }
+/// ```
+pub fn Select.set_interest(mut s: Select, a: Arm, fd: std.os.BorrowedFd, interest: Option<std.sys.Interest>) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let .Some(i) = place_of(s, a) else { return }
+    if !s.b[0].arms[i].io { return }
+    while s.b[0].arms[i].more > 0 { select_socket_drop(mut s, a.i, s.b[0].arms[i].fd)? }
+    let old = s.b[0].arms[i]
+    let want = interest ?? std.sys.Interest.empty()
+    let raw = fd.raw_fd()
+    if old.armed && old.fd == raw && old.want == want { return }
+    if old.armed {
+        let _ = s.b[0].slot.remove(old.src)?
+        let off = old
+        off.src = std.sync.WaitSource.none()
+        off.armed = false
+        s.b[0].arms[i] = off
+    }
+    if want.is_empty() { return }
+    let src = s.b[0].slot.io(fd, want)?
+    socket_state(mut s, i, src, raw, want)
+}
+
+/// Changes one of several sockets of socket arm `a`: adds `fd`, changes what it waits for, or lets go of it with
+/// `None` or an interest that asks for nothing. The other sockets of the arm stay. A call that changes nothing
+/// returns at once. The arm is ready when any of its sockets is; [[Select.ready_fd]] says which. Sockets of one
+/// arm take turns, so one that is always ready does not hide the others.
+///
+/// Fails `Exists` for a socket that another arm of this select holds. If the call fails, the arm does not wait for
+/// `fd`, except when an old registration could not be taken back: then nothing changed. Ignored on an arm that is
+/// not a socket or was removed. Let go of a socket before closing it.
+///
+/// ```blood
+/// /// Waits until one of two sockets has something to read, and says which. The first one is in the arm already.
+/// fn either(mut sel: myaku.Select, conns: myaku.Arm, second: std.os.BorrowedFd) -> Option<i32> needs { std.sys.Poll } fails { std.sys.IoError, std.tasks.Cancelled } {
+///     sel.set_socket(conns, second, .Some(std.sys.Interest.of(.Readable)))?
+///     if sel.wait()? == conns { sel.ready_fd(conns) } else { .None }
+/// }
+/// ```
+pub fn Select.set_socket(mut s: Select, a: Arm, fd: std.os.BorrowedFd, interest: Option<std.sys.Interest>) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let .Some(i) = place_of(s, a) else { return }
+    if !s.b[0].arms[i].io { return }
+    let want = interest ?? std.sys.Interest.empty()
+    let raw = fd.raw_fd()
+    if select_socket_want(s, a.i, raw) is .Some(now) {
+        if now == want { return }
+        select_socket_drop(mut s, a.i, raw)?
+    }
+    if want.is_empty() { return }
+    let src = s.b[0].slot.io(fd, want)?
+    if s.b[0].arms[i].armed {
+        s.b[0].socks.push(ArmSocket { at: a.i, src, fd: raw, want })
+        s.b[0].arms[i].more += 1
+    } else { socket_state(mut s, i, src, raw, want) }
+}
+
+/// The raw descriptor of the socket that made arm `a` win last, for an arm that holds several. `None` if it has not
+/// won yet, is not a socket, or was removed.
+pub fn Select.ready_fd(s: Select, a: Arm) -> Option<i32> {
+    let .Some(i) = place_of(s, a) else { return .None }
+    if s.b[0].arms[i].hit_fd < 0 { .None } else { .Some(s.b[0].arms[i].hit_fd) }
+}
+
+/// What the arm in place `at` waits for on descriptor `raw`, if it holds it.
+priv fn select_socket_want(s: Select, at: u32, raw: i32) -> Option<std.sys.Interest> {
+    let a = s.b[0].arms[at.to_u64()]
+    if a.armed && a.fd == raw { return .Some(a.want) }
+    if a.more > 0 { for e in s.b[0].socks { if e.at == at && e.fd == raw { return .Some(e.want) } } }
+    .None
+}
+
+/// Takes descriptor `raw` out of the arm in place `at`. If that fails nothing changed.
+priv fn select_socket_drop(mut s: Select, at: u32, raw: i32) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let i = at.to_u64()
+    if s.b[0].arms[i].armed && s.b[0].arms[i].fd == raw {
+        let _ = s.b[0].slot.remove(s.b[0].arms[i].src)?
+        select_first_socket(mut s, at)
+        return
+    }
+    for k in 0..s.b[0].socks.len() {
+        let e = s.b[0].socks[k]
+        if e.at == at && e.fd == raw {
+            let _ = s.b[0].slot.remove(e.src)?
+            let _ = select_socket_out(mut s, k)
+            s.b[0].arms[i].more -= 1
+            return
+        }
+    }
+}
+
+/// Takes entry `k` out of the list of sockets, whose order stays.
+priv fn select_socket_out(mut s: Select, k: u64) -> ArmSocket {
+    let e = s.b[0].socks[k]
+    for j in k + 1..s.b[0].socks.len() { s.b[0].socks[j - 1] = s.b[0].socks[j] }
+    let _ = s.b[0].socks.try_pop()
+    e
+}
+
+/// Makes the next socket of the arm in place `at` its first one, in place of the one that is there.
+priv fn select_first_socket(mut s: Select, at: u32) {
+    let i = at.to_u64()
+    for k in 0..s.b[0].socks.len() {
+        if s.b[0].socks[k].at == at {
+            let e = select_socket_out(mut s, k)
+            s.b[0].arms[i].more -= 1
+            socket_state(mut s, i, e.src, e.fd, e.want)
+            return
+        }
+    }
+    let off = s.b[0].arms[i]
+    off.src = std.sync.WaitSource.none()
+    off.armed = false
+    s.b[0].arms[i] = off
+}
+
+/// Tokio's `, if cond`: an arm that is off is not waited on. It keeps its state, so an item or a
+/// signal that arrives while it is off is delivered once it is on again. A socket is still watched
+/// while its arm is off; [[Select.set_interest]] stops that. Ignored on an arm that was removed.
+///
+/// While its arm is off a [[Notify.notify_one]] goes to somebody else, and so does one that the arm was given and
+/// this select has not seen. Such a wake may show here as well once the arm is on.
+pub fn Select.enable(mut s: Select, a: Arm, on: bool) {
+    let .Some(i) = place_of(s, a) else { return }
+    if s.b[0].arms[i].on == on { return }
+    s.b[0].arms[i].on = on
+    if s.b[0].arms[i].src.kind() != std.sync.WaitKind.Inbox { return }
+    let won = s.b[0].arms[i].won
+    s.b[0].ties.with() { mut ties => notify_ties_turn(ties, a, on, won) }
+}
+
+/// The place in `back` that stands in for a failure of the readiness queue: the first socket in the wait that
+/// failed.
+priv fn first_live_io(s: Select) -> Option<u64> {
+    for k in 0..s.b[0].back.len() { if s.b[0].arms[s.b[0].back[k].to_u64()].io { return .Some(k) } }
+    .None
+}
+
+/// Lists the arms that are on in `live` and `back`, from position `first` in their order and around.
+@inline(never)
+priv fn select_list(mut s: Select, first: u64) {
+    s.b[0].live.clear()
+    s.b[0].back.clear()
+    let n = s.b[0].order.len()
+    for k in 0..n {
+        let i = s.b[0].order[if first + k < n { first + k } else { first + k - n }]
+        let a = s.b[0].arms[i.to_u64()]
+        if a.on && a.armed {
+            s.b[0].live.push(a.src)
+            s.b[0].back.push(i)
+            if a.more > 0 {
+                for j in 0..s.b[0].socks.len() {
+                    if s.b[0].socks[j].at == i { s.b[0].live.push(s.b[0].socks[j].src); s.b[0].back.push(i) }
+                }
+            }
+        }
+    }
+}
+
+/// The first place in `back` whose arm has a state that holds now, or the length of `back`.
+priv fn select_lit(s: Select) -> u64 {
+    if select_no_words(s.b[0]) { return s.b[0].back.len() }
+    s.b[0].words.with() { mut w => select_lit_in(s, w) }
+}
+
+priv fn select_lit_in(s: Select, w: ArmWords) -> u64 {
+    let best = s.b[0].back.len()
+    for j in 0..w.list.len_linear() {
+        if select_word_on(w.list[j]) {
+            for k in 0..best { if s.b[0].back[k] == w.list[j].arm.i { best = k; break } }
+        }
+    }
+    best
+}
+
+/// Whether the arm at place `k` of `back` won with a signal although its state is over and nothing else fires it.
+priv fn select_stale(s: Select, k: u64) -> bool {
+    let i = s.b[0].back[k]
+    s.b[0].arms[i.to_u64()].state && !(s.b[0].words.with() { mut w => select_heard(w, arm_at(s, i)) || select_word_holds(w, i) })
+}
+
+priv fn select_word_holds(w: ArmWords, i: u32) -> bool {
+    for j in 0..w.list.len_linear() {
+        if w.list[j].arm.i == i && select_word_on(w.list[j]) { return true }
+    }
+    false
+}
+
+/// Looks without waiting at the first `end` places of `live`. A timer that falls due after `deadline_ns` does not
+/// count. The failure `Cancelled` is not marked as told: a caller that gives up because of it has to do that.
+@inline(never)
+priv fn select_look(mut s: Select, end: u64, deadline_ns: Option<u64>) -> Option<u64> needs { std.sys.Poll } fails { std.sys.IoError, std.tasks.Cancelled } {
+    loop {
+        let now = std.sync.wait_clock_ns()
+        let cut = if deadline_ns is .Some(d) && d < now { d } else { now }
+        let .Some(hit) = std.sync.wait_any_unmarked(mut s.b[0].slot, s.b[0].live[0..end], .Some(cut))? else { return .None }
+        if !select_stale(s, hit.to_u64()) { return .Some(hit.to_u64()) }
+    }
+}
+
+/// What a wait returns that `k` ended: the first ready arm in order, which may have become ready while this task was
+/// asleep or on its way back, and whether what made it ready was used up, which a state is not. `None` if `k` is a
+/// state that is over and nothing else is ready.
+///
+/// A cancel or a failure of the readiness queue changes nothing here: `k` was taken, so it is returned, and the
+/// next wait reports the rest.
+@inline(never)
+priv fn select_first_ready(mut s: Select, k: u64, deadline_ns: Option<u64>) -> Option<(u64, bool)> needs { std.sys.Poll } {
+    // A send may have handed its item to this arm. The item is out of its queue, so an arm that goes first now could
+    // make the caller leave with it.
+    if s.b[0].live[k].kind() == std.sync.WaitKind.Chan { return .Some((k, true)) }
+    let stale = select_stale(s, k)
+    let lit = select_lit(s)
+    let last = if stale || lit < k { lit } else { k }
+    // A look at a socket polls the whole queue, which finds socket `k` ready once more: the caller has not read it yet.
+    // std would keep that for the next wait, when there may be nothing left to read. So the look takes in `k` itself,
+    // last, which uses it up. Without a socket before `k` nothing is polled.
+    let end = if last == k && s.b[0].live[k].kind() == std.sync.WaitKind.Io && select_io_before(s, k) { k + 1 } else { last }
+    let sooner: Option<u64> = if last == 0 { .None } else {
+        select_look(mut s, end, deadline_ns) catch { std.sys.IoError { .. } => .None, std.tasks.Cancelled { .. } => .None }
+    }
+    let first = sooner ?? last
+    // The signal that ended the wait is used up, but its arm is not returned: fire it again for a later wait.
+    if first != k && !stale && s.b[0].live[k].kind() == std.sync.WaitKind.Inbox {
+        if s.b[0].slot.inbox_signal(s.b[0].live[k]) is .Some(sig) {
+            let _ = sig.signal()
+            std.sync.InboxSignal.release(move sig)
+        }
+    }
+    if first < s.b[0].back.len() { .Some((first, sooner is .Some(_) || first == k)) } else { .None }
+}
+
+/// Whether a socket stands before place `k` of `live`.
+priv fn select_io_before(s: Select, k: u64) -> bool {
+    for j in 0..k { if s.b[0].live[j].kind() == std.sync.WaitKind.Io { return true } }
+    false
+}
+
+/// Makes place `k` of `back` the winner, and lets the other sockets of its arm go first next time. `used` says whether
+/// the win used up what made the arm ready. Only such a win counts: a `Notify` on the arm takes each for a wake
+/// that was seen, and a win by a state leaves the wake where it is.
+@inline(never)
+priv fn select_won(mut s: Select, k: u64, used: bool) -> Arm {
+    let at = s.b[0].back[k]
+    let i = at.to_u64()
+    if used { s.b[0].arms[i].won += 1 }
+    if s.b[0].arms[i].io {
+        let a = s.b[0].arms[i]
+        let e = ArmSocket { at, src: a.src, fd: a.fd, want: a.want }
+        if s.b[0].live[k] == a.src {
+            if a.more > 0 { select_first_socket(mut s, at); s.b[0].socks.push(e); s.b[0].arms[i].more += 1 }
+        } else {
+            for j in 0..s.b[0].socks.len() {
+                if s.b[0].socks[j].src == s.b[0].live[k] { e = select_socket_out(mut s, j); s.b[0].socks.push(e); break }
+            }
+        }
+        s.b[0].arms[i].hit_fd = e.fd
+    }
+    arm_at(s, at)
+}
+
+/// One wait over the arms that are on, scanned from position `first` in their order and around.
+@inline(never)
+priv fn select_round(mut s: Select, first: u64, deadline_ns: Option<u64>) -> Option<Arm> needs { std.sys.Poll } fails { std.tasks.Cancelled } {
+    select_list(mut s, first)
+    loop {
+        let lit = select_lit(s)
+        if lit < s.b[0].back.len() { return .Some(select_round_lit(mut s, lit, deadline_ns)?) }
+        if s.b[0].live.is_empty() && deadline_ns is .None {
+            // std answers at once when there is nothing to wait on. This wait has to last until the
+            // scope is cancelled, so it waits on an inbox that never fires.
+            if !s.b[0].never.is_valid() { s.b[0].never = s.b[0].slot.inbox() }
+            s.b[0].live.push(s.b[0].never)
+        }
+        let hit = std.sync.wait_any(mut s.b[0].slot, s.b[0].live, deadline_ns) catch {
+            std.sys.IoError { .. } => {
+                let .Some(k) = first_live_io(s) else { return .None }
+                return .Some(select_won(mut s, k, true))
+            },
+            _ => ?,
+        }
+        let .Some(k) = hit else { return .None }
+        if k.to_u64() >= s.b[0].back.len() { return .None }
+        if select_first_ready(mut s, k.to_u64(), deadline_ns) is .Some((j, used)) { return .Some(select_won(mut s, j, used)) }
+    }
+}
+
+/// What a round returns when the arm at place `lit` of `back` is a state that holds: that arm, or one before it that is
+/// ready. A function of its own, as [[select_first_ready]] is, because a waiting task keeps the frame of its round, and
+/// the first page of its stack has no room for what only a round that does not sleep needs.
+@inline(never)
+priv fn select_round_lit(mut s: Select, lit: u64, deadline_ns: Option<u64>) -> Arm needs { std.sys.Poll } fails { std.tasks.Cancelled } {
+    // Also with nothing before it: this is where a cancelled scope is noticed.
+    let sooner = select_look(mut s, lit, deadline_ns) catch {
+        std.sys.IoError { .. } => first_live_io(s),
+        std.tasks.Cancelled { .. } => { let _ = std.tasks.scope_cancelled(); fail std.tasks.Cancelled {} },
+    }
+    if sooner is .Some(k) && k < lit { select_won(mut s, k, true) } else { select_won(mut s, lit, false) }
+}
+
+@inline(never)
+priv fn select_wait_from(mut s: Select, first: u64) -> Arm needs { std.sys.Poll } fails { std.tasks.Cancelled } {
+    loop {
+        if select_round(mut s, first, .None)? is .Some(a) { return a }
+    }
+}
+
+/// Waits for an arm. If several are ready, the one added first wins, also after a sleep: whatever woke the
+/// select, it looks at all arms again, in order. An arm that was ready too stays ready for a later wait. With
+/// every arm off it waits until the scope is cancelled.
+///
+/// One exception: a queue arm that ended the sleep is returned, even if an arm before it became ready before
+/// this task ran again. The send may have handed its item to this select, so it is in no queue any more, and a
+/// caller that saw its stop arm first would leave with it. The arm before it wins the next wait. A select
+/// that was not asleep has no such case.
+///
+/// A wait that starts in a cancelled scope fails and takes nothing. A wait that something ended returns that arm,
+/// also if a cancel came in between, and the next wait fails.
+///
+/// Priority order is the default because the waits underneath are ordered and because the loops that
+/// care depend on it. Rejected: Tokio's default, a random pick; ask for it with
+/// [[Select.wait_random]].
+pub fn Select.wait(mut s: Select) -> Arm needs { std.sys.Poll } fails { std.tasks.Cancelled } {
+    select_wait_from(mut s, 0)?
+}
+
+/// Like [[Select.wait]], but the scan starts one arm later on each call, so no ready arm waits
+/// longer than one round of the others.
+pub fn Select.wait_fair(mut s: Select) -> Arm needs { std.sys.Poll } fails { std.tasks.Cancelled } {
+    let n = s.b[0].order.len()
+    let first = if n == 0 { 0 } else { s.b[0].turn % n }
+    s.b[0].turn += 1
+    select_wait_from(mut s, first)?
+}
+
+/// Like [[Select.wait]], but the scan starts at an arm picked with `seed`, which moves on by one
+/// step. The same seed and the same ready arms give the same picks, so a test can replay a run.
+/// This is the rule of Tokio's `select!` without `biased`: a random start, then arm order.
+pub fn Select.wait_random(mut s: Select, mut seed: u64) -> Arm needs { std.sys.Poll } fails { std.tasks.Cancelled } {
+    let n = s.b[0].order.len()
+    let r = seed_next(mut seed)
+    select_wait_from(mut s, if n == 0 { 0 } else { r % n })?
+}
+
+/// Like [[Select.wait]], but gives up at `deadline_ns` on `std.sync.wait_clock_ns` and returns
+/// `None`. A deadline in the past makes it a poll: an arm that is ready now, or `None` at once.
+/// A timer that falls due after the deadline does not count, however late this task gets to run.
+/// `None` as the deadline waits without one.
+pub fn Select.wait_until(mut s: Select, deadline_ns: Option<u64>) -> Option<Arm> needs { std.sys.Poll } fails { std.tasks.Cancelled } {
+    let .Some(at) = deadline_ns else { return .Some(select_wait_from(mut s, 0)?) }
+    // std leaves out timers due after the deadline, so a poll with a deadline of 0 would miss a
+    // timer that is due. A deadline that has passed is moved up to now.
+    let now = std.sync.wait_clock_ns()
+    select_round(mut s, 0, .Some(if at > now { at } else { now }))?
+}
+
+/// Traps, naming the arm. Put it in the last `else` of a handler chain: the guards, the wait and the
+/// handlers sit in three places, and nothing else notices an arm that has no handler.
+///
+/// ```blood
+/// fn turn(mut sel: myaku.Select, stop: myaku.Arm) -> bool needs { std.sys.Poll } fails { std.tasks.Cancelled } {
+///     let hit = sel.wait()?
+///     if hit == stop { return true } else { sel.unhandled(hit) }
+///     false
+/// }
+/// ```
+pub fn Select.unhandled(s: Select, a: Arm) {
+    let _ = s.b[0].turn
+    // Reading past the end of an empty list, not `assert false`: a native trap report prints the
+    // index it was given, which is the arm, and an assert prints only its place in the source.
+    let arms_with_no_handler: Vec<u32> = []
+    let _ = arms_with_no_handler[a.i.to_u64()]
+}
+
+/// Gives the select up. Queue arms must have been dropped first; the compiler checks that.
+///
+/// A wake that [[Notify.notify_one]] gave one of its arms and this select has not seen goes to another
+/// waiter.
+@inline(never)
+pub fn Select.close(move s: Select) needs { std.sys.Poll } {
+    let Select { b } = s
+    b.drain_with { move body => select_end(move body) }
+}
+
+priv fn select_end(move s: SelectBody) needs { std.sys.Poll } {
+    let SelectBody { slot, arms, order, free, live, back, turn, ties, socks, words, words_n, never } = s
+    let _ = (arms, order, free, live, back, turn, socks, never)
+    let _ = Atomic.into_inner<u32>(move words_n)
+    let ArmWords { list } = Mutex.into_inner(move words)
+    list.drain_with { move w => select_word_end(move w) }
+    notify_ties_close(Mutex.into_inner(move ties))
+    // Closing the readiness queue can only fail for a descriptor that is already gone.
+    std.sync.IoSlot.close(move slot) catch { std.sys.IoError { .. } => () }
+}
+
+/// SplitMix64: one add and two multiplies, and every seed is a good one, zero included.
+@overflow(wrap)
+priv fn seed_next(mut seed: u64) -> u64 {
+    seed += 0x9E37_79B9_7F4A_7C15
+    let z = seed
+    z = (z ^ (z >> 30)) * 0xBF58_476D_1CE4_E5B9
+    z = (z ^ (z >> 27)) * 0x94D0_49BB_1331_11EB
+    z ^ (z >> 31)
+}

@@ -1,0 +1,33 @@
+/// What the translated signal tests share. Not a translation itself.
+///
+/// - Each body runs in a child process of its own (`std.test.expect_clean`): a signal that nobody watches ends the
+///   process it reaches, and here that is the child. A child that is not through after 5 s is ended and the test fails.
+/// - `signal(kind)` is `std.sys.Signals.open`, `recv` is `wait`, dropping a stream is `close`.
+/// - Tokio keeps its handler for good once a signal has been watched. Here the last `close` gives the signal its
+///   default action back, so one that comes later ends the process.
+/// - A watcher is a kernel object, so a signal is kept from the moment `open` returns, whether a task waits or not.
+namespace myaku_tokio_tests
+
+/// Sends `sig` to this process, as `support/signal.rs` does.
+priv fn signal_send(sig: std.sys.Signal) needs { std.sys.Process } {
+    let sent = try { std.sys.Process.kill(std.sys.Process.pid().to_u64(), sig.number())?; true } catch { std.os.Errno { .. } => false }
+    assert sent
+}
+
+/// Waits up to 4 s for the next signal, less than the child may live.
+priv fn signal_next(w: std.sys.SignalWatcher) -> Option<std.sys.Signal> needs { std.sys.Signals } {
+    try { std.sys.Signals.wait(w, .Some(4_000_000_000))? } catch { std.sys.IoError { .. } => .None }
+}
+
+/// A watcher of `sig`. Without one the child ends here.
+priv fn signal_open(sig: std.sys.Signal) -> std.sys.SignalWatcher needs { std.sys.Signals } {
+    loop {
+        if (try std.sys.Signals.open([sig])) is .Ok(w) { break w }
+        assert false
+    }
+}
+
+priv fn signal_close(move w: std.sys.SignalWatcher) needs { std.sys.Signals } {
+    let closed = try { w.close()?; true } catch { std.sys.IoError { .. } => false }
+    assert closed
+}

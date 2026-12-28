@@ -1,0 +1,30 @@
+/// Translated from tests/tcp_echo.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 1 test, translated. The halves of a split stream are the one descriptor, which may be read and written at once.
+namespace myaku_tokio_tests
+
+test "tcp_echo: echo_server" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let iter: u64 = 1024
+        let (client, server) = bidi_socketpair()?
+        let (n, rounds) = scope {
+            let t = fork {
+                let good: u64 = 0
+                for _ in 0..iter {
+                    if (try std.sys.Net.send(client, b"foo bar baz")) is .Err(_) { break }
+                    if bidi_exact(client, 11) != "foo bar baz" { break }
+                    good += 1
+                }
+                // Tokio drops its stream here.
+                let _ = try std.sys.Net.shutdown_write(client)
+                good
+            }
+            let n = net_echo(server)
+            (n, t.join_ok())
+        }
+        std.sys.Net.close_quiet(move client)
+        std.sys.Net.close_quiet(move server)
+        assert rounds == iter
+        assert n == iter * 11
+    }
+}

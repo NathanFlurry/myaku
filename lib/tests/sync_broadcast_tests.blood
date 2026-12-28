@@ -1,0 +1,773 @@
+/// Translated from tests/sync_broadcast.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 43 tests: 39 translated, 4 dropped. The channel is `myaku.broadcast`. `new` returns the sender alone, so
+/// the first receiver is a `subscribe` too, and what the source drops is closed. Where the source polls a
+/// `recv` or a `closed` by hand and finds it pending, a task calls it here, and the test sees that it does not
+/// return.
+///
+/// Differs from Tokio on purpose:
+/// - The capacity is exact. Tokio rounds it up to a power of two, so receiver_len_with_lagged and
+///   lag_uses_power_of_two_buffer_length, which use a capacity of 3, expect one more missed value here.
+/// - capacity_too_big works instead of panicking: the ring grows with what is sent, so a huge capacity costs
+///   nothing.
+///
+/// Dropped:
+/// - broadcast_sender_closed_in_waker, send_in_waker_drop: a waker that uses the channel. A wake here is a
+///   signal from the standard library, and it runs no code of the caller.
+/// - panic_in_clone: a clone that panics. A type cannot say how it is cloned: the language copies it field by field,
+///   and no code of the caller runs that could trap.
+/// - unconsumed_messages_are_dropped: it counts the owners of a value. A value that can be sent here has no
+///   count to look at. The module's own test "a value goes away with its last reader" looks into the ring.
+namespace myaku_tokio_tests
+
+/// What a receiver answers.
+@derive(Eq) priv enum SyncBroadcastNow<T> { Value(T), Lagged(u64), Empty, Closed, Cancelled }
+/// `try_recv()`.
+priv fn sync_broadcast_now<T: std.Clone + std.Portable>(rx: myaku.broadcast.Receiver<T>) -> SyncBroadcastNow<T> {
+    let got = rx.try_recv() catch {
+        myaku.Lagged { missed } => return SyncBroadcastNow.Lagged(missed),
+        myaku.Closed { .. } => return SyncBroadcastNow.Closed,
+    }
+    match move got { .Some(v) => SyncBroadcastNow.Value(v), .None => SyncBroadcastNow.Empty }
+}
+/// `recv().await`.
+priv fn sync_broadcast_wait<T: std.Clone + std.Portable>(rx: myaku.broadcast.Receiver<T>) -> SyncBroadcastNow<T> needs { std.sys.Poll } {
+    SyncBroadcastNow.Value(rx.recv() catch {
+        myaku.Lagged { missed } => return SyncBroadcastNow.Lagged(missed),
+        myaku.Closed { .. } => return SyncBroadcastNow.Closed,
+        std.tasks.Cancelled { .. } => return SyncBroadcastNow.Cancelled,
+    })
+}
+/// The same, and counts in `done` that it returned.
+priv fn sync_broadcast_recv<T: std.Clone + std.Portable>(rx: myaku.broadcast.Receiver<T>, done: Atomic<u64>) -> SyncBroadcastNow<T> needs { std.sys.Poll } {
+    let got = sync_broadcast_wait<T>(rx)
+    let _ = done.fetch_add(1, std.sync.Ordering.SeqCst)
+    got
+}
+/// Whether `try_recv` finds `v`.
+priv fn sync_broadcast_is<T: std.Clone + std.Portable + std.Eq>(rx: myaku.broadcast.Receiver<T>, v: T) -> bool {
+    match sync_broadcast_now<T>(rx) { SyncBroadcastNow.Value(got) => got == v, _ => false }
+}
+priv fn sync_broadcast_empty<T: std.Clone + std.Portable>(rx: myaku.broadcast.Receiver<T>) -> bool { sync_broadcast_now<T>(rx) is SyncBroadcastNow.Empty }
+priv fn sync_broadcast_closed<T: std.Clone + std.Portable>(rx: myaku.broadcast.Receiver<T>) -> bool { sync_broadcast_now<T>(rx) is SyncBroadcastNow.Closed }
+priv fn sync_broadcast_lagged<T: std.Clone + std.Portable>(rx: myaku.broadcast.Receiver<T>, n: u64) -> bool { sync_broadcast_now<T>(rx) is SyncBroadcastNow.Lagged(missed) && missed == n }
+/// How many receivers `send` reached. 0 if it failed because there is none.
+priv fn sync_broadcast_send<T: std.Clone + std.Portable>(tx: myaku.broadcast.Sender<T>, move v: T) -> u64 { tx.send(move v) catch { myaku.Closed { .. } => 0 } }
+priv fn sync_broadcast_send_all(tx: myaku.broadcast.Sender<u64>, from: u64, to: u64) -> bool {
+    for i in from..=to { if sync_broadcast_send<u64>(tx, i) == 0 { return false } }
+    true
+}
+/// Long enough for other tasks to run until they wait. A test that goes on too early checks less, but it
+/// cannot fail for it.
+priv fn sync_broadcast_settle() needs { std.tasks.Tasks } { let _ = try std.tasks.sleep(std.time.millis(5)) }
+priv fn sync_broadcast_done(done: Atomic<u64>) -> u64 { done.load(std.sync.Ordering.SeqCst) }
+
+// sync_broadcast.rs: send_try_recv_bounded
+test "sync_broadcast: send_try_recv_bounded" {
+    let tx = myaku.broadcast.new<str>(16)
+    let rx = tx.subscribe()
+    assert sync_broadcast_empty<str>(rx)
+    assert sync_broadcast_send<str>(tx, "hello") == 1
+    assert sync_broadcast_is<str>(rx, "hello")
+    assert sync_broadcast_empty<str>(rx)
+    rx.close()
+    tx.close()
+}
+
+// sync_broadcast.rs: send_two_recv
+test "sync_broadcast: send_two_recv" {
+    let tx = myaku.broadcast.new<str>(16)
+    let rx1 = tx.subscribe()
+    let rx2 = tx.subscribe()
+    assert sync_broadcast_empty<str>(rx1)
+    assert sync_broadcast_empty<str>(rx2)
+    assert sync_broadcast_send<str>(tx, "hello") == 2
+    assert sync_broadcast_is<str>(rx1, "hello")
+    assert sync_broadcast_is<str>(rx2, "hello")
+    assert sync_broadcast_empty<str>(rx1)
+    assert sync_broadcast_empty<str>(rx2)
+    rx1.close()
+    rx2.close()
+    tx.close()
+}
+
+// sync_broadcast.rs: send_recv_bounded
+test "sync_broadcast: send_recv_bounded" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tx = myaku.broadcast.new<str>(16)
+        let rx = tx.subscribe()
+        let done = Atomic.new<u64>(0)
+        scope {
+            let recv = fork { sync_broadcast_recv<str>(rx, done) }
+            sync_broadcast_settle()
+            assert sync_broadcast_done(done) == 0
+            assert sync_broadcast_send<str>(tx, "hello") == 1
+            assert recv.join_ok() == SyncBroadcastNow.Value("hello")
+        }
+        rx.close()
+        tx.close()
+    }
+}
+
+// sync_broadcast.rs: send_two_recv_bounded
+test "sync_broadcast: send_two_recv_bounded" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tx = myaku.broadcast.new<str>(16)
+        let rx1 = tx.subscribe()
+        let rx2 = tx.subscribe()
+        let done = Atomic.new<u64>(0)
+        scope {
+            let recv1 = fork { sync_broadcast_recv<str>(rx1, done) }
+            let recv2 = fork { sync_broadcast_recv<str>(rx2, done) }
+            sync_broadcast_settle()
+            assert sync_broadcast_done(done) == 0
+            assert sync_broadcast_send<str>(tx, "hello") == 2
+            assert recv1.join_ok() == SyncBroadcastNow.Value("hello")
+            assert recv2.join_ok() == SyncBroadcastNow.Value("hello")
+        }
+        // One waits for the next value, and the other asks for it once it is there.
+        scope {
+            let recv1 = fork { sync_broadcast_recv<str>(rx1, done) }
+            sync_broadcast_settle()
+            assert sync_broadcast_done(done) == 2
+            assert sync_broadcast_send<str>(tx, "world") == 2
+            assert recv1.join_ok() == SyncBroadcastNow.Value("world")
+            assert sync_broadcast_recv<str>(rx2, done) == SyncBroadcastNow.Value("world")
+        }
+        rx1.close()
+        rx2.close()
+        tx.close()
+    }
+}
+
+/// Waits on `rx` until `token` ends the wait.
+priv fn sync_broadcast_give_up(token: myaku.Cancel, rx: myaku.broadcast.Receiver<str>, done: Atomic<u64>) needs { std.tasks.Tasks, std.sys.Poll } {
+    let _ = token.scope() { sync_broadcast_recv<str>(rx, done) }
+}
+
+// sync_broadcast.rs: change_tasks. The source polls one future from two tasks in turn. Here the first task
+// gives its wait up and a second task waits on the same receiver.
+test "sync_broadcast: change_tasks" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tx = myaku.broadcast.new<str>(1)
+        let rx = tx.subscribe()
+        let done = Atomic.new<u64>(0)
+        let token = myaku.Cancel.new()
+        scope {
+            let task1 = fork { sync_broadcast_give_up(token, rx, done) }
+            sync_broadcast_settle()
+            assert sync_broadcast_done(done) == 0
+            token.cancel()
+            task1.join_ok()
+            let task2 = fork { sync_broadcast_recv<str>(rx, done) }
+            sync_broadcast_settle()
+            assert sync_broadcast_send<str>(tx, "hello") == 1
+            assert task2.join_ok() == SyncBroadcastNow.Value("hello")
+        }
+        token.release()
+        rx.close()
+        tx.close()
+    }
+}
+
+// sync_broadcast.rs: send_slow_rx. The source leaves the second receiver's future alone after its wake. Here
+// the task takes "one" when it likes, and the rest is read after the first receiver has read everything.
+test "sync_broadcast: send_slow_rx" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tx = myaku.broadcast.new<str>(16)
+        let rx1 = tx.subscribe()
+        let rx2 = tx.subscribe()
+        let done1 = Atomic.new<u64>(0)
+        let done2 = Atomic.new<u64>(0)
+        scope {
+            let recv2 = fork { sync_broadcast_recv<str>(rx2, done2) }
+            let recv1 = fork { sync_broadcast_recv<str>(rx1, done1) }
+            sync_broadcast_settle()
+            assert sync_broadcast_done(done1) == 0 && sync_broadcast_done(done2) == 0
+            assert sync_broadcast_send<str>(tx, "one") == 2
+            assert sync_broadcast_send<str>(tx, "two") == 2
+            assert recv1.join_ok() == SyncBroadcastNow.Value("one")
+            assert sync_broadcast_recv<str>(rx1, done1) == SyncBroadcastNow.Value("two")
+
+            let recv1 = fork { sync_broadcast_recv<str>(rx1, done1) }
+            sync_broadcast_settle()
+            assert sync_broadcast_done(done1) == 2
+            assert sync_broadcast_send<str>(tx, "three") == 2
+            assert recv1.join_ok() == SyncBroadcastNow.Value("three")
+            assert recv2.join_ok() == SyncBroadcastNow.Value("one")
+        }
+        assert sync_broadcast_is<str>(rx2, "two")
+        assert sync_broadcast_is<str>(rx2, "three")
+        rx1.close()
+        rx2.close()
+        tx.close()
+    }
+}
+
+// sync_broadcast.rs: drop_rx_while_values_remain
+test "sync_broadcast: drop_rx_while_values_remain" {
+    let tx = myaku.broadcast.new<str>(16)
+    let rx1 = tx.subscribe()
+    let rx2 = tx.subscribe()
+    assert sync_broadcast_send<str>(tx, "one") == 2
+    assert sync_broadcast_send<str>(tx, "two") == 2
+    assert sync_broadcast_is<str>(rx1, "one")
+    assert sync_broadcast_is<str>(rx2, "one")
+    rx2.close()
+    rx1.close()
+    tx.close()
+}
+
+// sync_broadcast.rs: lagging_rx
+test "sync_broadcast: lagging_rx" {
+    let tx = myaku.broadcast.new<str>(2)
+    let rx1 = tx.subscribe()
+    let rx2 = tx.subscribe()
+    assert sync_broadcast_send<str>(tx, "one") == 2
+    assert sync_broadcast_send<str>(tx, "two") == 2
+    assert sync_broadcast_is<str>(rx1, "one")
+    assert sync_broadcast_send<str>(tx, "three") == 2
+    // Lagged too far.
+    assert sync_broadcast_lagged<str>(rx2, 1)
+    // Calling again gets the next value.
+    assert sync_broadcast_is<str>(rx2, "two")
+    assert sync_broadcast_is<str>(rx1, "two")
+    assert sync_broadcast_is<str>(rx1, "three")
+    assert sync_broadcast_send<str>(tx, "four") == 2
+    assert sync_broadcast_send<str>(tx, "five") == 2
+    assert sync_broadcast_lagged<str>(rx2, 1)
+    assert sync_broadcast_send<str>(tx, "six") == 2
+    assert sync_broadcast_lagged<str>(rx2, 1)
+    rx1.close()
+    rx2.close()
+    tx.close()
+}
+
+// sync_broadcast.rs: send_no_rx
+test "sync_broadcast: send_no_rx" {
+    let tx = myaku.broadcast.new<str>(16)
+    assert (try tx.send("hello")) is .Err(_)
+    let rx = tx.subscribe()
+    assert (try tx.send("world")) is .Ok(_)
+    assert sync_broadcast_is<str>(rx, "world")
+    rx.close()
+    tx.close()
+}
+
+/// Not a number in the call, or the compiler refuses the program before it runs.
+priv fn sync_broadcast_new_of(capacity: u64) { let tx = myaku.broadcast.new<u64>(capacity); tx.close() }
+
+// sync_broadcast.rs: zero_capacity
+test "sync_broadcast: zero_capacity" {
+    provide { std.sys.Host, std.os.Libc, std.test.TrapChild } {
+        std.r#test.expect_trap_msg("myaku.broadcast.new") { sync_broadcast_new_of(0) }
+    }
+}
+
+// sync_broadcast.rs: capacity_too_big. See the head of this file.
+test "sync_broadcast: capacity_too_big" {
+    let tx = myaku.broadcast.new<u64>(1 + (std.u64.MAX >> 1))
+    let rx = tx.subscribe()
+    assert sync_broadcast_send_all(tx, 1, 100)
+    for i in 1u64..=100 { assert sync_broadcast_is<u64>(rx, i) }
+    assert sync_broadcast_empty<u64>(rx)
+    rx.close()
+    tx.close()
+}
+
+// sync_broadcast.rs: dropping_tx_notifies_rx
+test "sync_broadcast: dropping_tx_notifies_rx" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tx = myaku.broadcast.new<u64>(16)
+        let rx1 = tx.subscribe()
+        let rx2 = tx.subscribe()
+        let tx2 = tx.share()
+        let done = Atomic.new<u64>(0)
+        scope {
+            let recv1 = fork { sync_broadcast_recv<u64>(rx1, done) }
+            let recv2 = fork { sync_broadcast_recv<u64>(rx2, done) }
+            sync_broadcast_settle()
+            assert sync_broadcast_done(done) == 0
+            tx.close()
+            sync_broadcast_settle()
+            assert sync_broadcast_done(done) == 0
+            tx2.close()
+            assert recv1.join_ok() is SyncBroadcastNow.Closed
+            assert recv2.join_ok() is SyncBroadcastNow.Closed
+        }
+        rx1.close()
+        rx2.close()
+    }
+}
+
+// sync_broadcast.rs: single_capacity_recvs
+test "sync_broadcast: single_capacity_recvs" {
+    let tx = myaku.broadcast.new<u64>(1)
+    let rx = tx.subscribe()
+    assert sync_broadcast_send_all(tx, 1, 1)
+    assert sync_broadcast_is<u64>(rx, 1)
+    assert sync_broadcast_empty<u64>(rx)
+    rx.close()
+    tx.close()
+}
+
+// sync_broadcast.rs: single_capacity_recvs_after_drop_1
+test "sync_broadcast: single_capacity_recvs_after_drop_1" {
+    let tx = myaku.broadcast.new<u64>(1)
+    let rx = tx.subscribe()
+    assert sync_broadcast_send_all(tx, 1, 1)
+    tx.close()
+    assert sync_broadcast_is<u64>(rx, 1)
+    assert sync_broadcast_closed<u64>(rx)
+    rx.close()
+}
+
+// sync_broadcast.rs: single_capacity_recvs_after_drop_2
+test "sync_broadcast: single_capacity_recvs_after_drop_2" {
+    let tx = myaku.broadcast.new<u64>(1)
+    let rx = tx.subscribe()
+    assert sync_broadcast_send_all(tx, 1, 2)
+    tx.close()
+    assert sync_broadcast_lagged<u64>(rx, 1)
+    assert sync_broadcast_is<u64>(rx, 2)
+    assert sync_broadcast_closed<u64>(rx)
+    rx.close()
+}
+
+// sync_broadcast.rs: dropping_sender_does_not_overwrite
+test "sync_broadcast: dropping_sender_does_not_overwrite" {
+    let tx = myaku.broadcast.new<u64>(2)
+    let rx = tx.subscribe()
+    assert sync_broadcast_send_all(tx, 1, 2)
+    tx.close()
+    assert sync_broadcast_is<u64>(rx, 1)
+    assert sync_broadcast_is<u64>(rx, 2)
+    assert sync_broadcast_closed<u64>(rx)
+    rx.close()
+}
+
+// sync_broadcast.rs: lagging_receiver_recovers_after_wrap_closed_1
+test "sync_broadcast: lagging_receiver_recovers_after_wrap_closed_1" {
+    let tx = myaku.broadcast.new<u64>(2)
+    let rx = tx.subscribe()
+    assert sync_broadcast_send_all(tx, 1, 3)
+    tx.close()
+    assert sync_broadcast_lagged<u64>(rx, 1)
+    assert sync_broadcast_is<u64>(rx, 2)
+    assert sync_broadcast_is<u64>(rx, 3)
+    assert sync_broadcast_closed<u64>(rx)
+    rx.close()
+}
+
+// sync_broadcast.rs: lagging_receiver_recovers_after_wrap_closed_2
+test "sync_broadcast: lagging_receiver_recovers_after_wrap_closed_2" {
+    let tx = myaku.broadcast.new<u64>(2)
+    let rx = tx.subscribe()
+    assert sync_broadcast_send_all(tx, 1, 4)
+    tx.close()
+    assert sync_broadcast_lagged<u64>(rx, 2)
+    assert sync_broadcast_is<u64>(rx, 3)
+    assert sync_broadcast_is<u64>(rx, 4)
+    assert sync_broadcast_closed<u64>(rx)
+    rx.close()
+}
+
+// sync_broadcast.rs: lagging_receiver_recovers_after_wrap_open
+test "sync_broadcast: lagging_receiver_recovers_after_wrap_open" {
+    let tx = myaku.broadcast.new<u64>(2)
+    let rx = tx.subscribe()
+    assert sync_broadcast_send_all(tx, 1, 3)
+    assert sync_broadcast_lagged<u64>(rx, 1)
+    assert sync_broadcast_is<u64>(rx, 2)
+    assert sync_broadcast_is<u64>(rx, 3)
+    assert sync_broadcast_empty<u64>(rx)
+    rx.close()
+    tx.close()
+}
+
+// sync_broadcast.rs: receiver_len_with_lagged. With a capacity that is exactly 3.
+test "sync_broadcast: receiver_len_with_lagged" {
+    let tx = myaku.broadcast.new<u64>(3)
+    let rx = tx.subscribe()
+    for v in [10u64, 20, 30, 40] { assert sync_broadcast_send<u64>(tx, v) == 1 }
+    assert rx.len() == 4
+    assert sync_broadcast_lagged<u64>(rx, 1)
+    assert sync_broadcast_is<u64>(rx, 20)
+    for v in [50u64, 60] { assert sync_broadcast_send<u64>(tx, v) == 1 }
+    // Tokio has 5: its receiver has yet to read 20, which was still there.
+    assert rx.len() == 4
+    assert sync_broadcast_lagged<u64>(rx, 1)
+    rx.close()
+    tx.close()
+}
+
+// sync_broadcast.rs: resubscribe_points_to_tail
+test "sync_broadcast: resubscribe_points_to_tail" {
+    let tx = myaku.broadcast.new<u64>(3)
+    let rx = tx.subscribe()
+    assert sync_broadcast_send_all(tx, 1, 1)
+    let late = rx.resubscribe()
+    // One behind at the start.
+    assert sync_broadcast_empty<u64>(late)
+    assert sync_broadcast_is<u64>(rx, 1)
+    // The two do not affect each other.
+    assert sync_broadcast_send_all(tx, 2, 2)
+    assert sync_broadcast_is<u64>(late, 2)
+    assert sync_broadcast_send_all(tx, 3, 3)
+    assert sync_broadcast_is<u64>(rx, 2)
+    assert sync_broadcast_is<u64>(rx, 3)
+    assert sync_broadcast_empty<u64>(rx)
+    assert sync_broadcast_is<u64>(late, 3)
+    assert sync_broadcast_empty<u64>(late)
+    late.close()
+    rx.close()
+    tx.close()
+}
+
+// sync_broadcast.rs: resubscribe_lagged
+test "sync_broadcast: resubscribe_lagged" {
+    let tx = myaku.broadcast.new<u64>(1)
+    let rx = tx.subscribe()
+    assert sync_broadcast_send_all(tx, 1, 2)
+    let late = rx.resubscribe()
+    assert sync_broadcast_lagged<u64>(rx, 1)
+    assert sync_broadcast_empty<u64>(late)
+    assert sync_broadcast_is<u64>(rx, 2)
+    assert sync_broadcast_empty<u64>(rx)
+    assert sync_broadcast_empty<u64>(late)
+    late.close()
+    rx.close()
+    tx.close()
+}
+
+// sync_broadcast.rs: resubscribe_to_closed_channel
+test "sync_broadcast: resubscribe_to_closed_channel" {
+    let tx = myaku.broadcast.new<u64>(2)
+    let rx = tx.subscribe()
+    tx.close()
+    let late = rx.resubscribe()
+    assert sync_broadcast_closed<u64>(late)
+    late.close()
+    rx.close()
+}
+
+// sync_broadcast.rs: sender_len
+test "sync_broadcast: sender_len" {
+    let tx = myaku.broadcast.new<u64>(4)
+    let rx1 = tx.subscribe()
+    let rx2 = tx.subscribe()
+    assert tx.len() == 0
+    assert sync_broadcast_send_all(tx, 1, 3)
+    assert tx.len() == 3
+    assert sync_broadcast_is<u64>(rx1, 1) && sync_broadcast_is<u64>(rx1, 2)
+    assert tx.len() == 3
+    assert sync_broadcast_is<u64>(rx2, 1)
+    assert tx.len() == 2
+    assert sync_broadcast_send_all(tx, 4, 6)
+    assert tx.len() == 4
+    rx1.close()
+    rx2.close()
+    tx.close()
+}
+
+@overflow(wrap)
+priv fn sync_broadcast_rand(mut n: u64) -> u64 { n = n * 6364136223846793005 + 1442695040888963407; n >> 62 }
+
+// sync_broadcast.rs: sender_len_random. With 20 fixed sequences in place of one random one.
+test "sync_broadcast: sender_len_random" {
+    for start in 1u64..=20 {
+        let tx = myaku.broadcast.new<u64>(16)
+        let rx1 = tx.subscribe()
+        let rx2 = tx.subscribe()
+        let n = start
+        for _ in 0u64..1000 {
+            match sync_broadcast_rand(mut n) {
+                0 => { let _ = sync_broadcast_now<u64>(rx1) },
+                1 => { let _ = sync_broadcast_now<u64>(rx2) },
+                _ => assert sync_broadcast_send<u64>(tx, 0) == 2,
+            }
+            assert tx.len() == std.num.min(std.num.max(rx1.len(), rx2.len()), 16)
+        }
+        rx1.close()
+        rx2.close()
+        tx.close()
+    }
+}
+
+/// `closed().await`, and counts in `done` that it returned.
+priv fn sync_broadcast_gone(tx: myaku.broadcast.Sender<u64>, done: Atomic<u64>) needs { std.sys.Poll } {
+    tx.wait_closed() catch { std.tasks.Cancelled { .. } => return }
+    let _ = done.fetch_add(1, std.sync.Ordering.SeqCst)
+}
+
+// sync_broadcast.rs: broadcast_sender_closed
+test "sync_broadcast: broadcast_sender_closed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tx = myaku.broadcast.new<u64>(1)
+        let rx = tx.subscribe()
+        let rx2 = tx.subscribe()
+        let done = Atomic.new<u64>(0)
+        scope {
+            let task = fork { sync_broadcast_gone(tx, done) }
+            sync_broadcast_settle()
+            assert sync_broadcast_done(done) == 0
+            rx.close()
+            sync_broadcast_settle()
+            assert sync_broadcast_done(done) == 0
+            rx2.close()
+            task.join_ok()
+            assert sync_broadcast_done(done) == 1
+        }
+        tx.close()
+    }
+}
+
+// sync_broadcast.rs: broadcast_sender_closed_with_extra_subscribe. The source subscribes after the wake and
+// before the poll. A task here can be quicker than that, so its first wait may return. The module's own test
+// "wait_closed is not fooled by a receiver that came after the last one left" makes that moment happen.
+test "sync_broadcast: broadcast_sender_closed_with_extra_subscribe" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tx = myaku.broadcast.new<u64>(1)
+        let rx = tx.subscribe()
+        let rx2 = tx.subscribe()
+        let done = Atomic.new<u64>(0)
+        scope {
+            let task = fork { sync_broadcast_gone(tx, done) }
+            sync_broadcast_settle()
+            rx.close()
+            sync_broadcast_settle()
+            assert sync_broadcast_done(done) == 0
+            rx2.close()
+            let rx3 = tx.subscribe()
+            rx3.close()
+            task.join_ok()
+            assert sync_broadcast_done(done) == 1
+
+            sync_broadcast_gone(tx, done)
+            assert sync_broadcast_done(done) == 2
+
+            let rx4 = tx.subscribe()
+            let task3 = fork { sync_broadcast_gone(tx, done) }
+            sync_broadcast_settle()
+            assert sync_broadcast_done(done) == 2
+            rx4.close()
+            task3.join_ok()
+            assert sync_broadcast_done(done) == 3
+        }
+        tx.close()
+    }
+}
+
+// sync_broadcast.rs: broadcast_sender_new_must_be_closed
+test "sync_broadcast: broadcast_sender_new_must_be_closed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tx = myaku.broadcast.new<u64>(1)
+        let done = Atomic.new<u64>(0)
+        sync_broadcast_gone(tx, done)
+        assert sync_broadcast_done(done) == 1
+        let rx = tx.subscribe()
+        scope {
+            let task2 = fork { sync_broadcast_gone(tx, done) }
+            sync_broadcast_settle()
+            assert sync_broadcast_done(done) == 1
+            rx.close()
+            task2.join_ok()
+        }
+        tx.close()
+    }
+}
+
+// sync_broadcast.rs: receiver_recv_is_cooperative. The source races the loop against one `yield_now`. Here
+// another task ends the loop, so a `recv` that never gives its core away runs into the time limit of the
+// test command.
+test "sync_broadcast: receiver_recv_is_cooperative" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tx = myaku.broadcast.new<u64>(8)
+        let rx = tx.subscribe()
+        let stop = Atomic.new<bool>(false)
+        let done = Atomic.new<u64>(0)
+        scope {
+            let other = fork { stop.store(true, std.sync.Ordering.SeqCst) }
+            while !stop.load(std.sync.Ordering.SeqCst) {
+                assert sync_broadcast_send<u64>(tx, 1) == 1
+                assert sync_broadcast_recv<u64>(rx, done) is SyncBroadcastNow.Value(_)
+            }
+            other.join_ok()
+        }
+        rx.close()
+        tx.close()
+    }
+}
+
+// sync_broadcast.rs: slow_receiver_within_capacity_does_not_lag
+test "sync_broadcast: slow_receiver_within_capacity_does_not_lag" {
+    let tx = myaku.broadcast.new<u64>(2)
+    let slow = tx.subscribe()
+    let fast = tx.subscribe()
+    assert sync_broadcast_send_all(tx, 1, 2)
+    // Fast keeps up. Slow has not read yet, but both values are still kept.
+    assert sync_broadcast_is<u64>(fast, 1)
+    assert sync_broadcast_is<u64>(fast, 2)
+    assert sync_broadcast_empty<u64>(fast)
+    assert sync_broadcast_is<u64>(slow, 1)
+    assert sync_broadcast_is<u64>(slow, 2)
+    assert sync_broadcast_empty<u64>(slow)
+    slow.close()
+    fast.close()
+    tx.close()
+}
+
+// sync_broadcast.rs: capacity_overflow_reports_lagged_then_oldest_retained
+test "sync_broadcast: capacity_overflow_reports_lagged_then_oldest_retained" {
+    let tx = myaku.broadcast.new<u64>(2)
+    let rx = tx.subscribe()
+    for v in [10u64, 20, 30] { assert sync_broadcast_send<u64>(tx, v) == 1 }
+    assert sync_broadcast_lagged<u64>(rx, 1)
+    assert sync_broadcast_is<u64>(rx, 20)
+    assert sync_broadcast_is<u64>(rx, 30)
+    assert sync_broadcast_empty<u64>(rx)
+    rx.close()
+    tx.close()
+}
+
+// sync_broadcast.rs: lagged_count_matches_number_of_overwritten_messages
+test "sync_broadcast: lagged_count_matches_number_of_overwritten_messages" {
+    let tx = myaku.broadcast.new<u64>(4)
+    let rx = tx.subscribe()
+    assert sync_broadcast_send_all(tx, 1, 4)
+    // Within the capacity: no lag.
+    assert sync_broadcast_is<u64>(rx, 1)
+    // Four more overwrite 2, 3 and 4, which this receiver has not read, and 1, which it has.
+    assert sync_broadcast_send_all(tx, 5, 8)
+    assert sync_broadcast_lagged<u64>(rx, 3)
+    for i in 5u64..=8 { assert sync_broadcast_is<u64>(rx, i) }
+    assert sync_broadcast_empty<u64>(rx)
+    rx.close()
+    tx.close()
+}
+
+// sync_broadcast.rs: lag_uses_power_of_two_buffer_length. With a capacity that is exactly 3: a receiver
+// that is three values behind has all of them, one that is four behind has missed one.
+test "sync_broadcast: lag_uses_power_of_two_buffer_length" {
+    let tx = myaku.broadcast.new<u64>(3)
+    let rx = tx.subscribe()
+    assert sync_broadcast_send_all(tx, 1, 3)
+    assert sync_broadcast_is<u64>(rx, 1)
+    // Kept are 2, 3 and 4: still no lag.
+    assert sync_broadcast_send_all(tx, 4, 4)
+    assert rx.len() == 3
+    // 5 overwrites 2.
+    assert sync_broadcast_send_all(tx, 5, 5)
+    assert rx.len() == 4
+    assert sync_broadcast_lagged<u64>(rx, 1)
+    for i in 3u64..=5 { assert sync_broadcast_is<u64>(rx, i) }
+    assert sync_broadcast_empty<u64>(rx)
+    rx.close()
+    tx.close()
+}
+
+// sync_broadcast.rs: async_recv_lagged_then_resumes_from_oldest_retained
+test "sync_broadcast: async_recv_lagged_then_resumes_from_oldest_retained" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tx = myaku.broadcast.new<u64>(2)
+        let rx = tx.subscribe()
+        let done = Atomic.new<u64>(0)
+        for v in [10u64, 20, 30] { assert sync_broadcast_send<u64>(tx, v) == 1 }
+        assert sync_broadcast_recv<u64>(rx, done) == SyncBroadcastNow.Lagged(1)
+        assert sync_broadcast_recv<u64>(rx, done) == SyncBroadcastNow.Value(20)
+        assert sync_broadcast_recv<u64>(rx, done) == SyncBroadcastNow.Value(30)
+        rx.close()
+        tx.close()
+    }
+}
+
+// sync_broadcast.rs: lag_catch_up_then_lag_again
+test "sync_broadcast: lag_catch_up_then_lag_again" {
+    let tx = myaku.broadcast.new<u64>(2)
+    let rx = tx.subscribe()
+    assert sync_broadcast_send_all(tx, 1, 3)
+    assert sync_broadcast_lagged<u64>(rx, 1)
+    assert sync_broadcast_is<u64>(rx, 2)
+    assert sync_broadcast_is<u64>(rx, 3)
+    assert sync_broadcast_empty<u64>(rx)
+    // Caught up. The next gap is counted from here.
+    assert sync_broadcast_send_all(tx, 4, 6)
+    assert sync_broadcast_lagged<u64>(rx, 1)
+    assert sync_broadcast_is<u64>(rx, 5)
+    assert sync_broadcast_is<u64>(rx, 6)
+    assert sync_broadcast_empty<u64>(rx)
+    rx.close()
+    tx.close()
+}
+
+// sync_broadcast.rs: lag_is_per_receiver
+test "sync_broadcast: lag_is_per_receiver" {
+    let tx = myaku.broadcast.new<u64>(2)
+    let slow = tx.subscribe()
+    let fast = tx.subscribe()
+    assert sync_broadcast_send_all(tx, 1, 2)
+    assert sync_broadcast_is<u64>(fast, 1)
+    assert sync_broadcast_is<u64>(fast, 2)
+    assert sync_broadcast_send_all(tx, 3, 4)
+    // Fast has read up to 2, and 3 and 4 are kept.
+    assert sync_broadcast_is<u64>(fast, 3)
+    assert sync_broadcast_is<u64>(fast, 4)
+    // Slow never read. 1 and 2 are gone.
+    assert sync_broadcast_lagged<u64>(slow, 2)
+    assert sync_broadcast_is<u64>(slow, 3)
+    assert sync_broadcast_is<u64>(slow, 4)
+    assert sync_broadcast_empty<u64>(slow)
+    assert sync_broadcast_empty<u64>(fast)
+    slow.close()
+    fast.close()
+    tx.close()
+}
+
+// sync_broadcast.rs: lag_again_before_reading_retained_messages
+test "sync_broadcast: lag_again_before_reading_retained_messages" {
+    let tx = myaku.broadcast.new<u64>(2)
+    let rx = tx.subscribe()
+    assert sync_broadcast_send_all(tx, 1, 3)
+    // Missed 1. The receiver now stands at 2.
+    assert sync_broadcast_lagged<u64>(rx, 1)
+    // 2, 3 and 4 are overwritten before it reads on.
+    assert sync_broadcast_send_all(tx, 4, 6)
+    assert sync_broadcast_lagged<u64>(rx, 3)
+    assert sync_broadcast_is<u64>(rx, 5)
+    assert sync_broadcast_is<u64>(rx, 6)
+    assert sync_broadcast_empty<u64>(rx)
+    rx.close()
+    tx.close()
+}
+
+// sync_broadcast.rs: single_slot_capacity_lag_semantics
+test "sync_broadcast: single_slot_capacity_lag_semantics" {
+    let tx = myaku.broadcast.new<u64>(1)
+    let rx = tx.subscribe()
+    assert sync_broadcast_send_all(tx, 1, 1)
+    assert sync_broadcast_is<u64>(rx, 1)
+    assert sync_broadcast_send_all(tx, 2, 3)
+    assert sync_broadcast_lagged<u64>(rx, 1)
+    assert sync_broadcast_is<u64>(rx, 3)
+    assert sync_broadcast_empty<u64>(rx)
+    rx.close()
+    tx.close()
+}
+
+// sync_broadcast.rs: receiver_len_after_lag_error_advances_cursor
+test "sync_broadcast: receiver_len_after_lag_error_advances_cursor" {
+    let tx = myaku.broadcast.new<u64>(2)
+    let rx = tx.subscribe()
+    assert sync_broadcast_send_all(tx, 1, 4)
+    assert rx.len() == 4
+    assert sync_broadcast_lagged<u64>(rx, 2)
+    // Both that are kept.
+    assert rx.len() == 2
+    assert sync_broadcast_is<u64>(rx, 3)
+    assert rx.len() == 1
+    assert sync_broadcast_is<u64>(rx, 4)
+    assert rx.len() == 0
+    assert sync_broadcast_empty<u64>(rx)
+    rx.close()
+    tx.close()
+}

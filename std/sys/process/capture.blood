@@ -249,6 +249,12 @@ priv fn spawn_stdin_mode_nonpipe(mode: std.sys.StdinMode, label: str) -> SpawnSt
 /// `ends.write` so `spawn_child` duplicates it via `dup2` instead of probing (open+close) and
 /// reopening inside `posix_spawn` under the signal-table lock.
 priv fn open_raw_stream_file(mut ends: std.sys.PipeEnds, s: std.sys.Stream) needs { std.os.Libc } fails { std.sys.IoError } {
+    // fork:fiber The open may wait for a disk, or for the reader of a named pipe.
+    if !task_wait_here() || !is_file(s) { return open_raw_stream_file_here(mut ends, s)? }
+    std.rt.fiber_blocking_io<()>(|| -> Result<(), std.sys.IoError> { provide { std.os.Libc } { try open_raw_stream_file_here(mut ends, s) } })?
+}
+
+priv fn open_raw_stream_file_here(mut ends: std.sys.PipeEnds, s: std.sys.Stream) needs { std.os.Libc } fails { std.sys.IoError } {
     if std.os.target() is .Windows { fail std.sys.io_of(std.os.ENOSYS, "") };
     if std.os.target() is .Wasm { fail std.sys.io_of(std.os.ENOSYS, "") };
     match s {
@@ -848,5 +854,29 @@ pub fn std.sys.IoChild.abort_if_cancelled(move c: std.sys.IoChild) -> std.Option
         std.Option.None
     } else {
         std.Option.Some { value: c }
+    }
+}
+
+/// Lends `body` a child that does not outlive it: when `body` ends, with a value, a failure or a cancel of the scope
+/// around it, the child is killed with every process of its group and reaped, unless it ended before. `body` reads,
+/// writes and waits ([[std.sys.IoChild.wait_within]]); to keep the child running, use [[std.sys.spawn_io]] and
+/// [[std.sys.IoChild.detach]]. The child leads a group of its own whatever `options` say; `detached` fails
+/// `IoKind.Invalid`. A trap in `body` ends the process and leaves the child running. (fork:fiber)
+pub fn std.sys.with_child<R>(cmd: std.sys.Command, options: std.sys.SpawnOptions, body: |mut std.sys.IoChild| -> R from {} fails E) -> R needs { std.sys.Process } fails { std.sys.IoError, E } {
+    if options.detached { fail std.sys.io(std.sys.IoKind.Invalid, cmd.program) }
+    let owned: std.sys.SpawnOptions = options.clone()
+    owned.own_group = true
+    let c: std.sys.IoChild = std.sys.spawn_io(cmd, owned)?
+    defer std.sys.IoChild.abort(move c)
+    body(mut c)?
+}
+
+/// Makes writes to a child's `stdin` wait in a queue of its own, not in `write`: a child that reads slowly would
+/// otherwise stop every task of the scheduler. For a child whose other streams are not captured. (fork:fiber)
+priv fn pipe_park_writes(mut poller: std.Vec<std.sys.Poller>, in_fd: i32, program: str) needs { std.os.Libc } fails { std.sys.IoError } {
+    try { std.os.fcntl_nonblocking(in_fd, true)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, program) }
+    provide { std.sys.Poll.Live } {
+        poller.push(std.sys.Poll.open()?)
+        std.sys.Poll.register(mut poller[0u64], in_fd, std.sys.Token { raw: 0u64 }, std.sys.Interest.of(.Writable))?
     }
 }

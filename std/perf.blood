@@ -6,21 +6,21 @@ namespace std.perf;
 /// Opaque execution identity, unique among live threads (VM: fibers).
 pub fn thread_id() -> u64 = @intrinsic("current_tid");
 
-/// Heap allocations this thread has made so far: the count `@budget(max_heap_allocs)` charges.
-pub fn std.perf.heap_allocs() -> u64 = @intrinsic("heap_allocs");
+/// Heap allocations this thread, or on a cheap task this task, has made so far: the count `@budget(max_heap_allocs)` charges. (fork:fiber)
+pub fn std.perf.heap_allocs() -> u64 = @intrinsic("heap_allocs"); // fork:fiber
 
 /// Cumulative heap bytes this thread has allocated so far (buffer, string, slab, and cell blocks).
 pub fn std.perf.heap_bytes() -> u64 = @intrinsic("heap_bytes");
 
-/// Buffer copy operations this thread has performed so far: the count `@budget(max_buffer_copies)` charges.
-pub fn std.perf.buffer_copies() -> u64 = @intrinsic("buffer_copies");
+/// Buffer copy operations this thread, or on a cheap task this task, has performed so far: the count `@budget(max_buffer_copies)` charges. (fork:fiber)
+pub fn std.perf.buffer_copies() -> u64 = @intrinsic("buffer_copies"); // fork:fiber
 
 /// VM execution steps spent so far in the current run (`0` in native binaries).
 pub fn std.perf.steps() -> u64 = @intrinsic("steps");
 
-/// Monotonic clock in nanoseconds since boot (`CLOCK_UPTIME_RAW` on macOS, `CLOCK_MONOTONIC` on
-/// Linux, `QueryPerformanceCounter` on Windows), for timing spans; not wall-clock time
-/// (`std.time.wall_ns` is). Pauses while the system is asleep on macOS and Linux.
+/// Monotonic clock in nanoseconds since boot (`CLOCK_UPTIME_RAW` on macOS, `CLOCK_BOOTTIME` on Linux,
+/// `QueryPerformanceCounter` on Windows), for timing spans; not wall-clock time
+/// (`std.time.wall_ns` is). Pauses while the system is asleep on macOS, and not on Linux. (fork:fiber)
 pub fn std.perf.now_ns() -> u64 = @intrinsic("now_ns");
 
 /// Linux `perf_event_open(2)` constants (`PERF_ATTR_SIZE_VER0` = 64 bytes).

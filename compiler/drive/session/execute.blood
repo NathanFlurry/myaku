@@ -740,6 +740,9 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
             qv2_sub_end(mut prof, blood.drive_core.ProfileStage.FallbackFullStage, full_t0)
             blood.drive_core.advance_span(mut prof, mut phase, .Render)
             let out = qv2_refusal(fault, owner.owner(), capture, request, fmt, inv.errors)
+            if cmd is .Check && !(fmt is .Json) && fault is .Rejected(rows) {
+                out.text.push(qv2_held_errors(owner.clone(), lib, rows, capture.delta, rule, program.names, request, fmt))
+            }
             if !(fault is .Query(_)) {
                 qv2_put_resident_session(mut resident, move owner)
             }

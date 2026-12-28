@@ -1,0 +1,44 @@
+/// Translated from tests/signal_multi_rt.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 1 test: 1 translated, 0 dropped. The head of `signal_helpers_tests.blood` says what stands for Tokio's calls and why each
+/// body runs in a child process.
+///
+/// Four runtimes on four threads are four tasks here, each with a watcher of its own.
+///
+/// Skipped for now: on Linux a signal goes to one watcher, whichever reads first. In Tokio every stream gets it.
+namespace myaku_tokio_tests
+
+/// One "loop": says that its watcher is open and waits for one signal.
+priv fn signal_multi_one(ready: std.sync.Channel<u32>) -> bool needs { std.sys.Signals, std.tasks.Tasks, std.sys.Poll } {
+    let w = signal_open(.Hup)
+    let _ = ready.send(1)
+    let got = signal_next(w)
+    signal_close(move w)
+    got is .Some(std.sys.Signal.Hup)
+}
+
+@skip("needs every watcher to hear a signal: on Linux the first of two watchers that reads it takes it away from the other")
+test "signal_multi_rt: multi_loop" {
+    provide { std.sys.Host, std.os.Libc, std.test.TrapChild, std.tasks.PoolTasks } {
+        std.r#test.expect_clean() {
+            scope {
+                let ready = std.sync.Channel.new<u32>(4)
+                defer std.sync.Channel.release(move ready)
+                for _ in 0u64..10 {
+                    scope {
+                        let a = fork { signal_multi_one(ready) }
+                        let b = fork { signal_multi_one(ready) }
+                        let c = fork { signal_multi_one(ready) }
+                        let d = fork { signal_multi_one(ready) }
+                        for _ in 0u64..4 { assert (try ready.recv()) is .Ok(_) }
+                        signal_send(.Hup)
+                        assert a.join_ok()
+                        assert b.join_ok()
+                        assert c.join_ok()
+                        assert d.join_ok()
+                    }
+                }
+            }
+        }
+    }
+}

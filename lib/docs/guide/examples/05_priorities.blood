@@ -1,0 +1,61 @@
+/// One loop over a stop token, two queues and a timer. The order of the arms is their priority.
+namespace guide05
+
+/// Runs until both queues are empty after a stop. Returns one word per turn.
+fn run(stop: myaku.Cancel, control: std.sync.Receiver<str>, data: std.sync.Receiver<str>) -> Vec<str> needs { std.sys.Poll } fails { std.tasks.Cancelled } {
+    let log: Vec<str> = []
+    let sel = myaku.Select.new()
+    defer myaku.Select.close(move sel)
+    // Made once, before the loop. Of several ready arms the one added first wins, also after a sleep.
+    let stopped = stop.arm(mut sel)
+    let control_arm = sel.recv<str>(control)
+    let data_arm = sel.recv<str>(data)
+    let idle = sel.timer()
+    defer { let _ = sel.drop_recv<str>(move control_arm); let _ = sel.drop_recv<str>(move data_arm) }
+
+    let paused = false
+    let stopping = false
+    loop {
+        // The guards. A queue whose arm is off keeps its items.
+        sel.enable(data_arm.arm(), !paused)
+        sel.set_timer(idle, myaku.time.Deadline.after(std.time.millis(20)).ns())
+
+        let hit = sel.wait()?
+        if hit == stopped {
+            log.push("stop")
+            stopping = true
+            // A cancelled token stays cancelled, so its arm would win every wait from here on.
+            sel.enable(stopped, false)
+        } else if hit == control_arm.arm() {
+            let word = sel.take<str>(control_arm).ok() ?? "nothing"
+            log.push(word.clone())
+            paused = word == "pause"
+        } else if hit == data_arm.arm() {
+            log.push(sel.take<str>(data_arm).ok() ?? "nothing")
+        } else if hit == idle {
+            log.push("idle")
+            if stopping { return log }
+            // Nothing came for 20 ms. Go on with the data, and stop after it.
+            paused = false
+            stop.cancel()
+        } else {
+            sel.unhandled(hit)
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.FiberTasks } {
+        let control = std.sync.Channel.new<str>(8)
+        let data = std.sync.Channel.new<str>(8)
+        for word in ["a", "b"] { let _ = data.send(word.clone()) }
+        for word in ["hello", "pause"] { let _ = control.send(word.clone()) }
+        let stop = myaku.Cancel.new()
+        let log = control.with_receiver { c => data.with_receiver { d => run(stop, c, d) catch { std.tasks.Cancelled { .. } => ["cancelled"] } } }
+        stop.release()
+        std.sync.Channel.release(move control)
+        std.sync.Channel.release(move data)
+        let _ = try std.sys.Stdio.write_out("${std.text.join(log, ", ")}\n")
+        0
+    }
+}

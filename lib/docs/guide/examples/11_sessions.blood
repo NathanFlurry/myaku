@@ -1,0 +1,90 @@
+/// Tests that stop the clock and pick the task order. Only cheap tasks can do that, so they name that layer.
+namespace guide11
+
+/// `false` once the queue is closed and empty, or the wait was cut.
+fn got_message(inbox: std.sync.Receiver<str>) -> bool needs { std.sys.Poll } {
+    let _ = myaku.queue.recv<str>(inbox) catch { myaku.Closed { .. } => return false, std.tasks.Cancelled { .. } => return false }
+    true
+}
+
+/// Counts messages until none came for an hour.
+fn count_until_idle(inbox: std.sync.Receiver<str>, seen: std.sync.Atomic<u64>) needs { std.sys.Poll } {
+    loop {
+        let got = myaku.time.timeout(std.time.seconds(3600)) { got_message(inbox) }
+        if got != .Some(true) { return }
+        let _ = seen.fetch_add(1, std.sync.Ordering.SeqCst)
+    }
+}
+
+/// Wrong on purpose: another task may raise the count between the read and the write.
+fn raise(count: std.sync.Atomic<u64>) {
+    let seen = count.load(std.sync.Ordering.SeqCst)
+    std.tasks.fiber_yield()
+    count.store(seen + 1, std.sync.Ordering.SeqCst)
+}
+
+test "the session ends one hour after its last message" {
+    provide { std.sys.Host, std.tasks.FiberTasks } {
+        let inbox = std.sync.Channel.new<str>(8)
+        let messages = inbox.with_receiver { rx => rx.share() }
+        let seen = std.sync.Atomic.new<u64>(0)
+        myaku.testkit.paused() {
+            scope {
+                let session = fork { count_until_idle(messages, seen) }
+                // The session has started and waits for a message.
+                myaku.testkit.run_until_idle()
+                assert myaku.testkit.parked() == 1
+
+                // 59 minutes of silence are fine, and a message starts the hour again.
+                myaku.testkit.advance(std.time.seconds(59 * 60))
+                let _ = inbox.send("hello")
+                // Without this line the clock would jump past the old hour before the session reads "hello".
+                myaku.testkit.run_until_idle()
+                myaku.testkit.advance(std.time.seconds(59 * 60))
+                assert myaku.testkit.parked() == 1
+                assert seen.load(std.sync.Ordering.SeqCst) == 1
+
+                myaku.testkit.advance(std.time.seconds(60))
+                assert myaku.testkit.parked() == 0
+                session.join_ok()
+            }
+        }
+        assert seen.load(std.sync.Ordering.SeqCst) == 1
+        std.sync.Receiver.release(move messages)
+        std.sync.Channel.release(move inbox)
+    }
+}
+
+/// Raises the count in two tasks at once.
+fn raise_twice(count: std.sync.Atomic<u64>) needs { std.tasks.Tasks } {
+    scope {
+        let a = fork { raise(count) }
+        let b = fork { raise(count) }
+        a.join_ok()
+        b.join_ok()
+    }
+}
+
+test "a sweep finds the order in which a count is lost" {
+    provide { std.sys.Host, std.tasks.FiberTasks } {
+        let bad = myaku.testkit.sweep(100) { _ =>
+            let count = std.sync.Atomic.new<u64>(0)
+            raise_twice(count)
+            count.load(std.sync.Ordering.SeqCst) == 2
+        }
+        // A test of your own asserts `is .None`. Here the mistake is known, and the sweep has to find it.
+        assert bad is .Some(_)
+    }
+}
+
+test "two runs of one seed take the same turns" {
+    provide { std.sys.Host, std.tasks.FiberTasks } {
+        std.tasks.fiber_seed(7)
+        let count = std.sync.Atomic.new<u64>(0)
+        raise_twice(count)
+        let first = std.tasks.schedule_digest()
+        std.tasks.fiber_seed(7)
+        raise_twice(count)
+        assert std.tasks.schedule_digest() == first
+    }
+}

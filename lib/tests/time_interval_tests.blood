@@ -1,0 +1,304 @@
+/// Translated from tests/time_interval.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 15 tests: 14 translated, 1 dropped. Polling an interval is asking whether its tick is due, and taking it if
+/// it is.
+///
+/// Dropped:
+/// - stream_with_interval_poll_tick_no_waking: a future that forgets to wake itself and so stalls. A task here
+///   has no wake of its own to forget.
+namespace myaku_tokio_tests
+
+/// `check_interval_poll!`: the ticks due now had been due at `start` plus each of `due_ms`, and no other is
+/// due. Taking them takes no time.
+priv fn interval_gives(mut iv: myaku.time.Interval, start: u64, due_ms: [u64]) -> bool needs { std.tasks.Tasks } {
+    let now = time_now()
+    for ms in due_ms {
+        if iv.due_ns() > now { return false }
+        let due = iv.tick() catch { std.tasks.Cancelled { .. } => return false }
+        if due != start + ms * TIME_MS { return false }
+    }
+    iv.due_ns() > now && time_now() == now
+}
+priv fn interval_advance(ms: i64) { std.tasks.clock_advance(std.time.millis(ms)) }
+
+// time_interval.rs: interval_zero_duration
+test "time_interval: interval_zero_duration" {
+    provide { std.sys.Host, std.os.Libc, std.test.TrapChild } {
+        std.r#test.expect_trap_msg("requires_violation") { let _ = myaku.time.Interval.every(std.time.millis(0), myaku.time.Missed.Burst) }
+    }
+}
+
+// time_interval.rs: burst
+test "time_interval: burst" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.tasks.clock_pause()
+        let start = time_now()
+        interval_advance(1)
+        let i = myaku.time.interval_at(myaku.time.Deadline.at_ns(start), std.time.millis(300), myaku.time.Missed.Burst)
+        assert interval_gives(mut i, start, [0])
+        interval_advance(100)
+        assert interval_gives(mut i, start, [])
+        interval_advance(200)
+        assert interval_gives(mut i, start, [300])
+        interval_advance(650)
+        assert interval_gives(mut i, start, [600, 900])
+        interval_advance(200)
+        assert interval_gives(mut i, start, [])
+        interval_advance(100)
+        assert interval_gives(mut i, start, [1200])
+        interval_advance(250)
+        assert interval_gives(mut i, start, [1500])
+        interval_advance(300)
+        assert interval_gives(mut i, start, [1800])
+    }
+}
+
+// time_interval.rs: delay
+test "time_interval: delay" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.tasks.clock_pause()
+        let start = time_now()
+        interval_advance(1)
+        let i = myaku.time.interval_at(myaku.time.Deadline.at_ns(start), std.time.millis(300), myaku.time.Missed.Delay)
+        assert interval_gives(mut i, start, [0])
+        interval_advance(100)
+        assert interval_gives(mut i, start, [])
+        interval_advance(200)
+        assert interval_gives(mut i, start, [300])
+        interval_advance(650)
+        assert interval_gives(mut i, start, [600])
+        interval_advance(100)
+        assert interval_gives(mut i, start, [])
+        // The late tick was taken at 951, so the next one is due at 1251.
+        interval_advance(201)
+        assert interval_gives(mut i, start, [1251])
+        interval_advance(300)
+        assert interval_gives(mut i, start, [1551])
+        interval_advance(300)
+        assert interval_gives(mut i, start, [1851])
+    }
+}
+
+// time_interval.rs: skip
+test "time_interval: skip" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.tasks.clock_pause()
+        let start = time_now()
+        interval_advance(1)
+        let i = myaku.time.interval_at(myaku.time.Deadline.at_ns(start), std.time.millis(300), myaku.time.Missed.Skip)
+        assert interval_gives(mut i, start, [0])
+        interval_advance(100)
+        assert interval_gives(mut i, start, [])
+        interval_advance(200)
+        assert interval_gives(mut i, start, [300])
+        interval_advance(650)
+        assert interval_gives(mut i, start, [600])
+        interval_advance(250)
+        assert interval_gives(mut i, start, [1200])
+        interval_advance(300)
+        assert interval_gives(mut i, start, [1500])
+        interval_advance(300)
+        assert interval_gives(mut i, start, [1800])
+    }
+}
+
+// time_interval.rs: reset_doesnt_panic_max_duration. It starts no task and does not wait, so it is the same on
+// every task layer. The test runner runs it on its own virtual machine, with a simulated clock.
+test "time_interval: reset_doesnt_panic_max_duration" {
+    provide { std.sys.Host } {
+        let i = myaku.time.Interval.every(std.time.nanos(std.u64.MAX), myaku.time.Missed.Burst)
+        i.reset()
+        assert i.due_ns() > time_now()
+    }
+}
+
+// time_interval.rs: reset
+test "time_interval: reset" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.tasks.clock_pause()
+        let start = time_now()
+        interval_advance(1)
+        let i = myaku.time.interval_at(myaku.time.Deadline.at_ns(start), std.time.millis(300), myaku.time.Missed.Burst)
+        assert interval_gives(mut i, start, [0])
+        interval_advance(100)
+        assert interval_gives(mut i, start, [])
+        interval_advance(200)
+        assert interval_gives(mut i, start, [300])
+        interval_advance(100)
+        assert interval_gives(mut i, start, [])
+        i.reset()
+        interval_advance(250)
+        assert interval_gives(mut i, start, [])
+        interval_advance(50)
+        assert interval_gives(mut i, start, [701])
+        interval_advance(300)
+        assert interval_gives(mut i, start, [1001])
+    }
+}
+
+// time_interval.rs: reset_immediately
+test "time_interval: reset_immediately" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.tasks.clock_pause()
+        let start = time_now()
+        interval_advance(1)
+        let i = myaku.time.interval_at(myaku.time.Deadline.at_ns(start), std.time.millis(300), myaku.time.Missed.Burst)
+        assert interval_gives(mut i, start, [0])
+        interval_advance(100)
+        assert interval_gives(mut i, start, [])
+        interval_advance(200)
+        assert interval_gives(mut i, start, [300])
+        interval_advance(100)
+        assert interval_gives(mut i, start, [])
+        i.reset_immediately()
+        assert interval_gives(mut i, start, [401])
+        interval_advance(100)
+        assert interval_gives(mut i, start, [])
+        interval_advance(200)
+        assert interval_gives(mut i, start, [701])
+    }
+}
+
+// time_interval.rs: reset_after
+test "time_interval: reset_after" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.tasks.clock_pause()
+        let start = time_now()
+        interval_advance(1)
+        let i = myaku.time.interval_at(myaku.time.Deadline.at_ns(start), std.time.millis(300), myaku.time.Missed.Burst)
+        assert interval_gives(mut i, start, [0])
+        interval_advance(100)
+        assert interval_gives(mut i, start, [])
+        interval_advance(200)
+        assert interval_gives(mut i, start, [300])
+        interval_advance(100)
+        assert interval_gives(mut i, start, [])
+        i.reset_after(std.time.millis(20))
+        interval_advance(20)
+        assert interval_gives(mut i, start, [421])
+        interval_advance(100)
+        assert interval_gives(mut i, start, [])
+        interval_advance(200)
+        assert interval_gives(mut i, start, [721])
+    }
+}
+
+// time_interval.rs: reset_at
+test "time_interval: reset_at" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.tasks.clock_pause()
+        let start = time_now()
+        interval_advance(1)
+        let i = myaku.time.interval_at(myaku.time.Deadline.at_ns(start), std.time.millis(300), myaku.time.Missed.Burst)
+        assert interval_gives(mut i, start, [0])
+        interval_advance(100)
+        assert interval_gives(mut i, start, [])
+        interval_advance(200)
+        assert interval_gives(mut i, start, [300])
+        interval_advance(100)
+        assert interval_gives(mut i, start, [])
+        i.reset_at(myaku.time.Deadline.after(std.time.millis(40)))
+        interval_advance(40)
+        assert interval_gives(mut i, start, [441])
+        interval_advance(100)
+        assert interval_gives(mut i, start, [])
+        interval_advance(200)
+        assert interval_gives(mut i, start, [741])
+    }
+}
+
+// time_interval.rs: reset_at_bigger_than_interval
+test "time_interval: reset_at_bigger_than_interval" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.tasks.clock_pause()
+        let start = time_now()
+        interval_advance(1)
+        let i = myaku.time.interval_at(myaku.time.Deadline.at_ns(start), std.time.millis(300), myaku.time.Missed.Burst)
+        assert interval_gives(mut i, start, [0])
+        interval_advance(100)
+        assert interval_gives(mut i, start, [])
+        interval_advance(200)
+        assert interval_gives(mut i, start, [300])
+        interval_advance(100)
+        assert interval_gives(mut i, start, [])
+        i.reset_at(myaku.time.Deadline.after(std.time.millis(1000)))
+        interval_advance(300)
+        assert interval_gives(mut i, start, [])
+        interval_advance(300)
+        assert interval_gives(mut i, start, [])
+        interval_advance(300)
+        assert interval_gives(mut i, start, [])
+        interval_advance(100)
+        assert interval_gives(mut i, start, [1401])
+        interval_advance(300)
+        assert interval_gives(mut i, start, [1701])
+    }
+}
+
+// time_interval.rs: reset_after_doesnt_panic_max_duration
+test "time_interval: reset_after_doesnt_panic_max_duration" {
+    provide { std.sys.Host } {
+        let i = myaku.time.Interval.every(std.time.millis(1), myaku.time.Missed.Burst)
+        i.reset_after(std.time.nanos(std.u64.MAX))
+        assert i.due_ns() > time_now()
+    }
+}
+
+/// `IntervalStreamer` in a task: sends the count at every fourth tick, up to twelve. `limit` ends it if it
+/// stalls.
+priv fn interval_streamer(out: std.sync.Channel<u64>, limit: std.time.Duration) needs { std.tasks.Tasks } {
+    let timer = myaku.time.Interval.every(std.time.millis(10), myaku.time.Missed.Burst)
+    let _ = myaku.time.deadline_work_first(myaku.time.Deadline.after(limit)) {
+        for n in 1u64..=12 {
+            if (try timer.tick()) is .Err(_) { break }
+            if n % 4 == 0 { let _ = out.try_send(n) }
+        }
+    }
+    out.close()
+}
+
+// time_interval.rs: stream_with_interval_poll_tick_self_waking
+test "time_interval: stream_with_interval_poll_tick_self_waking" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let stopped = time_stop()
+        let start = time_now()
+        // On a busy machine the ticks can take longer than there.
+        let limit = std.time.millis(if stopped { 150 } else { 20_000 })
+        let q = std.sync.Channel.new<u64>(12)
+        let items: Vec<u64> = []
+        scope {
+            let t = fork { interval_streamer(q, limit) }
+            loop { items.push(q.recv() catch { std.sync.ChannelClosed { .. } => break }) }
+            t.join_ok()
+        }
+        std.sync.Channel.release(move q)
+        assert items == [4, 8, 12]
+        // Twelve ticks, the first of them at once.
+        assert !stopped || time_now() == start + 110 * TIME_MS
+    }
+}
+
+// time_interval.rs: interval_doesnt_panic_max_duration_when_polling
+test "time_interval: interval_doesnt_panic_max_duration_when_polling" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.tasks.clock_pause()
+        let start = time_now()
+        let i = myaku.time.Interval.every(std.time.nanos(std.u64.MAX), myaku.time.Missed.Burst)
+        assert interval_gives(mut i, start, [0])
+    }
+}
+
+// time_interval.rs: deadline
+test "time_interval: deadline" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.tasks.clock_pause()
+        let start = time_now()
+        let i = myaku.time.Interval.every(std.time.millis(300), myaku.time.Missed.Burst)
+        assert i.due_ns() == start
+        let _ = i.tick()?
+        assert i.due_ns() == start + 300 * TIME_MS
+        interval_advance(300)
+        let _ = i.tick()?
+        assert i.due_ns() == start + 600 * TIME_MS
+    }
+}

@@ -68,6 +68,7 @@ pub fn WaitFlag.is_set(f: WaitFlag) -> bool {
 /// virtual-clock timer fiber so notifications wake promptly instead of sleeping the full timeout.
 /// Cancelling the caller's scope does not end the wait; see [[WaitFlag.wait_cancel]].
 pub fn WaitFlag.wait_timeout(f: WaitFlag, timeout_ns: u64) -> bool {
+    std.rt.fiber_budget_tick() // fork:fiber a wait on a set flag never parks, so a loop of them must give way
     if f.is_set() { return true }
     if timeout_ns == 0u64 { return false }
     let addr: u64 = atomic_addr_of(f.state);
@@ -108,12 +109,13 @@ pub fn WaitFlag.wait_timeout(f: WaitFlag, timeout_ns: u64) -> bool {
 /// zero file descriptors and zero heap bytes natively. On WASM, which cannot block, an unset flag
 /// answers `false` at once.
 pub fn WaitFlag.wait_cancel(f: WaitFlag, timeout_ns: Option<u64>) -> bool {
+    std.rt.fiber_budget_tick() // fork:fiber a wait on a set flag never parks, so a loop of them must give way
     if f.is_set() { return true }
     if timeout_ns is .Some(0u64) { return false }
-    if std.rt.fibers_active() { return f.wait_fiber(timeout_ns) }
+    if std.rt.fibers_active() { return wait_flag_told(f.wait_fiber(timeout_ns)) } // fork:fiber
     if std.os.target_os() == 3u8 { return false }
     let scope_state: u8 = std.rt.cancel_scope_state();
-    if scope_state == std.rt.CANCEL_SCOPE_CANCELLED { return f.is_set() }
+    if scope_state == std.rt.CANCEL_SCOPE_CANCELLED { return wait_flag_told(f.is_set()) } // fork:fiber
     if scope_state == std.rt.CANCEL_SCOPE_NONE {
         if timeout_ns is .Some(ns) { return f.wait_timeout(ns) }
         return loop {
@@ -122,8 +124,12 @@ pub fn WaitFlag.wait_cancel(f: WaitFlag, timeout_ns: Option<u64>) -> bool {
             std.rt.park_point(atomic_addr_of(f.state), st, .None);
         }
     }
-    if std.rt.cancel_poll_trackable() { f.wait_armed(timeout_ns) } else { f.wait_sliced(timeout_ns) }
+    wait_flag_told(if std.rt.cancel_poll_trackable() { f.wait_armed(timeout_ns) } else { f.wait_sliced(timeout_ns) }) // fork:fiber
 }
+// fork:fiber
+/// `set`, after marking a cancel as told if the wait ended without the flag ([[std.tasks.CancelToken.noticed]]).
+/// A timeout that ran out in a scope just cancelled counts too: the caller cannot tell the two apart.
+priv fn wait_flag_told(set: bool) -> bool { if !set { std.rt.cancel_notice() }; set }
 
 /// Reads `f.wake` for the next park, then sets [[WAIT_FLAG_HAS_WAKE]] so [[WaitFlag.notify_all]]
 /// bumps it. The caller then reads `state` with `SeqCst`: either it sees the flag set or the notify

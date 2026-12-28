@@ -1,0 +1,79 @@
+/// The rows of the waits for a state: they take nothing, and the state is there for everybody.
+namespace myaku_tokio_tests.matrix
+
+pub fn state_rows() -> Vec<str> {
+    let rows: Vec<str> = []
+    for n in ["myaku.Cancel.wait", "myaku.Counter.wait_zero", "myaku.Deferred.wait", "myaku.Gate.pass", "myaku.body.Writer.reader_left",
+        "myaku.broadcast.Sender.wait_closed", "myaku.oneshot.Sender.wait_closed", "myaku.watch.Sender.wait_closed"] { rows.push(n.clone()) }
+    rows
+}
+priv fn state_cell(name: str, rule: u64, seed: u64) -> Saw needs { std.tasks.Tasks, std.sys.Poll } {
+    if name == "myaku.Cancel.wait" {
+        let c = myaku.Cancel.new()
+        let s = judge(rule, seed, .Ready, .Cut, { what => if what == .Call { c.wait() catch { _ => return .Cut } } else { c.cancel() }; .Ready }, { mut sel => .Some(c.arm(mut sel)) })
+        c.release()
+        s
+    } else if name == "myaku.Counter.wait_zero" {
+        let c = myaku.Counter.new()
+        c.add(1)
+        let s = judge(rule, seed, .Ready, .Cut, { what => if what == .Call { c.wait_zero() catch { _ => return .Cut } } else if c.get() == 1 { c.sub(1) }; .Ready }, { mut sel => .Some(c.arm(mut sel)) })
+        c.release()
+        s
+    } else if name == "myaku.Deferred.wait" {
+        let d = myaku.Deferred.new<u64>()
+        let s = judge(rule, seed, .Ready, .Cut, { what => if what == .Call { return ready((d.wait() catch { _ => return .Cut }) == 7) }; let _ = d.complete(7); .Ready }, { mut sel => .Some(d.arm(mut sel)) })
+        d.release()
+        s
+    } else if name == "myaku.Gate.pass" {
+        let g = myaku.Gate.new(false)
+        let s = judge(rule, seed, .Ready, .Cut, { what => if what == .Call { g.pass() catch { _ => return .Cut } } else { g.open() }; .Ready }, { mut sel => .Some(g.arm(mut sel)) })
+        g.release()
+        s
+    } else if name == "myaku.body.Writer.reader_left" { state_body(rule, seed) }
+    else if name == "myaku.broadcast.Sender.wait_closed" { state_broadcast(rule, seed) }
+    else if name == "myaku.oneshot.Sender.wait_closed" { state_oneshot(rule, seed) }
+    else { state_watch(rule, seed) }
+}
+// The end that goes away waits in a queue of one until the cell closes it.
+priv fn state_body(rule: u64, seed: u64) -> Saw needs { std.tasks.Tasks, std.sys.Poll } {
+    let (w, r) = myaku.body.new(1)
+    // Full, so that the arm shows only the end.
+    let _ = w.try_write([7])
+    let hold = std.sync.Channel.new<myaku.body.Reader>(1)
+    put(hold, move r)
+    let s = judge(rule, seed, .Ready, .Cut, { what => if what == .Call { w.reader_left() catch { _ => return .Cut } } else if held(hold) is .Some(r) { r.leave() }; .Ready }, { mut sel => .Some(w.arm(mut sel)) })
+    std.sync.Channel.close_drain<myaku.body.Reader>(move hold) { move r => r.leave() }
+    w.end(myaku.body.End.Finished)
+    s
+}
+priv fn state_broadcast(rule: u64, seed: u64) -> Saw needs { std.tasks.Tasks, std.sys.Poll } {
+    let tx = myaku.broadcast.new<u64>(1)
+    let hold = std.sync.Channel.new<myaku.broadcast.Receiver<u64>>(1)
+    put(hold, move tx.subscribe())
+    let s = judge(rule, seed, .Ready, .Cut, { what => if what == .Call { tx.wait_closed() catch { _ => return .Cut } } else if held(hold) is .Some(r) { r.close() }; .Ready }, { mut sel => .Some(tx.arm_closed(mut sel)) })
+    std.sync.Channel.close_drain<myaku.broadcast.Receiver<u64>>(move hold) { move r => r.close() }
+    tx.close()
+    s
+}
+priv fn state_oneshot(rule: u64, seed: u64) -> Saw needs { std.tasks.Tasks, std.sys.Poll } {
+    let (tx, rx) = myaku.oneshot.new<u64>()
+    let hold = std.sync.Channel.new<myaku.oneshot.Receiver<u64>>(1)
+    put(hold, move rx)
+    let s = judge(rule, seed, .Ready, .Cut, { what => if what == .Call { tx.wait_closed() catch { _ => return .Cut } } else if held(hold) is .Some(r) { let _ = r.close() }; .Ready }, { mut sel => .Some(tx.arm(mut sel)) })
+    std.sync.Channel.close_drain<myaku.oneshot.Receiver<u64>>(move hold) { move r => let _ = r.close() }
+    tx.abandon()
+    s
+}
+priv fn state_watch(rule: u64, seed: u64) -> Saw needs { std.tasks.Tasks, std.sys.Poll } {
+    let (tx, rx) = myaku.watch.new<u64>(0)
+    let hold = std.sync.Channel.new<myaku.watch.Receiver<u64>>(1)
+    put(hold, move rx)
+    let s = judge(rule, seed, .Ready, .Cut, { what => if what == .Call { tx.wait_closed() catch { _ => return .Cut } } else if held(hold) is .Some(r) { r.close() }; .Ready }, { mut sel => .Some(tx.arm_closed(mut sel)) })
+    std.sync.Channel.close_drain<myaku.watch.Receiver<u64>>(move hold) { move r => r.close() }
+    tx.close()
+    s
+}
+
+test "matrix: states" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert run_rows(state_rows()) { name, rule, seed => state_cell(name, rule, seed) } == 0 }
+}

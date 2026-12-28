@@ -1,0 +1,13 @@
+/// A [[std.u64.Wide]] compares, orders and hashes as the 128-bit number it stands for.
+namespace std;
+
+impl std.Eq for std.u64.Wide {
+    @inline fn eq(a: Self, b: Self) -> bool { a.hi == b.hi && a.lo == b.lo }
+}
+impl std.Ord for std.u64.Wide {
+    @inline fn cmp(a: Self, b: Self) -> Ordering { a.hi.cmp(b.hi).then(a.lo.cmp(b.lo)) }
+    @inline fn unordered(_v: Self) -> bool { false }
+}
+impl std.Hash for std.u64.Wide {
+    @inline fn hash(v: Self) -> u64 { std.Hash.hash((v.hi, v.lo)) }
+}

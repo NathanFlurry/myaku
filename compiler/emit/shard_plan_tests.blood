@@ -1255,7 +1255,7 @@ test "full dep index, duplicate nominals, reused NomDigestCache, and high-fan-in
     let tbl = EmitFrozenTable { nominals: noms, ..base.clone() }
     let full = emit_shard_dep_index(tbl.clone())
     assert full.nom_edges.get_view(lh_dup) is Option.None
-    // Reused NomDigestCache matches fresh calls across empty, layout-only (empty_ck), and callee+layout refs.
+    // Reused NomDigestCache matches fresh calls across empty, layout-only, and callee+layout refs.
     let shared_nc = emit_refs_cache()
     let cid = tbl.callees[0].id
     let ref_cases: Vec<Vec<Option<blood.link.DefRef>>> = [

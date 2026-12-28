@@ -1,0 +1,151 @@
+/// A 13-arm loop with one owner: three queues, five signals and five timers, ten of the arms guarded,
+/// and handlers that change what the guards read. One task owns all the state, so nothing is locked.
+namespace worker_loop
+
+@derive(std.Eq, Copy) pub enum Exit { Finished, Stopped }
+@derive(Copy) pub struct Command { pub stop: bool }
+@derive(Copy) pub struct Event { pub id: u64 }
+@derive(Copy) pub struct Request { pub id: u64 }
+
+/// The ten arms that are signals or timers. Arms are plain values, so one struct holds them.
+@derive(Copy)
+pub struct Arms {
+    pub host_lost: myaku.Arm,
+    pub activity: myaku.Arm,
+    pub grace: myaku.Arm,
+    pub run_done: myaku.Arm,
+    pub save_done: myaku.Arm,
+    pub report_done: myaku.Arm,
+    pub save: myaku.Arm,
+    pub commit_done: myaku.Arm,
+    pub report: myaku.Arm,
+    pub idle: myaku.Arm,
+}
+
+/// The three queue arms. They hold the select's own receivers, so they are linear and end in
+/// [[drop_inboxes]].
+pub linear struct Inboxes {
+    pub commands: myaku.RecvArm<Command>,
+    pub events: myaku.RecvArm<Event>,
+    pub requests: myaku.RecvArm<Request>,
+}
+
+/// The state the guards read and the handlers change.
+pub struct Worker {
+    pub has_host: bool = true,
+    pub accepting: bool = false,
+    pub running: bool = false,
+    pub saving: bool = false,
+    pub reporting: bool = false,
+    pub committing: bool = false,
+    pub grace_at: Option<u64> = .None,
+    pub save_at: Option<u64> = .None,
+    pub report_at: Option<u64> = .None,
+    pub idle_at: Option<u64> = .None,
+    pub finished: bool = false,
+    /// One letter per handler that ran, for the test.
+    pub log: str = "",
+}
+
+/// Makes the 13 arms once. The order is the priority.
+pub fn make_arms(mut sel: myaku.Select, commands: std.sync.Receiver<Command>, events: std.sync.Receiver<Event>, requests: std.sync.Receiver<Request>) -> (Arms, Inboxes) {
+    let host_lost = sel.signal()
+    let commands_arm = sel.recv<Command>(commands)
+    let events_arm = sel.recv<Event>(events)
+    let activity = sel.signal()
+    let grace = sel.timer()
+    let requests_arm = sel.recv<Request>(requests)
+    let run_done = sel.signal()
+    let save_done = sel.signal()
+    let report_done = sel.signal()
+    let save = sel.timer()
+    let commit_done = sel.signal()
+    let report = sel.timer()
+    let idle = sel.timer()
+    let arms = Arms { host_lost, activity, grace, run_done, save_done, report_done, save, commit_done, report, idle }
+    (arms, Inboxes { commands: commands_arm, events: events_arm, requests: requests_arm })
+}
+
+/// Gives the queue arms back.
+pub fn drop_inboxes(mut sel: myaku.Select, move inbox: Inboxes) {
+    let Inboxes { commands, events, requests } = inbox
+    let _ = sel.drop_recv<Command>(move commands)
+    let _ = sel.drop_recv<Event>(move events)
+    let _ = sel.drop_recv<Request>(move requests)
+}
+
+priv fn on_command(mut w: Worker, cmd: Command) -> Option<Exit> {
+    w.log.push("c")
+    // From the next turn on, the requests arm is waited on.
+    w.accepting = true
+    if cmd.stop { .Some(Exit.Stopped) } else { .None }
+}
+priv fn on_save_due(mut w: Worker) {
+    w.log.push("s")
+    w.save_at = .None
+    w.saving = true
+}
+
+/// The loop. A turn is ten guard updates, one wait and one chain of comparisons: it starts no task.
+pub fn run(mut w: Worker, mut sel: myaku.Select, arms: Arms, inbox: Inboxes) -> Exit needs { std.sys.Poll } fails { std.tasks.Cancelled } {
+    loop {
+        // The guards. An arm that is off keeps its item or signal for a later turn.
+        sel.enable(arms.host_lost, w.has_host)
+        sel.timer_at(arms.grace, w.grace_at)
+        sel.enable(inbox.requests.arm(), w.accepting)
+        sel.enable(arms.run_done, w.running)
+        sel.enable(arms.save_done, w.saving)
+        sel.enable(arms.report_done, w.reporting)
+        sel.timer_at(arms.save, w.save_at)
+        sel.enable(arms.commit_done, w.committing)
+        sel.timer_at(arms.report, w.report_at)
+        sel.timer_at(arms.idle, w.idle_at)
+
+        let hit = sel.wait()?
+
+        if hit == arms.host_lost {
+            return Exit.Stopped
+        } else if hit == inbox.commands.arm() {
+            match sel.take<Command>(inbox.commands) {
+                .Ok(cmd) => { if on_command(mut w, cmd) is .Some(exit) { return exit } },
+                .Err(e) => { if e == std.sync.TryRecvError.Closed { return Exit.Finished } },
+            }
+        } else if hit == inbox.events.arm() {
+            match sel.take<Event>(inbox.events) {
+                .Ok(_) => w.log.push("e"),
+                .Err(e) => { if e == std.sync.TryRecvError.Closed { return Exit.Finished } },
+            }
+        } else if hit == arms.activity {
+            w.log.push("a")
+        } else if hit == arms.grace {
+            return Exit.Stopped
+        } else if hit == inbox.requests.arm() {
+            match sel.take<Request>(inbox.requests) {
+                .Ok(_) => w.log.push("r"),
+                .Err(e) => { if e == std.sync.TryRecvError.Closed { return Exit.Finished } },
+            }
+        } else if hit == arms.run_done {
+            w.running = false
+        } else if hit == arms.save_done {
+            w.log.push("d")
+            w.saving = false
+        } else if hit == arms.report_done {
+            w.reporting = false
+        } else if hit == arms.save {
+            on_save_due(mut w)
+        } else if hit == arms.commit_done {
+            w.committing = false
+        } else if hit == arms.report {
+            w.report_at = .None
+            w.reporting = true
+        } else if hit == arms.idle {
+            w.log.push("i")
+            w.finished = true
+        } else {
+            // An arm somebody added and did not handle. Better a trap here than a loop that spins.
+            sel.unhandled(hit)
+        }
+
+        if w.finished { return Exit.Finished }
+    }
+}

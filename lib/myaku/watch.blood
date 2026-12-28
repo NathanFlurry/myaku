@@ -1,0 +1,613 @@
+// The version counter, the closed bit and the order "register, then check, then wait" follow
+// src/sync/watch.rs of tokio 1.55.0 (MIT, see NOTICE).
+
+/// `watch`: the latest value, with a version. Receivers see the newest value and may skip old ones.
+///
+/// Tokio's `borrow()` returns a guard on the value. Blood does not let a view of the value leave the
+/// block that lends it, so `get` clones and `with { }` reads in place.
+///
+/// A trap in the block of `modify` or `with` breaks the watch, as the value may be half changed. In a task set that
+/// contains traps, whoever reads or changes the value later traps too, and nobody is told of a change. The handles can
+/// still be closed, and receivers still learn that the last sender closed. Tokio's watch goes on with what is there.
+///
+/// ```blood
+/// fn first_seven() -> u64 needs { std.tasks.Tasks, std.sys.Poll } {
+///     let (tx, rx) = myaku.watch.new<u64>(0)
+///     let seen = scope {
+///         let t = fork { let _ = tx.replace(7) }
+///         let v = rx.wait_for { v => v == 7 } catch { myaku.Closed { .. } => 0, std.tasks.Cancelled { .. } => 0 }
+///         t.join_ok()
+///         v
+///     }
+///     tx.close()
+///     rx.close()
+///     seen
+/// }
+/// ```
+namespace myaku.watch
+
+/// The side that changes the value. Every handle must end in [[Sender.close]].
+///
+/// ```blood
+/// fn publish(tx: myaku.watch.Sender<u64>) -> u64 needs { std.sys.Poll } fails { myaku.Closed, std.tasks.Cancelled } {
+///     let other = tx.share()
+///     defer myaku.watch.Sender.close<u64>(move other)
+///     let rx = tx.subscribe()
+///     defer myaku.watch.Receiver.close<u64>(move rx)
+///     other.send(3)?
+///     let _ = other.modify { mut v => { v += 1; true } }
+///     if tx.receivers() == 0 { tx.wait_closed()? }
+///     tx.get()
+/// }
+/// ```
+pub struct Sender<T> { priv value: Shared<Mutex<T>>, priv hub: Shared<Hub>, priv lift: Lift<T>, priv id: u64 }
+
+/// One reader, with its own memory of the last version it saw. Must end in [[Receiver.close]].
+///
+/// ```blood
+/// fn follow(mut rx: myaku.watch.Receiver<str>, mut sel: myaku.Select) -> u64 needs { std.sys.Poll } fails { myaku.Closed, std.tasks.Cancelled } {
+///     let first = sel.signal()
+///     rx.attach(sel, first)
+///     let _ = rx.arm(mut sel)
+///     if !rx.has_changed()? { rx.changed()? }
+///     let longest = rx.take().len()
+///     let peek = rx.share()
+///     let now = peek.with { v => v.len() } + peek.get().len()
+///     peek.close()
+///     longest + now
+/// }
+/// ```
+pub struct Receiver<T> { priv value: Shared<Mutex<T>>, priv hub: Shared<Hub>, priv seen: u64, priv id: u64 }
+
+/// What the handles of one watch share, next to the value.
+///
+/// The value has a shared cell of its own: Blood lets a function hand its callback straight to a
+/// lock, and refuses a callback used from inside another closure. With the version in the same cell,
+/// `modify` and `with` could not be written.
+priv struct Hub {
+    /// The version, in steps of [[STEP]], plus the [[CLOSED]] bit. It goes up after the value changed
+    /// and never before, so a reader that takes the version first and the value second cannot
+    /// count a value as seen that it did not get.
+    state: Atomic<u64>,
+    senders: Atomic<u64>,
+    receivers: Atomic<u64>,
+    /// Who to wake on a change or a close.
+    readers: Mutex<Waiters>,
+    /// Who to wake once there is no receiver.
+    leavers: Mutex<Waiters>,
+    /// 1 while a sender uses the [[Lift]] the senders share.
+    lift_taken: Atomic<u64>,
+    /// The `id` of the next handle. It tells the handles apart, for the arms that end with theirs.
+    next_id: Atomic<u64>,
+}
+priv const CLOSED: u64 = 1
+priv const STEP: u64 = 2
+/// No version is odd, so a receiver that has this one as its last has not seen any. Rejected: one step back,
+/// as in Tokio, which has to wrap at the first version.
+priv const UNSEEN: u64 = 1
+
+/// The signals to fire. A signal whose select is gone stays in the list until the list is fired or
+/// has doubled, so giving up a wait touches no lock. Rejected: taking it out at once, which needs an
+/// id per entry and a search on every wait that is cancelled.
+///
+/// `arms`: how many of them are arms, so that a handle that goes looks for its own only if there are any.
+priv struct Waiters { list: Vec<Waiting>, sweep_at: u64, arms: u64 }
+/// Without an `arm` it is one wait, and gone after one signal.
+priv struct Waiting { sig: std.sync.InboxSignal, arm: Option<WaitingArm> }
+/// The arm of a select. It stays until its select or the handle `id` it was made from is closed. `word` says whether
+/// the state that lasts holds: closed for a receiver, no receiver for a sender. Rejected: one word for all arms, which
+/// would keep an arm on after its own handle was closed.
+priv struct WaitingArm { id: u64, word: Shared<Atomic<u32>> }
+
+priv fn waiters_new() -> Mutex<Waiters> { Mutex.new<Waiters>(Waiters { list: Vec.new_linear<Waiting>(), sweep_at: 8, arms: 0 }) }
+priv fn waiting_drop(move w: Waiting) {
+    let Waiting { sig, arm } = w
+    std.sync.InboxSignal.release(move sig)
+    if move arm is .Some(own) {
+        let WaitingArm { id, word } = own
+        let _ = id
+        // Off for good, or a loop that kept the arm on would never sleep again.
+        watch_word_set(word, false)
+        Shared.release_atomic<u32>(move word)
+    }
+}
+priv fn waiters_drop(move m: Mutex<Waiters>) {
+    let Waiters { list, sweep_at, arms } = Mutex.into_inner<Waiters>(move m)
+    let _ = (sweep_at, arms)
+    list.drain_with { move w => waiting_drop(move w) }
+}
+/// Fires every signal if `fire`, and drops the ones nobody waits for any more.
+priv fn waiters_sweep(mut w: Waiters, fire: bool) {
+    let i: u64 = 0
+    while i < w.list.len() {
+        if fire { let _ = w.list[i].sig.signal() }
+        if (fire && w.list[i].arm is .None) || w.list[i].sig.is_closed() { waiting_out(mut w, i) } else { i += 1 }
+    }
+}
+priv fn waiting_out(mut w: Waiters, i: u64) {
+    if w.list[i].arm is .Some(_) { w.arms -= 1 }
+    match (try w.list.swap_remove(i)) { .Ok(gone) => waiting_drop(move gone), .Err(_) => () }
+}
+/// Ends the arms of the handle `id`, which is given up.
+priv fn waiters_leave(m: Mutex<Waiters>, id: u64) {
+    m.with { mut w => {
+        let i: u64 = 0
+        while w.arms > 0 && i < w.list.len() {
+            let mine = if w.list[i].arm is .Some(a) { a.id == id } else { false }
+            if mine { waiting_out(mut w, i) } else { i += 1 }
+        }
+    } }
+}
+/// Wakes everyone in the list. The signals fire under the list's lock: copying them out first would
+/// allocate on every send, and firing one never waits for the task it wakes.
+priv fn wake(m: Mutex<Waiters>) { m.with { mut w => waiters_sweep(mut w, true) } }
+/// Puts signal arm `a` in the list for one signal. The caller checks its condition after this, never before.
+priv fn enlist(m: Mutex<Waiters>, sel: myaku.Select, a: myaku.Arm) {
+    let .Some(sig) = sel.signal_of(a) else { return }
+    m.with { mut w => waiters_add(mut w, Waiting { sig: sig.share(), arm: .None }) }
+    std.sync.InboxSignal.release(move sig)
+}
+priv fn waiters_add(mut w: Waiters, move one: Waiting) {
+    if w.list.len() >= w.sweep_at {
+        waiters_sweep(mut w, false)
+        w.sweep_at = std.num.max(8, w.list.len() * 2)
+    }
+    if one.arm is .Some(_) { w.arms += 1 }
+    w.list.push_linear(move one)
+}
+/// Puts arm `a` of the handle `id` in the list, for good, and has the watch keep `word` up to date.
+priv fn enlist_arm(h: Hub, of_sender: bool, id: u64, sel: myaku.Select, a: myaku.Arm, word: Shared<Atomic<u32>>) {
+    // A receiver's arm also shows each change, which is a signal of its own; a sender's shows only what `word` says.
+    let .Some(sig) = (if of_sender { sel.wake_of(a) } else { sel.signal_of(a) }) else { return }
+    // Looked at under the lock that [[tell_arms]] takes, so a change is either seen here or told to this arm.
+    if of_sender { h.leavers.with { mut w => { watch_word_set(word, is_alone(h)); waiters_add(mut w, arm_of(id, sig, word)) } } }
+    else { h.readers.with { mut w => { watch_word_set(word, is_over(h)); waiters_add(mut w, arm_of(id, sig, word)) } } }
+    std.sync.InboxSignal.release(move sig)
+}
+priv fn arm_of(id: u64, sig: std.sync.InboxSignal, word: Shared<Atomic<u32>>) -> Waiting { Waiting { sig: sig.share(), arm: .Some(WaitingArm { id, word: word.share() }) } }
+priv fn watch_word_set(word: Shared<Atomic<u32>>, on: bool) { Shared.with(word) { v => v.store(if on { 1 } else { 0 }, std.sync.Ordering.SeqCst) } }
+
+/// What lasts for the arms of the receivers, and for those of the senders.
+priv fn is_over(h: Hub) -> bool { h.state.load(std.sync.Ordering.SeqCst) & CLOSED != 0 }
+priv fn is_alone(h: Hub) -> bool { h.receivers.load(std.sync.Ordering.SeqCst) == 0 }
+/// Brings all words in line. Called after every change and before the signals that tell of it, or a select that wakes
+/// would read the old word and sleep again. The locks make the last call see the last change.
+priv fn tell_arms(h: Hub) {
+    h.readers.with { mut w => waiters_tell(w, is_over(h)) }
+    h.leavers.with { mut w => waiters_tell(w, is_alone(h)) }
+}
+priv fn waiters_tell(w: Waiters, on: bool) {
+    if w.arms == 0 { return }
+    for i in 0..w.list.len() { if w.list[i].arm is .Some(a) { watch_word_set(a.word, on) } }
+}
+/// The `id` for one handle more.
+priv fn handle_id(hub: Shared<Hub>) -> u64 { hub.with { h => h.next_id.fetch_add(1, std.sync.Ordering.Relaxed) } }
+/// Counts one receiver more.
+priv fn receiver_more(h: Hub) {
+    if h.receivers.fetch_add(1, std.sync.Ordering.SeqCst) == 0 { tell_arms(h) }
+}
+
+priv fn state_of(hub: Shared<Hub>) -> u64 { hub.with { h => h.state.load(std.sync.Ordering.SeqCst) } }
+priv fn version_of(state: u64) -> u64 { state & ~CLOSED }
+/// Counts one change and wakes the receivers.
+priv fn publish(hub: Shared<Hub>) {
+    hub.with { h => {
+        let _ = h.state.fetch_add(STEP, std.sync.Ordering.SeqCst)
+        wake(h.readers)
+    } }
+}
+/// Frees the hub once the last handle goes.
+priv fn hub_release(move hub: Shared<Hub>) {
+    hub.release_with { move h => {
+        let Hub { state, senders, receivers, readers, leavers, lift_taken, next_id } = h
+        let _ = (state.into_inner(), senders.into_inner(), receivers.into_inner(), lift_taken.into_inner(), next_id.into_inner())
+        waiters_drop(move readers)
+        waiters_drop(move leavers)
+    } }
+}
+/// Whether it was the last sender.
+priv fn sender_gone(move hub: Shared<Hub>, id: u64) -> bool {
+    let last = hub.with { h => {
+        waiters_leave(h.leavers, id)
+        let last = h.senders.fetch_sub(1, std.sync.Ordering.SeqCst) == 1
+        if last {
+            let _ = h.state.fetch_or(CLOSED, std.sync.Ordering.SeqCst)
+            tell_arms(h)
+            wake(h.readers)
+        }
+        last
+    } }
+    hub_release(move hub)
+    last
+}
+priv fn receiver_gone(move hub: Shared<Hub>, id: u64) {
+    hub.with { h => { waiters_leave(h.readers, id); if h.receivers.fetch_sub(1, std.sync.Ordering.SeqCst) == 1 { tell_arms(h); wake(h.leavers) } } }
+    hub_release(move hub)
+}
+priv fn clone_of<T: std.Clone + std.Portable>(value: Shared<Mutex<T>>) -> T {
+    value.with_mutex { mut v => { let c: T = v.clone(); c } }
+}
+
+/// A queue of one that carries a new value into the lock and the old one out.
+///
+/// Blood refuses to move a generic value into or out of the block a lock runs, because the type might
+/// hold a borrow; a queue's functions take and give it without a block. Rejected: `T: std.Clone`,
+/// which shuts out values that cannot be cloned.
+///
+/// The senders of a watch share one, since making a queue takes several times as long as the rest
+/// of a send. A sender that finds it taken makes its own for that call. Rejected: waiting for it,
+/// which would be a second place where a send can wait.
+priv struct Lift<T> {
+    /// Only keeps the queue open: a queue closes with the handle it was made with.
+    keep: Shared<std.sync.Channel<T>>,
+    into: std.sync.Sink<T>,
+    out: std.sync.Receiver<T>,
+}
+priv fn lift_new<T: ?Discard + std.Portable>() -> Lift<T> {
+    let queue = std.sync.Channel.new<T>(1)
+    let into = queue.sink()
+    let out = queue.with_receiver { r => r.share() }
+    Lift { keep: Shared.new<std.sync.Channel<T>>(move queue), into, out }
+}
+priv fn lift_share<T: ?Discard + std.Portable>(l: Lift<T>) -> Lift<T> { Lift { keep: l.keep.share(), into: l.into.share(), out: l.out.share() } }
+/// The next value that a [[Sender.replace]] left in the lift when it trapped, which it does if the watch is broken.
+/// Only for the last sender: before, the item may be on its way through another one's `replace`. It has to go
+/// before [[lift_release]]. Rejected: a look at the lock before the value goes in, as the lock can break while `replace`
+/// waits for it.
+priv fn lift_left<T: ?Discard + std.Portable>(l: Lift<T>) -> Option<T> {
+    match l.out.try_recv() { .Ok(v) => .Some(v), .Err(_) => .None }
+}
+priv fn lift_release<T: ?Discard + std.Portable>(move l: Lift<T>) {
+    let Lift { keep, into, out } = l
+    std.sync.Sink.release<T>(move into)
+    std.sync.Receiver.release<T>(move out)
+    keep.release_with { move queue => std.sync.Channel.close_drain<T>(move queue) { move v => none_left<T>(move v) } }
+}
+/// Puts `v` in the lock and returns what was there. The caller has the lift to itself.
+priv fn swap_in<T: ?Discard + std.Portable>(value: Shared<Mutex<T>>, l: Lift<T>, move v: T) -> T {
+    handed_over<T>(l.into.try_send(move v))
+    value.with_mutex { mut cur => trade<T>(mut cur, l) }
+    came_back<T>(l.out)
+}
+priv fn trade<T: ?Discard + std.Portable>(mut cur: T, l: Lift<T>) {
+    let next = came_back<T>(l.out)
+    let old = move cur
+    cur = next
+    handed_over<T>(l.into.try_send(move old))
+}
+/// The next three hold what the types cannot say: one call has the queue to itself, so it has room
+/// when it is sent to, an item when it is read, and nothing at the end. Each ends in a call to itself
+/// only because every path has to use the value up; the assert before it never lets that run.
+priv fn handed_over<T: ?Discard + std.Portable>(move r: Result<(), std.sync.SendError<T>>) {
+    match move r {
+        .Ok(_) => (),
+        .Err(e) => { lift_is_ours(false); handed_over<T>(.Err(e)) },
+    }
+}
+priv fn came_back<T: ?Discard + std.Portable>(out: std.sync.Receiver<T>) -> T {
+    match out.try_recv() {
+        .Ok(v) => v,
+        .Err(_) => { lift_is_ours(false); came_back<T>(out) },
+    }
+}
+priv fn none_left<T: ?Discard + std.Portable>(move v: T) { lift_is_ours(false); none_left<T>(move v) }
+priv fn lift_is_ours(held: bool) { assert held }
+
+/// A watch that starts with `init`, which the receiver counts as seen.
+pub fn new<T: ?Discard + std.Portable>(move init: T) -> (Sender<T>, Receiver<T>) {
+    let value = Shared.new_mutex<T>(move init)
+    let hub = Shared.new<Hub>(Hub {
+        state: Atomic.new<u64>(0), senders: Atomic.new<u64>(1), receivers: Atomic.new<u64>(1),
+        readers: waiters_new(), leavers: waiters_new(), lift_taken: Atomic.new<u64>(0), next_id: Atomic.new<u64>(2),
+    })
+    let rx = Receiver { value: value.share(), hub: hub.share(), seen: 0, id: 0 }
+    (Sender { value, hub, lift: lift_new<T>(), id: 1 }, rx)
+}
+/// Sets the value and wakes every receiver. Fails [[myaku.Closed]] if there is no receiver, and the
+/// value stays as it was. It throws the old value away, so for a value that must be used up there is
+/// [[Sender.replace]].
+pub fn Sender.send<T: std.Portable>(tx: Sender<T>, move v: T) fails { myaku.Closed } {
+    // Checked before the change, as Tokio does. A receiver that closes in between is not noticed.
+    if tx.receivers() == 0 { fail myaku.Closed {} }
+    let _ = tx.replace(move v)
+}
+/// Sets the value even with no receiver, wakes every receiver and returns the old value.
+pub fn Sender.replace<T: ?Discard + std.Portable>(tx: Sender<T>, move v: T) -> T {
+    let old = if tx.hub.with({ h => h.lift_taken.swap(1, std.sync.Ordering.Acquire) == 0 }) {
+        let old = swap_in<T>(tx.value, tx.lift, move v)
+        tx.hub.with { h => h.lift_taken.store(0, std.sync.Ordering.Release) }
+        old
+    } else {
+        let own = lift_new<T>()
+        let old = swap_in<T>(tx.value, own, move v)
+        lift_release<T>(move own)
+        old
+    }
+    publish(tx.hub)
+    old
+}
+/// Edits the value in place. Receivers wake only if `f` returns `true`. Returns what `f` returned.
+/// Everyone else waits while `f` runs, and `f` must not use the same watch: that traps.
+pub fn Sender.modify<T: ?Discard + std.Portable>(tx: Sender<T>, f: |mut T| -> bool from { f }) -> bool {
+    let news = Shared.with_mutex(tx.value, f)
+    if news { publish(tx.hub) }
+    news
+}
+/// A clone of the value.
+pub fn Sender.get<T: std.Clone + std.Portable>(tx: Sender<T>) -> T { clone_of<T>(tx.value) }
+/// A new receiver. It counts the value there now as seen.
+pub fn Sender.subscribe<T: ?Discard + std.Portable>(tx: Sender<T>) -> Receiver<T> {
+    tx.hub.with { h => receiver_more(h) }
+    Receiver { value: tx.value.share(), hub: tx.hub.share(), seen: version_of(state_of(tx.hub)), id: handle_id(tx.hub) }
+}
+/// How many receivers there are.
+pub fn Sender.receivers<T: ?Discard + std.Portable>(tx: Sender<T>) -> u64 { tx.hub.with { h => h.receivers.load(std.sync.Ordering.SeqCst) } }
+/// Another sender for the same watch.
+pub fn Sender.share<T: ?Discard + std.Portable>(tx: Sender<T>) -> Sender<T> {
+    tx.hub.with { h => { let _ = h.senders.fetch_add(1, std.sync.Ordering.SeqCst) } }
+    Sender { value: tx.value.share(), hub: tx.hub.share(), lift: lift_share<T>(tx.lift), id: handle_id(tx.hub) }
+}
+/// Gives this sender up. When the last one closes, receivers get [[myaku.Closed]] once they have
+/// seen the last value.
+pub fn Sender.close<T: std.Portable>(move tx: Sender<T>) {
+    let Sender { value, hub, lift, id } = tx
+    if sender_gone(move hub, id) {
+        while move lift_left<T>(lift) is .Some(left) { let _ = left }
+    }
+    lift_release<T>(move lift)
+    Shared.release_mutex<T>(move value)
+}
+/// [[Sender.close]] for a value that must be used up: if this is the last handle of either side, `f`
+/// gets the value. A library cannot throw such a value away for you.
+///
+/// In a watch that a trap broke, `f` does not get the value in it. The last sender's `f` may then get the new value
+/// of a [[Sender.replace]] that trapped, or not: each such call loses its value or leaves it for this one.
+///
+/// ```blood
+/// fn newest(first: Shared<Atomic<u64>>, second: Shared<Atomic<u64>>) -> u64 {
+///     let (tx, rx) = myaku.watch.new<Shared<Atomic<u64>>>(first.share())
+///     Shared.release_atomic<u64>(tx.replace(second.share()))
+///     let mine = rx.with { s => s.share() }
+///     tx.close_with { move s => Shared.release_atomic<u64>(move s) }
+///     rx.close_with { move s => Shared.release_atomic<u64>(move s) }
+///     let n = mine.with { a => a.load(std.sync.Ordering.SeqCst) }
+///     Shared.release_atomic<u64>(move mine)
+///     n
+/// }
+/// ```
+pub fn Sender.close_with<T: ?Discard + std.Portable>(move tx: Sender<T>, f: |move T| -> () from { f }) {
+    let Sender { value, hub, lift, id } = tx
+    if sender_gone(move hub, id) {
+        while move lift_left<T>(lift) is .Some(left) { f(move left) }
+    }
+    lift_release<T>(move lift)
+    Shared.release_mutex_with<T>(move value, f)
+}
+/// Returns once every receiver is closed. In a cancelled scope it fails, also when there is none left.
+pub fn Sender.wait_closed<T: ?Discard + std.Portable>(tx: Sender<T>) needs { std.sys.Poll } fails { std.tasks.Cancelled } {
+    let sel = myaku.Select.new()
+    defer myaku.Select.close(move sel)
+    take_turn()?
+    if tx.receivers() == 0 { return }
+    let a = sel.signal()
+    loop {
+        tx.hub.with { h => enlist(h.leavers, sel, a) }
+        if tx.receivers() == 0 { return }
+        let _ = sel.wait()?
+    }
+}
+/// Binds "there is no receiver" to a signal arm made earlier, which keeps the priority it was made with.
+/// It is ready on every wait while there is none. Bind it once, before the loop: it stays bound until the
+/// select is closed, the arm removed or this sender closed. So keep the sender for as long as you wait on its arm.
+///
+/// Somebody may have subscribed since it fired, so ask [[Sender.receivers]] before giving up. An arm bound in
+/// this way may fire once more after that.
+///
+/// ```blood
+/// fn leave_first(tx: myaku.watch.Sender<u64>, rx: myaku.watch.Receiver<u64>, mut sel: myaku.Select) -> bool needs { std.sys.Poll } fails { std.tasks.Cancelled } {
+///     let unwatched = sel.signal()
+///     let _ = rx.arm(mut sel)
+///     tx.attach_closed(sel, unwatched)
+///     sel.wait()? == unwatched
+/// }
+/// ```
+pub fn Sender.attach_closed<T: ?Discard + std.Portable>(tx: Sender<T>, sel: myaku.Select, a: myaku.Arm) {
+    let alone = Shared.new_atomic<u32>(0)
+    sel.add_state(a, alone)
+    // The select reads the word after this, so what holds already needs no signal.
+    tx.hub.with { h => enlist_arm(h, true, tx.id, sel, a, alone) }
+    Shared.release_atomic<u32>(move alone)
+}
+/// Makes an arm for "there is no receiver" and binds it, as [[Sender.attach_closed]] does.
+///
+/// ```blood
+/// fn count_while_watched(tx: myaku.watch.Sender<u64>, every: std.time.Duration) -> u64 needs { std.sys.Poll } fails { std.tasks.Cancelled } {
+///     let sel = myaku.Select.new()
+///     defer myaku.Select.close(move sel)
+///     let unwatched = tx.arm_closed(mut sel)
+///     let n: u64 = 0
+///     loop {
+///         let fired = sel.wait_until(.Some(myaku.time.Deadline.after(every).ns()))?
+///         if fired == .Some(unwatched) && tx.receivers() == 0 { return n }
+///         n += 1
+///         let _ = tx.replace(n)
+///     }
+/// }
+/// ```
+pub fn Sender.arm_closed<T: ?Discard + std.Portable>(tx: Sender<T>, mut sel: myaku.Select) -> myaku.Arm {
+    let alone = Shared.new_atomic<u32>(0)
+    let a = sel.state(alone)
+    tx.hub.with { h => enlist_arm(h, true, tx.id, sel, a, alone) }
+    Shared.release_atomic<u32>(move alone)
+    a
+}
+
+/// A clone of the value. Does not mark it as seen.
+pub fn Receiver.get<T: std.Clone + std.Portable>(rx: Receiver<T>) -> T { clone_of<T>(rx.value) }
+/// A clone of the value, marked as seen. Tokio's `borrow_and_update`.
+pub fn Receiver.take<T: std.Clone + std.Portable>(mut rx: Receiver<T>) -> T {
+    rx.seen = version_of(state_of(rx.hub))
+    clone_of<T>(rx.value)
+}
+/// Reads the value in place, for large values and for values that cannot be cloned. What `f` returns
+/// must own what it holds, so a watch of `Shared<X>` hands out a second owner with
+/// `rx.with { s => s.share() }`. A failure in `f` passes through.
+///
+/// Senders and other readers wait while `f` runs, so keep it short, and do not use the same watch in
+/// it: that traps. `f` gets `mut` only because the lock below lends it that way: a change made here
+/// wakes nobody.
+pub fn Receiver.with<T: ?Discard + std.Portable, R: ?Discard>(rx: Receiver<T>, f: |mut T| -> R from { f } fails E) -> R fails E {
+    // `fails E` is not only for failures: without it the compiler takes the result for a borrow of `rx`.
+    Shared.with_mutex(rx.value, f)?
+}
+/// Whether the value changed since this receiver last saw it. Fails [[myaku.Closed]] once every sender
+/// is closed and the last value has been seen.
+///
+/// Tokio's fails as soon as the senders are gone, seen or not. Here a loop that polls, or that waits on
+/// an arm, needs only this one call and still gets the last value.
+pub fn Receiver.has_changed<T: ?Discard + std.Portable>(rx: Receiver<T>) -> bool fails { myaku.Closed } {
+    let state = state_of(rx.hub)
+    if version_of(state) != rx.seen { return true }
+    if state & CLOSED != 0 { fail myaku.Closed {} }
+    false
+}
+/// Counts the value there now as not seen, so the next [[Receiver.changed]] returns at once. For a receiver
+/// that starts with a value it still has to act on. An arm that is bound already does not fire for it: call
+/// this before [[Receiver.arm]].
+///
+/// ```blood
+/// fn apply_all(tx: myaku.watch.Sender<str>, mut applied: Vec<str>) needs { std.sys.Poll } fails { std.tasks.Cancelled } {
+///     let rx = tx.subscribe()
+///     defer myaku.watch.Receiver.close<str>(move rx)
+///     // The settings there now are news to this receiver too.
+///     rx.mark_changed()
+///     loop {
+///         rx.changed() catch { myaku.Closed { .. } => return, _ => ? }
+///         applied.push(rx.get())
+///     }
+/// }
+/// ```
+pub fn Receiver.mark_changed<T: ?Discard + std.Portable>(mut rx: Receiver<T>) { rx.seen = UNSEEN }
+/// Counts the value there now as seen, without reading it.
+///
+/// ```blood
+/// fn ignore_until_now(mut rx: myaku.watch.Receiver<str>) { rx.mark_unchanged() }
+/// ```
+pub fn Receiver.mark_unchanged<T: ?Discard + std.Portable>(mut rx: Receiver<T>) { rx.seen = version_of(state_of(rx.hub)) }
+/// Waits for a value this receiver has not seen, and marks it as seen. Read it with [[Receiver.get]].
+/// Several changes since the last look count as one.
+///
+/// A reader that looks while a send is still under way can get the new value a moment before it is
+/// counted, and then hears of it once more. A change is never missed.
+///
+/// In a cancelled scope it fails even if there is an unseen value, which stays unseen. So a receiver
+/// that never catches up with its senders still hears of a deadline.
+pub fn Receiver.changed<T: ?Discard + std.Portable>(mut rx: Receiver<T>) needs { std.sys.Poll } fails { myaku.Closed, std.tasks.Cancelled } {
+    let sel = myaku.Select.new()
+    defer myaku.Select.close(move sel)
+    let a = sel.signal()
+    next_change<T>(mut rx, mut sel, a)?
+}
+/// Waits until `pred` holds for the value, starting with the one there now, and returns a clone of it
+/// marked as seen. Each value that is looked at is cloned, because `pred` cannot be called from inside
+/// the lock. In a cancelled scope it fails, also when the value would do.
+pub fn Receiver.wait_for<T: std.Clone + std.Portable>(mut rx: Receiver<T>, pred: T -> bool) -> T needs { std.sys.Poll } fails { myaku.Closed, std.tasks.Cancelled } {
+    let sel = myaku.Select.new()
+    defer myaku.Select.close(move sel)
+    let a = sel.signal()
+    take_turn()?
+    loop {
+        let v = rx.take()
+        if pred(v) { return v }
+        next_change<T>(mut rx, mut sel, a)?
+    }
+}
+/// Another receiver that has seen what this one has.
+pub fn Receiver.share<T: ?Discard + std.Portable>(rx: Receiver<T>) -> Receiver<T> {
+    rx.hub.with { h => receiver_more(h) }
+    Receiver { value: rx.value.share(), hub: rx.hub.share(), seen: rx.seen, id: handle_id(rx.hub) }
+}
+/// Gives this receiver up.
+pub fn Receiver.close<T: std.Portable>(move rx: Receiver<T>) {
+    let Receiver { value, hub, seen, id } = rx
+    let _ = seen
+    receiver_gone(move hub, id)
+    Shared.release_mutex<T>(move value)
+}
+/// [[Receiver.close]] for a value that must be used up: if this is the last handle of either side,
+/// `f` gets the value.
+pub fn Receiver.close_with<T: ?Discard + std.Portable>(move rx: Receiver<T>, f: |move T| -> () from { f }) {
+    let Receiver { value, hub, seen, id } = rx
+    let _ = seen
+    receiver_gone(move hub, id)
+    Shared.release_mutex_with<T>(move value, f)
+}
+/// Binds "changed, or closed" to a signal arm made earlier, which keeps the priority it was made with.
+/// It stays bound until the select is closed, the arm removed or this receiver closed, so keep the receiver for as
+/// long as you wait on its arm. It fires at once if there is something this receiver has not seen. A change fires it once. Closed lasts: once every sender is closed the
+/// arm is ready on every wait, so a loop that goes on after that turns it off.
+///
+/// Bind an arm once, before the loop, not on every turn: each call adds a binding, every send goes
+/// through all of them, and they end only with the arm. To pause an arm use [[myaku.Select.enable]].
+pub fn Receiver.attach<T: ?Discard + std.Portable>(rx: Receiver<T>, sel: myaku.Select, a: myaku.Arm) {
+    // Rejected: a second call that replaces the first. std cannot tell whether two signals belong to the
+    // same arm, so the list would have to be keyed by a select, which has no name of its own.
+    let closed = Shared.new_atomic<u32>(0)
+    sel.add_state(a, closed)
+    rx.hub.with { h => enlist_arm(h, false, rx.id, sel, a, closed) }
+    Shared.release_atomic<u32>(move closed)
+    if version_of(state_of(rx.hub)) == rx.seen { return }
+    if sel.signal_of(a) is .Some(sig) {
+        let _ = sig.signal()
+        std.sync.InboxSignal.release(move sig)
+    }
+}
+/// Makes an arm for "changed, or closed" and binds it. When it fires, read until
+/// [[Receiver.has_changed]] answers `false` or fails: several changes fire the arm once. After the close it is
+/// ready on every wait.
+///
+/// ```blood
+/// fn last_value(mut rx: myaku.watch.Receiver<u64>, mut sel: myaku.Select) -> u64 needs { std.sys.Poll } fails { std.tasks.Cancelled } {
+///     let news = rx.arm(mut sel)
+///     let last = rx.get()
+///     loop {
+///         if sel.wait()? != news { continue }
+///         let open = try { while rx.has_changed()? { last = rx.take() } }
+///         if open is .Err(_) { return last }
+///     }
+/// }
+/// ```
+pub fn Receiver.arm<T: ?Discard + std.Portable>(rx: Receiver<T>, mut sel: myaku.Select) -> myaku.Arm {
+    let a = sel.signal()
+    rx.attach(sel, a)
+    a
+}
+
+/// Fails if the scope is cancelled, and now and then lets other tasks run. Every wait starts with it,
+/// before it looks whether it is ready: a wait that is ready each time never parks, so nothing else
+/// would stop a loop over it or give another task a turn. Tokio's waits spend a budget for the same
+/// reason.
+///
+/// Rejected: a wait of no time on a select. On threads in a process with one core it lets no other task run, not
+/// even the one that ends a deadline.
+priv fn take_turn() fails { std.tasks.Cancelled } { std.tasks.checkpoint()? }
+/// [[Receiver.changed]] on a select the caller made, with its signal arm `a`.
+priv fn next_change<T: ?Discard + std.Portable>(mut rx: Receiver<T>, mut sel: myaku.Select, a: myaku.Arm) needs { std.sys.Poll } fails { myaku.Closed, std.tasks.Cancelled } {
+    take_turn()?
+    if see_change<T>(mut rx)? { return }
+    loop {
+        rx.hub.with { h => enlist(h.readers, sel, a) }
+        if see_change<T>(mut rx)? { return }
+        let _ = sel.wait()?
+    }
+}
+/// [[Receiver.has_changed]], and marks the change as seen.
+priv fn see_change<T: ?Discard + std.Portable>(mut rx: Receiver<T>) -> bool fails { myaku.Closed } {
+    let state = state_of(rx.hub)
+    if version_of(state) != rx.seen {
+        rx.seen = version_of(state)
+        return true
+    }
+    if state & CLOSED != 0 { fail myaku.Closed {} }
+    false
+}

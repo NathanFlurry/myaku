@@ -1,0 +1,962 @@
+/// Translated from tests/macros_select.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 48 tests: 43 translated, 5 dropped. A `select!` is a `Select` with one
+/// arm for each branch, in the same order. `biased;` is `wait`, and the plain form is `wait_random` with
+/// a fixed seed. A oneshot is a queue with one slot.
+///
+/// - `, if cond` is `enable`. A pattern that does not match turns its arm off.
+/// - `else` runs when no branch is on. A select has no such arm: the caller looks before it waits.
+/// - `#[cfg(any())]` has no counterpart for a statement. A branch it takes out becomes an arm that is
+///   made and removed before the wait, which asks more of `Select` than the source does.
+/// - A branch here waits and never runs code, so work behind a branch is a task that answers.
+///
+/// Dropped:
+/// - struct_size_1, struct_size_2, struct_size_3,
+///   cfg_disabled_branch_has_no_future_or_output_storage: they measure the future the macro builds. There
+///   are no future values here.
+/// - cfg_disabled_branch_forms_do_not_resolve: names inside a branch that is compiled out may be
+///   missing. That is a rule of the macro's grammar.
+namespace myaku_tokio_tests
+
+/// An assert in a call of its own. Written beside a value that must be closed, an `assert` is a way out
+/// that does not close it, and outside a test the compiler refuses that.
+priv fn select_check(ok: bool) { assert ok }
+
+/// The arm that wins, by priority. A cancelled wait fails the test.
+priv fn select_next(mut sel: myaku.Select) -> myaku.Arm needs { std.sys.Poll } {
+    sel.wait() catch { std.tasks.Cancelled { .. } => { assert false; sel.signal() } }
+}
+
+priv fn select_random(mut sel: myaku.Select, mut seed: u64) -> myaku.Arm needs { std.sys.Poll } {
+    sel.wait_random(mut seed) catch { std.tasks.Cancelled { .. } => { assert false; sel.signal() } }
+}
+/// Whether no arm that is on is ready now. With every arm off or cut this is what `else` asks.
+priv fn select_is_silent(mut sel: myaku.Select) -> bool needs { std.sys.Poll } {
+    let hit = sel.wait_until(.Some(0)) catch { std.tasks.Cancelled { .. } => return false }
+    hit is .None
+}
+priv fn select_fire(sel: myaku.Select, a: myaku.Arm) {
+    let .Some(handle) = sel.signal_of(a) else { assert false; return }
+    select_check(handle.signal())
+    std.sync.InboxSignal.release(move handle)
+}
+/// Long enough for another task to run until it waits. A check after it can miss a wake that came too
+/// early; it cannot fail a run that is right.
+priv fn select_settle() needs { std.tasks.Tasks } { let _ = try std.tasks.sleep(std.time.millis(5)) }
+
+/// The branches of one `select!`, each a queue of numbers. `async { 1 }` is a queue that already holds
+/// 1, and `pending()` is a queue nobody sends to.
+priv linear struct Branches {
+    sel: myaku.Select,
+    queues: Vec<std.sync.Channel<u64>>,
+    arms: Vec<myaku.RecvArm<u64>>,
+}
+
+priv fn Branches.new() -> Branches {
+    Branches {
+        sel: myaku.Select.new(),
+        queues: Vec.new_linear<std.sync.Channel<u64>>(),
+        arms: Vec.new_linear<myaku.RecvArm<u64>>(),
+    }
+}
+/// Adds a branch and returns its arm.
+priv fn Branches.pending(mut b: Branches) -> myaku.Arm {
+    let q = std.sync.Channel.new<u64>(1)
+    let r = q.with_receiver { rx => b.sel.recv<u64>(rx) }
+    let arm = r.arm()
+    b.queues.push_linear(move q)
+    b.arms.push_linear(move r)
+    arm
+}
+priv fn Branches.ready(mut b: Branches, v: u64) -> myaku.Arm {
+    let arm = b.pending()
+    select_check(b.queues[b.queues.len() - 1].try_send(v) is .Ok(_))
+    arm
+}
+/// `#[cfg(any())]` on a branch that would be ready: the arm is made and removed again, so it must leave
+/// no trace in what the select does.
+priv fn Branches.cut(mut b: Branches, v: u64) {
+    let q = std.sync.Channel.new<u64>(1)
+    select_check(q.try_send(v) is .Ok(_))
+    let r = q.with_receiver { rx => b.sel.recv<u64>(rx) }
+    select_check(b.sel.drop_recv<u64>(move r) is .None)
+    std.sync.Channel.release(move q)
+}
+/// The value of the branch that owns `hit`.
+priv fn Branches.take(mut b: Branches, hit: myaku.Arm) -> Option<u64> {
+    for i in 0..b.arms.len() {
+        if b.arms[i].arm() == hit { return b.sel.take<u64>(b.arms[i]).ok() }
+    }
+    b.sel.unhandled(hit)
+    .None
+}
+/// `select! { biased; .. }`: the value of the first ready branch.
+priv fn Branches.biased(mut b: Branches) -> Option<u64> needs { std.sys.Poll } {
+    let hit = select_next(mut b.sel)
+    b.take(hit)
+}
+/// `select! { .. }`: a random start, then arm order.
+priv fn Branches.random_arm(mut b: Branches, mut seed: u64) -> myaku.Arm needs { std.sys.Poll } { select_random(mut b.sel, mut seed) }
+priv fn Branches.random(mut b: Branches, mut seed: u64) -> Option<u64> needs { std.sys.Poll } {
+    let hit = b.random_arm(mut seed)
+    b.take(hit)
+}
+priv fn Branches.is_silent(mut b: Branches) -> bool needs { std.sys.Poll } { select_is_silent(mut b.sel) }
+/// `else => v`, for a select whose branches may all be off.
+priv fn Branches.biased_or_else(mut b: Branches, v: u64) -> u64 needs { std.sys.Poll } {
+    if b.is_silent() { v } else { b.biased() ?? v }
+}
+priv fn Branches.or_else(mut b: Branches, mut seed: u64, v: u64) -> u64 needs { std.sys.Poll } {
+    if b.is_silent() { v } else { b.random(mut seed) ?? v }
+}
+priv fn Branches.close(move b: Branches) needs { std.sys.Poll } {
+    let Branches { sel, queues, arms } = b
+    for r in move arms { let _ = sel.drop_recv<u64>(move r) }
+    sel.close()
+    for q in move queues { std.sync.Channel.release(move q) }
+}
+
+priv fn select_answer(q: std.sync.Channel<u64>, v: u64) { assert q.try_send(v) is .Ok(_) }
+/// A select of one branch over a queue that others hold too.
+priv fn select_first_of(q: std.sync.Channel<u64>) -> u64 needs { std.sys.Poll } {
+    let sel = myaku.Select.new()
+    let r = q.with_receiver { rx => sel.recv<u64>(rx) }
+    select_check(select_next(mut sel) == r.arm())
+    let got = sel.take<u64>(r).ok() ?? 0
+    let _ = sel.drop_recv<u64>(move r)
+    sel.close()
+    got
+}
+/// Takes the text and lets it go.
+priv fn select_use_up(move s: str) -> u64 { s.len() }
+priv fn select_require_mutable(mut v: u64) { let _ = v }
+
+/// `select! { Some(_) = f => .., ret = rx => ret }`.
+priv fn select_skipping_none(f: std.sync.Channel<Option<u64>>, rx: std.sync.Channel<u64>) -> u64 needs { std.sys.Poll } {
+    let sel = myaku.Select.new()
+    let maybe = f.with_receiver { r => sel.recv<Option<u64>>(r) }
+    let ret = rx.with_receiver { r => sel.recv<u64>(r) }
+    let out: u64 = 0
+    loop {
+        let hit = select_next(mut sel)
+        if hit == ret.arm() { out = sel.take<u64>(ret).ok() ?? 0; break }
+        if sel.take<Option<u64>>(maybe) is .Ok(got) && got is .Some(v) { out = 100 + v; break }
+        sel.enable(hit, false)
+    }
+    let _ = sel.drop_recv<Option<u64>>(move maybe)
+    let _ = sel.drop_recv<u64>(move ret)
+    sel.close()
+    out
+}
+/// `select! { _ = f, if false => unreachable!(), v = rx => v }`.
+priv fn select_second_only(f: std.sync.Channel<u64>, rx: std.sync.Channel<u64>) -> u64 needs { std.sys.Poll } {
+    let sel = myaku.Select.new()
+    let off = f.with_receiver { r => sel.recv<u64>(r) }
+    let on = rx.with_receiver { r => sel.recv<u64>(r) }
+    sel.enable(off.arm(), false)
+    select_check(select_next(mut sel) == on.arm())
+    let got = sel.take<u64>(on).ok() ?? 0
+    let _ = sel.drop_recv<u64>(move off)
+    let _ = sel.drop_recv<u64>(move on)
+    sel.close()
+    got
+}
+/// Both values, whichever comes first, with each branch off once it has given its own.
+priv fn select_both(rx1: std.sync.Channel<u64>, rx2: std.sync.Channel<u64>, turns: Atomic<u64>) -> (u64, u64) needs { std.sys.Poll } {
+    let sel = myaku.Select.new()
+    let r1 = rx1.with_receiver { r => sel.recv<u64>(r) }
+    let r2 = rx2.with_receiver { r => sel.recv<u64>(r) }
+    let a: Option<u64> = .None
+    let b: Option<u64> = .None
+    while a is .None || b is .None {
+        sel.enable(r1.arm(), a is .None)
+        sel.enable(r2.arm(), b is .None)
+        if select_next(mut sel) == r1.arm() { a = sel.take<u64>(r1).ok() } else { b = sel.take<u64>(r2).ok() }
+        let _ = turns.fetch_add(1, std.sync.Ordering.SeqCst)
+    }
+    let _ = sel.drop_recv<u64>(move r1)
+    let _ = sel.drop_recv<u64>(move r2)
+    sel.close()
+    (a ?? 0, b ?? 0)
+}
+/// 1: an arm won. 2: the wait was cancelled and the body went on. 3: the scope timed out.
+priv fn select_with_all_cut() -> u64 needs { std.tasks.Tasks, std.sys.Poll } {
+    let r = try {
+        with_timeout(std.time.millis(20)) {
+            let b = Branches.new()
+            b.cut(1)
+            let hit = try b.sel.wait()
+            b.close()
+            if hit is .Ok(_) { 1u64 } else { 2u64 }
+        }
+    }
+    match r { .Ok(v) => v, .Err(_) => 3 }
+}
+/// Two random picks among ten branches that are always ready.
+priv fn select_0_to_9(seed: u64) -> Vec<u32> needs { std.sys.Poll } {
+    let sel = myaku.Select.new()
+    for _ in 0..10 { let t = sel.timer(); sel.set_timer(t, 1) }
+    let s = seed
+    let out: Vec<u32> = []
+    for _ in 0..2 { out.push(select_random(mut sel, mut s).index()) }
+    sel.close()
+    out
+}
+/// 256 picks of three ready branches, by value. With `cut`, three more branches are made and removed
+/// between them.
+priv fn select_sequence(seed: u64, cut: bool) -> Vec<u64> needs { std.sys.Poll } {
+    let s = seed
+    let out: Vec<u64> = []
+    for _ in 0..256 {
+        let b = Branches.new()
+        for v in 0..3 {
+            if cut { b.cut(10 + v) }
+            let _ = b.ready(v)
+        }
+        out.push(b.random(mut s) ?? 99)
+        b.close()
+    }
+    out
+}
+@derive(Copy) priv struct SelectNotAWait { ready: bool }
+priv fn SelectNotAWait.arm(n: SelectNotAWait, mut sel: myaku.Select) -> myaku.Arm {
+    let a = sel.signal()
+    if n.ready { select_fire(sel, a) }
+    a
+}
+priv fn select_arm_of_released_queue(mut sel: myaku.Select) -> myaku.RecvArm<u64> {
+    let q = std.sync.Channel.new<u64>(1)
+    select_check(q.try_send(7) is .Ok(_))
+    let r = q.with_receiver { rx => sel.recv<u64>(rx) }
+    std.sync.Channel.release(move q)
+    r
+}
+
+// macros_select.rs: sync_one_lit_expr_comma
+test "macros_select: sync_one_lit_expr_comma" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let b = Branches.new()
+        let _ = b.ready(1)
+        assert b.biased() == .Some(1)
+        b.close()
+    }
+}
+
+// macros_select.rs: no_branch_else_only. A select with no branch that is on takes `else`.
+test "macros_select: no_branch_else_only" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let b = Branches.new()
+        let seed: u64 = 1
+        assert b.or_else(mut seed, 1) == 1
+        b.close()
+    }
+}
+
+// macros_select.rs: no_branch_else_only_biased
+test "macros_select: no_branch_else_only_biased" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let b = Branches.new()
+        assert b.biased_or_else(1) == 1
+        b.close()
+    }
+}
+
+// macros_select.rs: nested_one. The inner select runs in the handler of the outer one.
+test "macros_select: nested_one" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let outer = Branches.new()
+        let _ = outer.ready(1)
+        let foo = outer.biased() ?? 0
+        let inner = Branches.new()
+        let _ = inner.ready(foo)
+        assert inner.biased() == .Some(1)
+        inner.close()
+        outer.close()
+    }
+}
+
+// macros_select.rs: sync_one_lit_expr_no_comma. The source differs from the first test only in a comma;
+// this one uses the random wait instead.
+test "macros_select: sync_one_lit_expr_no_comma" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let b = Branches.new()
+        let _ = b.ready(1)
+        let seed: u64 = 0
+        assert b.random(mut seed) == .Some(1)
+        b.close()
+    }
+}
+
+// macros_select.rs: sync_one_lit_expr_block
+test "macros_select: sync_one_lit_expr_block" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let b = Branches.new()
+        let _ = b.ready(1)
+        let foo = { b.biased() }
+        assert foo == .Some(1)
+        b.close()
+    }
+}
+
+// macros_select.rs: sync_one_await. The branch is a call that runs elsewhere and answers: here a task.
+test "macros_select: sync_one_await" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let q = std.sync.Channel.new<u64>(1)
+        let foo = scope {
+            let t = fork { select_answer(q, 1) }
+            let got = select_first_of(q)
+            t.join_ok()
+            got
+        }
+        assert foo == 1
+        std.sync.Channel.release(move q)
+    }
+}
+
+// macros_select.rs: sync_one_ident. The work is started before the select, which finds it done.
+test "macros_select: sync_one_ident" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let q = std.sync.Channel.new<u64>(1)
+        let foo = scope {
+            let one = fork { select_answer(q, 1) }
+            one.join_ok()
+            select_first_of(q)
+        }
+        assert foo == 1
+        std.sync.Channel.release(move q)
+    }
+}
+
+// macros_select.rs: sync_two. The source counts how many branches ran. An arm never runs code; what must
+// hold is that one wait takes one value.
+test "macros_select: sync_two" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for start in 0..8 {
+            let b = Branches.new()
+            let _ = b.ready(1)
+            let _ = b.ready(2)
+            let seed: u64 = start
+            let res = b.random(mut seed)
+            assert res == .Some(1) || res == .Some(2)
+            // The branch that lost has not run: its value is still there, and nothing else is.
+            let other = b.random(mut seed)
+            assert other == if res == .Some(1) { .Some(2) } else { .Some(1) }
+            assert b.is_silent()
+            b.close()
+        }
+    }
+}
+
+// macros_select.rs: drop_in_fut. The work behind a branch owns a value and gives it up before it
+// answers.
+test "macros_select: drop_in_fut" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let q = std.sync.Channel.new<u64>(1)
+        let res = scope {
+            let t = fork {
+                let s = "hello, a text too long to be stored in place"
+                let v = select_use_up(move s)
+                select_answer(q, if v > 5 { 1 } else { 0 })
+            }
+            let got = select_first_of(q)
+            t.join_ok()
+            got
+        }
+        assert res == 1
+        std.sync.Channel.release(move q)
+    }
+}
+
+// macros_select.rs: one_ready
+test "macros_select: one_ready" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let b = Branches.new()
+        let rx1 = b.ready(1)
+        let _ = b.pending()
+        let hit = select_next(mut b.sel)
+        assert hit == rx1
+        assert b.take(hit) == .Some(1)
+        b.close()
+    }
+}
+
+// macros_select.rs: select_streams
+test "macros_select: select_streams" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let q1 = std.sync.Channel.new<u64>(0)
+        let q2 = std.sync.Channel.new<u64>(0)
+        let msgs: Vec<u64> = []
+        scope {
+            let t = fork {
+                let _ = q2.send(1)
+                std.tasks.fiber_yield()
+                let _ = q1.send(2)
+                std.tasks.fiber_yield()
+                let _ = q2.send(3)
+                std.tasks.fiber_yield()
+                q1.close()
+                q2.close()
+            }
+            let sel = myaku.Select.new()
+            let rx1 = q1.with_receiver { rx => sel.recv<u64>(rx) }
+            let rx2 = q2.with_receiver { rx => sel.recv<u64>(rx) }
+            let open: u64 = 2
+            let seed: u64 = 3
+            // A branch whose pattern does not match is off for good; `else` is no branch left.
+            while open > 0 {
+                let hit = sel.wait_random(mut seed) catch { std.tasks.Cancelled { .. } => { assert false; break } }
+                let got = if hit == rx1.arm() { sel.take<u64>(rx1) } else { sel.take<u64>(rx2) }
+                match got {
+                    .Ok(x) => msgs.push(x),
+                    .Err(e) => {
+                        assert e == std.sync.TryRecvError.Closed
+                        sel.enable(hit, false)
+                        open -= 1
+                    },
+                }
+            }
+            let _ = sel.drop_recv<u64>(move rx1)
+            let _ = sel.drop_recv<u64>(move rx2)
+            sel.close()
+            t.join_ok()
+        }
+        msgs.sort()
+        assert msgs == [1, 2, 3]
+        std.sync.Channel.release(move q1)
+        std.sync.Channel.release(move q2)
+    }
+}
+
+// macros_select.rs: move_uncompleted_futures. The handler goes on to use the branch that lost.
+test "macros_select: move_uncompleted_futures" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for start in 0..4 {
+            let b = Branches.new()
+            let rx1 = b.ready(1)
+            let rx2 = b.ready(2)
+            let seed: u64 = start
+            let hit = b.random_arm(mut seed)
+            if hit == rx1 {
+                assert b.take(rx1) == .Some(1)
+                assert b.take(rx2) == .Some(2)
+            } else {
+                assert hit == rx2
+                assert b.take(rx2) == .Some(2)
+                assert b.take(rx1) == .Some(1)
+            }
+            b.close()
+        }
+    }
+}
+
+// macros_select.rs: nested
+test "macros_select: nested" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let outer = Branches.new()
+        let _ = outer.ready(1)
+        let inner = Branches.new()
+        let _ = inner.ready(2)
+        let res = (outer.biased() ?? 0) + (inner.biased() ?? 0)
+        assert res == 3
+        inner.close()
+        outer.close()
+    }
+}
+
+// macros_select.rs: mutable_borrowing_future_with_same_borrow_in_block. An arm holds no code, so it
+// cannot hold a borrow: both handlers may change the same local.
+test "macros_select: mutable_borrowing_future_with_same_borrow_in_block" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for start in 0..8 {
+            let value: u64 = 234
+            let b = Branches.new()
+            let lends = b.ready(0)
+            let noop = b.ready(0)
+            let seed: u64 = start
+            let hit = b.random_arm(mut seed)
+            if hit == lends { select_require_mutable(mut value) } else if hit == noop { value += 5 }
+            assert value == if hit == lends { 234 } else { 239 }
+            b.close()
+        }
+    }
+}
+
+// macros_select.rs: mutable_borrowing_future_with_same_borrow_in_block_and_else
+test "macros_select: mutable_borrowing_future_with_same_borrow_in_block_and_else" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for start in 0..9 {
+            let value: u64 = 234
+            let b = Branches.new()
+            let lends = b.ready(0)
+            let noop = b.ready(0)
+            // Every third round both branches are off, which is `else`.
+            let on = start % 3 != 0
+            b.sel.enable(lends, on)
+            b.sel.enable(noop, on)
+            if on {
+                let seed: u64 = start
+                let hit = b.random_arm(mut seed)
+                if hit == lends { select_require_mutable(mut value) } else { value += 5 }
+                assert value == 234 || value == 239
+            } else {
+                assert b.is_silent()
+                value += 27
+                assert value == 261
+            }
+            b.close()
+        }
+    }
+}
+
+// macros_select.rs: future_panics_after_poll. A branch whose value does not match its pattern is off for
+// the rest of this select.
+test "macros_select: future_panics_after_poll" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let f = std.sync.Channel.new<Option<u64>>(1)
+        let rx = std.sync.Channel.new<u64>(1)
+        let done = Atomic.new<u64>(0)
+        assert f.try_send(.None) is .Ok(_)
+        scope {
+            let t = fork { done.store(select_skipping_none(f, rx), std.sync.Ordering.SeqCst) }
+            select_settle()
+            assert done.load(std.sync.Ordering.SeqCst) == 0
+            // `f` is not asked again: what arrives on it now stays there.
+            assert f.try_send(.Some(9)) is .Ok(_)
+            select_settle()
+            assert done.load(std.sync.Ordering.SeqCst) == 0
+            assert rx.try_send(1) is .Ok(_)
+            t.join_ok()
+        }
+        assert done.load(std.sync.Ordering.SeqCst) == 1
+        assert f.try_recv() is .Ok(left) && left == .Some(9)
+        std.sync.Channel.release(move f)
+        std.sync.Channel.release(move rx)
+    }
+}
+
+// macros_select.rs: disable_with_if. The first branch is ready the whole time, but off.
+test "macros_select: disable_with_if" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let f = std.sync.Channel.new<u64>(1)
+        let rx = std.sync.Channel.new<u64>(1)
+        let done = Atomic.new<u64>(0)
+        assert f.try_send(9) is .Ok(_)
+        scope {
+            let t = fork { done.store(select_second_only(f, rx), std.sync.Ordering.SeqCst) }
+            select_settle()
+            assert done.load(std.sync.Ordering.SeqCst) == 0
+            assert rx.try_send(1) is .Ok(_)
+            t.join_ok()
+        }
+        assert done.load(std.sync.Ordering.SeqCst) == 1
+        assert f.len() == 1
+        std.sync.Channel.release(move f)
+        std.sync.Channel.release(move rx)
+    }
+}
+
+// macros_select.rs: join_with_select
+test "macros_select: join_with_select" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let rx1 = std.sync.Channel.new<u64>(1)
+        let rx2 = std.sync.Channel.new<u64>(1)
+        let turns = Atomic.new<u64>(0)
+        scope {
+            let t = fork { select_both(rx1, rx2, turns) }
+            select_settle()
+            assert turns.load(std.sync.Ordering.SeqCst) == 0
+            assert rx1.try_send(123) is .Ok(_)
+            select_settle()
+            assert turns.load(std.sync.Ordering.SeqCst) <= 1
+            assert rx2.try_send(456) is .Ok(_)
+            assert t.join_ok() == (123, 456)
+        }
+        assert turns.load(std.sync.Ordering.SeqCst) == 2
+        std.sync.Channel.release(move rx1)
+        std.sync.Channel.release(move rx2)
+    }
+}
+
+// macros_select.rs: use_future_in_if_condition
+test "macros_select: use_future_in_if_condition" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let sel = myaku.Select.new()
+        let slept = sel.timer()
+        let ready = sel.signal()
+        // Due already, so only the guard keeps it from winning.
+        sel.set_timer(slept, 1)
+        sel.enable(slept, false)
+        for start in 0..8 {
+            select_fire(sel, ready)
+            let seed: u64 = start
+            let hit = sel.wait_random(mut seed) catch { std.tasks.Cancelled { .. } => { assert false; slept } }
+            assert hit == ready
+        }
+        sel.close()
+    }
+}
+
+// macros_select.rs: use_future_in_if_condition_biased
+test "macros_select: use_future_in_if_condition_biased" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let sel = myaku.Select.new()
+        let slept = sel.timer()
+        let ready = sel.signal()
+        // Due already, so only the guard keeps it from winning.
+        sel.set_timer(slept, 1)
+        sel.enable(slept, false)
+        select_fire(sel, ready)
+        assert select_next(mut sel) == ready
+        sel.close()
+    }
+}
+
+// macros_select.rs: many_branches. 64 branches, with three more that are cut.
+test "macros_select: many_branches" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let b = Branches.new()
+        b.cut(0)
+        let arms: Vec<myaku.Arm> = [b.ready(1), b.ready(1)]
+        b.cut(0)
+        while arms.len() < 64 { arms.push(b.ready(1)) }
+        b.cut(0)
+        let seed: u64 = 64
+        let hit = b.random_arm(mut seed)
+        assert arms.contains(hit)
+        assert b.take(hit) == .Some(1)
+        // One more turn for each of the others, and then every branch is used up.
+        for _ in 1..64 { assert b.random(mut seed) == .Some(1) }
+        assert b.is_silent()
+        b.close()
+    }
+}
+
+// macros_select.rs: never_branch_no_warnings
+test "macros_select: never_branch_no_warnings" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let b = Branches.new()
+        let _ = b.pending()
+        let _ = b.ready(1)
+        assert b.biased() == .Some(1)
+        b.close()
+    }
+}
+
+// macros_select.rs: mut_on_left_hand_side. The value a branch gives is the handler's to change.
+test "macros_select: mut_on_left_hand_side" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let b = Branches.new()
+        let ok = b.ready(1)
+        let a = b.take(select_next(mut b.sel)) ?? 0
+        a += 1
+        assert a == 2
+        assert b.take(ok) is .None
+        b.close()
+    }
+}
+
+// macros_select.rs: biased_one_not_ready
+test "macros_select: biased_one_not_ready" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let b = Branches.new()
+        let _ = b.pending()
+        let rx2 = b.ready(2)
+        let _ = b.ready(3)
+        let hit = select_next(mut b.sel)
+        assert hit == rx2
+        assert b.take(hit) == .Some(2)
+        b.close()
+    }
+}
+
+// macros_select.rs: biased_eventually_ready
+test "macros_select: biased_eventually_ready" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let sel = myaku.Select.new()
+        let two = sel.signal()
+        let three = sel.signal()
+        let one = sel.signal()
+        select_fire(sel, one)
+        let count: u64 = 0
+        while count < 3 {
+            sel.enable(two, count < 2)
+            sel.enable(three, count < 3)
+            sel.enable(one, count < 1)
+            let hit = select_next(mut sel)
+            count += 1
+            if hit == two {
+                assert count == 2
+            } else if hit == three {
+                assert count == 3
+            } else {
+                assert hit == one && count == 1
+                // `two` and `three` were not ready on the first turn. Both are now, the later one first.
+                select_fire(sel, three)
+                select_fire(sel, two)
+            }
+        }
+        assert count == 3
+        sel.close()
+    }
+}
+
+// macros_select.rs: mut_ref_patterns. The value is moved out of the queue, so the handler owns it and
+// may change it.
+test "macros_select: mut_ref_patterns" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let q = std.sync.Channel.new<Option<str>>(1)
+        let sel = myaku.Select.new()
+        let r = q.with_receiver { rx => sel.recv<Option<str>>(rx) }
+        for _ in 0..4 {
+            assert q.try_send(.Some("1")) is .Ok(_)
+            assert select_next(mut sel) == r.arm()
+            let .Ok(got) = sel.take<Option<str>>(r) else { assert false; break }
+            let .Some(foo) = got else { assert false; break }
+            assert foo == "1"
+            foo = "2"
+            assert foo == "2"
+        }
+        let _ = sel.drop_recv<Option<str>>(move r)
+        sel.close()
+        std.sync.Channel.release(move q)
+    }
+}
+
+// macros_select.rs: cfg_branches_before_between_and_after_enabled_branches
+test "macros_select: cfg_branches_before_between_and_after_enabled_branches" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let b = Branches.new()
+        b.cut(0)
+        let off = b.ready(1)
+        b.sel.enable(off, false)
+        b.cut(0)
+        let _ = b.ready(2)
+        b.cut(0)
+        assert b.biased() == .Some(2)
+        b.close()
+    }
+}
+
+// macros_select.rs: cfg_compound_predicates_and_survivor_orders
+test "macros_select: cfg_compound_predicates_and_survivor_orders" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let included = Branches.new()
+        let _ = included.ready(1)
+        let _ = included.pending()
+        assert included.biased() == .Some(1)
+        included.close()
+        let excluded = Branches.new()
+        let _ = excluded.ready(2)
+        excluded.cut(3)
+        assert excluded.biased() == .Some(2)
+        assert excluded.is_silent()
+        excluded.close()
+    }
+}
+
+// macros_select.rs: cfg_true_branch_preserves_precondition_semantics
+test "macros_select: cfg_true_branch_preserves_precondition_semantics" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let b = Branches.new()
+        let constructions: u64 = 0
+        let arm = { constructions += 1; b.ready(0) }
+        b.sel.enable(arm, false)
+        assert b.biased_or_else(1) == 1
+        assert constructions == 1
+        // The branch was made once and kept its value while it was off.
+        b.sel.enable(arm, true)
+        assert b.biased() == .Some(0)
+        b.close()
+    }
+}
+
+// macros_select.rs: cfg_all_disabled_uses_else
+test "macros_select: cfg_all_disabled_uses_else" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let b = Branches.new()
+        b.cut(1)
+        let seed: u64 = 5
+        assert b.or_else(mut seed, 11) == 11
+        assert b.biased_or_else(12) == 12
+        b.close()
+    }
+}
+
+// macros_select.rs: cfg_all_disabled_without_else_panics. Tokio panics when no branch is left and there
+// is no `else`. A select here is reused, and an arm that is off may come back on, so the wait lasts
+// until its scope is cancelled.
+test "macros_select: cfg_all_disabled_without_else_panics" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t0 = std.sync.wait_clock_ns()
+        assert select_with_all_cut() != 1
+        assert std.sync.wait_clock_ns() - t0 >= 19_000_000
+    }
+}
+
+// macros_select.rs: cfg_biased_first_branch_disabled
+test "macros_select: cfg_biased_first_branch_disabled" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let b = Branches.new()
+        b.cut(0)
+        let _ = b.ready(1)
+        let _ = b.ready(2)
+        assert b.biased() == .Some(1)
+        b.close()
+    }
+}
+
+// macros_select.rs: cfg_preserves_all_branch_grammar_forms. Eight forms of one branch: with a guard or
+// without, alone or beside a silent branch. The third pair in the source is the handler's syntax; here
+// it is the kind of wait.
+test "macros_select: cfg_preserves_all_branch_grammar_forms" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let value: u64 = 0
+        for guarded in [true, false] {
+            for alone in [true, false] {
+                for random in [true, false] {
+                    value += 1
+                    let b = Branches.new()
+                    let arm = b.ready(value)
+                    if guarded { b.sel.enable(arm, true) }
+                    if !alone { let _ = b.pending() }
+                    let seed: u64 = value
+                    let got = if random { b.random(mut seed) } else { b.biased() }
+                    assert got == .Some(value)
+                    b.close()
+                }
+            }
+        }
+        assert value == 8
+    }
+}
+
+// macros_select.rs: cfg_nested_selects
+test "macros_select: cfg_nested_selects" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let outer = Branches.new()
+        let _ = outer.ready(2)
+        let first = outer.biased() ?? 0
+        let inner = Branches.new()
+        inner.cut(0)
+        let _ = inner.ready(3)
+        assert first + (inner.biased() ?? 0) == 5
+        inner.close()
+        outer.close()
+    }
+}
+
+// macros_select.rs: cfg_heavy_branch_list
+test "macros_select: cfg_heavy_branch_list" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let b = Branches.new()
+        for v in 0..16 { b.cut(v) }
+        let _ = b.ready(16)
+        assert b.biased() == .Some(16)
+        b.close()
+    }
+}
+
+// macros_select.rs: deterministic_select_current_thread. The seed belongs to the caller here, not to the
+// runtime.
+test "macros_select: deterministic_select_current_thread" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let seed: u64 = 0x6279_7465_7320_7573
+        let one = select_0_to_9(seed)
+        let two = select_0_to_9(seed)
+        assert one.len() == 2
+        assert one == two
+    }
+}
+
+// macros_select.rs: cfg_disabled_branches_do_not_change_randomized_selection
+test "macros_select: cfg_disabled_branches_do_not_change_randomized_selection" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let plain = select_sequence(77, false)
+        let with_cut = select_sequence(77, true)
+        assert plain.len() == 256
+        assert plain == with_cut
+        for v in 0..3 { assert plain.contains(v) }
+    }
+}
+
+// macros_select.rs: deterministic_select_multi_thread. Two tasks at the same time, each with the same
+// seed.
+test "macros_select: deterministic_select_multi_thread" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let seed: u64 = 0x6279_7465_7320_7573
+        let (one, two) = scope {
+            let a = fork { select_0_to_9(seed) }
+            let b = fork { select_0_to_9(seed) }
+            (a.join_ok(), b.join_ok())
+        }
+        assert one == two
+        assert one == select_0_to_9(seed)
+    }
+}
+
+// macros_select.rs: select_into_future. `IntoFuture` lets a type of its own stand in a branch. Here such
+// a type makes its own arm.
+test "macros_select: select_into_future" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let sel = myaku.Select.new()
+        let thing = SelectNotAWait { ready: true }
+        let arm = thing.arm(mut sel)
+        assert select_next(mut sel) == arm
+        sel.close()
+    }
+}
+
+// macros_select.rs: temporary_lifetime_extension. The source waits on a temporary value. Here the
+// queue is released before the wait, which closes it and drops its item. The arm has its own hold on it.
+test "macros_select: temporary_lifetime_extension" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let sel = myaku.Select.new()
+        let r = select_arm_of_released_queue(mut sel)
+        assert select_next(mut sel) == r.arm()
+        assert sel.take<u64>(r) is .Err(e) && e == std.sync.TryRecvError.Closed
+        let _ = sel.drop_recv<u64>(move r)
+        sel.close()
+    }
+}
+
+// macros_select.rs: select_is_budget_aware. Tokio counts 128 ready polls and then yields. What matters
+// is that a select that is always ready lets other tasks run.
+test "macros_select: select_is_budget_aware" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let ran = Atomic.new<bool>(false)
+        let turns: u64 = 0
+        scope {
+            let t = fork { ran.store(true, std.sync.Ordering.SeqCst) }
+            let sel = myaku.Select.new()
+            let due = sel.timer()
+            sel.set_timer(due, 1)
+            // The bound is far above any budget, and long enough for a thread to start.
+            while turns < 2_000_000 && !ran.load(std.sync.Ordering.SeqCst) {
+                assert select_next(mut sel) == due
+                turns += 1
+            }
+            sel.close()
+            let in_time = ran.load(std.sync.Ordering.SeqCst)
+            t.join_ok()
+            assert in_time
+        }
+    }
+}
+
+// macros_select.rs: clippy_redundant_pub_crate
+test "macros_select: clippy_redundant_pub_crate" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let q = std.sync.Channel.new<u64>(1)
+        q.close()
+        let sel = myaku.Select.new()
+        let r = q.with_receiver { rx => sel.recv<u64>(rx) }
+        assert select_next(mut sel) == r.arm()
+        assert sel.take<u64>(r) is .Err(e) && e == std.sync.TryRecvError.Closed
+        // The pattern did not match, so the branch goes off, and `else` is what is left.
+        sel.enable(r.arm(), false)
+        assert select_is_silent(mut sel)
+        let _ = sel.drop_recv<u64>(move r)
+        sel.close()
+        std.sync.Channel.release(move q)
+    }
+}

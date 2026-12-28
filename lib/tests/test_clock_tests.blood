@@ -1,0 +1,31 @@
+/// Translated from tests/test_clock.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 5 tests: 2 translated, 3 dropped.
+///
+/// Differs from Tokio: a second pause does nothing. There it panics.
+///
+/// Dropped:
+/// - resume_lets_time_move_forward_instead_of_resetting_it, can_pause_after_resume,
+///   resuming_time_when_not_frozen_panics: `time::resume`, after which the clock goes by real time again. Once a
+///   test has stopped the clock, it stays stopped until its thread ends.
+namespace myaku_tokio_tests
+
+// test_clock.rs: freezing_time_while_frozen_panics. See the head of this file.
+test "test_clock: freezing_time_while_frozen_panics" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.tasks.clock_pause()
+        let start = time_now()
+        std.tasks.clock_advance(std.time.seconds(10))
+        std.tasks.clock_pause()
+        assert time_now() == start + 10_000 * TIME_MS
+        std.tasks.clock_advance(std.time.seconds(10))
+        assert time_now() == start + 20_000 * TIME_MS
+    }
+}
+
+// test_clock.rs: advancing_time_when_time_is_not_frozen_panics
+test "test_clock: advancing_time_when_time_is_not_frozen_panics" {
+    provide { std.sys.Host, std.os.Libc, std.test.TrapChild } {
+        std.r#test.expect_trap_msg("the_clock_is_not_paused") { std.tasks.clock_advance(std.time.seconds(1)) }
+    }
+}

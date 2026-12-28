@@ -1,0 +1,1631 @@
+/// Every test runs on the task layer the test command picks; see the README.
+namespace myaku
+
+priv fn fire(sel: Select, a: Arm) -> bool {
+    match sel.signal_of(a) {
+        .Some(sig) => { let fresh = sig.signal(); std.sync.InboxSignal.release(move sig); fresh },
+        .None => false,
+    }
+}
+priv fn soon(ms: u64) -> u64 { std.sync.wait_clock_ns() + ms * 1_000_000 }
+/// The number of the arm a wait returned, or 98 if it was cancelled. A `?` in a test would leave the
+/// select unclosed on the failure path, which the compiler refuses.
+priv fn next_arm(mut sel: Select) -> u32 needs { std.sys.Poll } {
+    let hit = sel.wait() catch { std.tasks.Cancelled { .. } => return 98 }
+    hit.index()
+}
+priv fn next_random(mut sel: Select, mut seed: u64) -> u32 needs { std.sys.Poll } {
+    let hit = sel.wait_random(mut seed) catch { std.tasks.Cancelled { .. } => return 98 }
+    hit.index()
+}
+priv fn ended_empty(mut sel: Select, at_ns: u64) -> bool needs { std.sys.Poll } {
+    let hit = sel.wait_until(.Some(at_ns)) catch { std.tasks.Cancelled { .. } => return false }
+    hit is .None
+}
+/// The arm that is ready now, as its number, or 99 for none. A wait that is cancelled reads as 98.
+priv fn poll_arm(mut sel: Select) -> u64 needs { std.sys.Poll } {
+    let hit = sel.wait_until(.Some(0)) catch { std.tasks.Cancelled { .. } => return 98 }
+    if hit is .Some(a) { a.index().to_u64() } else { 99 }
+}
+
+/// The arm a wait until `at_ns` returns. 99: none.
+priv fn poll_until(mut sel: Select, at_ns: u64) -> u64 needs { std.sys.Poll } {
+    let hit = sel.wait_until(.Some(at_ns)) catch { std.tasks.Cancelled { .. } => return 98 }
+    if hit is .Some(a) { a.index().to_u64() } else { 99 }
+}
+
+test "select: of several ready arms the one added first wins, whatever order they became ready" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let sel = Select.new()
+        let a = sel.signal()
+        let b = sel.signal()
+        let c = sel.signal()
+        assert fire(sel, c) && fire(sel, b) && fire(sel, a)
+        assert next_arm(mut sel) == a.index()
+        assert next_arm(mut sel) == b.index()
+        assert next_arm(mut sel) == c.index()
+        assert poll_arm(mut sel) == 99
+        sel.close()
+    }
+}
+
+test "select: a losing queue arm keeps its item" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let qa = std.sync.Channel.new<u64>(4)
+        let qb = std.sync.Channel.new<u64>(4)
+        let sel = Select.new()
+        let ra = qa.with_receiver { rx => sel.recv<u64>(rx) }
+        let rb = qb.with_receiver { rx => sel.recv<u64>(rx) }
+        let _ = qb.try_send(7)
+        let _ = qa.try_send(5)
+        assert next_arm(mut sel) == ra.arm().index()
+        assert sel.take<u64>(ra) is .Ok(v) && v == 5
+        assert next_arm(mut sel) == rb.arm().index()
+        assert sel.take<u64>(rb) is .Ok(v) && v == 7
+        assert sel.take<u64>(rb) is .Err(e) && e == std.sync.TryRecvError.Empty
+        assert poll_arm(mut sel) == 99
+        let _ = sel.drop_recv<u64>(move ra)
+        let _ = sel.drop_recv<u64>(move rb)
+        sel.close()
+        std.sync.Channel.release(move qa)
+        std.sync.Channel.release(move qb)
+    }
+}
+
+test "select: a closed queue is ready, and take says Closed once it is drained" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let q = std.sync.Channel.new<u64>(4)
+        let sel = Select.new()
+        let r = q.with_receiver { rx => sel.recv<u64>(rx) }
+        let _ = q.try_send(1)
+        q.close()
+        assert next_arm(mut sel) == r.arm().index()
+        assert sel.take<u64>(r) is .Ok(v) && v == 1
+        assert next_arm(mut sel) == r.arm().index()
+        assert sel.take<u64>(r) is .Err(e) && e == std.sync.TryRecvError.Closed
+        let _ = sel.drop_recv<u64>(move r)
+        sel.close()
+        std.sync.Channel.release(move q)
+    }
+}
+
+test "select: a timer is set once, fires on a later turn, and stays due until it is moved" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let sel = Select.new()
+        let sig = sel.signal()
+        let t = sel.timer()
+        // Not set: it does not fire.
+        assert poll_arm(mut sel) == 99
+        let at = soon(3)
+        sel.set_timer(t, at)
+        assert fire(sel, sig)
+        assert next_arm(mut sel) == sig.index()
+        assert next_arm(mut sel) == t.index()
+        assert std.sync.wait_clock_ns() >= at
+        assert next_arm(mut sel) == t.index()
+        sel.clear_timer(t)
+        assert poll_arm(mut sel) == 99
+        sel.set_timer(t, 1)
+        assert next_arm(mut sel) == t.index()
+        sel.close()
+    }
+}
+
+test "select: a poll sees a timer that is due, and a timer after the deadline does not count" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let sel = Select.new()
+        let t = sel.timer()
+        sel.set_timer(t, std.sync.wait_clock_ns())
+        assert poll_arm(mut sel) == 0
+        let at = soon(3)
+        sel.set_timer(t, at + 1_000_000)
+        assert ended_empty(mut sel, at)
+        sel.close()
+    }
+}
+
+test "select: timer_at turns a timer on with a deadline and off without one" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let sel = Select.new()
+        let t = sel.timer()
+        sel.timer_at(t, .Some(1))
+        assert poll_arm(mut sel) == 0
+        sel.timer_at(t, .None)
+        assert poll_arm(mut sel) == 99
+        sel.timer_at(t, .Some(1))
+        assert poll_arm(mut sel) == 0
+        sel.close()
+    }
+}
+
+test "select: an arm that is off is skipped and keeps its signal" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let sel = Select.new()
+        let a = sel.signal()
+        let b = sel.signal()
+        sel.enable(a, false)
+        assert fire(sel, a) && fire(sel, b)
+        assert next_arm(mut sel) == b.index()
+        assert poll_arm(mut sel) == 99
+        sel.enable(a, true)
+        assert next_arm(mut sel) == a.index()
+        sel.close()
+    }
+}
+
+test "select: signals sent before the arm wins count as one" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let sel = Select.new()
+        let a = sel.signal()
+        assert fire(sel, a)
+        assert !fire(sel, a)
+        assert next_arm(mut sel) == a.index()
+        assert poll_arm(mut sel) == 99
+        sel.close()
+    }
+}
+
+test "select: wait_until gives up at its deadline and not before" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let sel = Select.new()
+        let _ = sel.signal()
+        let at = soon(5)
+        assert ended_empty(mut sel, at)
+        assert std.sync.wait_clock_ns() >= at
+        // Also with nothing to wait on.
+        let bare = Select.new()
+        let later = soon(5)
+        assert ended_empty(mut bare, later)
+        assert std.sync.wait_clock_ns() >= later
+        bare.close()
+        sel.close()
+    }
+}
+
+test "select: a dropped queue arm never wins again and hands back nothing it did not hold" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let q = std.sync.Channel.new<u64>(4)
+        let sel = Select.new()
+        let r = q.with_receiver { rx => sel.recv<u64>(rx) }
+        let arm = r.arm()
+        let _ = q.try_send(3)
+        assert sel.drop_recv<u64>(move r) is .None
+        sel.enable(arm, true)
+        assert poll_arm(mut sel) == 99
+        // The item is still in the queue for others.
+        assert q.try_recv() is .Ok(v) && v == 3
+        sel.close()
+        std.sync.Channel.release(move q)
+    }
+}
+
+test "select: wait_fair gives each of three always-ready arms a turn" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let sel = Select.new()
+        let arms: Vec<Arm> = [sel.timer(), sel.timer(), sel.timer()]
+        for a in arms { sel.set_timer(a, 1) }
+        let hits: Vec<u64> = [0, 0, 0]
+        for _ in 0..30 { 
+            let hit = sel.wait_fair() catch { std.tasks.Cancelled { .. } => break }
+            hits[hit.index().to_u64()] += 1
+         }
+        assert hits[0] == 10 && hits[1] == 10 && hits[2] == 10
+        // The biased wait starves the later two.
+        for _ in 0..5 { assert next_arm(mut sel) == arms[0].index() }
+        sel.close()
+    }
+}
+
+priv fn random_picks(start: u64) -> Vec<u32> needs { std.sys.Poll } fails { std.tasks.Cancelled } {
+    let sel = Select.new()
+    defer Select.close(move sel)
+    let arms: Vec<Arm> = [sel.timer(), sel.timer(), sel.timer(), sel.timer()]
+    for a in arms { sel.set_timer(a, 1) }
+    let seed = start
+    let out: Vec<u32> = []
+    for _ in 0..400 { out.push(sel.wait_random(mut seed)?.index()) }
+    out
+}
+
+test "select: wait_random replays from its seed and reaches every ready arm" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let one = random_picks(42)?
+        let again = random_picks(42)?
+        let other = random_picks(43)?
+        assert one == again
+        assert one != other
+        let counts: Vec<u64> = [0, 0, 0, 0]
+        for i in one { counts[i.to_u64()] += 1 }
+        // 400 picks of 4 arms: about 100 each. The seed is fixed, so this cannot flake.
+        for c in counts { assert c > 60 && c < 140 }
+    }
+}
+
+test "select: wait_random never picks an arm that is off or not ready" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let sel = Select.new()
+        let off = sel.timer()
+        let ready = sel.timer()
+        let _ = sel.signal()
+        sel.set_timer(off, 1)
+        sel.enable(off, false)
+        sel.set_timer(ready, 1)
+        let seed: u64 = 0
+        for _ in 0..50 { assert next_random(mut sel, mut seed) == ready.index() }
+        sel.close()
+    }
+}
+
+/// Waits while another task fires arm `a` after 5 ms.
+priv fn signalled_later(mut sel: Select, a: Arm) -> u32 needs { std.tasks.Tasks, std.sys.Poll } {
+    let .Some(sig) = sel.signal_of(a) else { return 97 }
+    let hit = scope {
+        let t = fork {
+            let _ = try std.tasks.sleep(std.time.millis(5))
+            let _ = sig.signal()
+        }
+        let h = next_arm(mut sel)
+        t.join_ok()
+        h
+    }
+    std.sync.InboxSignal.release(move sig)
+    hit
+}
+
+test "select: a signal from another task ends a wait that is parked" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let sel = Select.new()
+        let _ = sel.signal()
+        let b = sel.signal()
+        assert signalled_later(mut sel, b) == b.index()
+        sel.close()
+    }
+}
+
+test "select: an item sent by another task ends a wait that is parked" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let q = std.sync.Channel.new<u64>(1)
+        let sel = Select.new()
+        let r = q.with_receiver { rx => sel.recv<u64>(rx) }
+        let sum: u64 = 0
+        scope {
+            let t = fork {
+                for i in 1..=100 { let _ = q.send(i) }
+                q.close()
+            }
+            loop {
+                let _ = sel.wait() catch { std.tasks.Cancelled { .. } => break }
+                match sel.take<u64>(r) {
+                    .Ok(v) => { sum += v },
+                    .Err(e) => { if e == std.sync.TryRecvError.Closed { break } },
+                }
+            }
+            t.join_ok()
+        }
+        assert sum == 5050
+        let _ = sel.drop_recv<u64>(move r)
+        sel.close()
+        std.sync.Channel.release(move q)
+    }
+}
+
+/// Parks until `go` closes, after one more in `parked`. 1 if that is what ended the wait.
+priv fn parked_until_closed(go: std.sync.Channel<u64>, parked: Atomic<u64>) -> u64 needs { std.sys.Poll } {
+    let sel = Select.new()
+    let r = go.with_receiver { rx => sel.recv<u64>(rx) }
+    let _ = sel.signal()
+    let t = sel.timer()
+    sel.set_timer(t, soon(30_000))
+    let _ = parked.fetch_add(1, std.sync.Ordering.SeqCst)
+    let hit = next_arm(mut sel)
+    let ok = hit == r.arm().index()
+    let _ = sel.drop_recv<u64>(move r)
+    sel.close()
+    if ok { 1 } else { 0 }
+}
+
+test "select: 300 tasks on threads, 100,000 on cheap tasks, each parked in a select, all wake on one close" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let go = std.sync.Channel.new<u64>(1)
+        let woken = Atomic.new<u64>(0)
+        let parked = Atomic.new<u64>(0)
+        let cheap = select_cheap()
+        let n: u64 = if cheap { 100_000 } else { 300 }
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for _ in 0..n {
+                let t = fork {
+                    let _ = woken.fetch_add(parked_until_closed(go, parked), std.sync.Ordering.SeqCst)
+                }
+                tasks.push_linear(move t)
+            }
+            while parked.load(std.sync.Ordering.SeqCst) < n { select_nap(1) }
+            select_nap(20)
+            go.close()
+            for t in move tasks { t.join_ok() }
+        }
+        assert woken.load(std.sync.Ordering.SeqCst) == n
+        std.sync.Channel.release(move go)
+    }
+}
+
+/// 1: an arm won. 2: the wait ended `Cancelled` and the body went on. 3: the scope timed out.
+priv fn wait_under_timeout(with_arm: bool) -> u64 needs { std.tasks.Tasks, std.sys.Poll } {
+    let r = try {
+        with_timeout(std.time.millis(30)) {
+        let sel = Select.new()
+        if with_arm { let _ = sel.signal() }
+        let hit = try sel.wait()
+        sel.close()
+        if hit is .Ok(_) { 1u64 } else { 2u64 }
+        }
+    }
+    match r { .Ok(v) => v, .Err(_) => 3 }
+}
+
+test "select: cancelling the scope ends a wait whose arms never become ready" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t0 = std.sync.wait_clock_ns()
+        assert wait_under_timeout(true) >= 2
+        assert std.sync.wait_clock_ns() - t0 >= 29_000_000
+    }
+}
+
+test "select: with no arm at all the wait lasts until the scope is cancelled" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t0 = std.sync.wait_clock_ns()
+        assert wait_under_timeout(false) >= 2
+        assert std.sync.wait_clock_ns() - t0 >= 29_000_000
+    }
+}
+
+test "select: arms made and dropped over and over do not pile up" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let sel = Select.new()
+        let _ = sel.signal()
+        for _ in 0..1000 {
+            let q = std.sync.Channel.new<u64>(1)
+            let r = q.with_receiver { rx => sel.recv<u64>(rx) }
+            assert r.arm().index() == 1
+            let _ = sel.drop_recv<u64>(move r)
+            std.sync.Channel.release(move q)
+        }
+        sel.close()
+    }
+}
+
+test "select: a removed arm's number is used again, and the old arm does not name the new one" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let sel = Select.new()
+        let old = sel.timer()
+        let sig = sel.signal()
+        sel.set_timer(old, 1)
+        assert sel.remove(old)
+        assert !sel.remove(old)
+        assert poll_arm(mut sel) == 99
+        let new = sel.timer()
+        assert new.index() == old.index() && new != old
+        sel.set_timer(old, 1)
+        assert poll_arm(mut sel) == 99
+        sel.set_timer(new, 1)
+        sel.enable(old, false)
+        sel.clear_timer(old)
+        assert !fire(sel, old)
+        // The new arm was added last, so the signal goes first although its number is higher.
+        assert fire(sel, sig)
+        assert next_arm(mut sel) == sig.index()
+        assert next_arm(mut sel) == new.index()
+        sel.close()
+    }
+}
+
+test "select: a handle to a removed signal arm does nothing, also to the arm that took its place" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let sel = Select.new()
+        let gone = sel.signal()
+        let handle = sel.signal_of(gone)
+        assert sel.remove(gone)
+        let next = sel.signal()
+        assert next.index() == gone.index()
+        match handle {
+            .Some(sig) => {
+                assert sig.is_closed()
+                assert !sig.signal()
+                std.sync.InboxSignal.release(move sig)
+            },
+            .None => { assert false },
+        }
+        assert poll_arm(mut sel) == 99
+        assert fire(sel, next)
+        assert next_arm(mut sel) == next.index()
+        sel.close()
+    }
+}
+
+test "select: remove leaves a queue arm alone" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let q = std.sync.Channel.new<u64>(1)
+        let sel = Select.new()
+        let r = q.with_receiver { rx => sel.recv<u64>(rx) }
+        assert !sel.remove(r.arm())
+        let _ = q.try_send(4)
+        assert next_arm(mut sel) == r.arm().index()
+        assert sel.take<u64>(r) is .Ok(v) && v == 4
+        let _ = sel.drop_recv<u64>(move r)
+        sel.close()
+        std.sync.Channel.release(move q)
+    }
+}
+
+test "select: wait_fair still gives every arm a turn after one in the middle was removed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let sel = Select.new()
+        let arms: Vec<Arm> = [sel.timer(), sel.timer(), sel.timer()]
+        for a in arms { sel.set_timer(a, 1) }
+        assert sel.remove(arms[1])
+        let hits: Vec<u64> = [0, 0, 0]
+        for _ in 0..30 {
+            let hit = sel.wait_fair() catch { std.tasks.Cancelled { .. } => break }
+            hits[hit.index().to_u64()] += 1
+        }
+        assert hits[0] == 15 && hits[1] == 0 && hits[2] == 15
+        sel.close()
+    }
+}
+
+// Sockets. A Unix pair stands in for a connection: std makes one without C.
+
+priv fn select_reads() -> std.sys.Interest { std.sys.Interest.of(.Readable) }
+priv fn select_reads_and_writes() -> std.sys.Interest { select_reads().with(.Writable) }
+
+/// A non-blocking pair whose first end can be read only after the second wrote.
+priv struct SelectPair { near: std.os.Fd, far: std.os.Fd }
+priv fn select_pair() -> SelectPair needs { std.sys.Unix } fails { std.sys.IoError } {
+    let (near, far) = std.sys.Unix.pair_nonblocking()?
+    SelectPair { near, far }
+}
+priv fn select_pair_close(move p: SelectPair) needs { std.sys.Net } {
+    let SelectPair { near, far } = p
+    std.sys.Net.close_quiet(move near)
+    std.sys.Net.close_quiet(move far)
+}
+/// Takes everything there is to read. `false` once the other end is closed.
+priv fn select_drain(fd: std.os.Fd) -> bool needs { std.sys.Net } {
+    let into = std.bytes.Bytes.new()
+    loop {
+        let n = std.sys.Net.recv_upto(fd, mut into, 4096) catch { std.sys.IoError { .. } => return true }
+        if n == 0 { return false }
+    }
+}
+priv fn select_put(fd: std.os.Fd) needs { std.sys.Net } { std.sys.Net.send(fd, b"x") catch { std.sys.IoError { .. } => () } }
+/// A socket arm. A failure to make one reads as an arm that is never ready, so the test fails there.
+priv fn select_io(mut sel: Select, fd: std.os.Fd, want: std.sys.Interest) -> Arm needs { std.sys.Poll } {
+    sel.io(fd.borrow(), want) catch { std.sys.IoError { .. } => sel.timer() }
+}
+priv fn select_want(mut sel: Select, a: Arm, fd: std.os.Fd, want: Option<std.sys.Interest>) -> bool needs { std.sys.Poll } {
+    try { sel.set_interest(a, fd.borrow(), want)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+test "select: set_interest changes what a socket arm waits for and keeps its priority" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let p = select_pair()?
+        let sel = Select.new()
+        let conn = select_io(mut sel, p.near, select_reads())
+        let later = sel.signal()
+        // Nothing to read, and the room to write is not asked for.
+        assert poll_arm(mut sel) == 99
+        assert select_want(mut sel, conn, p.near, .Some(select_reads_and_writes()))
+        assert fire(sel, later)
+        assert next_arm(mut sel) == conn.index()
+        // Reading only again: the signal is next.
+        assert select_want(mut sel, conn, p.near, .Some(select_reads()))
+        assert next_arm(mut sel) == later.index()
+        assert poll_arm(mut sel) == 99
+        // Still ahead of the arm added after it.
+        select_put(p.far)
+        assert fire(sel, later)
+        assert next_arm(mut sel) == conn.index()
+        sel.close()
+        select_pair_close(move p)
+    }
+}
+
+test "select: set_interest with None stops watching a socket, and the arm comes back" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let p = select_pair()?
+        let sel = Select.new()
+        let conn = select_io(mut sel, p.near, select_reads())
+        select_put(p.far)
+        assert next_arm(mut sel) == conn.index()
+        assert select_want(mut sel, conn, p.near, .None)
+        assert poll_arm(mut sel) == 99
+        // Asking for nothing is the same as `None`.
+        assert select_want(mut sel, conn, p.near, .Some(std.sys.Interest.empty()))
+        assert poll_arm(mut sel) == 99
+        assert select_want(mut sel, conn, p.near, .Some(select_reads()))
+        assert next_arm(mut sel) == conn.index()
+        // The guard is the caller's: a change of interest does not turn an arm on.
+        sel.enable(conn, false)
+        assert select_want(mut sel, conn, p.near, .Some(select_reads_and_writes()))
+        assert poll_arm(mut sel) == 99
+        sel.enable(conn, true)
+        assert next_arm(mut sel) == conn.index()
+        // An arm that watches nothing can be removed like any other.
+        assert select_want(mut sel, conn, p.near, .None)
+        assert sel.remove(conn)
+        assert poll_arm(mut sel) == 99
+        sel.close()
+        select_pair_close(move p)
+    }
+}
+
+test "select: set_interest can move an arm to another socket" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let one = select_pair()?
+        let two = select_pair() catch { e => { select_pair_close(move one); fail e } }
+        let sel = Select.new()
+        let conn = select_io(mut sel, one.near, select_reads())
+        let timer = sel.timer()
+        select_put(one.far)
+        assert select_want(mut sel, conn, two.near, .Some(select_reads()))
+        assert poll_arm(mut sel) == 99
+        select_pair_close(move one)
+        select_put(two.far)
+        sel.set_timer(timer, 1)
+        assert next_arm(mut sel) == conn.index()
+        sel.close()
+        select_pair_close(move two)
+    }
+}
+
+test "select: set_interest leaves a removed arm and an arm that is no socket alone" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let p = select_pair()?
+        let sel = Select.new()
+        let gone = select_io(mut sel, p.near, select_reads())
+        assert sel.remove(gone)
+        let timer = sel.timer()
+        select_put(p.far)
+        assert select_want(mut sel, gone, p.near, .Some(select_reads()))
+        assert select_want(mut sel, timer, p.near, .Some(select_reads()))
+        assert poll_arm(mut sel) == 99
+        sel.set_timer(timer, 1)
+        assert next_arm(mut sel) == timer.index()
+        sel.close()
+        select_pair_close(move p)
+    }
+}
+
+test "select: a failed set_interest leaves an arm that a later call can use" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let p = select_pair()?
+        let sel = Select.new()
+        let near = select_io(mut sel, p.near, select_reads())
+        let far = select_io(mut sel, p.far, select_reads())
+        // The other arm has this socket.
+        assert !select_want(mut sel, far, p.near, .Some(select_reads()))
+        select_put(p.near)
+        select_put(p.far)
+        assert next_arm(mut sel) == near.index()
+        assert select_drain(p.near)
+        assert poll_arm(mut sel) == 99
+        assert select_want(mut sel, far, p.far, .Some(select_reads()))
+        assert next_arm(mut sel) == far.index()
+        sel.close()
+        select_pair_close(move p)
+    }
+}
+
+/// Whether tasks are cheap in this run: 40 tasks that are all waiting at once do not make 40 threads.
+/// Three tests need to know. A thread cannot sleep on a socket and a signal at once, so std looks again
+/// every millisecond there and only cheap tasks can promise fewer polls; and a process has room for
+/// about 700 threads. The count is taken once all 40 have started and before any may end. Rejected:
+/// counting after a fixed sleep, which on a busy machine came before the threads did and took them for
+/// cheap tasks; and asking std's scheduler, which it does not offer to packages.
+priv fn select_cheap() -> bool needs { std.tasks.Tasks, std.sys.Fs } {
+    let started = Atomic.new<u64>(0)
+    let go = std.sync.Channel.new<u64>(1)
+    let status = scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..40 {
+            tasks.push_linear(fork {
+                let _ = started.fetch_add(1, std.sync.Ordering.SeqCst)
+                let _ = go.recv() catch { std.sync.ChannelClosed { .. } => 0 }
+            })
+        }
+        while started.load(std.sync.Ordering.SeqCst) < 40 { select_nap(1) }
+        let text = std.sys.Fs.read_text("/proc/self/status") catch { _ => "" }
+        go.close()
+        for t in move tasks { t.join_ok() }
+        text
+    }
+    std.sync.Channel.release(move go)
+    for l in status.lines() {
+        if l.starts_with("Threads:") { return (std.num.parse_u64(l.replace("Threads:", "").trim()) ?? 0) < 40 }
+    }
+    false
+}
+priv fn select_nap(ms: i64) needs { std.tasks.Tasks } { let _ = try std.tasks.sleep(std.time.millis(ms)) }
+
+/// Counts the waits on the readiness queue.
+priv shareable service SelectPolls { fn add(); fn count() -> u64 }
+priv layer SelectPollCount(): SelectPolls {
+    let n: Shared<Atomic<u64>> = Shared.new_atomic<u64>(0)
+    fn add() { Shared.with(n) { a => { let _ = a.fetch_add(1, std.sync.Ordering.SeqCst) } } }
+    fn count() -> u64 { Shared.with(n) { a => a.load(std.sync.Ordering.SeqCst) } }
+}
+priv layer SelectCountedPoll: std.sys.Poll needs { std.sys.Poll, SelectPolls } {
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        SelectPolls.add()
+        std.sys.Poll.wait(mut p, mut out, timeout_ns)?
+    }
+    ..
+}
+
+/// A connection: one task that reads always and writes only while output is queued. It ends when the
+/// queue is closed and answers how many bytes it wrote; `written` gets the time of each write.
+priv fn select_connection(fd: std.os.Fd, output: std.sync.Channel<u64>, written: std.sync.Channel<u64>) -> u64 needs { std.sys.Poll, std.sys.Net } {
+    let sel = Select.new()
+    let conn = select_io(mut sel, fd, select_reads())
+    let more = output.with_receiver { rx => sel.recv<u64>(rx) }
+    let queued: u64 = 0
+    let sent: u64 = 0
+    loop {
+        let want = if queued > 0 { select_reads_and_writes() } else { select_reads() }
+        if !select_want(mut sel, conn, fd, .Some(want)) { break }
+        let hit = sel.wait() catch { std.tasks.Cancelled { .. } => break }
+        if hit == conn {
+            if queued > 0 {
+                select_put(fd)
+                let _ = written.try_send(std.sync.wait_clock_ns())
+                queued -= 1
+                sent += 1
+            }
+            if !select_drain(fd) { break }
+        } else {
+            match sel.take<u64>(more) {
+                .Ok(n) => { queued += n },
+                .Err(e) => { if e == std.sync.TryRecvError.Closed { break } },
+            }
+        }
+    }
+    let _ = sel.drop_recv<u64>(move more)
+    sel.close()
+    sent
+}
+
+/// Milliseconds since `t0_ns`, rounded up.
+priv fn select_ms_since(t0_ns: u64) -> u64 { (std.sync.wait_clock_ns() - t0_ns) / 1_000_000 + 1 }
+/// The most polls a wait of `ms` may take: `few` on cheap tasks, one each millisecond on threads. By the
+/// time that really passed, because a sleep on a busy machine ends late.
+priv fn select_polls_allowed(cheap: bool, few: u64, ms: u64) -> u64 { if cheap { few } else { ms + 20 } }
+
+/// Polls of an idle connection in about 100 ms and how long that really was, then the shortest time from queueing a byte to its write, in
+/// nanoseconds, then the bytes written in `rounds` rounds.
+priv fn select_idle_then_write(p: SelectPair, rounds: u64) -> (u64, u64, u64, u64) needs { std.tasks.Tasks, std.sys.Poll, std.sys.Net, SelectPolls } {
+    let output = std.sync.Channel.new<u64>(4)
+    let written = std.sync.Channel.new<u64>(4)
+    let best = std.u64.MAX
+    let (polls, ms, sent) = scope {
+        let t = fork { select_connection(p.near, output, written) }
+        select_nap(20)
+        let before = SelectPolls.count()
+        let idle_from = std.sync.wait_clock_ns()
+        select_nap(100)
+        let polls = SelectPolls.count() - before
+        let ms = select_ms_since(idle_from)
+        for _ in 0..rounds {
+            let t0 = std.sync.wait_clock_ns()
+            let _ = output.send(1)
+            let at = written.recv() catch { std.sync.ChannelClosed { .. } => std.u64.MAX }
+            if at - t0 < best { best = at - t0 }
+            select_nap(1)
+        }
+        output.close()
+        (polls, ms, t.join_ok())
+    }
+    std.sync.Channel.release(move output)
+    std.sync.Channel.release(move written)
+    (polls, ms, best, sent)
+}
+
+test "select: a connection that waits to read does not poll, and writes within 1 ms once output is queued" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SelectPollCount() } {
+        provide { SelectCountedPoll } {
+            let p = select_pair()?
+            let cheap = select_cheap()
+            let (polls, ms, best, sent) = select_idle_then_write(p, 20)
+            select_pair_close(move p)
+            assert polls <= select_polls_allowed(cheap, 2, ms)
+            assert sent == 20
+            // The best of 20, so that a busy machine does not fail the test.
+            assert best < 1_000_000
+        }
+    }
+}
+
+/// Polls of one 100 ms wait on a silent socket beside a ready one whose arm is not wanted, and how long
+/// the wait really was.
+priv fn select_polls_beside_ready(silent: std.os.Fd, ready: std.os.Fd) -> (u64, u64) needs { std.sys.Poll, SelectPolls } {
+    let sel = Select.new()
+    let _ = sel.signal()
+    let _ = select_io(mut sel, silent, select_reads())
+    let unwanted = select_io(mut sel, ready, select_reads_and_writes())
+    let ok = select_want(mut sel, unwanted, ready, .None)
+    let before = SelectPolls.count()
+    let from = std.sync.wait_clock_ns()
+    let quiet = ended_empty(mut sel, soon(100))
+    let polls = SelectPolls.count() - before
+    let ms = select_ms_since(from)
+    sel.close()
+    if ok && quiet { (polls, ms) } else { (std.u64.MAX, ms) }
+}
+
+test "select: a ready socket whose interest is None does not keep a wait on another socket awake" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SelectPollCount() } {
+        provide { SelectCountedPoll } {
+            let p = select_pair()?
+            let cheap = select_cheap()
+            let (polls, ms) = scope { let t = fork { select_polls_beside_ready(p.near, p.far) }; t.join_ok() }
+            select_pair_close(move p)
+            // One to look, and a few to begin and end the sleep.
+            assert polls <= select_polls_allowed(cheap, 5, ms)
+        }
+    }
+}
+
+/// Waits for the next turn, then long enough for the task that gave it to park.
+priv fn select_nap_after(turn: std.sync.Channel<u64>) needs { std.tasks.Tasks } {
+    let _ = turn.recv() catch { std.sync.ChannelClosed { .. } => 0 }
+    select_nap(10)
+}
+/// One wait for each kind of arm, each ended by another task 10 ms after the wait was announced on
+/// `turn`. Rejected: a helper that only sleeps between its three wakes. On a busy machine all three came
+/// before the first wait, in which case they win in priority order and the last wait has nothing left.
+priv fn select_each_kind(p: SelectPair, q: std.sync.Channel<u64>) -> Vec<u32> needs { std.tasks.Tasks, std.sys.Poll, std.sys.Net } {
+    let sel = Select.new()
+    let stop = sel.signal()
+    let _ = select_io(mut sel, p.near, select_reads())
+    let item = q.with_receiver { rx => sel.recv<u64>(rx) }
+    let timer = sel.timer()
+    let hits: Vec<u32> = []
+    let turn = std.sync.Channel.new<u64>(1)
+    if sel.signal_of(stop) is .Some(sig) {
+        scope {
+            let t = fork {
+                select_nap_after(turn)
+                select_put(p.far)
+                select_nap_after(turn)
+                let _ = q.send(1)
+                select_nap_after(turn)
+                let _ = sig.signal()
+            }
+            let _ = turn.send(1)
+            hits.push(next_arm(mut sel))
+            let _ = select_drain(p.near)
+            let _ = turn.send(2)
+            hits.push(next_arm(mut sel))
+            let _ = sel.take<u64>(item)
+            let _ = turn.send(3)
+            hits.push(next_arm(mut sel))
+            sel.set_timer(timer, soon(10))
+            hits.push(next_arm(mut sel))
+            t.join_ok()
+        }
+        std.sync.InboxSignal.release(move sig)
+    }
+    std.sync.Channel.release(move turn)
+    let _ = sel.drop_recv<u64>(move item)
+    sel.close()
+    hits
+}
+
+test "select: a parked wait on a socket, a queue, a signal and a timer wakes for each of them" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let p = select_pair()?
+        let q = std.sync.Channel.new<u64>(1)
+        let hits = select_each_kind(p, q)
+        select_pair_close(move p)
+        std.sync.Channel.release(move q)
+        assert hits == [1, 2, 0, 3]
+    }
+}
+
+/// Parks on a socket and a signal nobody fires until the other end goes away. The arm that won, and
+/// what the read that follows says: `end` for a clean close, `error`, or `data`.
+priv fn select_until_gone(near: std.os.Fd) -> (u32, str) needs { std.sys.Poll, std.sys.Net } {
+    let sel = Select.new()
+    let _ = sel.signal()
+    let _ = select_io(mut sel, near, select_reads())
+    let hit = next_arm(mut sel)
+    sel.close()
+    let into = std.bytes.Bytes.new()
+    let n = std.sys.Net.recv_upto(near, mut into, 16) catch { std.sys.IoError { .. } => return (hit, "error") }
+    (hit, if n == 0 { "end" } else { "data" })
+}
+priv fn select_far_leaves(unread: bool) -> (u32, str) needs { std.tasks.Tasks, std.sys.Poll, std.sys.Net, std.sys.Unix } fails { std.sys.IoError } {
+    let SelectPair { near, far } = select_pair()?
+    // Closing an end that has unread bytes resets the connection.
+    if unread { select_put(near) }
+    let got = scope {
+        let t = fork { select_until_gone(near) }
+        select_nap(10)
+        std.sys.Net.close_quiet(move far)
+        t.join_ok()
+    }
+    std.sys.Net.close_quiet(move near)
+    got
+}
+
+test "select: a parked socket arm wakes when the other end closes, and the read reports how" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert select_far_leaves(false)? == (1, "end")
+        assert select_far_leaves(true)? == (1, "error")
+    }
+}
+
+/// How a parked wait ended when its task was cancelled after 10 ms, and how many milliseconds it took.
+priv fn select_cancelled(p: SelectPair, output: bool) -> (u32, u64) needs { std.tasks.Tasks, std.sys.Poll } {
+    let how = Atomic.new<u64>(0)
+    let t0 = std.sync.wait_clock_ns()
+    scope {
+        let t = fork {
+            let sel = Select.new()
+            if output { let _ = sel.signal() }
+            let _ = select_io(mut sel, p.near, select_reads())
+            how.store(next_arm(mut sel).to_u64(), std.sync.Ordering.SeqCst)
+            sel.close()
+        }
+        select_nap(10)
+        t.cancel()
+    }
+    (how.load(std.sync.Ordering.SeqCst).to_u32(), (std.sync.wait_clock_ns() - t0) / 1_000_000)
+}
+
+test "select: cancelling a task ends its wait on a silent socket, with and without a signal beside it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let p = select_pair()?
+        let alone = select_cancelled(p, false)
+        let beside = select_cancelled(p, true)
+        select_pair_close(move p)
+        assert alone.0 == 98 && alone.1 >= 10 && alone.1 < 1000
+        assert beside.0 == 98 && beside.1 >= 10 && beside.1 < 1000
+    }
+}
+
+/// Milliseconds a 2 ms ticker needs for 15 ticks while another task loops over a select: over an arm that
+/// is always ready, or over 10 ms waits on a silent socket and a signal. The loop gives up after a
+/// second, and the answer is then 1000 or more. Rejected: counting the ticks in 100 ms, which on a machine
+/// with half a core free measures the machine.
+priv fn select_ticks_beside(p: SelectPair, busy: bool) -> u64 needs { std.tasks.Tasks, std.sys.Poll } {
+    let ticks = Atomic.new<u64>(0)
+    let done = Atomic.new<bool>(false)
+    let from = std.sync.wait_clock_ns()
+    let took: u64 = 0
+    scope {
+        let ticker = fork {
+            while !done.load(std.sync.Ordering.SeqCst) {
+                select_nap(2)
+                let _ = ticks.fetch_add(1, std.sync.Ordering.SeqCst)
+            }
+        }
+        let sel = Select.new()
+        let _ = sel.signal()
+        let _ = select_io(mut sel, p.near, select_reads())
+        let due = sel.timer()
+        if busy { sel.set_timer(due, 1) }
+        while ticks.load(std.sync.Ordering.SeqCst) < 15 && select_ms_since(from) < 1000 {
+            let _ = sel.wait_until(.Some(soon(10))) catch { std.tasks.Cancelled { .. } => break }
+        }
+        took = select_ms_since(from)
+        sel.close()
+        done.store(true, std.sync.Ordering.SeqCst)
+        ticker.join_ok()
+    }
+    took
+}
+
+test "select: a loop over a select does not starve a ticker beside it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let p = select_pair()?
+        // The busy half is left out where one task runs at a time, which is std's threads on one core: a wait
+        // that finds an arm ready keeps its place there, so nothing can run beside the loop.
+        let busy = if std.tasks.Tasks.width() > 1 { select_ticks_beside(p, true) } else { 30 }
+        let parked = select_ticks_beside(p, false)
+        select_pair_close(move p)
+        // 30 in theory, and never less: a tick that ends early is wrong too.
+        assert busy >= 30 && busy < 1000
+        assert parked >= 30 && parked < 1000
+    }
+}
+
+/// Answers each number from `inbox` on `outbox`, waiting in a select each time.
+priv fn select_echo(inbox: std.sync.Channel<u64>, outbox: std.sync.Channel<u64>) -> u64 needs { std.sys.Poll } {
+    let sel = Select.new()
+    let _ = sel.signal()
+    let item = inbox.with_receiver { rx => sel.recv<u64>(rx) }
+    let n: u64 = 0
+    loop {
+        let _ = sel.wait() catch { std.tasks.Cancelled { .. } => break }
+        match sel.take<u64>(item) {
+            .Ok(v) => { let _ = outbox.try_send(v); n += 1 },
+            .Err(e) => { if e == std.sync.TryRecvError.Closed { break } },
+        }
+    }
+    let _ = sel.drop_recv<u64>(move item)
+    sel.close()
+    n
+}
+
+test "select: 2,000 turns in which both sides park lose nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let ping = std.sync.Channel.new<u64>(1)
+        let pong = std.sync.Channel.new<u64>(1)
+        let (sum, echoed) = scope {
+            let t = fork { select_echo(ping, pong) }
+            let sel = Select.new()
+            let back = pong.with_receiver { rx => sel.recv<u64>(rx) }
+            let sum: u64 = 0
+            for i in 1..=2000 {
+                let _ = ping.try_send(i)
+                if next_arm(mut sel) != 0 { break }
+                if sel.take<u64>(back) is .Ok(v) { sum += v }
+            }
+            ping.close()
+            let _ = sel.drop_recv<u64>(move back)
+            sel.close()
+            (sum, t.join_ok())
+        }
+        std.sync.Channel.release(move ping)
+        std.sync.Channel.release(move pong)
+        assert sum == 2_001_000 && echoed == 2000
+    }
+}
+
+/// What a sleeping select returned first and second, when a task made the second arm ready and then the first.
+/// `kind` says what the first arm is: 0 a signal, 1 a state, 2 a timer that falls due, on cheap tasks only.
+priv fn select_sleep_order(kind: u64) -> (u32, u32) needs { std.sys.Poll, std.tasks.Tasks } {
+    let word = Shared.new_atomic<u32>(0)
+    let sel = Select.new()
+    let stop = if kind == 1 { sel.state(word) } else if kind == 2 { sel.timer() } else { sel.signal() }
+    let data = sel.signal()
+    if kind == 2 { sel.set_timer(stop, soon(5)) }
+    let wake = sel.signal_of(stop)
+    let item = sel.signal_of(data)
+    let set = word.share()
+    let out = scope {
+        let t = fork {
+            // The stop follows without a wait in between.
+            if item is .Some(s) { let _ = s.signal() }
+            Shared.with(set) { w => w.store(1, std.sync.Ordering.SeqCst) }
+            if wake is .Some(s) { let _ = s.signal() }
+            if kind == 2 { std.tasks.clock_advance(std.time.millis(6)) }
+        }
+        let first = next_arm(mut sel)
+        t.join_ok()
+        // A state and a timer that is due stay ready.
+        if kind > 0 { sel.enable(stop, false) }
+        let second = next_arm(mut sel)
+        (first, second)
+    }
+    if move item is .Some(s) { std.sync.InboxSignal.release(move s) }
+    if move wake is .Some(s) { std.sync.InboxSignal.release(move s) }
+    Shared.release_atomic<u32>(move set)
+    Shared.release_atomic<u32>(move word)
+    sel.close()
+    out
+}
+
+test "select: a stop placed first wins after a sleep, although something else woke the select, 200 seeded orders" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // On threads the select may run between the two and rightly see the second arm alone, so the order is
+        // only certain on cheap tasks. There the stop must win under every seed.
+        if !select_cheap() { return }
+        assert testkit.sweep(200) { _ => select_sleep_order(0) == (0, 1) } is .None
+        assert testkit.sweep(200) { _ => select_sleep_order(1) == (0, 1) } is .None
+        assert testkit.sweep(200) { _ => select_sleep_order(2) == (0, 1) } is .None
+    }
+}
+
+/// A queue behind a stop, both ready when the sleeping task runs again, the item first. Whether the item, which the
+/// send handed over, came first, and the stop at the next wait.
+priv fn select_item_then_stop() -> bool needs { std.sys.Poll, std.tasks.Tasks } {
+    let q = std.sync.Channel.new<u64>(4)
+    let sel = Select.new()
+    let stop = sel.signal()
+    let r = q.with_receiver { rx => sel.recv<u64>(rx) }
+    let wake = sel.signal_of(stop)
+    let ok = scope {
+        let t = fork {
+            // Once the other task is parked, the send gives the item to its select and not to the queue.
+            std.tasks.run_until_idle()
+            let _ = q.try_send(7)
+            if wake is .Some(s) { let _ = s.signal() }
+            q.len() == 0
+        }
+        let first = next_arm(mut sel)
+        let item = if first == r.arm().index() && sel.take<u64>(r) is .Ok(v) { v } else { 0 }
+        let second = next_arm(mut sel)
+        t.join_ok() && item == 7 && second == stop.index()
+    }
+    if move wake is .Some(s) { std.sync.InboxSignal.release(move s) }
+    let _ = sel.drop_recv<u64>(move r)
+    sel.close()
+    std.sync.Channel.release(move q)
+    ok
+}
+
+test "select: an item handed to a sleeping select is returned before a stop that came later, and the stop is next, 200 seeded orders" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // `run_until_idle` needs the stopped clock of cheap tasks.
+        if !select_cheap() { return }
+        assert testkit.sweep(200) { _ => select_item_then_stop() } is .None
+    }
+}
+
+test "select: a cancelled token as a state arm wins 1,000 of 1,000 waits, on one select and on 1,000 new ones" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let c = Cancel.new()
+        let sel = Select.new()
+        let stop = sel.state(c.flag)
+        c.attach(sel, stop)
+        let other = sel.signal()
+        assert poll_arm(mut sel) == 99
+        let first = scope {
+            let t = fork { select_nap(5); c.cancel() }
+            let hit = next_arm(mut sel)
+            t.join_ok()
+            hit
+        }
+        assert first == stop.index()
+        let seen: u64 = 0
+        for _ in 0..1_000 { let _ = fire(sel, other); if next_arm(mut sel) == stop.index() { seen += 1 } }
+        assert seen == 1_000
+        // The arm that lost kept its signal.
+        sel.enable(stop, false)
+        assert next_arm(mut sel) == other.index()
+        assert poll_arm(mut sel) == 99
+        sel.close()
+        let fresh: u64 = 0
+        for _ in 0..1_000 {
+            let one = Select.new()
+            let a = one.state(c.flag)
+            if next_arm(mut one) == a.index() { fresh += 1 }
+            one.close()
+        }
+        assert fresh == 1_000
+        c.release()
+    }
+}
+
+/// Tells the select that a state may have changed, as whoever sets its word does.
+priv fn wake_only(sel: Select, a: Arm) -> bool {
+    match sel.wake_of(a) {
+        .Some(sig) => { let _ = sig.signal(); std.sync.InboxSignal.release(move sig); true },
+        .None => false,
+    }
+}
+
+test "select: a state arm stops when its state ends, and a wake alone does not make it win, but a signal does" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let word = Shared.new_atomic<u32>(0)
+        let sel = Select.new()
+        let open = sel.state(word)
+        let later = sel.signal()
+        assert wake_only(sel, open)
+        assert poll_arm(mut sel) == 99
+        // A stale wake does not hide the arm behind it, and does not end a sleep.
+        assert wake_only(sel, open) && fire(sel, later)
+        assert next_arm(mut sel) == later.index()
+        assert wake_only(sel, open)
+        assert ended_empty(mut sel, soon(5))
+        Shared.with(word) { w => w.store(1, std.sync.Ordering.SeqCst) }
+        for _ in 0..3 { assert poll_arm(mut sel) == open.index().to_u64() }
+        Shared.with(word) { w => w.store(0, std.sync.Ordering.SeqCst) }
+        assert poll_arm(mut sel) == 99
+        // Once a handle was given out a signal is seen, once each.
+        for _ in 0..3 {
+            assert fire(sel, open)
+            assert poll_arm(mut sel) == open.index().to_u64()
+            assert poll_arm(mut sel) == 99
+        }
+        // A signal arm with a state wins for either, and a removed arm lets go of its word.
+        sel.add_state(later, word)
+        assert fire(sel, later)
+        assert poll_arm(mut sel) == later.index().to_u64()
+        assert poll_arm(mut sel) == 99
+        Shared.with(word) { w => w.store(1, std.sync.Ordering.SeqCst) }
+        assert sel.remove(open)
+        assert poll_arm(mut sel) == later.index().to_u64()
+        assert sel.remove(later)
+        // An arm in a used-again place does not hear signals because the one before it did.
+        let again = sel.state(word)
+        assert again.index() == later.index() || again.index() == open.index()
+        Shared.with(word) { w => w.store(0, std.sync.Ordering.SeqCst) }
+        assert wake_only(sel, again)
+        assert poll_arm(mut sel) == 99
+        sel.close()
+        Shared.release_atomic<u32>(move word)
+    }
+}
+
+test "select: of several states that hold the one added first wins, whatever order their words were bound in" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for back in 0..2 {
+            let words = Vec.new_linear<Shared<Atomic<u32>>>()
+            for _ in 0..3 { words.push_linear(Shared.new_atomic<u32>(1)) }
+            let sel = Select.new()
+            let arms = [sel.signal(), sel.signal(), sel.signal()]
+            for k in 0..3 { let i = if back == 1 { 2 - k } else { k }; sel.add_state(arms[i], words[i]) }
+            for i in 0..3 {
+                for _ in 0..3 { assert next_arm(mut sel) == arms[i].index() }
+                Shared.with(words[i]) { w => w.store(0, std.sync.Ordering.SeqCst) }
+            }
+            assert poll_arm(mut sel) == 99
+            sel.close()
+            words.drain_with { move w => Shared.release_atomic<u32>(move w) }
+        }
+    }
+}
+
+/// Whether a sleeping select with a deadline of 4 ms, woken by its second arm, leaves out its first, a timer of 5 ms, although
+/// 6 ms have passed when it runs again. For cheap tasks with a stopped clock.
+priv fn select_late_timer() -> bool needs { std.sys.Poll, std.tasks.Tasks } {
+    // The deadlines are made before the scope opens, so the clock has to stop before it too.
+    std.tasks.clock_pause()
+    let sel = Select.new()
+    let late = sel.timer()
+    let data = sel.signal()
+    sel.set_timer(late, soon(5))
+    let end = soon(4)
+    let item = sel.signal_of(data)
+    let (first, then) = scope {
+        let t = fork {
+            std.tasks.run_until_idle()
+            if item is .Some(s) { let _ = s.signal() }
+            std.tasks.clock_advance(std.time.millis(6))
+        }
+        let hit = poll_until(mut sel, end)
+        t.join_ok()
+        (hit, poll_arm(mut sel))
+    }
+    if move item is .Some(s) { std.sync.InboxSignal.release(move s) }
+    sel.close()
+    first == data.index().to_u64() && then == late.index().to_u64()
+}
+
+test "select: a timer due after the deadline does not count either when the select looks again after a sleep" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // The look itself, which needs no luck with the clock: the timer is due, 1 ns after the deadline.
+        let sel = Select.new()
+        let late = sel.timer()
+        let _ = sel.signal()
+        let end = std.sync.wait_clock_ns()
+        sel.set_timer(late, end + 1)
+        while std.sync.wait_clock_ns() <= end + 1 { std.tasks.fiber_yield() }
+        select_list(mut sel, 0)
+        assert select_first_ready(mut sel, 1, .Some(end)) == .Some((1, true))
+        assert select_first_ready(mut sel, 1, .Some(end + 1)) == .Some((0, true))
+        assert select_first_ready(mut sel, 1, .None) == .Some((0, true))
+        sel.close()
+        if select_cheap() { assert testkit.sweep(200) { _ => select_late_timer() } is .None }
+    }
+}
+
+/// Where a wake goes that an arm with a state was given but did not show, when the arm is turned off. `by_state` lets the
+/// state win once before. Answers what the next waiter saw, and what the arm shows once it is on again.
+priv fn select_state_and_notify(by_state: bool, seen: bool) -> (u64, u64) needs { std.sys.Poll } {
+    let n = Notify.new()
+    let word = Shared.new_atomic<u32>(0)
+    let sel = Select.new()
+    let a = n.arm(mut sel)
+    sel.add_state(a, word)
+    let other = Select.new()
+    let _ = n.arm(mut other)
+    if by_state {
+        Shared.with(word) { w => w.store(1, std.sync.Ordering.SeqCst) }
+        for _ in 0..3 { let _ = poll_arm(mut sel) }
+        Shared.with(word) { w => w.store(0, std.sync.Ordering.SeqCst) }
+    }
+    n.notify_one()
+    if seen { let _ = poll_arm(mut sel) }
+    sel.enable(a, false)
+    let next = poll_arm(mut other)
+    sel.enable(a, true)
+    let after = poll_arm(mut sel)
+    sel.close()
+    other.close()
+    n.release()
+    Shared.release_atomic<u32>(move word)
+    (next, after)
+}
+
+test "select: a win by a state does not count as a wake seen, so a wake the arm did not show still goes on" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // The arm keeps the wake it passed on, as `Select.enable` says: one look too many.
+        assert select_state_and_notify(false, false) == (0, 0)
+        assert select_state_and_notify(true, false) == (0, 0)
+        // A wake that was shown stays here, and leaves nothing behind.
+        assert select_state_and_notify(false, true) == (99, 99)
+        assert select_state_and_notify(true, true) == (99, 99)
+    }
+}
+
+/// Counts of [[select_cut_round]].
+@derive(Copy) priv struct SelectCut { got: u64, wrong: u64, held: u64, cut: u64, beat: u64 }
+
+priv fn select_cut_take(mut out: SelectCut, v: u64) {
+    if v != out.got { out.wrong += 1 }
+    out.got += 1
+}
+
+/// Seven items through one queue arm, with a cancel around the seventh: after the send, before it, or beside it.
+priv fn select_cut_round(q: std.sync.Channel<u64>, rx: std.sync.Receiver<u64>, order: u64, mut out: SelectCut) needs { std.sys.Poll, std.tasks.Tasks } {
+    let sel = Select.new()
+    let _ = sel.signal()
+    let r = sel.recv<u64>(rx)
+    let taken = Atomic.new<u64>(0)
+    let first = out.got
+    let was_cut = scope {
+        let tok = std.tasks.scope_token()
+        let sender = fork {
+            for k in 0..6 { let _ = q.try_send(first + k) }
+            while taken.load(std.sync.Ordering.SeqCst) < 6 { std.tasks.fiber_yield() }
+            for _ in 0..first % 97 { std.tasks.fiber_yield() }
+            if order == 1 { tok.cancel() }
+            let _ = q.try_send(first + 6)
+            if order == 0 { tok.cancel() }
+        }
+        let other = fork {
+            if order == 2 {
+                while taken.load(std.sync.Ordering.SeqCst) < 6 { std.tasks.fiber_yield() }
+                tok.cancel()
+            }
+        }
+        let cut = false
+        for k in 0..7 {
+            let hit = sel.wait() catch { std.tasks.Cancelled { .. } => { cut = true; break } }
+            if k == 6 && tok.is_cancelled() { out.beat += 1 }
+            if hit != r.arm() { out.wrong += 1 }
+            if sel.take<u64>(r) is .Ok(v) { select_cut_take(mut out, v) } else { out.wrong += 1 }
+            let _ = taken.fetch_add(1, std.sync.Ordering.SeqCst)
+        }
+        taken.store(100, std.sync.Ordering.SeqCst)
+        let _ = std.tasks.Task.join(move sender)
+        let _ = std.tasks.Task.join(move other)
+        cut
+    }
+    if was_cut { out.cut += 1 }
+    // A wait that failed took nothing.
+    if sel.drop_recv<u64>(move r) is .Some(_) { out.held += 1 }
+    sel.close()
+    while rx.try_recv() is .Ok(v) { select_cut_take(mut out, v) }
+}
+
+test "select: 20,000 items under a cancel at every 7th wait, none lost, in order" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let q = std.sync.Channel.unbounded<u64>()
+        let rx = q.with_receiver { r => r.share() }
+        let out = SelectCut { got: 0, wrong: 0, held: 0, cut: 0, beat: 0 }
+        for k in 0..2_858 { select_cut_round(q, rx, k % 3, mut out) }
+        assert out.got == 20_006
+        assert out.wrong == 0
+        assert out.held == 0
+        // Both ends of the race were reached.
+        assert out.cut > 0 && out.beat > 0
+        rx.release()
+        std.sync.Channel.release(move q)
+    }
+}
+
+/// One merge of seven items, `from` and up, that a cancel ends. Answers the item it gave back.
+priv fn select_merge_round(a: std.sync.Channel<u64>, b: std.sync.Channel<u64>, ra: std.sync.Receiver<u64>, rb: std.sync.Receiver<u64>, tx: std.sync.Sink<u64>, from: u64, back: bool) -> Option<u64> needs { std.sys.Poll, std.tasks.Tasks } {
+    let left = scope {
+        let tok = std.tasks.scope_token()
+        let feed = fork {
+            for k in from..from + 7 {
+                if k == from + 6 { for _ in 0..from % 89 { std.tasks.fiber_yield() } }
+                let _ = if k % 2 == 0 { a.try_send(k) } else { b.try_send(k) }
+            }
+            tok.cancel()
+        }
+        // As a number: the compiler takes an `Option` for a view of the token and refuses it.
+        let end = if back { myaku.stream.merge_or_back<u64>(ra, rb, tx) ?? std.u64.MAX } else {
+            let _ = try myaku.stream.merge<u64>(ra, rb, tx)
+            std.u64.MAX
+        }
+        let _ = std.tasks.Task.join(move feed)
+        end
+    }
+    if left == std.u64.MAX { .None } else { .Some(left) }
+}
+
+/// Merges two queues in rounds that a cancel ends, 7 items each, until `n` items are through. The output holds `room`
+/// items and is emptied between rounds. `back` asks for the item in hand. Answers how many of the items came out, once each.
+priv fn select_merge_cut(n: u64, room: u64, back: bool) -> u64 needs { std.sys.Poll, std.tasks.Tasks } {
+    let a = std.sync.Channel.unbounded<u64>()
+    let b = std.sync.Channel.unbounded<u64>()
+    let out = std.sync.Channel.new<u64>(room)
+    let ra = a.with_receiver { r => r.share() }
+    let rb = b.with_receiver { r => r.share() }
+    let ro = out.with_receiver { r => r.share() }
+    let tx = out.sink()
+    let seen: Set<u64> = Set.new()
+    let next: u64 = 0
+    while next < n {
+        let from = next
+        let left = select_merge_round(a, b, ra, rb, tx, from, back)
+        if left is .Some(v) { let _ = seen.insert(v) }
+        while ro.try_recv() is .Ok(v) { let _ = seen.insert(v) }
+        next += 7
+    }
+    // What the cancels left in the inputs was never taken.
+    while ra.try_recv() is .Ok(v) { let _ = seen.insert(v) }
+    while rb.try_recv() is .Ok(v) { let _ = seen.insert(v) }
+    tx.release()
+    ra.release()
+    rb.release()
+    ro.release()
+    std.sync.Channel.release(move a)
+    std.sync.Channel.release(move b)
+    std.sync.Channel.release(move out)
+    seen.len()
+}
+
+test "select: 20,000 items through a merge under a cancel at every 7th item, none lost" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert select_merge_cut(20_006, 0, false) == 20_006
+        assert select_merge_cut(20_006, 0, true) == 20_006
+        // An output of 2 is full when the cancel comes: the item in hand is given back.
+        assert select_merge_cut(2_002, 2, true) == 2_002
+    }
+}
+
+/// One merge of four items, `from` and up, into an output of one that is cut at a moment that `k` moves: by a cancel,
+/// or in every second round by closing the output. Answers the item it gave back.
+priv fn select_merge_shut_round(a: std.sync.Channel<u64>, b: std.sync.Channel<u64>, out: std.sync.Channel<u64>, ra: std.sync.Receiver<u64>, rb: std.sync.Receiver<u64>, tx: std.sync.Sink<u64>, from: u64, k: u64) -> Option<u64> needs { std.sys.Poll, std.tasks.Tasks } {
+    let left = scope {
+        let tok = std.tasks.scope_token()
+        let feed = fork {
+            for j in 0..3 { let _ = if (j + k) % 2 == 0 { a.try_send(from + j) } else { b.try_send(from + j) } }
+            for _ in 0..k * 13 % 23 { std.tasks.fiber_yield() }
+            if k % 2 == 0 { tok.cancel() } else { out.close() }
+            let _ = a.try_send(from + 3)
+        }
+        let end = myaku.stream.merge_or_back<u64>(ra, rb, tx) ?? std.u64.MAX
+        let _ = std.tasks.Task.join(move feed)
+        end
+    }
+    if left == std.u64.MAX { .None } else { .Some(left) }
+}
+
+test "select: a merge whose output closes gives back the item in hand, 2,000 rounds, every item once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let a = std.sync.Channel.unbounded<u64>()
+        let b = std.sync.Channel.unbounded<u64>()
+        let ra = a.with_receiver { r => r.share() }
+        let rb = b.with_receiver { r => r.share() }
+        let count: u64 = 0
+        let sum: u64 = 0
+        let back: u64 = 0
+        for k in 0..2_000 {
+            let out = std.sync.Channel.new<u64>(1)
+            let ro = out.with_receiver { r => r.share() }
+            let tx = out.sink()
+            let left = select_merge_shut_round(a, b, out, ra, rb, tx, 4 * k, k)
+            if left is .Some(v) { sum += v; count += 1; if k % 2 == 1 { back += 1 } }
+            while ro.try_recv() is .Ok(v) { sum += v; count += 1 }
+            tx.release()
+            ro.release()
+            std.sync.Channel.release(move out)
+        }
+        while ra.try_recv() is .Ok(v) { sum += v; count += 1 }
+        while rb.try_recv() is .Ok(v) { sum += v; count += 1 }
+        assert count == 8_000 && sum == 8_000 * 7_999 / 2
+        // An output that closes under a merge that holds an item was reached.
+        assert back > 0
+        ra.release()
+        rb.release()
+        std.sync.Channel.release(move a)
+        std.sync.Channel.release(move b)
+    }
+}
+
+test "select: a wait that starts in a cancelled scope fails 10,000 times and takes nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let q = std.sync.Channel.unbounded<u64>()
+        for v in 1..=3 { let _ = q.try_send(v) }
+        let word = Shared.new_atomic<u32>(1)
+        let sel = Select.new()
+        let r = q.with_receiver { rx => sel.recv<u64>(rx) }
+        let sig = sel.signal()
+        let state = sel.state(word)
+        let due = sel.timer()
+        sel.set_timer(due, 0)
+        assert fire(sel, sig)
+        let seed: u64 = 7
+        let (cut, changed) = scope {
+            std.tasks.scope_token().cancel()
+            let cut: u64 = 0
+            let changed: u64 = 0
+            for k in 0..10_000 {
+                let hit = if k % 4 == 0 { next_arm(mut sel) } else if k % 4 == 1 { next_random(mut sel, mut seed) } else if k % 4 == 2 {
+                    let f = sel.wait_fair() catch { std.tasks.Cancelled { .. } => { cut += 1; continue } }
+                    f.index()
+                } else { poll_arm(mut sel).to_u32() }
+                if hit == 98 { cut += 1 }
+                if q.len() != 3 { changed += 1 }
+            }
+            (cut, changed)
+        }
+        assert cut == 10_000 && changed == 0
+        // The signal is still there too.
+        sel.enable(r.arm(), false)
+        assert next_arm(mut sel) == sig.index()
+        assert next_arm(mut sel) == state.index()
+        assert sel.drop_recv<u64>(move r) is .None
+        assert q.len() == 3
+        sel.close()
+        Shared.release_atomic<u32>(move word)
+        std.sync.Channel.release(move q)
+    }
+}
+
+test "select: a wake a select did not show goes to the next waiter when it closes, 1,000 of 1,000" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let n = Notify.new()
+        let passed: u64 = 0
+        for _ in 0..1_000 {
+            let sel = Select.new()
+            let stop = sel.signal()
+            let job = n.arm(mut sel)
+            let wake = sel.signal_of(stop)
+            let first = scope {
+                let t = fork {
+                    n.notify_one()
+                    if wake is .Some(s) { let _ = s.signal() }
+                }
+                let hit = next_arm(mut sel)
+                t.join_ok()
+                hit
+            }
+            if move wake is .Some(s) { std.sync.InboxSignal.release(move s) }
+            // The wake for the job may have ended the sleep, and yet the stop is returned.
+            sel.close()
+            let next = Select.new()
+            let again = n.arm(mut next)
+            let left = poll_arm(mut next)
+            next.close()
+            let due = if first == job.index() { 99 } else { again.index().to_u64() }
+            if left == due { passed += 1 }
+        }
+        assert passed == 1_000
+        n.release()
+    }
+}
+
+priv fn select_set(mut sel: Select, a: Arm, fd: std.os.Fd, want: Option<std.sys.Interest>) -> bool needs { std.sys.Poll } {
+    try { sel.set_socket(a, fd.borrow(), want)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+test "select: one arm holds several sockets, says which is ready, and gives each a turn" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let p = select_pair()?
+        let q = select_pair() catch { e => { select_pair_close(move p); fail e } }
+        let sel = Select.new()
+        let conns = select_io(mut sel, p.near, select_reads())
+        let later = sel.signal()
+        assert sel.ready_fd(conns) is .None
+        assert select_set(mut sel, conns, q.near, .Some(select_reads()))
+        assert select_set(mut sel, conns, q.near, .Some(select_reads()))
+        assert poll_arm(mut sel) == 99
+        // The second socket alone, also while the select sleeps, and ahead of the arm added after.
+        select_put(q.far)
+        assert fire(sel, later)
+        assert next_arm(mut sel) == conns.index()
+        assert sel.ready_fd(conns) is .Some(fd) && fd == q.near.borrow().raw_fd()
+        // Both ready: they take turns.
+        select_put(p.far)
+        let of_p: u64 = 0
+        for _ in 0..10 {
+            assert next_arm(mut sel) == conns.index()
+            if sel.ready_fd(conns) is .Some(fd) && fd == p.near.borrow().raw_fd() { of_p += 1 }
+        }
+        assert of_p == 5
+        // Without the second one only the first is left, and without both the arm is never ready.
+        assert select_set(mut sel, conns, q.near, .None)
+        for _ in 0..3 { assert next_arm(mut sel) == conns.index() }
+        assert sel.ready_fd(conns) is .Some(fd) && fd == p.near.borrow().raw_fd()
+        assert select_set(mut sel, conns, q.near, .Some(select_reads()))
+        assert select_set(mut sel, conns, p.near, .None)
+        assert next_arm(mut sel) == conns.index()
+        assert sel.ready_fd(conns) is .Some(fd) && fd == q.near.borrow().raw_fd()
+        assert select_set(mut sel, conns, q.near, .None)
+        assert next_arm(mut sel) == later.index()
+        assert poll_arm(mut sel) == 99
+        // `set_interest` leaves one socket, and a removed arm lets go of all: another arm can have them.
+        assert select_set(mut sel, conns, p.near, .Some(select_reads())) && select_set(mut sel, conns, q.near, .Some(select_reads()))
+        assert select_want(mut sel, conns, p.near, .Some(select_reads()))
+        let other = select_io(mut sel, q.near, select_reads())
+        assert !select_set(mut sel, conns, q.near, .Some(select_reads()))
+        assert sel.remove(other)
+        assert select_set(mut sel, conns, q.near, .Some(select_reads()))
+        assert sel.remove(conns)
+        let last = select_io(mut sel, q.near, select_reads())
+        assert next_arm(mut sel) == last.index()
+        assert sel.ready_fd(last) is .Some(_)
+        sel.close()
+        select_pair_close(move p)
+        select_pair_close(move q)
+    }
+}
+
+/// Sleeps `n` times until a socket behind an idle one can be read, and reads it. `one` puts both sockets in one arm.
+/// Answers how often the right arm and descriptor won, and how often a wait right after the read found something ready.
+priv fn select_second_socket(n: u64, one: bool) -> (u64, u64) needs { std.sys.Poll, std.tasks.Tasks, std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+    let idle = select_pair()?
+    let busy = select_pair() catch { e => { select_pair_close(move idle); fail e } }
+    let raw = busy.near.borrow().raw_fd()
+    let sel = Select.new()
+    let quiet = select_io(mut sel, idle.near, select_reads())
+    let conn = if one { let _ = select_set(mut sel, quiet, busy.near, .Some(select_reads())); quiet } else { select_io(mut sel, busy.near, select_reads()) }
+    let turn = std.sync.Channel.new<u64>(1)
+    let (good, again) = scope {
+        let t = fork {
+            for _ in 0..n {
+                select_nap(1)
+                select_put(busy.far)
+                let _ = turn.recv() catch { std.sync.ChannelClosed { .. } => 0 }
+            }
+        }
+        let good: u64 = 0
+        let again: u64 = 0
+        for _ in 0..n {
+            if next_arm(mut sel) == conn.index() && sel.ready_fd(conn) is .Some(fd) && fd == raw { good += 1 }
+            let _ = select_drain(busy.near)
+            if poll_arm(mut sel) != 99 { again += 1 }
+            let _ = turn.try_send(1)
+        }
+        turn.close()
+        t.join_ok()
+        (good, again)
+    }
+    sel.close()
+    std.sync.Channel.release(move turn)
+    select_pair_close(move idle)
+    select_pair_close(move busy)
+    (good, again)
+}
+
+test "select: a socket behind an idle socket is not ready again once it was read" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert select_second_socket(200, false)? == (200, 0)
+        assert select_second_socket(200, true)? == (200, 0)
+    }
+}
+
+test "select: the body fits in a block of 768 bytes, so that a waiting select does not take one of a kilobyte" {
+    assert std.mem.size_of<SelectBody>() <= 768
+}
+
+test "select: an arm for a state that was lent stays heard after more states are added" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let c = Cancel.new()
+        let sel = Select.new()
+        let a = c.arm(mut sel)
+        let lent = sel.signal_of(a)
+        // Each new state looks through what the select keeps for the ones before it.
+        for _ in 0..40 {
+            let d = Cancel.new()
+            let b = d.arm(mut sel)
+            d.release()
+            sel.remove(b)
+        }
+        if move lent is .Some(s) { let _ = s.signal(); std.sync.InboxSignal.release(move s) }
+        // The state does not hold, so only the signal can end this wait.
+        let r = try sel.wait_until(.Some(std.sync.wait_clock_ns() + 2_000_000_000))
+        assert r is .Ok(hit) && hit == .Some(a)
+        sel.close()
+        c.release()
+    }
+}

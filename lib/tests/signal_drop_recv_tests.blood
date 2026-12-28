@@ -1,0 +1,36 @@
+/// Translated from tests/signal_drop_recv.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 1 test: 1 translated, 0 dropped. The head of `signal_helpers_tests.blood` says what stands for Tokio's calls and why each
+/// body runs in a child process.
+///
+/// The source sends the signal between the drop and the second stream, and the second stream gets it: Tokio's handler
+/// stays, and has not told anybody yet. Here the close gives the default action back, so the same signal ends the
+/// process. The test sends it once the second watcher is open, and a second child checks the difference.
+namespace myaku_tokio_tests
+
+test "signal_drop_recv: drop_then_get_a_signal" {
+    provide { std.sys.Host, std.os.Libc, std.test.TrapChild, std.tasks.PoolTasks } {
+        std.r#test.expect_clean() {
+            scope {
+                signal_close(move signal_open(.Usr1))
+                let w = signal_open(.Usr1)
+                signal_send(.Usr1)
+                assert signal_next(w) is .Some(std.sys.Signal.Usr1)
+                signal_close(move w)
+            }
+        }
+    }
+}
+
+test "signal_drop_recv: drop_then_get_a_signal, a signal after the last close ends the process" {
+    provide { std.sys.Host, std.os.Libc, std.test.TrapChild, std.tasks.PoolTasks } {
+        let status = std.r#test.run_child() {
+            scope {
+                signal_close(move signal_open(.Usr1))
+                signal_send(.Usr1)
+                let _ = try std.tasks.sleep(std.time.millis(4000))
+            }
+        }?
+        assert (status & 127) == std.sys.Signal.Usr1.number()
+    }
+}

@@ -1,0 +1,154 @@
+/// `Hash`, `Ord` and `Show` for the fixed arrays that ids, keys and digests are made of. A length cannot
+/// be a parameter of an `impl`, so each has its own: 2, 4, 6, 8, 12, 16, 20, 24, 32, 48 and 64 items.
+/// (`Eq` holds for every length, through the slice's.) Another length goes through its slice:
+/// `std.slice.hash`, `std.slice.cmp`, or `a[0..a.len()]` where a `[T]` is wanted.
+///
+/// Each answers as the slice and the `Vec` of the same items do.
+namespace std;
+
+/// Slices order item by item, and a prefix comes first ([[std.slice.cmp]]); for `[u8]` this is byte order.
+impl<T: std.Ord> std.Ord for [T] {
+    @inline fn cmp(a: Self, b: Self) -> Ordering { std.slice.cmp<T>(a, b) }
+    fn unordered(v: Self) -> bool { slice_unordered<T>(v) }
+}
+/// Prints the items as a list literal, `[1, 2, 3]`, as a `Vec` does.
+impl<T: std.Show> std.Show for [T] {
+    fn show(v: Self, mut s: str) { show_items<T>(v, mut s) }
+}
+
+priv fn slice_unordered<T: std.Ord>(v: [T]) -> bool {
+    for i in 0..v.len {
+        if std.Ord.unordered(v[i]) { return true }
+    }
+    false
+}
+
+priv fn show_items<T: std.Show>(v: [T], mut s: str) {
+    s.push("[")
+    for i in 0..v.len {
+        if i > 0 { s.push(", ") }
+        std.Show.show(v[i], mut s)
+    }
+    s.push("]")
+}
+
+impl<T: std.Hash> std.Hash for [T; 2] {
+    @inline fn hash(v: Self) -> u64 { std.slice.hash<T>(v) }
+}
+impl<T: std.Ord> std.Ord for [T; 2] {
+    @inline fn cmp(a: Self, b: Self) -> Ordering { std.slice.cmp<T>(a, b) }
+    fn unordered(v: Self) -> bool { slice_unordered<T>(v) }
+}
+impl<T: std.Show> std.Show for [T; 2] {
+    fn show(v: Self, mut s: str) { show_items<T>(v, mut s) }
+}
+
+impl<T: std.Hash> std.Hash for [T; 4] {
+    @inline fn hash(v: Self) -> u64 { std.slice.hash<T>(v) }
+}
+impl<T: std.Ord> std.Ord for [T; 4] {
+    @inline fn cmp(a: Self, b: Self) -> Ordering { std.slice.cmp<T>(a, b) }
+    fn unordered(v: Self) -> bool { slice_unordered<T>(v) }
+}
+impl<T: std.Show> std.Show for [T; 4] {
+    fn show(v: Self, mut s: str) { show_items<T>(v, mut s) }
+}
+
+impl<T: std.Hash> std.Hash for [T; 6] {
+    @inline fn hash(v: Self) -> u64 { std.slice.hash<T>(v) }
+}
+impl<T: std.Ord> std.Ord for [T; 6] {
+    @inline fn cmp(a: Self, b: Self) -> Ordering { std.slice.cmp<T>(a, b) }
+    fn unordered(v: Self) -> bool { slice_unordered<T>(v) }
+}
+impl<T: std.Show> std.Show for [T; 6] {
+    fn show(v: Self, mut s: str) { show_items<T>(v, mut s) }
+}
+
+impl<T: std.Hash> std.Hash for [T; 8] {
+    @inline fn hash(v: Self) -> u64 { std.slice.hash<T>(v) }
+}
+impl<T: std.Ord> std.Ord for [T; 8] {
+    @inline fn cmp(a: Self, b: Self) -> Ordering { std.slice.cmp<T>(a, b) }
+    fn unordered(v: Self) -> bool { slice_unordered<T>(v) }
+}
+impl<T: std.Show> std.Show for [T; 8] {
+    fn show(v: Self, mut s: str) { show_items<T>(v, mut s) }
+}
+
+impl<T: std.Hash> std.Hash for [T; 12] {
+    @inline fn hash(v: Self) -> u64 { std.slice.hash<T>(v) }
+}
+impl<T: std.Ord> std.Ord for [T; 12] {
+    @inline fn cmp(a: Self, b: Self) -> Ordering { std.slice.cmp<T>(a, b) }
+    fn unordered(v: Self) -> bool { slice_unordered<T>(v) }
+}
+impl<T: std.Show> std.Show for [T; 12] {
+    fn show(v: Self, mut s: str) { show_items<T>(v, mut s) }
+}
+
+impl<T: std.Hash> std.Hash for [T; 16] {
+    @inline fn hash(v: Self) -> u64 { std.slice.hash<T>(v) }
+}
+impl<T: std.Ord> std.Ord for [T; 16] {
+    @inline fn cmp(a: Self, b: Self) -> Ordering { std.slice.cmp<T>(a, b) }
+    fn unordered(v: Self) -> bool { slice_unordered<T>(v) }
+}
+impl<T: std.Show> std.Show for [T; 16] {
+    fn show(v: Self, mut s: str) { show_items<T>(v, mut s) }
+}
+
+impl<T: std.Hash> std.Hash for [T; 20] {
+    @inline fn hash(v: Self) -> u64 { std.slice.hash<T>(v) }
+}
+impl<T: std.Ord> std.Ord for [T; 20] {
+    @inline fn cmp(a: Self, b: Self) -> Ordering { std.slice.cmp<T>(a, b) }
+    fn unordered(v: Self) -> bool { slice_unordered<T>(v) }
+}
+impl<T: std.Show> std.Show for [T; 20] {
+    fn show(v: Self, mut s: str) { show_items<T>(v, mut s) }
+}
+
+impl<T: std.Hash> std.Hash for [T; 24] {
+    @inline fn hash(v: Self) -> u64 { std.slice.hash<T>(v) }
+}
+impl<T: std.Ord> std.Ord for [T; 24] {
+    @inline fn cmp(a: Self, b: Self) -> Ordering { std.slice.cmp<T>(a, b) }
+    fn unordered(v: Self) -> bool { slice_unordered<T>(v) }
+}
+impl<T: std.Show> std.Show for [T; 24] {
+    fn show(v: Self, mut s: str) { show_items<T>(v, mut s) }
+}
+
+impl<T: std.Hash> std.Hash for [T; 32] {
+    @inline fn hash(v: Self) -> u64 { std.slice.hash<T>(v) }
+}
+impl<T: std.Ord> std.Ord for [T; 32] {
+    @inline fn cmp(a: Self, b: Self) -> Ordering { std.slice.cmp<T>(a, b) }
+    fn unordered(v: Self) -> bool { slice_unordered<T>(v) }
+}
+impl<T: std.Show> std.Show for [T; 32] {
+    fn show(v: Self, mut s: str) { show_items<T>(v, mut s) }
+}
+
+impl<T: std.Hash> std.Hash for [T; 48] {
+    @inline fn hash(v: Self) -> u64 { std.slice.hash<T>(v) }
+}
+impl<T: std.Ord> std.Ord for [T; 48] {
+    @inline fn cmp(a: Self, b: Self) -> Ordering { std.slice.cmp<T>(a, b) }
+    fn unordered(v: Self) -> bool { slice_unordered<T>(v) }
+}
+impl<T: std.Show> std.Show for [T; 48] {
+    fn show(v: Self, mut s: str) { show_items<T>(v, mut s) }
+}
+
+impl<T: std.Hash> std.Hash for [T; 64] {
+    @inline fn hash(v: Self) -> u64 { std.slice.hash<T>(v) }
+}
+impl<T: std.Ord> std.Ord for [T; 64] {
+    @inline fn cmp(a: Self, b: Self) -> Ordering { std.slice.cmp<T>(a, b) }
+    fn unordered(v: Self) -> bool { slice_unordered<T>(v) }
+}
+impl<T: std.Show> std.Show for [T; 64] {
+    fn show(v: Self, mut s: str) { show_items<T>(v, mut s) }
+}

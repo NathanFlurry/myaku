@@ -6,7 +6,7 @@ namespace std;
 
 /// The process's environment variables and command-line arguments.
 /// `Env.Snapshot` serves it from one immutable `environ` snapshot, ready for `shareable service`.
-pub service std.sys.Env default std.sys.SystemEnv {
+pub shareable service std.sys.Env default std.sys.SystemEnv { // fork:fiber
     /// The strict UTF-8 value of environment variable `name`, or `None` when it is unset, `name`
     /// is invalid (empty, `=`, or NUL), or the value is not valid UTF-8. Never produces `U+FFFD`.
     fn var(name: str) -> std.Option<str>;
@@ -41,10 +41,10 @@ pub fn std.sys.env_knob(suffix: str) -> std.Option<str> needs { std.sys.Env } {
 /// Process-global UTF-8 `getenv` extern service (unused by `std.sys.SystemEnv`; on POSIX,
 /// `os_env_raw`, `os_env_bytes_raw`, and `std.sys.SystemEnv` call private `EnvRawSys` in
 /// `std/os.blood` so non-UTF-8 values do not trap at the FFI boundary).
-/// Not `shareable`: reading the process environment races a foreign `setenv`, so anything that
-/// reaches this service stays on one thread.
+/// `shareable`: `getenv` only reads, and nothing in std or the compiler calls `setenv`. A program whose C code
+/// does so while tasks run provides [[std.sys.Env.Snapshot]] instead. (fork:fiber)
 @target(os = "linux", os = "macos", os = "wasm")
-pub extern service std.sys.EnvSys {
+pub shareable extern service std.sys.EnvSys { // fork:fiber
     fn getenv(name: str) -> std.Option<str> = "getenv";
     fn getenv_cstr(name: std.ffi.CStr) -> std.Option<str> = "getenv";
 }
@@ -250,7 +250,70 @@ priv fn sys_read_stdin_fd_max(raw_fd: i32, mut into: std.bytes.Bytes, max_bytes:
     }
 }
 
+/// Whether descriptor `fd` is one that fills up or runs dry and tells when that ends: a pipe or a socket, and a terminal if
+/// `terminal`.
+priv fn stdio_can_park(fd: i32, terminal: bool) -> bool { // fork:fiber
+    let st = std.sys.zero_stat() // fork:fiber
+    let kind = try { provide { std.os.Libc } { let _ = std.os.Libc.fstat(fd, mut st)? }; std.sys.stat_mode(st) & 0xF000u16 } catch { std.os.Errno { .. } => 0u16 } // fork:fiber
+    kind == 0x1000u16 || kind == 0xC000u16 || (terminal && kind == 0x2000u16) // fork:fiber
+} // fork:fiber
+
+/// Writes `bytes` to `fd` without stopping the scheduler, when the caller is a cheap task and `fd` a pipe or a socket.
+/// `false`, and nothing written: the caller writes as a thread does. A terminal is such a case. It is often shared with a
+/// shell and other programs, so it keeps the one blocking write that keeps a line whole.
+priv fn stdio_write_parked(fd: i32, label: str, bytes: [u8]) -> bool fails { std.sys.IoError } { // fork:fiber
+    if bytes.len == 0u64 || !std.rt.stream_parks() { return false } // fork:fiber
+    // A task that only writes gives way now and then, as one that only sends to a socket does.
+    std.rt.fiber_budget_tick() // fork:fiber
+    std.sys.sigpipe_start() // fork:fiber
+    if !stdio_can_park(fd, false) { return false } // fork:fiber
+    let code = std.rt.stream_write(fd, bytes) // fork:fiber
+    if code != 0i32 { fail std.sys.io_of(code, label) } // fork:fiber
+    true // fork:fiber
+} // fork:fiber
+
+/// Reads at most `want` bytes of stdin onto `into`, parking until there are some; `0` is the end. A cancel of the task's
+/// scope ends the wait with [[std.sys.IoError.is_cancelled]]. `.None`, and nothing read: there is something to read now,
+/// or stdin is a file, and the caller reads it on a helper thread.
+priv fn stdio_read_parked(mut into: std.bytes.Bytes, want: u64) -> Option<u64> fails { std.sys.IoError } { // fork:fiber
+    if want == 0u64 { return .Some(0u64) } // fork:fiber
+    std.rt.fiber_budget_tick() // fork:fiber
+    if !stdio_can_park(0i32, true) { return .None } // fork:fiber
+    let start = into.len() // fork:fiber
+    into.reserve(want) // fork:fiber
+    into.resize(start + want, 0u8) // fork:fiber
+    let got = { let tail = into.slice_mut(start, start + want); std.rt.stream_read(0i32, mut tail) } // fork:fiber
+    into.truncate(start + (if got > 0i64 { got.to_u64() } else { 0u64 })) // fork:fiber
+    if got >= 0i64 { return .Some(got.to_u64()) } // fork:fiber
+    let code = (-got).to_i32() // fork:fiber
+    if code == std.os.ENOTSUP { .None } else { fail std.sys.io_of(code, "<stdin>") } // fork:fiber
+} // fork:fiber
+
+/// Ignores `SIGPIPE` once per process, for programs on cheap tasks: the runtime calls this when their first scope opens, and
+/// a stream before it writes for a task. Not if the program has a handler of its own or called [[std.sys.keep_sigpipe]].
+/// A reader that went away is then an error of the write, `EPIPE`, and not the end of a program that serves others too.
+/// Rust's runtime does the same at the start of `main`. A program on threads keeps the system's default, as before.
+pub fn std.sys.sigpipe_start() { // fork:fiber
+    if std.rt.stream_sigpipe() != 0u64 { return } // fork:fiber
+    let now = std.sigpipe_handler() // fork:fiber
+    // Before the state is told, so that no other task writes in between. For `SIG_IGN` too: a guard that ignores it for a
+    // while ([[std.sys.ignore_sigpipe_scoped]]) then leaves it so.
+    if now == std.os.SIG_DFL || now == std.os.SIG_IGN { sigpipe_ignore_permanent() } // fork:fiber
+    let _ = std.rt.stream_sigpipe_move(0u64, if now == std.os.SIG_DFL { std.rt.STREAM_SIGPIPE_OURS } else { std.rt.STREAM_SIGPIPE_THEIRS }) // fork:fiber
+} // fork:fiber
+
+/// Leaves `SIGPIPE` as the system has it, for a program that is meant to end when the reader of its output goes away, as
+/// `yes | head` does. Call it at the start of `main`. Called later, it puts the default action back. It undoes only what the
+/// runtime did: a program that was started with the signal ignored, or that has a handler of its own, keeps that.
+pub fn std.sys.keep_sigpipe() needs { std.sys.Process } { // fork:fiber
+    if std.rt.stream_sigpipe_move(0u64, std.rt.STREAM_SIGPIPE_DEFAULT) { return } // fork:fiber
+    if std.rt.stream_sigpipe_move(std.rt.STREAM_SIGPIPE_OURS, std.rt.STREAM_SIGPIPE_DEFAULT) { // fork:fiber
+        if std.os.linux() { let _ = provide { std.sys.ProcSys } { std.sys.ProcSys.signal(std.sys.SIGPIPE, std.os.SIG_DFL) } } // fork:fiber
+    } // fork:fiber
+} // fork:fiber
+
 priv fn sys_write_err_bytes(bytes: [u8]) fails { std.sys.IoError } {
+    if stdio_write_parked(2i32, "<stderr>", bytes)? { return } // fork:fiber
     let tok = if bytes.len > 0u64 { stdio_enter_blocking() } else { std.rt.block_token_none() };
     defer std.rt.exit_blocking(tok);
     if std.os.target() is .Windows {
@@ -280,6 +343,10 @@ priv shareable extern service std.sys.StdioSys {
 /// `is_tty` and zero-length calls.
 pub layer std.sys.SystemStdio: std.sys.Stdio {
     fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        if std.rt.stream_parks() { // fork:fiber
+            if stdio_read_parked(mut into, stdio_read_cap(into, std.u64.MAX))? is .Some(n) { return n } // fork:fiber
+            return std.rt.fiber_blocking_io(|| try { provide { std.sys.SystemStdio } { std.sys.Stdio.read_in(mut into)? } })? // fork:fiber
+        } // fork:fiber
         let tok = stdio_enter_blocking();
         defer std.rt.exit_blocking(tok);
         if std.os.target() is .Windows {
@@ -304,6 +371,7 @@ pub layer std.sys.SystemStdio: std.sys.Stdio {
         }
     }
     fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        if stdio_write_parked(1i32, "<stdout>", bytes)? { return } // fork:fiber
         let tok = if bytes.len > 0u64 { stdio_enter_blocking() } else { std.rt.block_token_none() };
         defer std.rt.exit_blocking(tok);
         if std.os.target() is .Windows {
@@ -326,6 +394,7 @@ pub layer std.sys.SystemStdio: std.sys.Stdio {
     fn eprintln(s: str) {
         let line: str = s.clone();
         line.push("\n");
+        if (try stdio_write_parked(2i32, "<stderr>", line)) is .Ok(false) {} else { return } // fork:fiber
         let tok = stdio_enter_blocking();
         defer std.rt.exit_blocking(tok);
         if std.os.target() is .Windows {
@@ -345,6 +414,10 @@ pub layer std.sys.SystemStdio: std.sys.Stdio {
     }
     fn read_in_max(mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
         if max_bytes == 0u64 { return 0u64 };
+        if std.rt.stream_parks() { // fork:fiber
+            if stdio_read_parked(mut into, stdio_read_cap(into, max_bytes))? is .Some(n) { return n } // fork:fiber
+            return std.rt.fiber_blocking_io(|| try { provide { std.sys.SystemStdio } { std.sys.Stdio.read_in_max(mut into, max_bytes)? } })? // fork:fiber
+        } // fork:fiber
         if std.os.target() is .Windows {
             let tok = stdio_enter_blocking();
             defer std.rt.exit_blocking(tok);
@@ -360,6 +433,12 @@ pub layer std.sys.SystemStdio: std.sys.Stdio {
     }
     fn write_err_bytes_no_sigpipe(bytes: [u8]) fails { std.sys.IoError } {
         if bytes.len == 0u64 { return };
+        if std.rt.stream_parks() { // fork:fiber
+            std.sys.sigpipe_start() // fork:fiber
+            // The mask below belongs to a thread, so it cannot stay on while a task is parked.
+            if std.rt.stream_sigpipe() == std.rt.STREAM_SIGPIPE_OURS { sys_write_err_bytes(bytes)?; return } // fork:fiber
+            return std.rt.fiber_blocking_io(|| try { provide { std.sys.SystemStdio } { std.sys.Stdio.write_err_bytes_no_sigpipe(bytes)? } })? // fork:fiber
+        } // fork:fiber
         if std.os.target() is .MacOs {
             try {
                 darwin_stderr_nosigpipe_enter(DARWIN_F_GETNOSIGPIPE, DARWIN_F_SETNOSIGPIPE)?
@@ -1106,3 +1185,13 @@ priv fn set_mode(raw: i32, mode: std.sys.TtyMode) fails { std.sys.IoError } {
 /// `Dns`, `Poll`, `Signals`, `Env`, `Stdio`, `Tty`, `Random` and `TlsRoots`. Name a new host
 /// layer `Service.Live`; the four `System*` names are older.
 pub layer std.sys.Host = { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Signals.Live, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Tty.Live, std.sys.Random.Live, std.sys.TlsRoots.Live }
+
+namespace std.sys; // fork:fiber
+
+/// What `SIGPIPE` does now: `SIG_DFL`, `SIG_IGN` or the address of a handler. `SIG_IGN` when it cannot be read.
+priv fn std.sigpipe_handler() -> u64 { // fork:fiber
+    if !std.os.linux() { return std.os.SIG_IGN } // fork:fiber
+    let cur = std.os.LinuxSigaction { handler: 0u64, mask: [0u64; 16], flags: 0i32, pad: 0i32, restorer: 0u64 } // fork:fiber
+    let rc = provide { std.sys.ProcSys } { linux_sigaction_retry(std.sys.SIGPIPE, std.Option.None, mut cur) } // fork:fiber
+    if rc == 0i32 { cur.handler } else { std.os.SIG_IGN } // fork:fiber
+} // fork:fiber

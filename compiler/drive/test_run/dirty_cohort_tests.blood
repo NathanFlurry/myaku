@@ -84,17 +84,16 @@ test "K2 dirty cohort: -k subset never probes unselected broken-helper siblings"
         assert r1.ok && r1.passed == 1 && r1.refused == 0 && r1.choices.len() == 1
         assert w1 == 2u64
 
-        // 2 clean picks out of 32 (widened): 1 cohort probe + 1 unsplit subset probe reused directly = 2.
+        // 2 clean picks out of 32 (widened): 1 cohort + 1 check of each test alone + 1 of the clean = 3.
         let (r2, w2) = kdc_run(mut disk, dir, root, "db-k2", id, targets.clone(), "keep_", "1")?
         assert r2.ok && r2.passed == 2 && r2.refused == 0 && r2.choices.len() == 2
-        assert w2 == 2u64
+        assert w2 == 3u64
 
-        // 2 mixed picks (1 clean + 1 broken helper) out of 32 (widened): 1 cohort + 1 subset + 2 leaves
-        // (+ 1 optional reopen depending on lineage order) + 0 singleton waves <= 5.
+        // 2 mixed picks (1 clean + 1 broken helper) out of 32 (widened): the same 3, + 0 singleton waves.
         let (rm_on, wm_on) = kdc_run(mut disk, dir, root, "db-mix-on", id, targets.clone(), "mix_", "1")?
         let (rm_off, _) = kdc_run(mut disk, dir, root, "db-mix-off", id, targets, "mix_", "0")?
         assert !rm_on.ok && rm_on.exit_code == 2 && rm_on.passed == 1 && rm_on.refused == 1
-        assert wm_on <= 5u64
+        assert wm_on == 3u64
         kdc_assert_parity(rm_on, rm_off)
     }
 }
@@ -147,7 +146,7 @@ test "K2 dirty cohort: all-broken and mixed cohorts do not double-split in singl
         let id = blood.emit.BinaryIdentity.from_hash(blood.query.cd_hash(83), "")?
         let targets: Vec<str> = ["src/suite_tests.blood"]
 
-        // 8 all-broken-helper picks: 1 cohort + 14 split probes + 0 singleton = 15 (was 30).
+        // 8 all-broken-helper picks: 1 cohort + 1 check of each test alone. Halving took 15.
         let dir_all = "$dir/all"
         std.os.mkdir_all(dir_all.clone())?
         let src_all = "namespace app;\nfn broken() -> u64 { false }\n"
@@ -161,7 +160,7 @@ test "K2 dirty cohort: all-broken and mixed cohorts do not double-split in singl
         // is set, so only the 8 picked tests are refused (matching `BLOOD_TEST_COHORT=0`).
         assert !ra_on.ok && ra_on.exit_code == 2 && ra_on.passed == 0 && ra_on.choices.len() == 8u64
         assert ra_on.refused == ra_off.refused && ra_on.refused == 8u64
-        assert wa_on == 15u64 && wa_off == 15u64
+        assert wa_on == 2u64 && wa_off == 1u64
         let refused_all: u64 = 0u64
         for c in ra_on.choices {
             if c.refusal is .Some(why) {
@@ -172,7 +171,7 @@ test "K2 dirty cohort: all-broken and mixed cohorts do not double-split in singl
         assert refused_all == 8u64
         kdc_assert_parity(ra_on, ra_off)
 
-        // 4 clean + 4 broken-helper picks: no second split in singleton execution (<= 2*8 = 16).
+        // 4 clean + 4 broken-helper picks: 1 cohort + 1 check of each test alone + 1 of the clean.
         let dir_mix = "$dir/mix"
         std.os.mkdir_all(dir_mix.clone())?
         let src_mix = "namespace app;\nfn ok() -> u64 { 1u64 }\nfn broken() -> u64 { false }\n"
@@ -182,10 +181,10 @@ test "K2 dirty cohort: all-broken and mixed cohorts do not double-split in singl
         }
         let root_mix = kdc_write_suite(dir_mix, src_mix)?
         let (rm_on, wm_on) = kdc_run(mut disk, dir_mix, root_mix, "db-on", id, targets.clone(), "", "")?
-        let (rm_off, _) = kdc_run(mut disk, dir_mix, root_mix, "db-off", id, targets, "", "0")?
+        let (rm_off, wm_off) = kdc_run(mut disk, dir_mix, root_mix, "db-off", id, targets, "", "0")?
         assert !rm_on.ok && rm_on.exit_code == 2 && rm_on.passed == 4 && rm_on.choices.len() == 8u64
         assert rm_on.refused == rm_off.refused && rm_on.refused == 4u64
-        assert wm_on <= 16u64
+        assert wm_on == 3u64 && wm_off == 2u64
         let refused_mix: u64 = 0u64
         for c in rm_on.choices {
             if c.refusal is .Some(_) { refused_mix += 1u64 }
@@ -226,9 +225,9 @@ test "K2 dirty cohort: direct broken roots alongside clean and broken-helper pic
         let (r_on, w_on) = kdc_run(mut disk, dir, root, "db-sel-on", id, targets.clone(), "sel_", "1")?
         let (r_off, _) = kdc_run(mut disk, dir, root, "db-sel-off", id, targets, "sel_", "0")?
         assert !r_on.ok && r_on.exit_code == 2 && r_on.passed == 2 && r_on.failed == 0 && r_on.refused == 4
-        // 1 initial cohort (drops 2 direct) + 1 retry (4 sel + 10 other) + <= 1 subset + 6 split
-        // + 1 reopen (on 4 sel) + 3 singleton (2 direct) <= 13.
-        assert w_on <= 13u64
+        // 1 initial cohort (drops 2 direct) + 1 retry (4 sel + 10 other) + 1 check of each test
+        // alone + 1 of the clean + 1 singleton (2 direct).
+        assert w_on <= 5u64
         for c in r_on.choices {
             if c.name.contains("sel_clean_") {
                 assert c.refusal is .None
@@ -334,5 +333,42 @@ test "K2 cohort: writable multi-subdir partial selection stays one selected-only
         let (r, waves) = kdc_run(mut disk, dir, root, "db-multi", id, targets, "", "")?
         assert r.ok && r.picked == 12 && r.passed == 12 && r.refused == 0
         assert waves == 1u64
+    }
+}
+
+test "K2 dirty cohort: the number of checks does not grow with the tests, and each test names its own cause" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let saved_cohort = provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_TEST_COHORT") } ?? ""
+        let saved_no_vc = provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_NO_VERDICT_CACHE") } ?? ""
+        defer {
+            blood.drive_core.host_setenv("BLOOD_TEST_COHORT", saved_cohort)
+            blood.drive_core.host_setenv("BLOOD_NO_VERDICT_CACHE", saved_no_vc)
+        }
+        blood.drive_core.host_setenv("BLOOD_NO_VERDICT_CACHE", "1")
+
+        let dir = std.os.temp_dir(sse_tmp(), "k2-dirty-many")?
+        defer { std.os.remove_all(dir) ?? () }
+        // Every tenth test reaches one broken helper through a sound one, every tenth the other
+        // helper: 60 tests, 12 of them refused. Halving took 50 checks for 6 refused of 60.
+        let src = "namespace app;\nfn ok() -> u64 { 1u64 }\nfn deep_a() -> u64 { false }\nfn deep_b() -> u64 { true }\n"
+        src.push("fn via_a() -> u64 { deep_a() }\nfn via_b() -> u64 { deep_b() }\n")
+        for i in 0u64..60u64 {
+            let call = if i % 10u64 == 3u64 { "via_a" } else if i % 10u64 == 7u64 { "via_b" } else { "ok" }
+            src.push("test \"m_${i}_$call\" { assert $call() == 1u64 }\n")
+        }
+        let root = kdc_write_suite(dir, src)?
+        let disk = blood.drive_core.system_disk()
+        let id = blood.emit.BinaryIdentity.from_hash(blood.query.cd_hash(85), "")?
+        let targets: Vec<str> = ["src/suite_tests.blood"]
+        let (r_on, w_on) = kdc_run(mut disk, dir, root, "db-on", id, targets.clone(), "", "")?
+        let (r_off, w_off) = kdc_run(mut disk, dir, root, "db-off", id, targets, "", "0")?
+        assert !r_on.ok && r_on.exit_code == 2 && r_on.passed == 48 && r_on.refused == 12
+        assert w_on == 3u64 && w_off == 2u64
+        for c in r_on.choices {
+            let why = c.refusal ?? ""
+            assert why.contains("deep_a") == c.name.contains("via_a")
+            assert why.contains("deep_b") == c.name.contains("via_b")
+        }
+        kdc_assert_parity(r_on, r_off)
     }
 }

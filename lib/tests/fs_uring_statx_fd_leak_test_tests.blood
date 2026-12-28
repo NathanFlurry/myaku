@@ -1,0 +1,22 @@
+/// Translated from tests/fs_uring_statx_fd_leak_test.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 1 test: 1 translated, 0 dropped. A read of a whole file opens it, asks for its size, reads and closes. The cancel falls into
+/// any of these. The head of `fs_helpers_tests.blood` says what
+/// stands for Tokio's calls.
+namespace myaku_tokio_tests
+
+test "fs_uring_statx_fd_leak_test: uring_completed_then_dropped" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = files_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("f")?
+        scope {
+            files_put(path, Vec.filled<u8>(1023, 20u8))?
+            let before = files_open_count()
+            assert before > 0
+            assert files_cut(.Read, path, 128) >= 128
+            assert files_none_leak(before, 128)
+            assert files_do(.Read, path)
+        }
+    }
+}

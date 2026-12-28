@@ -1,0 +1,129 @@
+/// The catch point for a task in a program: which runtimes have it, what its text promises, and the real thing between a
+/// C program and clang. How `std` uses it is tested in `std/rt/trap_catch_tests.blood`. // fork:fiber
+namespace compiler;
+
+/// As a unit whose trap handlers look for a catch point has it.
+priv const TCT_JMP: str = "@__blood_export_err = thread_local global [1024 x i8] zeroinitializer, align 1\n@__blood_export_jmp = thread_local global ptr null, align 8\n"
+
+priv fn tct_frames(mode: ExportFrameMode, target: LlvmTarget) -> str {
+    let out = TCT_JMP.clone()
+    write_export_frame_runtime(mut out, "", mode, target)
+    out
+}
+
+test "only a program on x86-64 Linux has a catch point for tasks" {
+    let linux = LlvmTarget.X86_64Linux
+    assert has_task_catch(RtMode.Program, linux) && has_task_catch(RtMode.Resident, linux)
+    assert !has_task_catch(RtMode.Library, linux) && !has_task_catch(RtMode.HostExport, linux)
+    assert !has_task_catch(RtMode.Program, LlvmTarget.Aarch64MacOs) && !has_task_catch(RtMode.Program, LlvmTarget.X86_64Windows)
+    for mode in [ExportFrameMode.Program, ExportFrameMode.Resident] {
+        assert tct_frames(mode, linux).contains("define i64 @blood_rt_task_catch(i64 %code, i64 %env) noinline #0 {")
+        // Nothing is added anywhere else: a program there has its two empty functions as before.
+        assert tct_frames(mode, LlvmTarget.Aarch64MacOs) == "${TCT_JMP}define void @__blood_export_enter(ptr %f, ptr %owned, i64 %wm) #0 {\nentry:\n  ret void\n}\n\ndefine void @__blood_export_leave(ptr %f) #0 {\nentry:\n  ret void\n}\n\n"
+    }
+    for mode in [ExportFrameMode.Host, ExportFrameMode.Embedded] { assert !tct_frames(mode, linux).contains("task_catch") }
+}
+
+test "a catch point counts in the high half of the depth, a frame of C in the low half" {
+    let step = TASK_CATCH_DEPTH_STEP
+    assert step == 4294967296 && (step & 0xFFFF_FFFF) == 0
+    let program = tct_frames(ExportFrameMode.Program, LlvmTarget.X86_64Linux)
+    assert ltf_extract_fn(program, "define void @__blood_export_enter(").contains("entry:\n  ret void\n}")
+    assert ltf_extract_fn(program, "define void @__blood_task_frame_enter(").contains("%mdn = add i64 %mdd, $step\n")
+    assert ltf_extract_fn(program, "define void @__blood_task_frame_leave(").contains("%mds = sub i64 %mdd, $step\n")
+    assert ltf_extract_fn(program, "define void @__blood_export_unwind(").contains("%mdc_n = sub i64 %mdc_v, $step\n")
+    assert ltf_extract_fn(program, "define void @__blood_mutex_unwind(").contains("%dec = sub i64 %depth, $step\n")
+    let host = tct_frames(ExportFrameMode.Host, LlvmTarget.X86_64Linux)
+    assert !host.contains("i64 %mdd, $step") && !host.contains("i64 %depth, $step") && !host.contains("i64 %mdc_v, $step")
+    assert ltf_extract_fn(host, "define void @__blood_export_enter(").contains("%mdn = add i64 %mdd, 1\n")
+}
+
+test "the start of a program tells std where the catch point is" {
+    let put = "getelementptr inbounds i8, ptr @__blood_rt_root, i64 $TASK_CATCH_ROOT\n  store atomic i64 ptrtoint (ptr @blood_rt_task_catch to i64)"
+    let modes = [(RtMode.Program, true), (RtMode.Resident, true), (RtMode.Library, false), (RtMode.HostExport, false)]
+    for (mode, has) in modes {
+        let out = TCT_JMP.clone()
+        push_crash_unwind_runtime(mut out, "", LlvmTarget.X86_64Linux, mode is RtMode.Library, mode, CrashImage.Executable)
+        assert out.contains(put) == has
+        // A unit whose trap handlers do not look for one has none.
+        let bare = ""
+        push_crash_unwind_runtime(mut bare, "", LlvmTarget.X86_64Linux, mode is RtMode.Library, mode, CrashImage.Executable)
+        assert !bare.contains("task_catch")
+    }
+}
+
+/// The parts of a frame's unwind that wait for tasks, after which the trapped task may be on another thread.
+priv fn tct_after(body: str, call: str) -> str fails { std.NotFound } { body[body.find(call)?..].clone() }
+
+test "no address of a thread is kept across the wait of a scope unwind" {
+    let text = tct_frames(ExportFrameMode.Program, LlvmTarget.X86_64Linux)
+    tls_text_fresh(mut text, RtMode.Program, LlvmTarget.X86_64Linux)
+    let scope_fn = tct_after(ltf_extract_fn(text, "define void @__blood_scope_unwind("), "@blood_rt_scope_unwind(")?
+    assert scope_fn.contains("%slp_b = ") && !scope_fn.contains("ptr %slp,")
+    let unwind = tct_after(ltf_extract_fn(text, "define void @__blood_export_unwind("), "@__blood_scope_unwind(")?
+    assert unwind.contains("%hp_b = ") && !unwind.contains("store ptr %prev, ptr %hp,")
+}
+
+test "traps under a catch point come back, nest, and leave the outer frame alone, under clang" {
+    if !std.os.linux() || !(std.os.host_cpu() is std.os.CpuArch.X86_64) { return }
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc(); assert cc != ""
+        let ir = "source_filename = \"task_catch_run\"\n${DECL_TLS_ADDR}\n"
+        ir.push(TCT_JMP)
+        write_export_frame_runtime(mut ir, "", ExportFrameMode.Program, LlvmTarget.X86_64Linux)
+        ir.push("@__blood_rt_tls = thread_local global { i64, [63 x i64] } { i64 ${std.rt.TLS_FLAG_EXT_512}, [63 x i64] zeroinitializer }, align 16\n")
+        for name in ["active_scope", "arena_base", "arena_drops", "dead_head", "clone_head"] {
+            ir.push("@__blood_$name = thread_local global ptr null, align 8\n")
+        }
+        for name in ["arena_wm", "dead_len", "dead_cap", "heap_allocs", "heap_deadline", "buffer_copies", "copy_deadline", "clone_len", "clone_cap"] {
+            ir.push("@__blood_$name = thread_local global i64 0, align 8\n")
+        }
+        ir.push("@__blood_trap_code = thread_local global i32 0, align 4\n")
+        ir.push("@__blood_draining = thread_local global i1 false, align 1\n@__blood_cloning = thread_local global i1 false, align 1\n@__blood_steps_left = thread_local global i64 -1, align 8\n@__blood_tls_tid = thread_local global [1 x i8] zeroinitializer, align 16\n")
+        ir.push("declare void @free(ptr) nounwind\ndeclare i32 @dprintf(i32, ptr, ...) nounwind\ndeclare void @c_body(ptr)\n")
+        for name in ["@__blood_arena_scratch_reset()", "@__blood_arena_foreign_exit()", "@__blood_arena_restore(i64 %w)"] {
+            ir.push("define void $name noinline nounwind {\nentry:\n  ret void\n}\n")
+        }
+        ir.push("define fastcc i8 @job(ptr %e) noinline {\n  call void @c_body(ptr %e)\n  ret i8 0\n}\ndefine i64 @c_catch(i64 %kind) {\n  %r = call i64 @blood_rt_task_catch(i64 ptrtoint (ptr @job to i64), i64 %kind)\n  ret i64 %r\n}\n")
+        ir.push("define i64 @c_depth() nounwind {\n  %t = call ptr @llvm.threadlocal.address.p0(ptr @__blood_rt_tls)\n  %p = getelementptr i8, ptr %t, i64 ${std.sync.TLS_EXPORT_DEPTH}\n  %v = load i64, ptr %p, align 8\n  ret i64 %v\n}\n")
+        ir.push(UNIT_ATTRS)
+        let c: Vec<str> = [
+            "#define _GNU_SOURCE", "#include <assert.h>", "#include <setjmp.h>", "#include <stdint.h>", "#include <stdio.h>",
+            "extern __thread void *__blood_export_jmp, *__blood_export_frame;",
+            "extern __thread int32_t __blood_trap_code;",
+            "extern void __blood_export_unwind(void *jp);", "extern uint64_t c_catch(uint64_t kind), c_depth(void);",
+            "static int scopes, ran, went_on;",
+            "void blood_rt_scope_unwind(uint64_t stop) { (void)stop; scopes++; }",
+            // What a trap handler does once it has found a catch point.
+            "static void trap(int code) {", "  void *jp = __blood_export_jmp; assert(jp);",
+            "  __blood_trap_code = code; __blood_export_jmp = 0;",
+            "  __blood_export_unwind(jp); _longjmp(jp, 1);", "}",
+            "void c_body(void *e) {", "  uint64_t kind = (uintptr_t)e; ran++;",
+            "  assert(c_depth() >> 32 && !(uint32_t)c_depth());",
+            "  if (kind == 9) {", "    uint64_t d = c_depth(); void *f = __blood_export_frame;",
+            "    assert(c_catch(4) == 4); assert(c_depth() == d && __blood_export_frame == f && __blood_export_jmp);",
+            "    went_on = 1; trap(7);", "  }", "  if (kind) trap((int)kind);", "}",
+            "int main(void) {",
+            "  for (int i = 0; i < 1000; i++) assert(c_catch(3) == 3);", "  assert(ran == 1000 && scopes == 1000);",
+            "  assert(c_catch(0) == 0 && scopes == 1000);",
+            "  assert(c_catch(9) == 7 && went_on && scopes == 1002);",
+            "  assert(!c_depth() && !__blood_export_frame && !__blood_export_jmp && !__blood_trap_code);",
+            "  puts(\"OK\"); return 0;", "}",
+        ]
+        let dir = std.os.temp_dir("/tmp", "blood-task-catch")?
+        defer { std.os.remove_all(dir) ?? () }
+        shard_test_write("$dir/mod.ll", ir)?
+        shard_test_write("$dir/main.c", "${std.text.join(c, "\n")}\n")?
+        let out = shard_test_command(["-c", "$cc -std=c11 -Wall -Wextra -Werror -Wno-override-module -O2 -pthread \"$$1/mod.ll\" \"$$1/main.c\" -o \"$$1/run\" && \"$$1/run\" 2>/dev/null", "sh", dir.clone()])?
+        assert out.contains("OK")
+    }
+}
+
+test "a program that never asks for a catch point has none, and the entries that C calls still find their word" {
+    let rt = RtInput { target: "x86_64-unknown-linux-gnu", arena_capacity_bytes: 65536, unchecked_bounds: false }
+    assert unit_rt_ir(rt)?.contains("@blood_rt_task_catch(")
+    rt.no_task_catch = true
+    let ir = unit_rt_ir(rt)?
+    assert !ir.contains("task_catch") && !ir.contains("call void @_longjmp(") && !ir.contains("call void @blood_rt_scope_unwind(")
+    assert std.text.count(ir, "\n@__blood_export_jmp = ") == 1
+}

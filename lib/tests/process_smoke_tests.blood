@@ -1,0 +1,19 @@
+/// Translated from tests/process_smoke.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 1 test: 1 translated, 0 dropped. A child that was waited for has the process id 0, there it has none. The head of
+/// `process_helpers_tests.blood` says what stands for Tokio's calls.
+namespace myaku_tokio_tests
+
+test "process_smoke: simple" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        scope {
+            let c = std.sys.spawn_io(proc_sh("exit 2"), proc_streams(false, false, false))?
+            assert c.pid() > 0
+            assert proc_wait(mut c) is .Some(e) && e == std.sys.Exit.Code { code: 2 }
+            // A second wait has the same answer.
+            assert proc_wait(mut c) is .Some(e) && e == std.sys.Exit.Code { code: 2 }
+            assert c.pid() == 0
+            c.abort()
+        }
+    }
+}

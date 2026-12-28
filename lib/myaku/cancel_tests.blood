@@ -1,0 +1,1184 @@
+/// Every test runs on the task layer the test command picks; see the README.
+namespace myaku
+
+/// The arm that is ready now, as its number, or 9999 for none. A wait that is cancelled reads as 9998.
+priv fn cancel_poll(mut sel: Select) -> u32 needs { std.sys.Poll } {
+    let hit = sel.wait_until(.Some(0)) catch { std.tasks.Cancelled { .. } => return 9998 }
+    if hit is .Some(a) { a.index() } else { 9999 }
+}
+/// Like [[cancel_poll]], but gives the arm five seconds.
+priv fn cancel_next(mut sel: Select) -> u32 needs { std.sys.Poll } {
+    let hit = sel.wait_until(.Some(std.sync.wait_clock_ns() + 5_000_000_000)) catch { std.tasks.Cancelled { .. } => return 9998 }
+    if hit is .Some(a) { a.index() } else { 9999 }
+}
+priv fn cancel_waited(c: Cancel) -> u64 needs { std.sys.Poll } { if (try c.wait()) is .Ok(_) { 1 } else { 0 } }
+priv fn gate_passed(g: Gate) -> u64 needs { std.sys.Poll } { if (try g.pass()) is .Ok(_) { 1 } else { 0 } }
+priv fn cancel_places(c: Cancel) -> u64 { Shared.with_mutex(c.tree) { mut t => { let _ = t.free; t.nodes.len() } } }
+priv fn cancel_waiters(c: Cancel) -> u64 { Shared.with_mutex(c.tree) { mut t => { let _ = t.free; t.nodes[c.id.to_u64()].waiters.sigs.len() } } }
+priv fn gate_waiters_locked(s: GateState) -> u64 {
+    // A task in `pass` holds a handle to the bell and is on no list.
+    let passing = s.bell.with { mut b => if b is .Some(x) { Shared.strong_count(x.on) - 1 } else { 0 } }
+    passing + s.waiters.with { mut l => { let _ = l.sweep_at; l.sigs.len() } }
+}
+priv fn gate_waiters(g: Gate) -> u64 { Shared.with(g.st) { s => gate_waiters_locked(s) } }
+priv fn cancel_pause(ms: i64) needs { std.tasks.Tasks } { let _ = try std.tasks.sleep(std.time.millis(ms)) }
+
+test "cancel: cancel reaches children and grandchildren, not the parent" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = Cancel.new()
+        let mid = root.child()
+        let sibling = root.child()
+        let a = mid.child()
+        let b = mid.child()
+        let a1 = a.child()
+        mid.cancel()
+        assert mid.is_cancelled() && a.is_cancelled() && b.is_cancelled() && a1.is_cancelled()
+        assert !root.is_cancelled() && !sibling.is_cancelled()
+        root.cancel()
+        assert root.is_cancelled() && sibling.is_cancelled()
+        a1.release()
+        b.release()
+        a.release()
+        sibling.release()
+        mid.release()
+        root.release()
+    }
+}
+
+test "cancel: a child of a cancelled token is cancelled from the start" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = Cancel.new()
+        root.cancel()
+        let late = root.child()
+        let later = late.child()
+        assert late.is_cancelled() && later.is_cancelled()
+        assert cancel_waited(later) == 1
+        root.release()
+        assert late.is_cancelled()
+        late.release()
+        later.release()
+    }
+}
+
+test "cancel: cancel twice does nothing the second time" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let c = Cancel.new()
+        let same = c.share()
+        let sel = Select.new()
+        let arm = c.arm(mut sel)
+        c.cancel()
+        assert cancel_poll(mut sel) == arm.index()
+        same.cancel()
+        // The state lasts, so the arm is ready again.
+        assert cancel_poll(mut sel) == arm.index()
+        assert same.is_cancelled()
+        sel.close()
+        same.release()
+        c.release()
+    }
+}
+
+test "cancel: wait returns in every task that waits" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = Cancel.new()
+        let child = root.child()
+        let woken = Atomic.new<u64>(0)
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for i in 0..100 {
+                let t = fork {
+                    let n = if i % 2 == 0 { cancel_waited(root) } else { cancel_waited(child) }
+                    let _ = woken.fetch_add(n, std.sync.Ordering.SeqCst)
+                }
+                tasks.push_linear(move t)
+            }
+            cancel_pause(20)
+            assert woken.load(std.sync.Ordering.SeqCst) == 0
+            root.cancel()
+            for t in move tasks { t.join_ok() }
+        }
+        assert Atomic.into_inner<u64>(move woken) == 100
+        // And once more, now that it is cancelled.
+        assert cancel_waited(child) == 1
+        child.release()
+        root.release()
+    }
+}
+
+/// 1: the token was cancelled. 2: the wait ended `Cancelled` and the body went on. 3: the scope timed out.
+priv fn cancel_wait_under_timeout(c: Cancel) -> u64 needs { std.tasks.Tasks, std.sys.Poll } {
+    try { with_timeout(std.time.millis(30)) { if (try c.wait()) is .Ok(_) { 1u64 } else { 2u64 } } } catch { std.tasks.Timeout { .. } => 3 }
+}
+
+test "cancel: wait fails Cancelled when the caller's own scope is cancelled first" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let c = Cancel.new()
+        let t0 = std.sync.wait_clock_ns()
+        assert cancel_wait_under_timeout(c) >= 2
+        let took = std.sync.wait_clock_ns() - t0
+        assert took >= 29_000_000 && took < 5_000_000_000
+        assert !c.is_cancelled()
+        c.release()
+    }
+}
+
+test "cancel: an arm fires on cancel, and at once if it came before" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = Cancel.new()
+        let c = root.child()
+        let sel = Select.new()
+        let other = sel.signal()
+        let before = c.arm(mut sel)
+        assert cancel_poll(mut sel) == 9999
+        let hit = scope {
+            let t = fork { cancel_pause(5); root.cancel() }
+            let h = cancel_next(mut sel)
+            t.join_ok()
+            h
+        }
+        assert hit == before.index()
+        // Both are ready now, and the arm made first wins.
+        let after = c.arm(mut sel)
+        assert cancel_poll(mut sel) == before.index()
+        assert sel.remove(before)
+        assert cancel_poll(mut sel) == after.index()
+        // An arm made earlier can be bound too.
+        c.attach(sel, other)
+        assert cancel_poll(mut sel) == other.index()
+        sel.close()
+        c.release()
+        root.release()
+    }
+}
+
+test "cancel: an arm wins each of 1,000 selects after the cancel, also when its token is released first" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for released in 0..2 {
+            let root = Cancel.new()
+            let mid = root.child()
+            let c = mid.child()
+            let sel = Select.new()
+            let arm = c.arm(mut sel)
+            let second = sel.signal()
+            c.attach(sel, second)
+            // Twice up the tree: the arms go from the child to its parent and from there to the root.
+            if released == 1 { c.release(); mid.release(); root.cancel() } else { root.cancel(); c.release(); mid.release() }
+            let hits: u64 = 0
+            for _ in 0..1000 { if cancel_poll(mut sel) == arm.index() { hits += 1 } }
+            assert sel.remove(arm)
+            for _ in 0..1000 { if cancel_poll(mut sel) == second.index() { hits += 1 } }
+            assert hits == 2000
+            sel.close()
+            root.release()
+        }
+    }
+}
+
+/// What a `wait` or `pass` that need not wait does in a scope that is cancelled already: 1 if it failed.
+priv fn cancel_ready_wait_fails(c: Cancel) -> u64 needs { std.tasks.Tasks, std.sys.Poll } {
+    scope { let own = std.tasks.scope_token(); own.cancel(); if (try c.wait()) is .Err(_) { 1 } else { 0 } }
+}
+priv fn gate_ready_pass_fails(g: Gate) -> u64 needs { std.tasks.Tasks, std.sys.Poll } {
+    scope { let own = std.tasks.scope_token(); own.cancel(); if (try g.pass()) is .Err(_) { 1 } else { 0 } }
+}
+
+test "cancel: in a cancelled scope a wait fails, also at an open gate and on a cancelled token" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let c = Cancel.new()
+        let g = Gate.new(false)
+        assert cancel_ready_wait_fails(c) == 1 && gate_ready_pass_fails(g) == 1
+        c.cancel()
+        g.open()
+        let failed: u64 = 0
+        for _ in 0..1000 { failed += cancel_ready_wait_fails(c) + gate_ready_pass_fails(g) }
+        assert failed == 2000
+        // Nothing was used up: both still let a live scope through.
+        assert cancel_waited(c) == 1 && gate_passed(g) == 1
+        c.release()
+        g.release()
+    }
+}
+
+@derive(Copy) priv enum CancelReady { Wait, Pass, Scope, Strict }
+/// The most calls that one task made between two turns of a task beside it, on one scheduler.
+priv fn cancel_hogged(c: Cancel, g: Gate, what: CancelReady, calls: u64) -> u64 needs { std.tasks.Tasks, std.sys.Poll } {
+    let made = Atomic.new<u64>(0)
+    let most = scope {
+        let t = fork {
+            let most: u64 = 0
+            let seen: u64 = 0
+            loop {
+                let now = made.load(std.sync.Ordering.SeqCst)
+                if now - seen > most { most = now - seen }
+                seen = now
+                if now >= calls { break }
+                std.tasks.fiber_yield()
+            }
+            most
+        }
+        for _ in 0..calls {
+            match what {
+                .Wait => { let _ = try c.wait() },
+                .Pass => { let _ = try g.pass() },
+                .Scope => { let _ = c.scope() { 1u64 } },
+                .Strict => { let _ = c.scope_strict() { 1u64 } },
+            }
+            let _ = made.fetch_add(1, std.sync.Ordering.SeqCst)
+        }
+        t.join_ok()
+    }
+    let _ = Atomic.into_inner<u64>(move made)
+    most
+}
+
+test "cancel: a loop over waits that are ready lets the task beside it run" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // On threads the task beside it has a thread of its own.
+        if !myaku.testkit.test_mode() { return }
+        let c = Cancel.new()
+        c.cancel()
+        let g = Gate.new(true)
+        assert cancel_hogged(c, g, .Pass, 1_000_000) <= 10_000
+        assert cancel_hogged(c, g, .Wait, 100_000) <= 10_000
+        // A block under a cancelled token does not run, so nothing in it gives a turn.
+        assert cancel_hogged(c, g, .Scope, 100_000) <= 10_000
+        assert cancel_hogged(c, g, .Strict, 100_000) <= 10_000
+        g.release()
+        c.release()
+    }
+}
+
+test "cancel: releasing a child early leaves the tree whole" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = Cancel.new()
+        let mid = root.child()
+        let left = mid.child()
+        let right = mid.child()
+        let below = left.child()
+        // The middle goes away first, then one more level.
+        mid.release()
+        left.release()
+        assert !right.is_cancelled() && !below.is_cancelled()
+        root.cancel()
+        assert right.is_cancelled() && below.is_cancelled()
+        right.release()
+        below.release()
+        root.release()
+    }
+}
+
+test "cancel: a token whose parent is released is on its own" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = Cancel.new()
+        let a = root.child()
+        let b = root.child()
+        root.release()
+        assert !a.is_cancelled()
+        a.cancel()
+        assert a.is_cancelled() && !b.is_cancelled()
+        b.cancel()
+        assert b.is_cancelled()
+        a.release()
+        b.release()
+    }
+}
+
+test "cancel: an arm outlives the handle that made it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = Cancel.new()
+        let mid = root.child()
+        let sel = Select.new()
+        let arm = mid.arm(mut sel)
+        mid.release()
+        assert cancel_poll(mut sel) == 9999
+        root.cancel()
+        assert cancel_poll(mut sel) == arm.index()
+        sel.close()
+        root.release()
+    }
+}
+
+test "cancel: the source fires with the token, and also when asked for afterwards" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = Cancel.new()
+        let c = root.child()
+        let a = c.source()
+        let b = c.source()
+        assert !a.is_cancelled()
+        root.cancel()
+        assert a.is_cancelled() && b.is_cancelled()
+        let late = c.source()
+        assert late.is_cancelled()
+        std.tasks.CancelSource.close(move late)
+        std.tasks.CancelSource.close(move b)
+        c.release()
+        std.tasks.CancelSource.close(move a)
+        // The other way round nothing happens: a source is an output.
+        let d = Cancel.new()
+        let src = d.source()
+        src.cancel()
+        assert !d.is_cancelled()
+        std.tasks.CancelSource.close(move src)
+        d.release()
+        root.release()
+    }
+}
+
+test "cancel: a long-lived token keeps nothing of children and waits that are over" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = Cancel.new()
+        for _ in 0..1000 {
+            let c = root.child()
+            let sel = Select.new()
+            let _ = root.arm(mut sel)
+            let _ = c.arm(mut sel)
+            c.release()
+            sel.close()
+        }
+        assert cancel_places(root) == 2
+        assert cancel_waiters(root) <= 8
+        root.release()
+    }
+}
+
+/// The flat model a tree is compared with: for each token its parent when it was made, and whether it
+/// was cancelled. A released token stays in the list: a cancel still passes through it, and its arm
+/// still fires.
+priv struct ModelToken { parent: u64, cancelled: bool, fired: bool }
+
+priv fn model_cancel(mut m: Vec<ModelToken>, i: u64) {
+    m[i].cancelled = true
+    // A parent always comes before its children.
+    for k in i + 1..m.len() { if m[m[k].parent].cancelled { m[k].cancelled = true } }
+}
+
+/// Runs 150 random steps and returns the number of the first one after which tree and model differ.
+priv fn model_run(seed: u64, mut cancels: u64) -> Option<u64> needs { std.sys.Poll } {
+    let random = std.tape.fresh(seed)
+    let real = Vec.new_linear<Cancel>()
+    // Which model token each live handle is for.
+    let of: Vec<u64> = [0]
+    let model: Vec<ModelToken> = [ModelToken { parent: 0, cancelled: false, fired: false }]
+    // One arm per token, so an arm and its token have the same number.
+    let sel = Select.new()
+    let root = Cancel.new()
+    let _ = root.arm(mut sel)
+    real.push_linear(move root)
+    let bad: Option<u64> = .None
+    for step in 0..150 {
+        if of.is_empty() || bad is .Some(_) { break }
+        let i = random.pick(of.len())
+        let m = of[i]
+        let what = random.pick(20)
+        if what < 10 {
+            let c = real[i].child()
+            let _ = c.arm(mut sel)
+            real.push_linear(move c)
+            model.push(ModelToken { parent: m, cancelled: model[m].cancelled, fired: false })
+            of.push(model.len() - 1)
+        } else if what < 12 {
+            let c = real[i].share()
+            real.push_linear(move c)
+            of.push(m)
+        } else if what < 13 {
+            real[i].cancel()
+            model_cancel(mut model, m)
+            cancels += 1
+        } else {
+            let gone = real.swap_remove(i) catch { std.NotFound { .. } => break }
+            gone.release()
+            let _ = try of.swap_remove(i)
+        }
+        loop {
+            let hit = sel.wait_until(.Some(0)) catch { std.tasks.Cancelled { .. } => .None }
+            let .Some(a) = hit else { break }
+            // It would be ready on every look from now on, so the arms behind it need it off.
+            sel.enable(a, false)
+            let n = a.index().to_u64()
+            if model[n].fired { bad = .Some(step) }
+            model[n].fired = true
+        }
+        for t in model { if t.fired != t.cancelled { bad = .Some(step) } }
+        for k in 0..of.len() { if real[k].is_cancelled() != model[of[k]].cancelled { bad = .Some(step) } }
+    }
+    real.drain_with { move c => c.release() }
+    sel.close()
+    bad
+}
+
+// A loop over seeds, not a test that takes a tape: those run only on std's test machine, which refuses
+// code that waits.
+test "cancel: any mix of child, share, cancel and release agrees with a flat model" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cancels: u64 = 0
+        for seed in 0..300 {
+            let bad = model_run(seed, mut cancels)
+            assert (seed, bad ?? 999) == (seed, 999)
+        }
+        assert cancels > 300
+    }
+}
+
+priv fn cancel_churn(root: Cancel, rounds: u64) -> u64 needs { std.sys.Poll } {
+    let missed: u64 = 0
+    for i in 0..rounds {
+        let a = root.child()
+        let b = a.child()
+        let sel = Select.new()
+        let arm = b.arm(mut sel)
+        if i % 3 != 0 {
+            a.cancel()
+            // A wait, not a poll: when the root's cancel got here first, `a.cancel()` has nothing left
+            // to do and returns, and the wake comes from the task that cancelled the root.
+            if cancel_next(mut sel) != arm.index() { missed += 1 }
+        }
+        a.release()
+        if i % 7 == 0 { std.tasks.fiber_yield() }
+        b.release()
+        sel.close()
+    }
+    missed
+}
+
+test "cancel: tasks that make, cancel and release children at once lose no wake" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = Cancel.new()
+        let missed = Atomic.new<u64>(0)
+        let woken = Atomic.new<u64>(0)
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for _ in 0..8 {
+                let t = fork { let _ = missed.fetch_add(cancel_churn(root, 500), std.sync.Ordering.SeqCst) }
+                tasks.push_linear(move t)
+                let w = fork {
+                    let mine = root.child()
+                    let _ = woken.fetch_add(cancel_waited(mine), std.sync.Ordering.SeqCst)
+                    mine.release()
+                }
+                tasks.push_linear(move w)
+            }
+            // In the middle of it, not after.
+            cancel_pause(1)
+            root.cancel()
+            for t in move tasks { t.join_ok() }
+        }
+        assert Atomic.into_inner<u64>(move missed) == 0
+        assert Atomic.into_inner<u64>(move woken) == 8
+        root.release()
+    }
+}
+
+test "cancel: a gate lets waiting tasks pass when it opens, and stops later ones once it is shut" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let g = Gate.new(false)
+        assert !g.is_open()
+        let passed = Atomic.new<u64>(0)
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for _ in 0..50 {
+                let t = fork { let _ = passed.fetch_add(gate_passed(g), std.sync.Ordering.SeqCst) }
+                tasks.push_linear(move t)
+            }
+            // Until all of them wait, so that the short opening below is for all of them.
+            while gate_waiters(g) < 50 { cancel_pause(1) }
+            assert passed.load(std.sync.Ordering.SeqCst) == 0
+            // Shut again before most of them run: they pass all the same.
+            g.open()
+            g.shut()
+            for t in move tasks { t.join_ok() }
+        }
+        assert Atomic.into_inner<u64>(move passed) == 50
+        assert !g.is_open()
+        let late = try { with_timeout(std.time.millis(20)) { gate_passed(g) } } catch { std.tasks.Timeout { .. } => 0 }
+        assert late == 0
+        g.open()
+        assert gate_passed(g) == 1
+        g.release()
+    }
+}
+
+test "cancel: a gate's arm fires when it opens" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let g = Gate.new(false)
+        let ui = g.share()
+        let sel = Select.new()
+        let arm = g.arm(mut sel)
+        assert cancel_poll(mut sel) == 9999
+        ui.open()
+        assert g.is_open()
+        assert cancel_poll(mut sel) == arm.index()
+        // As long as it is open, and no longer.
+        assert cancel_poll(mut sel) == arm.index()
+        ui.shut()
+        assert cancel_poll(mut sel) == 9999
+        // An opening that is over before the select looks is not seen.
+        ui.open()
+        ui.shut()
+        assert cancel_poll(mut sel) == 9999
+        ui.open()
+        assert cancel_poll(mut sel) == arm.index()
+        // Bound while it is open: ready at once, behind the arm made first.
+        let second = ui.arm(mut sel)
+        assert cancel_poll(mut sel) == arm.index()
+        assert sel.remove(arm)
+        assert cancel_poll(mut sel) == second.index()
+        sel.close()
+        ui.release()
+        g.release()
+    }
+}
+
+test "cancel: a gate's arm is ready on 1,000 selects while the gate is open, and on none once it is shut" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let g = Gate.new(true)
+        let sel = Select.new()
+        let arm = g.arm(mut sel)
+        let hits: u64 = 0
+        for _ in 0..1000 { if cancel_poll(mut sel) == arm.index() { hits += 1 } }
+        g.shut()
+        let late: u64 = 0
+        for _ in 0..1000 { if cancel_poll(mut sel) != 9999 { late += 1 } }
+        assert hits == 1000 && late == 0
+        sel.close()
+        // An attached arm is ready as long, and may win once more for an opening that is over.
+        let sel = Select.new()
+        let first = sel.signal()
+        g.attach(sel, first)
+        assert cancel_poll(mut sel) == 9999
+        g.open()
+        hits = 0
+        for _ in 0..1000 { if cancel_poll(mut sel) == first.index() { hits += 1 } }
+        g.shut()
+        for _ in 0..1000 { if cancel_poll(mut sel) != 9999 { late += 1 } }
+        assert hits == 1000 && late <= 1
+        sel.close()
+        g.release()
+    }
+}
+
+test "cancel: a gate wakes a select that sleeps on its arm" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for _ in 0..200 {
+            let g = Gate.new(false)
+            let hit = scope {
+                let t = fork { let sel = Select.new(); let a = g.arm(mut sel); let h = cancel_next(mut sel) == a.index(); sel.close(); h }
+                while gate_waiters(g) == 0 { std.tasks.fiber_yield(); cancel_pause(0) }
+                g.open()
+                t.join_ok()
+            }
+            assert hit
+            g.release()
+        }
+    }
+}
+
+test "cancel: a gate forgets the waits that are over" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let g = Gate.new(false)
+        for _ in 0..1000 {
+            let sel = Select.new()
+            let _ = g.arm(mut sel)
+            sel.close()
+        }
+        assert gate_waiters(g) <= 8
+        g.open()
+        assert gate_waiters(g) == 0
+        g.release()
+    }
+}
+
+/// Waits until `n` blocks have said that they run. A fixed sleep is not enough: on a busy machine a task may start later
+/// than that, and a block whose token is cancelled by then does not start.
+priv fn cancel_until_inside(inside: Atomic<u64>, n: u64) needs { std.tasks.Tasks } {
+    while inside.load(std.sync.Ordering.SeqCst) < n { cancel_pause(1) }
+}
+/// `cut` is 1 when the wait in the block was cut, 0 when it ran out. `inside` counts up when the block runs.
+priv fn cancel_scope_nap(c: Cancel, seconds: i64, inside: Atomic<u64>, cut: Atomic<u64>) -> Option<u64> needs { std.tasks.Tasks, std.sys.Poll } {
+    c.scope() {
+        let _ = inside.fetch_add(1, std.sync.Ordering.SeqCst)
+        if (try std.tasks.sleep(std.time.seconds(seconds))) is .Err(_) { cut.store(1, std.sync.Ordering.SeqCst) }
+        7u64
+    }
+}
+/// A failure of the block's own.
+@derive(Copy) priv struct CancelOdd { n: u64 }
+priv fn cancel_scope_odd(c: Cancel, n: u64) -> Option<u64> needs { std.tasks.Tasks, std.sys.Poll } fails { CancelOdd } {
+    let r: Option<u64> = c.scope() { if n % 2 == 1 { fail CancelOdd { n } }; n }?
+    r
+}
+
+test "cancel: scope ends the waits inside it when the token is cancelled, and answers None" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // Through a parent, so that the whole way is covered.
+        let root = Cancel.new()
+        let c = root.child()
+        let cut = Atomic.new<u64>(0)
+        let none = Atomic.new<u64>(0)
+        let inside = Atomic.new<u64>(0)
+        scope {
+            let t = fork { if cancel_scope_nap(c, 60, inside, cut) is .None { none.store(1, std.sync.Ordering.SeqCst) } }
+            cancel_until_inside(inside, 1)
+            assert none.load(std.sync.Ordering.SeqCst) == 0
+            root.cancel()
+            t.join_ok()
+        }
+        assert Atomic.into_inner<u64>(move cut) == 1
+        assert Atomic.into_inner<u64>(move none) == 1
+        let _ = Atomic.into_inner<u64>(move inside)
+        c.release()
+        root.release()
+    }
+}
+
+test "cancel: scope keeps the value of a block that no cancel cut, and scope_strict drops it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let c = Cancel.new()
+        assert (c.scope() { 5u64 }) == .Some(5) && (c.scope_strict() { 5u64 }) == .Some(5)
+        let ran: u64 = 0
+        assert (c.scope() { ran += 1; c.cancel(); 5u64 }) == .Some(5)
+        // Cancelled already: the block does not start.
+        assert (c.scope() { ran += 1; 5u64 }) == .None && (c.scope_strict() { ran += 1; 5u64 }) == .None
+        assert (c.scope_cut() { ran += 1; 5u64 }) is .Unstarted
+        assert ran == 1
+        c.release()
+        let d = Cancel.new()
+        assert (d.scope_strict() { ran += 1; d.cancel(); 5u64 }) == .None
+        assert ran == 2
+        d.release()
+        // A cancel that did cut a wait: the block's value is gone, except for `scope_cut`.
+        let e = Cancel.new()
+        assert (e.scope() { e.cancel(); let _ = try std.tasks.sleep(std.time.seconds(60)); 5u64 }) == .None
+        e.release()
+        let f = Cancel.new()
+        assert (f.scope_cut() { f.cancel(); let _ = try std.tasks.sleep(std.time.seconds(60)); 5u64 }) is .Cut(5)
+        f.release()
+    }
+}
+
+/// Calls each form under `gone`, whose block must not start.
+priv fn cancel_scope_unstarted(gone: Cancel, form: u64) -> bool {
+    match form {
+        0 => (gone.scope() { 1u64 }) is .None,
+        1 => (gone.scope_strict() { 1u64 }) is .None,
+        _ => (gone.scope_cut() { 1u64 }) is .Unstarted,
+    }
+}
+
+test "cancel: a block that does not start tells the scope around it of no cancel" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let gone = Cancel.new()
+        gone.cancel()
+        // Not cancelled, but its source was fired by hand: a block does not start under it either.
+        let fired = Cancel.new()
+        let src = fired.source()
+        src.cancel()
+        for form in 0..3u64 {
+            for by_hand in 0..2 {
+                let c = Cancel.new()
+                // The outer block had no wait that was cut, so its value must come out.
+                let got = c.scope() {
+                    c.cancel()
+                    if by_hand == 1 { assert cancel_scope_unstarted(fired, form) } else { assert cancel_scope_unstarted(gone, form) }
+                    5u64
+                }
+                assert got == .Some(5)
+                c.release()
+            }
+        }
+        std.tasks.CancelSource.close(move src)
+        fired.release()
+        gone.release()
+    }
+}
+
+/// How many tasks 10,000 calls started.
+priv fn cancel_scope_forks(c: Cancel) -> u64 needs { std.tasks.Tasks } {
+    let before = std.tasks.runtime_stats().forks
+    let sum: u64 = 0
+    for i in 0..10_000u64 { sum += (c.scope() { i }) ?? 0 }
+    assert sum == 49_995_000
+    std.tasks.runtime_stats().forks - before
+}
+
+test "cancel: 10,000 calls of scope start no task" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // Threads are not counted there.
+        if !myaku.testkit.test_mode() { return }
+        let c = Cancel.new()
+        scope {
+            let before = std.tasks.runtime_stats().forks
+            let t = fork { cancel_scope_forks(c) }
+            assert t.join_ok() == 0
+            // The counter counts: the task just started is in it.
+            assert std.tasks.runtime_stats().forks - before == 1
+        }
+        c.release()
+    }
+}
+
+/// The failure of a block that a cancel of `inner` cut, two scopes down.
+priv fn cancel_nested_fail(outer: Cancel, inner: Cancel) -> Option<Option<u64>> needs { std.tasks.Tasks } fails { CancelOdd } {
+    let r = outer.scope() {
+        inner.scope() {
+            inner.cancel()
+            if (try std.tasks.sleep(std.time.seconds(60))) is .Err(_) { fail CancelOdd { n: 7 } }
+            1u64
+        }?
+    }?
+    r
+}
+/// Lets the failure of a cut wait out.
+priv fn cancel_let_out(c: Cancel, inside: Atomic<u64>) -> Option<()> needs { std.tasks.Tasks } fails { std.tasks.Cancelled } {
+    c.scope() { let _ = inside.fetch_add(1, std.sync.Ordering.SeqCst); std.tasks.sleep(std.time.seconds(60))? }?
+}
+/// 1: a value. 2: the token cut the wait. 3: the caller's own scope did. 4: the block's own failure, after a cut.
+/// 5: not started.
+priv fn cancel_why(c: Cancel, odd: bool, inside: Atomic<u64>) -> u64 needs { std.tasks.Tasks } {
+    let r = c.scope_cut() { let _ = inside.fetch_add(1, std.sync.Ordering.SeqCst); try { cancel_nap_or_odd(odd)?; 0u64 } catch { std.tasks.Cancelled { .. } => 1, CancelOdd { .. } => 2 } }
+    match r {
+        .Done(how) => if how == 0 { 1 } else { 3 },
+        .Cut(how) => if how == 2 { 4 } else { 2 },
+        .Unstarted => 5,
+    }
+}
+priv fn cancel_nap_or_odd(odd: bool) needs { std.tasks.Tasks } fails { std.tasks.Cancelled, CancelOdd } {
+    if !odd { return std.tasks.sleep(std.time.seconds(60))? }
+    if (try std.tasks.sleep(std.time.seconds(60))) is .Err(_) { fail CancelOdd { n: 1 } }
+}
+
+test "cancel: a failure of a nested block comes out as itself, and a cancel tells whose it was" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let outer = Cancel.new()
+        let inner = Cancel.new()
+        assert (try cancel_nested_fail(outer, inner)) is .Err(CancelOdd { n: 7 })
+        inner.release()
+        outer.release()
+        for own in 0..2 {
+            let c = Cancel.new()
+            let inside = Atomic.new<u64>(0)
+            let got = scope {
+                let t = fork { let r = try cancel_let_out(c, inside); (r is .Err(_), std.tasks.scope_cancelled()) }
+                let why = fork { cancel_why(c, false, inside) }
+                let odd = fork { cancel_why(c, true, inside) }
+                cancel_until_inside(inside, 3)
+                if own == 1 { std.tasks.scope_token().cancel() } else { c.cancel() }
+                let (out, mine) = t.join_ok()
+                (out, mine, why.join_ok(), odd.join_ok())
+            }
+            let (out, mine, why, odd) = got
+            assert out && mine == (own == 1)
+            assert why == if own == 1 { 3 } else { 2 }
+            assert odd == if own == 1 { 3 } else { 4 }
+            assert Atomic.into_inner<u64>(move inside) == 3
+            c.release()
+        }
+        let gone = Cancel.new()
+        gone.cancel()
+        let inside = Atomic.new<u64>(0)
+        assert cancel_why(gone, false, inside) == 5
+        assert Atomic.into_inner<u64>(move inside) == 0
+        gone.release()
+    }
+}
+
+test "cancel: scope chains to the scope around it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let c = Cancel.new()
+        let cut = Atomic.new<u64>(0)
+        let got = Atomic.new<u64>(0)
+        let inside = Atomic.new<u64>(0)
+        scope {
+            let t = fork { got.store(cancel_scope_nap(c, 60, inside, cut) ?? 1, std.sync.Ordering.SeqCst) }
+            cancel_until_inside(inside, 1)
+            // Leaving the scope waits for it.
+            t.cancel()
+        }
+        assert Atomic.into_inner<u64>(move cut) == 1
+        // The token was not cancelled, so the block's value counts.
+        assert Atomic.into_inner<u64>(move got) == 7
+        let _ = Atomic.into_inner<u64>(move inside)
+        assert !c.is_cancelled()
+        c.release()
+    }
+}
+
+test "cancel: scope lets a failure of the block out, and leaves nothing bound to the token" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let c = Cancel.new()
+        for i in 0..100u64 {
+            let r = try cancel_scope_odd(c, i)
+            if i % 2 == 1 { assert r is .Err(_) } else { assert r is .Ok(.Some(_)) }
+        }
+        assert cancel_waiters(c) <= 16
+        c.release()
+    }
+}
+
+test "cancel: scope is called right inside a fork, and a source fired by hand ends it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let c = Cancel.new()
+        let src = c.source()
+        let inside = Atomic.new<u64>(0)
+        scope {
+            let t = fork { c.scope() { inside.store(1, std.sync.Ordering.SeqCst); (try std.tasks.sleep(std.time.seconds(3600))) is .Err(_) } is .None }
+            while inside.load(std.sync.Ordering.SeqCst) == 0 { cancel_pause(1) }
+            src.cancel()
+            assert t.join_ok()
+        }
+        assert !c.is_cancelled()
+        // The source stays fired, so later blocks under the token do not start.
+        let ran = false
+        assert (c.scope() { ran = true }) is .None && !ran
+        std.tasks.CancelSource.close(move src)
+        c.release()
+        let _ = Atomic.into_inner<u64>(move inside)
+    }
+}
+
+/// What a block under two tokens saw: whether each `scope` gave a value, whether the inner block's wait was
+/// cut, whether the outer block could still wait after it, and how many ms it all took.
+@derive(std.Eq, std.Show, Copy) priv struct CancelNest { outer: bool, inner: bool, cut: bool, went_on: bool, took_ms: u64 }
+priv fn cancel_nest(outer: Cancel, inner: Cancel) -> CancelNest needs { std.tasks.Tasks } {
+    let t0 = std.sync.wait_clock_ns()
+    let n = CancelNest { outer: false, inner: false, cut: false, went_on: false, took_ms: 0 }
+    let got = outer.scope() {
+        let got = inner.scope() { n.cut = (try std.tasks.sleep(std.time.seconds(3600))) is .Err(_) }
+        n.inner = got is .Some(_)
+        n.went_on = (try std.tasks.sleep(std.time.millis(1))) is .Ok(_)
+    }
+    n.outer = got is .Some(_)
+    n.took_ms = (std.sync.wait_clock_ns() - t0) / 1_000_000
+    n
+}
+@derive(Copy) priv enum CancelWho { Outer, Inner, Around }
+/// Runs [[cancel_nest]] and has one of the three scopes cancelled after 5 ms.
+priv fn cancel_nest_cut(who: CancelWho) -> CancelNest needs { std.tasks.Tasks } {
+    let outer = Cancel.new()
+    let inner = Cancel.new()
+    let n = scope {
+        let t = fork { cancel_nest(outer, inner) }
+        cancel_pause(5)
+        match who {
+            .Outer => outer.cancel(),
+            .Inner => inner.cancel(),
+            .Around => std.tasks.scope_token().cancel(),
+        }
+        t.join_ok()
+    }
+    inner.release()
+    outer.release()
+    n
+}
+
+test "cancel: stopped clock: scopes under two tokens, each cut at once from its own side" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if !myaku.testkit.test_mode() { return }
+        assert cancel_nest_cut(.Inner) == CancelNest { outer: true, inner: false, cut: true, went_on: true, took_ms: 6 }
+        // The inner token was not cancelled, so its block's value counts.
+        assert cancel_nest_cut(.Outer) == CancelNest { outer: false, inner: true, cut: true, went_on: false, took_ms: 5 }
+        // Nor was any token here.
+        assert cancel_nest_cut(.Around) == CancelNest { outer: true, inner: true, cut: true, went_on: false, took_ms: 5 }
+    }
+}
+
+test "cancel: stopped clock: a deadline and a token around the same wait, both ways round" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if !myaku.testkit.test_mode() { return }
+        let hour = std.time.seconds(3600)
+        let c = Cancel.new()
+        let t0 = std.sync.wait_clock_ns()
+        // The deadline inside ends only its own block.
+        let got = c.scope() {
+            let in_time = myaku.time.timeout(std.time.millis(5)) { try std.tasks.sleep(hour) }
+            in_time is .None && (try std.tasks.sleep(std.time.millis(1))) is .Ok(_)
+        }
+        assert got == .Some(true)
+        // The deadline outside ends the wait under the token, which is not cancelled.
+        let cut = false
+        let got = myaku.time.timeout(std.time.millis(5)) { cut = c.scope() { (try std.tasks.sleep(hour)) is .Err(_) } == .Some(true) }
+        assert got is .None && cut
+        assert std.sync.wait_clock_ns() - t0 == 11_000_000
+        c.release()
+    }
+}
+
+test "cancel: scope_strict gives no value after the cancel, also for a block that ends just then" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for i in 0..300u64 {
+            let c = Cancel.new()
+            let wrong = scope {
+                let t = fork { c.scope_strict() { let _ = try std.tasks.sleep(std.time.nanos(i * 500)); c.is_cancelled() } }
+                let _ = try std.tasks.sleep(std.time.nanos(75_000))
+                c.cancel()
+                // `Some(true)`: the block saw the cancel and its value still came out.
+                t.join_ok() == .Some(true)
+            }
+            assert !wrong
+            c.release()
+        }
+    }
+}
+
+/// A block that returns the moment its token reads as cancelled. The cancel comes from a parent with `kids` more children,
+/// and all their sources have to be fired, so the block often ends before its own source is.
+priv fn cancel_strict_sees_flag(kids: u64) -> Option<u64> needs { std.tasks.Tasks, std.sys.Poll } {
+    let root = Cancel.new()
+    let c = root.child()
+    let others: Vec<Cancel> = Vec.new_linear<Cancel>()
+    for _ in 0..kids {
+        let k = root.child()
+        std.tasks.CancelSource.close(k.source())
+        others.push_linear(move k)
+    }
+    let inside = Atomic.new<u64>(0)
+    let got = scope {
+        let t = fork { c.scope_strict() {
+            inside.store(1, std.sync.Ordering.SeqCst)
+            let spun: u64 = 0
+            // Seldom a turn: a turn sees the source, and then the wait counts as cut.
+            while !c.is_cancelled() { spun += 1; if spun % 4096 == 0 { std.tasks.fiber_yield() } }
+            7u64
+        } }
+        while inside.load(std.sync.Ordering.SeqCst) == 0 { std.tasks.fiber_yield() }
+        root.cancel()
+        t.join_ok()
+    }
+    let _ = Atomic.into_inner<u64>(move inside)
+    others.drain_with { move k => k.release() }
+    c.release()
+    root.release()
+    got
+}
+
+test "cancel: scope_strict gives no value to a block that saw the cancel before its source was fired" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // Fails without the last look at the token on threads and on several schedulers; one scheduler never meets the moment.
+        for _ in 0..200 { assert cancel_strict_sees_flag(500) is .None }
+    }
+}
+
+/// A block waits for an item while one task sends it and another cancels the token. Whether the answer fits:
+/// an item is in the answer or still in the queue, never lost.
+priv fn cancel_scope_race() -> bool needs { std.tasks.Tasks } {
+    let c = Cancel.new()
+    let q = std.sync.Channel.new<u64>(1)
+    let took = Atomic.new<u64>(0)
+    let fits = scope {
+        let t = fork { cancel_scope_take(c, q, took) }
+        let send = fork { std.tasks.fiber_yield(); let _ = q.send(7) }
+        let cut = fork { std.tasks.fiber_yield(); c.cancel() }
+        cut.join_ok()
+        send.join_ok()
+        let got = t.join_ok()
+        let left: u64 = q.try_recv() catch { std.sync.TryRecvError.Empty { .. } => 0, std.sync.TryRecvError.Closed { .. } => 0 }
+        let kept = got ?? 0
+        kept + left == 7 && took.load(std.sync.Ordering.SeqCst) == kept
+    }
+    std.sync.Channel.release(move q)
+    c.release()
+    fits
+}
+priv fn cancel_scope_take(c: Cancel, q: std.sync.Channel<u64>, took: Atomic<u64>) -> Option<u64> {
+    c.scope() {
+        let v: u64 = q.recv() catch { std.sync.ChannelClosed { .. } => 0 }
+        took.store(v, std.sync.Ordering.SeqCst)
+        v
+    }
+}
+
+/// A block that takes a few turns and returns, while another task cancels the token. 0: the block did not start.
+/// 1: it returned and its value came out. 2: it returned and the value was lost.
+priv fn cancel_scope_ends(strict: bool) -> u64 needs { std.tasks.Tasks } {
+    let c = Cancel.new()
+    let ended = Atomic.new<u64>(0)
+    let got = scope {
+        let t = fork { if strict { c.scope_strict() { cancel_turns(ended) } } else { c.scope() { cancel_turns(ended) } } }
+        let cut = fork { for _ in 0..2 { std.tasks.fiber_yield() }; c.cancel() }
+        cut.join_ok()
+        t.join_ok()
+    }
+    c.release()
+    if Atomic.into_inner<u64>(move ended) == 0 { 0 } else if got == .Some(9) { 1 } else { 2 }
+}
+priv fn cancel_turns(ended: Atomic<u64>) -> u64 {
+    for _ in 0..3 { std.tasks.fiber_yield() }
+    ended.store(1, std.sync.Ordering.SeqCst)
+    9
+}
+
+test "cancel: in 200 orders of a cancel, a value that the block returned always comes out" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // First as the machine orders them, on every layer.
+        for _ in 0..200 { assert cancel_scope_ends(false) != 2 }
+        if !myaku.testkit.test_mode() { return }
+        let kept: u64 = 0
+        let bad = myaku.testkit.sweep(200) { _ => { let how = cancel_scope_ends(false); if how == 1 { kept += 1 }; how != 2 } }
+        assert bad is .None && kept >= 20
+        // The orders are worth something: the strict form loses values in some of them.
+        let lost: u64 = 0
+        let _ = myaku.testkit.sweep(200) { _ => { if cancel_scope_ends(true) == 2 { lost += 1 }; true } }
+        assert lost > 0
+    }
+}
+
+test "cancel: a scope answers right in 400 orders of a send and a cancel" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert myaku.testkit.sweep(400) { _ => cancel_scope_race() } is .None
+    }
+}
+
+priv fn cancel_all_cut(kids: Vec<Cancel>) -> bool {
+    for i in 0..kids.len_linear() { if !kids[i].is_cancelled() { return false } }
+    true
+}
+
+/// Makes children and grandchildren until the token is over, then looks whether each of them is too.
+priv fn cancel_maker(root: Cancel, made: Atomic<u64>, missed: Atomic<u64>) {
+    let kids = Vec.new_linear<Cancel>()
+    while !root.is_cancelled() && kids.len_linear() < 3000 {
+        let k = root.child()
+        if kids.len_linear() % 3 == 0 { kids.push_linear(k.child()) }
+        if kids.len_linear() % 5 == 0 { k.release() } else { kids.push_linear(move k) }
+        if made.fetch_add(1, std.sync.Ordering.SeqCst) % 8 == 0 { cancel_turn() }
+    }
+    while !root.is_cancelled() { cancel_turn() }
+    if !cancel_all_cut(kids) { let _ = missed.fetch_add(1, std.sync.Ordering.SeqCst) }
+    kids.drain_with { move c => c.release() }
+}
+
+test "cancel: a cancel misses no child of four tasks that make them, 200 rounds" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let missed = Atomic.new<u64>(0)
+        for round in 0..200u64 {
+            let root = Cancel.new()
+            let made = Atomic.new<u64>(0)
+            scope {
+                let a = fork { cancel_maker(root, made, missed) }
+                let b = fork { cancel_maker(root, made, missed) }
+                let c = fork { cancel_maker(root, made, missed) }
+                let d = fork { cancel_maker(root, made, missed) }
+                while made.load(std.sync.Ordering.SeqCst) < round * 7 { cancel_pause(0) }
+                root.cancel()
+                a.join_ok()
+                b.join_ok()
+                c.join_ok()
+                d.join_ok()
+            }
+            let _ = Atomic.into_inner<u64>(move made)
+            root.release()
+        }
+        assert Atomic.into_inner<u64>(move missed) == 0
+    }
+}
+
+/// Whether a parked wait on a token (or, with `gate`, on a gate) succeeds when the caller's scope is cancelled and the
+/// token (or gate) fires before the waiting task runs again. `turns` is how far the task gets before: on one scheduler it is
+/// parked after 20.
+priv fn cancel_order(gate: bool, scope_first: bool, turns: u64) -> bool needs { std.tasks.Tasks, std.sys.Poll } {
+    let c = Cancel.new()
+    let g = Gate.new(false)
+    let ok = scope {
+        let own = std.tasks.scope_token()
+        let t = fork { if gate { gate_passed(g) == 1 } else { cancel_waited(c) == 1 } }
+        for _ in 0..turns { std.tasks.fiber_yield() }
+        if scope_first { own.cancel() }
+        if gate { g.open() } else { c.cancel() }
+        own.cancel()
+        t.join_ok()
+    }
+    c.release()
+    g.release()
+    ok
+}
+
+test "cancel: a wait and a pass fail in a scope that was cancelled first, whatever came before the task ran" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // With few turns, some waits begin just as both cancels come, and must not see the second without the first. That
+        // moment is short, so it takes many rounds; a thread for each is too slow for as many.
+        let rounds: u64 = if std.tasks.layer() is .Threads { 300 } else { 6000 }
+        for i in 0..rounds { assert !cancel_order(false, true, i % 21) && !cancel_order(true, true, i % 21) }
+    }
+}
+
+test "cancel: a wait and a pass fail also if the scope was cancelled after the wake and before the task ran" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.tasks.fiber_seed(1)
+        // With threads the task may run between the two, and then the wait is over in time.
+        let one = scope { std.tasks.fiber_now() != 0 }
+        if one { assert !cancel_order(false, false, 20) && !cancel_order(true, false, 20) }
+    }
+}
+
+/// Holds the lock that a wait must take until `near` tasks are about to ask for it and have had time to get there.
+/// It spins, as the lock may not be held across a wait, and gives up after 200 ms: on one scheduler they cannot run.
+priv fn cancel_hold(at: Atomic<u64>, go: Atomic<u64>, near: u64) {
+    go.store(1, std.sync.Ordering.SeqCst)
+    let t0 = std.sync.wait_clock_ns()
+    while at.load(std.sync.Ordering.SeqCst) < near && std.sync.wait_clock_ns() - t0 < 200_000_000 { }
+    let t1 = std.sync.wait_clock_ns()
+    while std.sync.wait_clock_ns() - t1 < 20_000_000 { }
+}
+
+/// A cancel that has the tree's lock while tasks that saw the token uncancelled wait for that lock.
+priv fn cancel_slowly(c: Cancel, at: Atomic<u64>, go: Atomic<u64>, mut out: CancelTaken) {
+    Shared.with_mutex(c.tree) { mut t => {
+        cancel_hold(at, go, 2)
+        cancel_subtree(mut t, c.id, mut out)
+    } }
+}
+
+/// The same for an opening.
+priv fn gate_open_slowly(s: GateState, at: Atomic<u64>, go: Atomic<u64>) -> Option<CancelBell> {
+    s.bell.with { mut b => {
+        cancel_hold(at, go, 2)
+        cancel_flag_set(s.open)
+        std.mem.replace(mut b, .None)
+    } }
+}
+
+/// 1 if it got through. A task that missed the wake would sleep for good, so it gives up after 5 s and answers 0.
+priv fn cancel_come_late(c: Cancel, g: Gate, gate: bool, at: Atomic<u64>, go: Atomic<u64>) -> u64 needs { std.tasks.Tasks, std.sys.Poll } {
+    while go.load(std.sync.Ordering.SeqCst) == 0 { cancel_turn() }
+    try {
+        with_timeout(std.time.seconds(5)) {
+            let _ = at.fetch_add(1, std.sync.Ordering.SeqCst)
+            if gate { gate_passed(g) } else { cancel_waited(c) }
+        }
+    } catch { std.tasks.Timeout { .. } => 0 }
+}
+
+/// How many of two tasks got through a token, or a gate, that fired while they were on the way to its lock.
+priv fn cancel_at_the_lock(gate: bool) -> u64 needs { std.tasks.Tasks, std.sys.Poll } {
+    let c = Cancel.new()
+    let g = Gate.new(false)
+    let at = Atomic.new<u64>(0)
+    let go = Atomic.new<u64>(0)
+    let through = scope {
+        let a = fork { cancel_come_late(c, g, gate, at, go) }
+        let b = fork { cancel_come_late(c, g, gate, at, go) }
+        if gate {
+            let bell = Shared.with(g.st) { s => gate_open_slowly(s, at, go) }
+            if move bell is .Some(x) { cancel_bell_ring(x); cancel_bell_end(move x) }
+        } else {
+            let out = cancel_taken_new()
+            cancel_slowly(c, at, go, mut out)
+            cancel_taken_end(move out, true)
+        }
+        a.join_ok() + b.join_ok()
+    }
+    c.release()
+    g.release()
+    through
+}
+
+test "cancel: a wait that is at the lock while the token is cancelled does not sleep" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for _ in 0..5 { assert cancel_at_the_lock(false) == 2 }
+    }
+}
+
+test "cancel: a pass that is at the lock while the gate opens does not sleep" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for _ in 0..5 { assert cancel_at_the_lock(true) == 2 }
+    }
+}

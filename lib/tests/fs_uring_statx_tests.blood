@@ -1,0 +1,120 @@
+/// Translated from tests/fs_uring_statx.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 8 tests: 8 translated, 0 dropped. A runtime that is shut down
+/// is a scope that is cancelled while its tasks call; it has to end soon. The head of `fs_helpers_tests.blood` says what
+/// stands for Tokio's calls.
+///
+/// stat_filesystem_loop: `Fs.exists` says that a link is there, wherever it leads. `Fs.resolve` follows it, and finds the
+/// loop.
+namespace myaku_tokio_tests
+
+test "fs_uring_statx: shutdown_runtime_while_performing_io_uring_ops" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = files_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("f")?
+        scope {
+            files_put(path, Vec.filled<u8>(1023, 20u8))?
+            let t0 = std.sys.Clock.now()
+            assert files_cut(.Stat, path, 100) >= 100
+            assert std.sys.Clock.now() - t0 < 5_000_000_000
+        }
+    }
+}
+
+test "fs_uring_statx: stat_many_files" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = files_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("f")?
+        scope {
+            files_make(dir.path(), 512)?
+            assert files_many(.Stat, dir.path()) == 10_000
+        }
+    }
+}
+
+test "fs_uring_statx: stat_small_large_files" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = files_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("f")?
+        scope {
+            for n in [5000u64, 20] {
+                let data = files_pattern(n)
+                files_put(path, data)?
+                assert std.sys.Fs.exists(path)?
+            }
+        }
+    }
+}
+
+test "fs_uring_statx: stat_nonexistent_file" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = files_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("f")?
+        scope {
+            assert !(std.sys.Fs.exists(dir.join("nonexistent_path")?)?)
+        }
+    }
+}
+
+test "fs_uring_statx: stat_permission_denied" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = files_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("f")?
+        scope {
+            if files_root() { return }
+            let closed = files_closed_folder(dir.path())?
+            defer files_open_folder(dir.path())
+            assert (try std.sys.Fs.exists(closed)) is .Err(e) && e.kind is .Denied
+        }
+    }
+}
+
+test "fs_uring_statx: stat_filesystem_loop" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = files_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("f")?
+        scope {
+            let bar = dir.join("bar")?
+            let foo = dir.join("foo")?
+            std.sys.Fs.symlink(bar, foo)?
+            std.sys.Fs.symlink(foo, bar)?
+            for link in [bar.clone(), foo.clone()] {
+                assert std.sys.Fs.exists(link)?
+                assert (try std.sys.Fs.resolve(link)) is .Err(e) && files_errno(e) == std.os.ELOOP
+            }
+        }
+    }
+}
+
+test "fs_uring_statx: stat_path_name_too_long" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = files_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("f")?
+        scope {
+            let long = dir.join("a".repeat(4097))?
+            assert (try std.sys.Fs.exists(long)) is .Err(e) && files_errno(e) == std.os.ENAMETOOLONG
+        }
+    }
+}
+
+test "fs_uring_statx: cancel_op_future" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = files_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("f")?
+        scope {
+            files_put(path, Vec.filled<u8>(1023, 20u8))?
+            let t0 = std.sys.Clock.now()
+            assert files_cut(.Stat, path, 1) >= 1
+            assert std.sys.Clock.now() - t0 < 5_000_000_000
+            assert files_do(.Stat, path)
+        }
+    }
+}

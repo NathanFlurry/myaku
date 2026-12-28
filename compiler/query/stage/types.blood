@@ -344,7 +344,7 @@ priv fn qt_types_header<R: blood_core.Reads>(mut ctx: R, member: QtHome, w: QtCl
         blood.check.check_header_only_bounds(move draft.def, move env, own_sig, subject)?
     } catch {
         blood.Rejected { diags } => return qt_outputs(qt_rejected(mut ctx, w, display_name(member.name), move diags)?, [])
-        blood.Unsupported { feature, site } => return qt_outputs(qt_unsupported(display_name(member.name), blood.Unsupported { feature, site }), [])
+        blood.Unsupported { feature, site, rule } => return qt_outputs(qt_unsupported(display_name(member.name), blood.Unsupported { feature, site, rule }), [])
     }
     qt_header(own_sig.hash)
 }
@@ -536,7 +536,7 @@ priv fn qt_types_check<R: blood_core.Reads + FrontReads>(mut ctx: R, member: QtH
             }
             QtCheck.Refused(qt_rejected(mut ctx, w, names.home, move diags)?)
         }
-        blood.Unsupported { feature, site } => QtCheck.Refused(qt_unsupported(names.home, blood.Unsupported { feature, site }))
+        blood.Unsupported { feature, site, rule } => QtCheck.Refused(qt_unsupported(names.home, blood.Unsupported { feature, site, rule }))
         fault => fail fault
     }
 }
@@ -581,7 +581,7 @@ priv fn qt_types_finish<R: blood_core.Reads + FrontReads>(mut ctx: R, member: Qt
     // graph is no body the unit lowers.
     let header = member.body_kind is .None && !(checked.def.kind is blood.DefKind.Const)
     let closed = try { qt_types_close(checked, move cand)? } catch {
-        blood.Unsupported { feature, site } => return qt_outputs(qt_unsupported(names.home, blood.Unsupported { feature, site }), [])
+        blood.Unsupported { feature, site, rule } => return qt_outputs(qt_unsupported(names.home, blood.Unsupported { feature, site, rule }), [])
     }
     let pre_defs = Map.new<blood.ingest.Lineage, blood.Def>()
     let waiting: Option<blood_core.ReadFault> = .None
@@ -627,9 +627,9 @@ priv fn qt_types_finish<R: blood_core.Reads + FrontReads>(mut ctx: R, member: Qt
             if waiting is .Some(fault) { fail fault }
             qt_rejected(mut ctx, w, names.home, move diags)?
         }
-        blood.Unsupported { feature, site } => {
+        blood.Unsupported { feature, site, rule } => {
             if waiting is .Some(fault) { fail fault }
-            qt_unsupported(names.home, blood.Unsupported { feature, site })
+            qt_unsupported(names.home, blood.Unsupported { feature, site, rule })
         }
         fault => fail fault
     }

@@ -1,0 +1,16 @@
+/// Translated from tests/fs_canonicalize_dir.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 2 tests: 1 translated, 1 dropped. `canonicalize` is `resolve`. The head of `fs_helpers_tests.blood` says what
+/// stands for Tokio's calls.
+///
+/// Dropped:
+/// - canonicalize_root_dir_windows: Windows only.
+namespace myaku_tokio_tests
+
+test "fs_canonicalize_dir: canonicalize_root_dir_unix" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        scope {
+            assert std.sys.Fs.resolve("/.")? == "/"
+        }
+    }
+}

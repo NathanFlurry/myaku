@@ -75,8 +75,10 @@ priv fn std_archive_unit_stamp_with_sources(
     if export_div || fu.elide_heap_deadline {
         let buf: Vec<u8> = Vec.with_capacity_u8(41u64)
         bind.Pack.pack(stamp, mut buf.items)
-        buf.push(if fu.uses_arena_cone { 1u8 } else { 0u8 })
-        buf.push(if fu.uses_frame_cone { 1u8 } else { 0u8 })
+        // Without an export the cones change no code, and the archive holds them as `true`: a program's own say must not
+        // make an elided unit miss. (fork:fiber)
+        buf.push(if fu.uses_arena_cone || !export_div { 1u8 } else { 0u8 }) // fork:fiber
+        buf.push(if fu.uses_frame_cone || !export_div { 1u8 } else { 0u8 }) // fork:fiber
         buf.push(if fu.elide_heap_deadline { 1u8 } else { 0u8 })
         stamp = blood.digest(STD_ARCHIVE_STAMP_DOMAIN, buf.view_of())
     }

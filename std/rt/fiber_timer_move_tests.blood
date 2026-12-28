@@ -1,0 +1,342 @@
+/// Timers and deadlines whose task goes on under another scheduler: a heap is changed from any thread, a task never
+/// runs while one still looks at its timer, and none stays behind.
+///
+/// Tasks here are raw ones, as in `fiber_handoff_tests.blood`, and for the same reasons: each asks for its scheduler
+/// once, uses the answer of every wait for the next call, and ends on the scheduler that started it.
+namespace std.rt
+
+/// Starts a raw task counted in `live` on the scheduler `on` (`0`: any).
+priv fn timer_fork(on: u64, live: std.sync.Atomic<u64>, job: || -> ()) {
+    let (code, env, pay) = fiber_job_parts(job)
+    let _ = fiber_fork_on(on, atomic_addr<u64>(live), code, env, pay)
+}
+
+priv fn timer_join(live: std.sync.Atomic<u64>) {
+    loop {
+        let left = live.load(std.sync.Ordering.SeqCst)
+        if left == 0 { break }
+        park_u32(atomic_addr<u64>(live), left.to_u32())
+    }
+}
+
+/// Yields on `s`, to `to` if that is not 0. Answers the scheduler afterwards.
+priv fn timer_go(s: u64, to: u64) -> u64 { det_sched_dispatch(FIBER_OP_GO, s, to, 0, 0) }
+
+priv fn timer_home(s: u64, home: u64) { if s != home { let _ = timer_go(s, home) } }
+
+@overflow(wrap)
+priv fn timer_random(x: u64) -> u64 {
+    let a = x ^ (x << 13)
+    let b = a ^ (a >> 7)
+    b ^ (b << 17)
+}
+
+/// Runs `body` in a scope of cheap tasks whose every wait moves its task, with a pause of `delay` in every due timer.
+priv fn timer_under_moves(delay: u64, body: || -> ()) {
+    if !fiber_supported() { return }
+    provide { std.tasks.Tasks = std.tasks.FiberTasks } {
+        scope {
+            fiber_handoff_test(true, 0, false)
+            fiber_timer_test(delay)
+            body()
+            fiber_timer_test(0)
+            fiber_handoff_test(false, 0, false)
+            // The deadline of whoever watches the unused stacks is not counted.
+            assert fiber_timers_left() == 0
+            assert fiber_count(FS_LATE) == 0
+        }
+    }
+}
+
+/// Sleeps `rounds` times for 1 to 201 us and counts in `early` each time it was woken too soon.
+@overflow(wrap)
+priv fn timer_sleeper(seed: u64, rounds: u64, early: std.sync.Atomic<u64>) {
+    let home = fiber_sched_here()
+    let bad: u64 = 0
+    let s = loop (s: u64 = home, i: u64 = 0, x: u64 = seed) {
+        if i == rounds { break s }
+        let ns = 1_000 + x % 200_000
+        let from = monotonic_ns()
+        let next = det_sched_dispatch(FIBER_OP_PARK_FOR, s, 0, 0, ns)
+        if monotonic_ns() - from < ns { bad += 1 }
+        continue(next, i + 1, timer_random(x))
+    }
+    let _ = early.fetch_add(bad, std.sync.Ordering.Relaxed)
+    timer_home(s, home)
+}
+
+/// 250,000 sleeps of 500 tasks.
+priv fn timer_sleeps(seed: u64) {
+    timer_under_moves(0) {
+        let fired = fiber_count(FS_FIRED)
+        let moves = fiber_count(FS_MOVES)
+        let early = std.sync.Atomic.new(0u64)
+        let live = std.sync.Atomic.new(500u64)
+        for i in 0..500u64 { timer_fork(0, live, || -> () { timer_sleeper(seed * 1_000_003 + i * 7_919, 500, early) }) }
+        timer_join(live)
+        assert early.load(std.sync.Ordering.SeqCst) == 0
+        assert fiber_count(FS_FIRED) - fired == 250_000
+        if fiber_workers() > 1 { assert fiber_count(FS_MOVES) - moves >= 250_000 }
+    }
+}
+
+// A million in four tests, for the suites' 10 s.
+test "a million sleeps of tasks that move each end once and none early, the first quarter" { timer_sleeps(1) }
+test "a million sleeps of tasks that move each end once and none early, the second quarter" { timer_sleeps(2) }
+test "a million sleeps of tasks that move each end once and none early, the third quarter" { timer_sleeps(3) }
+test "a million sleeps of tasks that move each end once and none early, the fourth quarter" { timer_sleeps(4) }
+
+/// Two tasks that take turns, and a third that computes where the timers are.
+priv struct TimerPair {
+    /// The round the waker has opened, the one the sleeper waits for, and wakes that are over.
+    turn: std.sync.Atomic<u32>,
+    said: std.sync.Atomic<u32>,
+    wakes: std.sync.Atomic<u32>,
+    /// Waits that a wake ended, and that the time did.
+    woken: std.sync.Atomic<u64>,
+    timed: std.sync.Atomic<u64>,
+    over: std.sync.Atomic<u32>,
+}
+
+priv fn timer_pair() -> TimerPair {
+    TimerPair {
+        turn: std.sync.Atomic.new(0u32), said: std.sync.Atomic.new(0u32), wakes: std.sync.Atomic.new(0u32),
+        woken: std.sync.Atomic.new(0u64), timed: std.sync.Atomic.new(0u64), over: std.sync.Atomic.new(0u32),
+    }
+}
+
+/// Looks at `word` until it is `want`, and gives way every 200 looks.
+priv fn timer_until(at: u64, word: std.sync.Atomic<u32>, want: u32) -> u64 {
+    loop (s: u64 = at, looks: u64 = 0) {
+        if word.load(std.sync.Ordering.SeqCst) == want { break s }
+        if looks == 200 { continue(timer_go(s, 0), 0) }
+        continue(s, looks + 1)
+    }
+}
+
+/// Waits `rounds` times with a timer in the heap of `busy`, about as long as the waker takes, and goes on elsewhere.
+/// A wait that a wake ended makes the next ones shorter and one that its time ended longer, so that both come up however fast
+/// the machine is.
+@overflow(wrap)
+priv fn timer_waiter(p: TimerPair, busy: u64, rounds: u32) {
+    let home = fiber_sched_here()
+    let s = home
+    let x: u64 = busy | 1
+    let span: u64 = 40_000
+    for r in 1..=rounds {
+        if s != busy { s = timer_go(s, busy) }
+        x = timer_random(x)
+        p.said.store(r, std.sync.Ordering.SeqCst)
+        while p.turn.load(std.sync.Ordering.SeqCst) != r {
+            let next = det_sched_dispatch(FIBER_OP_PARK_FOR, s, atomic_addr<u32>(p.turn), (r - 1).to_u64(), 500 + x % span)
+            s = next
+            if p.turn.load(std.sync.Ordering.SeqCst) == r {
+                let _ = p.woken.fetch_add(1, std.sync.Ordering.Relaxed)
+                span = std.num.max<u64>(span - span / 16, 200)
+            } else {
+                let _ = p.timed.fetch_add(1, std.sync.Ordering.Relaxed)
+                span = std.num.min<u64>(span + span / 8, 40_000)
+            }
+        }
+        s = timer_until(s, p.wakes, r)
+    }
+    p.over.store(1, std.sync.Ordering.SeqCst)
+    timer_home(s, home)
+}
+
+@overflow(wrap)
+priv fn timer_waker(p: TimerPair, rounds: u32) {
+    let home = fiber_sched_here()
+    let s = home
+    let x: u64 = 88_172_645_463_325_252
+    for r in 1..=rounds {
+        s = timer_until(s, p.said, r)
+        x = timer_random(x)
+        for k in 0..(x % 3_000) { let _ = std.u64.black_box(k) }
+        p.turn.store(r, std.sync.Ordering.SeqCst)
+        let _ = det_sched_dispatch(DET_OP_WAKE_ALL, s, atomic_addr<u32>(p.turn), 0, 0)
+        let _ = p.wakes.fetch_add(1, std.sync.Ordering.SeqCst)
+    }
+    timer_home(s, home)
+}
+
+/// Computes on `busy` in slices of a few us until `p` is over.
+priv fn timer_cruncher(p: TimerPair, busy: u64) {
+    // Another scheduler may have taken it before it ran.
+    let s = fiber_sched_here()
+    while p.over.load(std.sync.Ordering.SeqCst) == 0 {
+        for k in 0..3_000u64 { let _ = std.u64.black_box(k) }
+        s = timer_go(s, busy)
+        // The forced moves may have taken it elsewhere.
+        if s != busy { s = timer_go(s, busy) }
+    }
+    timer_home(s, busy)
+}
+
+/// Runs the due timers of `busy` from other cores until `p` is over, as a scheduler that steals will.
+priv fn timer_thief(p: TimerPair, busy: u64) {
+    let home = fiber_sched_here()
+    let s = home
+    while p.over.load(std.sync.Ordering.SeqCst) == 0 {
+        for _ in 0..50u64 { let _ = det_sched_dispatch(FIBER_OP_FIRE, s, busy, 0, 0) }
+        s = timer_go(s, 0)
+    }
+    timer_home(s, home)
+}
+
+/// `rounds` wakes of a task whose timer is in the heap of a scheduler that computes.
+priv fn timer_race(rounds: u32, delay: u64) {
+    timer_under_moves(delay) {
+        // With one scheduler the timer, the waker and the computing task are all on it.
+        let busy = if fiber_workers() > 1 { fiber_worker_at(0) } else { fiber_sched_here() }
+        let p = timer_pair()
+        let live = std.sync.Atomic.new(4u64)
+        timer_fork(busy, live, || -> () { timer_waiter(p, busy, rounds) })
+        timer_fork(busy, live, || -> () { timer_cruncher(p, busy) })
+        timer_fork(0, live, || -> () { timer_waker(p, rounds) })
+        timer_fork(0, live, || -> () { timer_thief(p, busy) })
+        timer_join(live)
+        assert p.wakes.load(std.sync.Ordering.SeqCst) == rounds
+        // Both ends of the race came up, or it was none.
+        if fiber_workers() > 1 {
+            assert p.woken.load(std.sync.Ordering.SeqCst) >= 100
+            assert p.timed.load(std.sync.Ordering.SeqCst) >= 100
+        }
+    }
+}
+
+// 100,000 rounds in all: in two tests they ran out of the suites' 10 s.
+test "no timer fires once its task runs again, though a sender on another core woke it, part 1 of 8" { timer_race(12_500, 0) }
+test "no timer fires once its task runs again, though a sender on another core woke it, part 2 of 8" { timer_race(12_500, 0) }
+test "no timer fires once its task runs again, though a sender on another core woke it, part 3 of 8" { timer_race(12_500, 0) }
+test "no timer fires once its task runs again, though a sender on another core woke it, part 4 of 8" { timer_race(12_500, 0) }
+test "no timer fires once its task runs again, though a sender on another core woke it, part 5 of 8" { timer_race(12_500, 20) }
+test "no timer fires once its task runs again, though a sender on another core woke it, part 6 of 8" { timer_race(12_500, 20) }
+test "no timer fires once its task runs again, though a sender on another core woke it, part 7 of 8" { timer_race(12_500, 20) }
+test "no timer fires once its task runs again, though a sender on another core woke it, part 8 of 8" { timer_race(12_500, 20) }
+
+/// Adds a deadline on one scheduler and removes it on another, `rounds` times. Every second one is due about when it is
+/// removed. A job that runs once its deadline is removed counts in `bad`.
+@overflow(wrap)
+priv fn timer_deadliner(seed: u64, rounds: u64, ran: std.sync.Atomic<u64>, bad: std.sync.Atomic<u64>) {
+    let home = fiber_sched_here()
+    let s = home
+    let x = seed
+    for i in 0..rounds {
+        x = timer_random(x)
+        let gone = std.sync.Atomic.new(0u64)
+        let runs = std.sync.Atomic.new(0u64)
+        let (code, env, _) = fiber_job_parts(|| -> () {
+            if gone.load(std.sync.Ordering.SeqCst) != 0 { let _ = bad.fetch_add(1, std.sync.Ordering.SeqCst) }
+            let _ = runs.fetch_add(1, std.sync.Ordering.SeqCst)
+        })
+        let block = fiber_deadline_add(monotonic_ns() + (if i % 2 == 0 { 3_600_000_000_000 } else { x % 20_000 }), code, env)
+        s = timer_go(s, 0)
+        if i % 4 == 3 { s = det_sched_dispatch(FIBER_OP_PARK_FOR, s, 0, 0, 30_000) }
+        fiber_deadline_remove(block)
+        gone.store(1, std.sync.Ordering.SeqCst)
+        // It may have waited for the job, and gone on elsewhere.
+        s = timer_here()
+        let n = runs.load(std.sync.Ordering.SeqCst)
+        if n > 1 || (n == 1 && i % 2 == 0) { let _ = bad.fetch_add(1, std.sync.Ordering.SeqCst) }
+        let _ = ran.fetch_add(n, std.sync.Ordering.Relaxed)
+    }
+    timer_home(s, home)
+}
+
+/// The scheduler the caller is on. Never inlined, so that the thread-local's address is taken anew each time.
+@inline(never)
+priv fn timer_here() -> u64 { fiber_sched_here() }
+
+test "10,000 deadlines added on one core and removed on another leave nothing behind" {
+    timer_under_moves(20) {
+        let ran = std.sync.Atomic.new(0u64)
+        let bad = std.sync.Atomic.new(0u64)
+        let live = std.sync.Atomic.new(20u64)
+        for i in 0..20u64 { timer_fork(0, live, || -> () { timer_deadliner(i * 104_729 + 1, 500, ran, bad) }) }
+        timer_join(live)
+        assert bad.load(std.sync.Ordering.SeqCst) == 0
+        // Those that were given time: one in four.
+        assert ran.load(std.sync.Ordering.SeqCst) >= 1_000
+    }
+}
+
+/// How long the storm below lasts.
+priv const TIMER_STORM_NS: u64 = 3_000_000_000
+
+/// Until `end`: waits with a short limit on one of 16 words, wakes one or all who wait on another, runs the due timers of
+/// some scheduler, or puts a deadline around a wait.
+@overflow(wrap)
+priv fn timer_stormer(seed: u64, end: u64, words: [std.sync.Atomic<u32>], done: std.sync.Atomic<u64>) {
+    let home = fiber_sched_here()
+    let s = home
+    let x = seed
+    let n: u64 = 0
+    while monotonic_ns() < end {
+        x = timer_random(x)
+        n += 1
+        let at = (x >> 8) % 16
+        let kind = (x >> 16) % 8
+        if kind < 4 {
+            let seen = words[at].load(std.sync.Ordering.SeqCst).to_u64()
+            s = det_sched_dispatch(FIBER_OP_PARK_FOR, s, atomic_addr<u32>(words[at]), seen, 1_000 + (x >> 24) % 30_000)
+        } else if kind < 6 {
+            let _ = words[at].fetch_add(1, std.sync.Ordering.SeqCst)
+            let _ = det_sched_dispatch(if kind == 4 { DET_OP_WAKE_ONE } else { DET_OP_WAKE_ALL }, s, atomic_addr<u32>(words[at]), 0, 0)
+        } else if kind == 6 {
+            let k = (x >> 24) % fiber_workers()
+            let other = fiber_worker_at(k)
+            let _ = det_sched_dispatch(FIBER_OP_FIRE, s, if other == 0 { s } else { other }, 0, 0)
+        } else {
+            let (code, env, _) = fiber_job_parts(|| -> () { let _ = done.fetch_add(0, std.sync.Ordering.SeqCst) })
+            let block = fiber_deadline_add(monotonic_ns() + (x >> 24) % 20_000, code, env)
+            s = det_sched_dispatch(FIBER_OP_PARK_FOR, s, 0, 0, 1_000 + (x >> 32) % 20_000)
+            fiber_deadline_remove(block)
+            s = timer_here()
+        }
+    }
+    let _ = done.fetch_add(n, std.sync.Ordering.SeqCst)
+    timer_home(s, home)
+}
+
+priv fn timer_wakes(words: [std.sync.Atomic<u32>]) -> u64 {
+    let sum: u64 = 0
+    for i in 0..words.len() { sum += words[i].load(std.sync.Ordering.SeqCst).to_u64() }
+    sum
+}
+
+test "timers against wakes from every core end without a trap and without a hang" {
+    timer_under_moves(5) {
+        let words = [std.sync.Atomic.new(0u32) for _ in 0..16u64]
+        let done = std.sync.Atomic.new(0u64)
+        let live = std.sync.Atomic.new(64u64)
+        let end = monotonic_ns() + TIMER_STORM_NS
+        for i in 0..64u64 { timer_fork(0, live, || -> () { timer_stormer(i * 1_299_709 + 1, end, words, done) }) }
+        timer_join(live)
+        assert done.load(std.sync.Ordering.SeqCst) >= 1_000
+        // Read after the join, or they are freed after the loop above: nothing tells the compiler that the tasks use them.
+        assert timer_wakes(words) >= 1_000
+    }
+}
+
+test "the lock order: a heap lock is never taken while a wait bucket is held" {
+    if !fiber_supported() { return }
+    provide { std.tasks.Tasks = std.tasks.FiberTasks, std.os.Libc, std.test.TrapChild } {
+        scope {
+            let s = fiber_sched_here()
+            let word = std.sync.Atomic.new(0u32)
+            let b = fiber_shared_bucket(atomic_addr<u32>(word))
+            // The right order, both ways round and one after the other.
+            fiber_heap_lock(s)
+            fiber_bucket_lock(b)
+            fiber_bucket_unlock(b)
+            fiber_heap_unlock(s)
+            fiber_heap_lock(s)
+            fiber_heap_unlock(s)
+            std.test.expect_trap_msg("no_heap_lock_is_taken_while_a_bucket_is_held", || -> () {
+                fiber_bucket_lock(b)
+                fiber_heap_lock(s)
+            })
+        }
+    }
+}

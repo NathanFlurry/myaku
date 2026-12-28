@@ -1,0 +1,24 @@
+/// A [[std.Uuid]] as the 16 bytes that protocols and stores carry.
+namespace std;
+
+/// The 16 bytes of `u` in the order of RFC 9562: the first byte is the first two digits of the text.
+pub fn std.Uuid.to_bytes(u: std.Uuid) -> [u8; 16] {
+    let out: [u8; 16] = [0; 16]
+    for i in 0..8 {
+        let shift: u64 = 56 - 8 * i
+        out[i] = ((u.hi >> shift) & 0xff).to_u8()
+        out[8 + i] = ((u.lo >> shift) & 0xff).to_u8()
+    }
+    out
+}
+
+/// The id with these 16 bytes: undoes [[std.Uuid.to_bytes]]. Any 16 bytes are an id.
+pub fn std.Uuid.from_bytes(b: [u8; 16]) -> std.Uuid {
+    let hi: u64 = 0
+    let lo: u64 = 0
+    for i in 0..8 {
+        hi = (hi << 8) | b[i].to_u64()
+        lo = (lo << 8) | b[8 + i].to_u64()
+    }
+    std.Uuid { hi, lo }
+}

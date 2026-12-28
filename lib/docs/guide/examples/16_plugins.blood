@@ -1,0 +1,41 @@
+/// A bug in one task, and a set that keeps it there.
+namespace guide16
+
+/// Traps when there is no word at `at`: the index is out of bounds.
+fn plugin(words: Vec<str>, at: u64) -> str { words[at].clone() }
+
+/// Runs a plugin for each position, each in a task of its own, and names how each ended.
+fn run_plugins(positions: Vec<u64>) -> Vec<str> needs { std.tasks.Tasks, std.sys.Poll } {
+    let out_of_bounds = std.test.TrapKind.BoundsCheck.code().to_u64()
+    let opts = std.tasks.SetOpts { isolate: true, keep_results: true }
+    std.tasks.TaskSet.run<u64, str, Vec<str>>(opts, { move at => plugin(["zero", "one", "two"], at) }) { set =>
+        let start = set.spawner()
+        let ended = set.done()
+        for at in positions { let _ = start.start(at) }
+        start.release()
+        let lines: Vec<str> = []
+        for _ in positions {
+            let done = myaku.queue.recv<std.tasks.TaskDone<str>>(ended) catch { _ => break }
+            lines.push(match done.end {
+                .Finished(word) => "finished: $word",
+                .Cancelled => "cancelled",
+                .Trapped { code } => { if code == out_of_bounds { "trapped: an index was out of bounds" } else { "trapped: code $code" } },
+            })
+        }
+        std.sync.Receiver.release(move ended)
+        lines.sort()
+        lines
+    }
+}
+
+fn say(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$line\n") }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.FiberTasks } {
+        // `false` with a compiler that has no catch points. A trap then ends the process, whatever the set says.
+        if !std.tasks.isolates() { return 1 }
+        for line in run_plugins([1, 7, 2]) { say(line) }
+        say("traps so far: ${std.tasks.trap_counts().tasks}")
+        0
+    }
+}

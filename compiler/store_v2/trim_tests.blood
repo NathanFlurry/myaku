@@ -1,0 +1,144 @@
+namespace blood.store_v2;
+
+priv fn trt_fill(path: str, len: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, Vec.filled<u8>(len, 7u8))?
+}
+
+priv fn trt_cache(at: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$at/spare")?
+    trt_fill("$at/HEAD", 10)?
+    trt_fill("$at/memo.a", 1000)?
+    trt_fill("$at/spare/memo.pack", 2000)?
+    trt_fill("$at/sites", 5)?
+}
+
+test "trim: dropping the test memo frees what store_use counted and leaves the caches of check and build" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "store-trim")?
+        defer { std.os.remove_all(root) ?? () }
+        let db = "$root/store-main"
+        std.sys.Fs.make_dir_all("$db/k2")?
+        trt_fill("$db/k2/objects", 300)?
+        trt_cache("$db/k2-cache")?
+        trt_cache("$db/k2-tests/bundle/cohort")?
+        assert is_store(db)
+        assert store_use(db) == StoreUse { total: 6330, test_memo: 3010 }
+
+        assert drop_test_memo(db) == 3010
+        // `cache.lock` stays, empty: a writer that waits for it must find the same file.
+        assert store_use(db) == StoreUse { total: 3320, test_memo: 0 }
+        assert std.sys.Fs.read("$db/k2-cache/memo.a")?.len() == 1000
+        assert std.sys.Fs.read("$db/k2-tests/bundle/cohort/sites")?.len() == 5
+        assert drop_test_memo(db) == 0
+    }
+}
+
+test "trim: a cache that a running test writes is left alone" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "store-trim-busy")?
+        defer { std.os.remove_all(root) ?? () }
+        let db = "$root/store-main"
+        std.sys.Fs.make_dir_all("$db/k2")?
+        trt_cache("$db/k2-tests/bundle/cohort")?
+        trt_cache("$db/k2-tests/bundle")?
+        {
+            let held = std.sys.Fs.open("$db/k2-tests/bundle/cohort/cache.lock", .ReadWriteCreateNoFollow)?
+            defer std.sys.close_quiet(move held)
+            std.sys.Fs.lock(held, .ExclusiveNonBlocking)?
+            assert drop_test_memo(db) == 3010
+            assert std.sys.Fs.read("$db/k2-tests/bundle/cohort/HEAD")?.len() == 10
+        }
+        assert drop_test_memo(db) == 3010
+    }
+}
+
+test "trim: a link is no store, and nothing behind one is counted" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "store-trim-link")?
+        defer { std.os.remove_all(root) ?? () }
+        std.sys.Fs.make_dir_all("$root/real/k2")?
+        trt_fill("$root/real/k2/objects", 300)?
+        provide { DiskV2TestPosix } {
+            let _ = DiskV2TestPosix.symlink("$root/real", "$root/linked")?
+            let _ = DiskV2TestPosix.symlink("$root/real/k2", "$root/real/again")?
+        }
+        assert is_store("$root/real") && !is_store("$root/linked") && !is_store("$root") && !is_store("")
+        assert store_use("$root/real").total == 300
+    }
+}
+
+/// Seconds since 1970 as a time to set.
+priv fn trt_at(sec: i64) -> std.sys.FileTime { std.sys.FileTime.At { value: std.time.Timestamp { ns: sec * 1_000_000_000i64 } } }
+
+priv fn trt_closure(at: str, digit: str, len: u64, sec: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let key = digit.repeat(64)
+    trt_fill("$at/m-$key.bin", len)?
+    trt_fill("$at/t-$key-$key.bin", len)?
+    trt_fill("$at/u-$key-0-$key.bin", len)?
+    std.sys.Fs.set_times("$at/m-$key.bin", trt_at(sec), trt_at(sec))?
+}
+
+test "trim: saved closures go oldest first, whole, and never one of the last build" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "store-trim-close")?
+        defer { std.os.remove_all(root) ?? () }
+        let db = "$root/store-main"
+        let at = "$db/k2-cache/build/close-cache"
+        std.sys.Fs.make_dir_all(at)?
+        trt_closure(at, "a", 100, 1000i64)?
+        trt_closure(at, "b", 100, 2000i64)?
+        trt_closure(at, "c", 100, 3000i64)?
+        trt_fill("$at/t-${"d".repeat(64)}-x.bin", 7)?
+        trt_fill("$at/notes.bin", 9)?
+        assert store_use(db).total == 916
+
+        assert drop_old_closures(db, 1000, .Some(2_500_000_000_000i64), true) == 607
+        assert store_use(db).total == 916
+        // What a cut write left goes first, then the closure used longest ago, as far as is asked.
+        assert drop_old_closures(db, 8, .Some(2_500_000_000_000i64), false) == 307
+        assert !std.sys.Fs.exists("$at/m-${"a".repeat(64)}.bin")? && std.sys.Fs.exists("$at/m-${"b".repeat(64)}.bin")?
+        assert drop_old_closures(db, 1000, .Some(2_500_000_000_000i64), false) == 300
+        assert store_use(db).total == 309
+        trt_closure(at, "e", 100, 1000i64)?
+        // Without a stamp the closure used last stays.
+        assert drop_old_closures(db, 1000, .None, false) == 300
+        assert store_use(db).total == 309 && std.sys.Fs.exists("$at/m-${"c".repeat(64)}.bin")?
+        {
+            let held = std.sys.Fs.open("$at/close-cache.lock", .ReadWriteCreateNoFollow)?
+            defer std.sys.close_quiet(move held)
+            std.sys.Fs.lock(held, .ExclusiveNonBlocking)?
+            assert drop_old_closures(db, 1000, .Some(9_000_000_000_000i64), false) == 0
+        }
+    }
+}
+
+test "last use: a mark moves the access time of an old file only, and the stamp says since when" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "store-last-use")?
+        defer { std.os.remove_all(root) ?? () }
+        let objs = "$root/k2-objects"
+        std.sys.Fs.make_dir_all(objs)?
+        for name in ["old.o", "new.o", "other.o"] { trt_fill("$objs/$name", 5)? }
+        let now = std.rt.wall_ns() / 1_000_000_000i64
+        std.sys.Fs.set_times("$objs/old.o", trt_at(1000i64), trt_at(1000i64))?
+        std.sys.Fs.set_times("$objs/other.o", trt_at(1000i64), trt_at(1000i64))?
+        std.sys.Fs.set_times("$objs/new.o", trt_at(now - 60i64), trt_at(1000i64))?
+        assert last_use_since(root) is .None
+        last_use_stamp(objs)
+        last_use_mark(objs, ["old.o", "new.o", "gone.o", ""])
+        let .Some(since) = last_use_since(root) else { assert false; return }
+        assert since / 1_000_000_000i64 >= now - 7200i64 && since / 1_000_000_000i64 <= now - 7100i64
+
+        let dir = std.os.DirFd.open_dir_nofollow(objs)?
+        defer std.os.DirFd.close_quiet(move dir)
+        let old = dir.fstatat("old.o", std.os.AT_SYMLINK_NOFOLLOW)?
+        assert std.sys.stat_atime(old).sec >= now - 1i64 && std.sys.stat_mtime(old).sec == 1000i64
+        assert std.sys.stat_atime(dir.fstatat("new.o", std.os.AT_SYMLINK_NOFOLLOW)?).sec == now - 60i64
+        assert std.sys.stat_atime(dir.fstatat("other.o", std.os.AT_SYMLINK_NOFOLLOW)?).sec == 1000i64
+    }
+}

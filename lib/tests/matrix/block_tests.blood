@@ -1,0 +1,213 @@
+/// The rows of the calls that run a block of the caller's under a limit, of the clock and of values that are made once.
+namespace myaku_tokio_tests.matrix
+
+pub fn block_rows() -> Vec<str> {
+    let rows: Vec<str> = []
+    for n in ["myaku.Cancel.scope", "myaku.Cancel.scope_cut", "myaku.Cancel.scope_strict", "myaku.time.deadline", "myaku.time.timeout", "myaku.time.retry", "myaku.time.sleep_until",
+        "myaku.time.Interval.tick", "myaku.Once.get_or_init", "myaku.Loader.get"] { rows.push(n.clone()) }
+    rows
+}
+priv fn block_cell(name: str, rule: u64, seed: u64) -> Saw needs { std.tasks.Tasks, std.sys.Poll } {
+    if name == "myaku.time.sleep_until" { block_sleep(rule, seed) }
+    else if name == "myaku.time.Interval.tick" { block_ticks(rule, seed) }
+    else if name == "myaku.Once.get_or_init" { block_once(rule, seed) }
+    else if name == "myaku.Loader.get" { block_loader(rule, seed) }
+    else if name == "myaku.time.retry" { block_retry(rule, seed) }
+    else { block_under(name, rule, seed) }
+}
+
+/// One receive under `c` or `d`. `Closed`: the block was cut or did not run. The number is what was received.
+priv fn block_recv(name: str, c: myaku.Cancel, d: myaku.time.Deadline, rx: myaku.queue.Rx<u64>) -> (Got, u64) needs { std.sys.Poll } {
+    // 99: the wait was cut.
+    let got: Option<u64> = if name == "myaku.Cancel.scope" { c.scope() { rx.recv() catch { _ => 99 } } }
+        else if name == "myaku.Cancel.scope_strict" { c.scope_strict() { rx.recv() catch { _ => 99 } } }
+        else if name == "myaku.Cancel.scope_cut" {
+            let how = c.scope_cut() { rx.recv() catch { _ => 99 } }
+            match how { myaku.Scoped.Done(v) => .Some(v), myaku.Scoped.Cut(v) => if v == 99 { .None } else { .Some(98) }, myaku.Scoped.Unstarted => .None }
+        }
+        else if name == "myaku.time.deadline" { myaku.time.deadline(d) { rx.recv() catch { _ => 99 } } }
+        else { myaku.time.timeout(d.left()) { rx.recv() catch { _ => 99 } } }
+    match got { .None => (.Closed, 0), .Some(99) => (.Cut, 0), .Some(98) => (.Wrong, 0), .Some(v) => (.Ready, v) }
+}
+priv fn block_soon(seed: u64, k: u64) -> myaku.time.Deadline { myaku.time.Deadline.after(std.time.nanos(pick(seed, k, 4) * 20_000 + 1)) }
+priv fn block_under(name: str, rule: u64, seed: u64) -> Saw needs { std.tasks.Tasks, std.sys.Poll } {
+    let c = myaku.Cancel.new()
+    let (tx, rx) = myaku.queue.bounded<u64>(4)
+    let timed = name.starts_with("myaku.time.")
+    let far = myaku.time.Deadline.after(std.time.seconds(3600))
+    let s = if rule == 1 {
+        // The limit ends some of the receives, and the cancel of the scope around them the last one.
+        let n = std.sync.Atomic.new<u64>(0)
+        let s = keeps_items(seed, { sum => {
+            let k = n.fetch_add(1, std.sync.Ordering.SeqCst)
+            let (got, v) = block_recv(name, c, block_soon(seed, k), rx)
+            if got == .Ready { note(sum, v) }
+            if got == .Wrong { note(sum, 14) }
+            got == .Ready || got == .Closed && timed && !std.tasks.scope_cancelled()
+        } }, { i => { if i == 2 && seed % 3 == 0 { c.cancel() }; let _ = tx.try_send(i) } }, { sum => while (rx.try_recv() catch { _ => .None }) is .Some(v) { note(sum, v) } })
+        let _ = std.sync.Atomic.into_inner<u64>(move n)
+        s
+    } else if rule == 4 {
+        // The limit is over: the block does not run. That is so in a cancelled scope too.
+        c.cancel()
+        judge(rule, seed, .Ready, .Ready, { what => if what != .Call { .Ready } else { let (got, _) = block_recv(name, c, myaku.time.Deadline.at_ns(0), rx); ready(got == .Closed) } }, { mut sel => { let _ = sel.signal(); .None } })
+    } else {
+        // Rule 2: the limit comes while two wait under it, and is told to every later call.
+        let d = if rule == 2 { block_soon(seed, 1) } else { far }
+        judge(rule, seed, .Closed, .Cut, { what => {
+            if what == .Last { c.cancel(); return .Ready }
+            let (got, _) = block_recv(name, c, d, rx)
+            got
+        } }, { mut sel => { let _ = sel.signal(); .None } })
+    }
+    tx.close()
+    let _ = rx.close()
+    c.release()
+    s
+}
+
+priv fn block_retry(rule: u64, seed: u64) -> Saw needs { std.tasks.Tasks, std.sys.Poll } {
+    let (tx, rx) = myaku.queue.bounded<u64>(4)
+    let calls = std.sync.Atomic.new<u64>(0)
+    let quick = myaku.time.Backoff { base: std.time.nanos(0), cap: std.time.nanos(0), tries: 3, jitter_seed: 0 }
+    let slow = myaku.time.Backoff { base: std.time.seconds(3600), cap: std.time.seconds(3600), tries: 3, jitter_seed: 0 }
+    let s = if rule == 1 {
+        // Every other attempt fails, after which the call sleeps.
+        keeps_items(seed, { sum => {
+            let got = block_retry_recv(quick, rx) catch { _ => return false }
+            match got { .Ok(v) => { note(sum, v); true }, .Err(_) => false }
+        } }, { i => { let _ = tx.try_send(i) } }, { sum => while (rx.try_recv() catch { _ => .None }) is .Some(v) { note(sum, v) } })
+    } else {
+        // In rule 4 a call whose block ran in a cancelled scope would show here.
+        judge(rule, seed, .Ready, .Cut, { what => if what == .Call { block_retried(if rule == 5 { slow } else { quick }, rule == 5, calls) } else { .Ready } }, { mut sel => { let _ = sel.signal(); .None } })
+    }
+    let _ = std.sync.Atomic.into_inner<u64>(move calls)
+    tx.close()
+    let _ = rx.close()
+    s
+}
+priv fn block_retry_recv(b: myaku.time.Backoff, rx: myaku.queue.Rx<u64>) -> Result<u64, u64> needs { std.tasks.Tasks, std.sys.Poll } fails { std.tasks.Cancelled } {
+    myaku.time.retry<u64, u64>(b) { n => if n == 0 { .Err(0) } else { let v = rx.recv() catch { _ => return .Err(1) }; .Ok(v) } }?
+}
+priv fn block_retried(b: myaku.time.Backoff, fails_on: bool, calls: std.sync.Atomic<u64>) -> Got needs { std.tasks.Tasks } {
+    let was = noted(calls)
+    let got = myaku.time.retry<u64, u64>(b) { n => { note(calls, 0); if fails_on { .Err(n) } else { .Ok(n) } } } catch { _ => return if fails_on || noted(calls) == was { .Cut } else { .Wrong } }
+    ready(got is .Ok(_))
+}
+priv fn block_sleep(rule: u64, seed: u64) -> Saw needs { std.tasks.Tasks, std.sys.Poll } {
+    let d = if rule == 5 { myaku.time.Deadline.after(std.time.seconds(3600)) } else if rule == 4 { myaku.time.Deadline.at_ns(0) } else { block_soon(seed, 1) }
+    judge(rule, seed, .Ready, .Cut, { what => if what != .Call { .Ready } else { myaku.time.sleep_until(d) catch { _ => return .Cut }; ready(d.passed()) } }, { mut sel => { let _ = sel.signal(); .None } })
+}
+priv fn block_ticks(rule: u64, seed: u64) -> Saw needs { std.tasks.Tasks, std.sys.Poll } {
+    if rule != 1 {
+        let start = if rule == 5 { myaku.time.Deadline.after(std.time.seconds(3600)) } else { myaku.time.Deadline.at_ns(0) }
+        return judge(rule, seed, .Ready, .Cut, { what => {
+            if what != .Call { return .Ready }
+            let i = myaku.time.interval_at(start, std.time.nanos(1), myaku.time.Missed.Burst)
+            let _ = i.tick() catch { _ => return if i.due_ns() == start.ns() { .Cut } else { .Wrong } }
+            ready(i.due_ns() == start.ns() + 1)
+        } }, { mut sel => { let _ = sel.signal(); .None } })
+    }
+    // A tick that a cancel ended is still due.
+    let start = std.sync.wait_clock_ns()
+    let period: u64 = 10_000
+    let ticks = std.sync.Atomic.new<u64>(0)
+    let due = std.sync.Atomic.new<u64>(start)
+    scope {
+        let w = fork {
+            let i = myaku.time.interval_at(myaku.time.Deadline.at_ns(start), std.time.nanos(period), myaku.time.Missed.Burst)
+            loop {
+                let _ = i.tick() catch { _ => break }
+                let _ = ticks.fetch_add(1, std.sync.Ordering.SeqCst)
+            }
+            due.store(i.due_ns(), std.sync.Ordering.SeqCst)
+        }
+        let _ = try std.tasks.sleep(std.time.nanos(pick(seed, 1, 50) * 1000))
+        w.cancel()
+    }
+    let n = std.sync.Atomic.into_inner<u64>(move ticks)
+    let at = std.sync.Atomic.into_inner<u64>(move due)
+    Saw { bad: if at == start + n * period { "" } else { "$n ticks, but the next is due at ${(at - start) / period}" }, cut: true, took: n > 0 }
+}
+
+/// The value while `g` is shut is still being made.
+priv fn block_make(o: myaku.Once<u64>, g: myaku.Gate, made: std.sync.Atomic<u64>) -> Got needs { std.sys.Poll } {
+    let got = o.get_or_init<u64, u64>({ => { g.pass() catch { _ => return .Err(1) }; note(made, 0); .Ok(7) } }) catch { _ => return .Cut }
+    match got { .Ok(v) => ready(v == 7), .Err(_) => .Cut }
+}
+priv fn block_once(rule: u64, seed: u64) -> Saw needs { std.tasks.Tasks, std.sys.Poll } {
+    let o = myaku.Once.new<u64>()
+    let g = myaku.Gate.new(rule == 4)
+    let made = std.sync.Atomic.new<u64>(0)
+    let s = if rule == 1 {
+        // The first caller may be cancelled while it makes the value. The second gets it, and it is made once.
+        let first = std.sync.Atomic.new<u64>(0)
+        let second = scope {
+            let b = fork { nap(seed, 3); block_make(o, g, made) }
+            scope {
+                let w = fork { if block_make(o, g, made) == .Ready { note(first, 0) } }
+                nap(seed, 1)
+                if seed % 2 == 0 { g.open(); nap(seed, 2); w.cancel() } else { w.cancel(); nap(seed, 2); g.open() }
+            }
+            b.join_ok()
+        }
+        let took = std.sync.Atomic.into_inner<u64>(move first) == 1
+        let n = noted(made)
+        Saw { bad: if second == .Ready && n == 1 && o.get() == .Some(7) { "" } else { "the value was made $n times, and the second caller got it: ${second == .Ready}" }, cut: !took, took: took }
+    } else if rule == 5 {
+        // One makes the value and never ends; the call that is cancelled waits for it.
+        scope {
+            let busy = fork { let _ = block_make(o, g, made) }
+            for _ in 0u64..20 { std.tasks.fiber_yield() }
+            let s = judge(rule, seed, .Ready, .Cut, { _ => block_make(o, g, made) }, { mut sel => { let _ = sel.signal(); .None } })
+            busy.cancel()
+            s
+        }
+    } else {
+        judge(rule, seed, .Ready, .Cut, { what => if what == .Call { let was = noted(made); let got = block_make(o, g, made); if got == .Cut && noted(made) != was { .Wrong } else { got } } else { g.open(); .Ready } }, { mut sel => { let _ = sel.signal(); .None } })
+    }
+    let _ = std.sync.Atomic.into_inner<u64>(move made)
+    g.release()
+    o.release()
+    s
+}
+
+priv fn block_loader(rule: u64, seed: u64) -> Saw needs { std.tasks.Tasks, std.sys.Poll } {
+    let g = myaku.Gate.new(rule == 4)
+    let loads = std.sync.Atomic.new<u64>(0)
+    let s = myaku.Loader.run<u64, u64, u64, Saw>({ move k: u64 => { note(loads, 0); g.pass() catch { _ => return .Err(1) }; .Ok(k) } }) { l => block_loads(rule, seed, l, g, loads) }
+    let _ = std.sync.Atomic.into_inner<u64>(move loads)
+    g.release()
+    s
+}
+priv fn block_load(l: myaku.Loader<u64, u64, u64>) -> Got needs { std.sys.Poll } {
+    match (l.get(7) catch { _ => return .Cut }) { .Ok(v) => ready(v == 7), .Err(_) => .Wrong }
+}
+priv fn block_loads(rule: u64, seed: u64, l: myaku.Loader<u64, u64, u64>, g: myaku.Gate, loads: std.sync.Atomic<u64>) -> Saw needs { std.tasks.Tasks, std.sys.Poll } {
+    if rule != 1 {
+        return judge(rule, seed, .Ready, .Cut, { what => if what != .Call { .Ready } else {
+            // Started loads end on their own, so only a cancelled scope can be held against the count.
+            let gone = std.tasks.scope_cancelled()
+            let was = if gone { noted(loads) } else { 0 }
+            let got = block_load(l)
+            if gone && rule == 4 && noted(loads) != was { .Wrong } else { got }
+        } }, { mut sel => { let _ = sel.signal(); .None } })
+    }
+    // Two wait for one load, and one of them is cancelled. The other still gets it.
+    let first = std.sync.Atomic.new<u64>(0)
+    let second = scope {
+        let b = fork { nap(seed, 3); block_load(l) }
+        scope {
+            let w = fork { if block_load(l) == .Ready { note(first, 0) } }
+            nap(seed, 1)
+            if seed % 2 == 0 { g.open(); nap(seed, 2); w.cancel() } else { w.cancel(); nap(seed, 2); g.open() }
+        }
+        b.join_ok()
+    }
+    let took = std.sync.Atomic.into_inner<u64>(move first) == 1
+    Saw { bad: if second == .Ready { "" } else { "the caller that was not cancelled did not get the load" }, cut: !took, took: took }
+}
+
+test "matrix: blocks" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert run_rows(block_rows()) { name, rule, seed => block_cell(name, rule, seed) } == 0 }
+}

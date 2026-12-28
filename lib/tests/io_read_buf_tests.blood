@@ -1,0 +1,23 @@
+/// Translated from tests/io_read_buf.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 2 tests: 1 translated, 1 dropped.
+///
+/// read_buf: Tokio counts the calls of the reader. A pipe with 11 bytes in it stands for the reader: one read into a
+/// buffer with room for more takes all of them and does not go back for more, which would wait for ever.
+///
+/// Dropped:
+/// - issue_5588: it checks how `ReadBuf` counts its free room. That type is what a reader trait fills, and a trait method
+///   cannot name the services a stream needs. A block appends to `std.bytes.Bytes`, which grows.
+namespace myaku_tokio_tests
+
+test "io_read_buf: read_buf" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (a, b) = myaku.io.pipe(64)
+        assert mem_put(a, b"hello world") == 1
+        let buf = std.bytes.Bytes.new()
+        assert io_pipe_read(b, mut buf, 4096) == 11
+        assert buf.view_of() == b"hello world"
+        a.close()
+        b.close()
+    }
+}

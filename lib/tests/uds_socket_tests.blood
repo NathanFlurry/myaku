@@ -1,0 +1,36 @@
+/// Translated from tests/uds_socket.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 5 tests: 1 translated, 4 dropped. `UnixSocket` binds, sets up and connects in steps. std's calls for Unix sockets
+/// each do all of it.
+///
+/// listen_and_stream: Tokio gives the calling socket a name of its own and reads it at the other end. std has neither,
+/// so the test compares the process that calls.
+///
+/// Dropped:
+/// - datagram_echo_server, assert_usage: std has no Unix datagram socket.
+/// - set_permissions_applies_on_bind, set_permissions_after_bind_fails: std has no call that sets the permissions of a
+///   socket's file before it is bound.
+namespace myaku_tokio_tests
+
+test "uds_socket: listen_and_stream" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = net_dir()?
+        defer net_dir_close(move dir)
+        let path = net_dir_at(dir, "connect.sock")
+        let listener = std.sys.Unix.listen(path, 1024)?
+        defer std.sys.Net.close_quiet(move listener)
+        let (server, called) = scope {
+            let t = fork { uds_stream_greet(path) }
+            let s = try std.sys.Unix.accept(listener)
+            (move s, t.join_ok())
+        }
+        let s = (move server)?
+        let caller = try std.sys.Unix.peer(s)
+        let buf = std.bytes.Bytes.new()
+        while net_recv(s, mut buf, 64) > 0 {}
+        let more = net_recv(s, mut buf, 64)
+        std.sys.Net.close_quiet(move s)
+        assert called && caller is .Ok(c) && std.os.current_euid() == .Some(c.uid())
+        assert buf.to_str()? == "hello" && more == 0
+    }
+}

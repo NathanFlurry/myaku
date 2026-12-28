@@ -9,7 +9,8 @@ uses `ConcVerdict`, `ConcFailure`, and `shrink_choices` over schedule `choices` 
 
 ## Core vocabulary (`model.blood`)
 
-- `Model<S, A>`: `init`, `actions`, `step` (`Option<S>`), and `check` (safety invariants `[]P`).
+- `Model<S, A>`: `init`, `actions`, `step` (`Option<S>`), `check` (safety invariants `[]P`), and
+  `outside` (which actions may never come; see [Liveness semantics](#liveness-semantics)).
   `actions` and `check` write into caller-owned `mut Vec` buffers so walks reuse storage without
   allocating per state. `check` defaults to an empty no-op (so models without safety invariants only
   implement `init`, `actions`, and `step`); `actions` stays required so omitting transitions cannot
@@ -84,7 +85,10 @@ are empty.
 ### Liveness semantics
 
 - `liveness.blood` decides `Eventually` (`<>P`), `AlwaysEventually` (`[]<>P`), `EventuallyAlways` (`<>[]P`), and `LeadsTo` (`P ~> Q`) under `Weak`/`Strong` fairness via iterative Tarjan SCCs.
-- `Temporal.{law, law_bit, properties}` default to `.None`, `0u8`, and empty: unfair models using `liveness_of` only implement `holds`, `liveness` callers also implement `properties`, and single-law fair models only omit `law_bit` (two distinct laws sharing bit `0` in `fair` or checked graph edges fail closed with `DuplicateLawBit`).
+- `Temporal.{law, law_bit, properties}` default to `.None`, `0u8`, and empty: models without laws using `liveness_of` only implement `holds` (and `Model.outside`, or every run may stop at once), `liveness` callers also implement `properties`, and single-law fair models only omit `law_bit` (two distinct laws sharing bit `0` in `fair` or checked graph edges fail closed with `DuplicateLawBit`).
+- A run may go on forever, or stop for good. It may stop in a state when every legal action there comes from outside (`Model.outside`) and none answers to a law declared in `fair`: a deadlock always, and a state that only waits for a request, an answer or a crash. Such a run breaks a property like an endless one does, with an empty `cycle` in its `Lasso`. A lost wake-up is found this way without an idle action in the model.
+- `Model.outside` defaults to `true`: nobody has vouched that the action comes. For a step the machine is sure to take, give the action a law and declare the law in `fair`, or return `false` from `outside`. A law that is not declared promises nothing. `false` promises only that a run does not stop there: a cycle may still pass the action by, and only a law rules that out.
+- Only liveness reads `outside`. `ExploreOptions.deadlock` still means that no action at all is legal.
 - Precondition failures return `Unknown` (`.EmptyProperties`, `.IncompleteSpace`, or `.InvalidSpec` for fairness law bits above 63) or `Violated` (`FailureKind.DuplicateLawBit` for shared bits or duplicate `fair` entries).
 - Folded spaces can never return `Proved` (so asserting `liveness`/`liveness_of` require `Exact<M, S>`; `try_liveness*` accept folded spaces and return `Violated` only when a quotient lasso replays concretely while staying fair and violating the property, otherwise `Unknown(.FoldedLiveness)` or the defensive `Unknown(.Internal)` fallback).
 

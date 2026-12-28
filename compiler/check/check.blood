@@ -325,5 +325,21 @@ pub fn reject_mismatch(types: blood.Types, at: blood.Site, expected: blood.TyId,
 
 pub fn gap(at: blood.Site, feature: blood.Feature) -> blood.Unsupported { blood.Unsupported { site: at, feature } }
 
+/// A limit of the compiler met at `at`, named so the refusal says which one.
+pub fn over_limit(at: blood.Site, limit: blood.BudgetLimit) -> blood.Unsupported { blood.Unsupported { site: at, feature: blood.Feature.Budget, rule: blood.budget_limit_code(limit) } }
+
+/// `over_limit` for a limit met on the type at `slot`, named by the type the definition itself
+/// uses: the first step of the path. That step is a function instead when the type came out of a
+/// call, and then no type is named.
+pub fn over_type_limit(env: Env, at: blood.Site, limit: blood.BudgetLimit, slot: blood.SlotPath) -> blood.Unsupported fails { blood.Unsupported } {
+    let gap = over_limit(at, limit)
+    if slot.slots.len() == 0 { return gap }
+    let first = nominal_sig_view(env, blood.SlotPath { slots: [slot.slots[0]] }, at)?
+    if first.node is blood.SigNode.Struct { .. } | blood.SigNode.Enum { .. } | blood.SigNode.Refined { .. } {
+        gap.rule = blood.budget_limit_rule(limit, slot.slots[0].to_u32())
+    }
+    gap
+}
+
 pub fn missing(at: blood.Site, what: blood.Construct) -> blood.Unsupported { gap(at, blood.Feature.Construct { what }) }
 

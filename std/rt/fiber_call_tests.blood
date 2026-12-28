@@ -1,0 +1,151 @@
+/// Who counts as searching for fresh tasks. While anyone does, a fork calls no sleeping scheduler, so a count
+/// nobody will take back leaves every later task where it was forked. In `std.rt`, to read those words.
+namespace std.rt
+
+/// Schedulers that count as searching.
+priv fn calls_searching() -> u32 { std.rt.atomic_load_at<u32>(fiber_shared() + FG_SEARCHING, std.sync.Ordering.SeqCst) }
+
+/// Whether nobody counts as searching at some moment of the next `ns`. Computes meanwhile.
+priv fn calls_settle(ns: u64) -> bool {
+    let until = monotonic_ns() + ns
+    loop {
+        if calls_searching() == 0u32 { break true }
+        if monotonic_ns() >= until { break false }
+    }
+}
+
+priv fn calls_compute(ns: u64) { let until = monotonic_ns() + ns; while monotonic_ns() < until {} }
+
+/// Counts the caller as searching, as a fork does before it looks for a sleeper.
+priv fn calls_begin() {
+    loop {
+        let (_, won) = std.rt.atomic_cas_at<u32>(fiber_shared() + FG_SEARCHING, 0u32, 1u32, std.sync.Ordering.SeqCst, std.sync.Ordering.SeqCst)
+        if won { break }
+    }
+}
+
+test "a scheduler that woke between being seen asleep and being called does not stay counted as searching" {
+    if !fiber_supported() { return }
+    provide { std.tasks.Tasks = std.tasks.FiberTasks } {
+        scope {
+            // This scheduler is awake, as one is that woke right after a fork saw it asleep.
+            let s = fiber_sched_here()
+            if fiber_many(s) {
+                calls_begin()
+                let called = fiber_call_sleeper(s, s)
+                if !called { let _ = std.rt.atomic_fetch_sub_at<u32>(fiber_shared() + FG_SEARCHING, 1u32, std.sync.Ordering.SeqCst) }
+                // It computes from here on, so it takes back nothing it was given.
+                assert calls_settle(1_000_000_000)
+                assert !called
+            }
+        }
+    }
+}
+
+priv fn calls_pair() -> u64 needs { std.tasks.Tasks } { scope { let a = fork { 1u64 }; let b = fork { 1u64 }; a.join_ok() + b.join_ok() } }
+
+/// Rounds in which the root sleeps while its child forks, wakes by its timer at about that moment and computes
+/// until the child has ended, so that it takes nothing back before its scope closes.
+priv fn calls_wake_while_called(seed: u64) {
+    provide { std.tasks.Tasks = std.tasks.FiberTasks } {
+        for k in 0..40 {
+            let done = std.sync.Atomic.new(false)
+            scope {
+                let t = fork {
+                    calls_compute(60_000 + (seed * 7 + k * 13) % 50 * 1_000)
+                    let n = calls_pair()
+                    done.store(n == 2, std.sync.Ordering.Release)
+                }
+                let _ = try std.tasks.sleep(std.time.nanos(50_000))
+                let until = monotonic_ns() + 2_000_000
+                while !done.load(std.sync.Ordering.Acquire) && monotonic_ns() < until {}
+                calls_compute(20_000)
+                t.join_ok()
+            }
+        }
+    }
+}
+
+test "after scopes on 24 plain threads have closed nobody counts as searching" {
+    if !fiber_supported() { return }
+    provide { std.tasks.Tasks = OffPoolTasks } {
+        for i in 0..20 {
+            scope {
+                let ts = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+                for j in 0..24 { ts.push_linear(fork { calls_wake_while_called(i * 6 + j) }) }
+                ts.drain_with { move t => t.join_ok() }
+            }
+            assert calls_settle(2_000_000_000)
+        }
+    }
+}
+
+/// Computes until `stop` is set, so that its scheduler looks at nothing else.
+priv fn calls_hold(started: std.sync.Atomic<u64>, stop: std.sync.Atomic<bool>) {
+    let _ = started.fetch_add(1, std.sync.Ordering.SeqCst)
+    while !stop.load(std.sync.Ordering.Acquire) {}
+}
+
+/// Forks a child once `step` is 1, sets it to 2 and computes until the child has run: whether it did within 2 s.
+priv fn calls_fork_late(started: std.sync.Atomic<u64>, step: std.sync.Atomic<u64>) -> bool needs { std.tasks.Tasks } {
+    let _ = started.fetch_add(1, std.sync.Ordering.SeqCst)
+    while step.load(std.sync.Ordering.Acquire) != 1 {}
+    let done = std.sync.Atomic.new(false)
+    scope {
+        let t = fork { done.store(true, std.sync.Ordering.Release) }
+        step.store(2, std.sync.Ordering.Release)
+        let until = monotonic_ns() + 2_000_000_000
+        while !done.load(std.sync.Ordering.Acquire) && monotonic_ns() < until {}
+        let ran = done.load(std.sync.Ordering.Acquire)
+        t.join_ok()
+        ran
+    }
+}
+
+/// A scope whose tasks keep every worker busy, one of them with [[calls_fork_late]], while its own scheduler
+/// sleeps. Puts that scheduler in `sleeper`.
+priv fn calls_all_busy(sleeper: std.sync.Atomic<u64>, step: std.sync.Atomic<u64>) -> bool {
+    provide { std.tasks.Tasks = std.tasks.FiberTasks } {
+        let started = std.sync.Atomic.new(0u64)
+        let stop = std.sync.Atomic.new(false)
+        scope {
+            let held = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for _ in 2..fiber_workers() { held.push_linear(fork { calls_hold(started, stop) }) }
+            let late = fork { calls_fork_late(started, step) }
+            while started.load(std.sync.Ordering.SeqCst) + 1 < fiber_workers() {}
+            sleeper.store(fiber_sched_here(), std.sync.Ordering.Release)
+            let ran = late.join_ok()
+            stop.store(true, std.sync.Ordering.Release)
+            held.drain_with { move t => t.join_ok() }
+            ran
+        }
+    }
+}
+
+test "a fork that saw a searcher is not forgotten when only its own scope's scheduler sleeps" {
+    let many = fiber_supported() && provide { std.tasks.Tasks = std.tasks.FiberTasks } { scope { fiber_workers() > 1 } }
+    if !many { return }
+    provide { std.tasks.Tasks = OffPoolTasks } {
+        let sleeper = std.sync.Atomic.new(0u64)
+        let step = std.sync.Atomic.new(0u64)
+        scope {
+            let other = fork { calls_all_busy(sleeper, step) }
+            provide { std.tasks.Tasks = std.tasks.FiberTasks } {
+                scope {
+                    while sleeper.load(std.sync.Ordering.Acquire) == 0 {}
+                    while !fiber_asleep(sleeper.load(std.sync.Ordering.Acquire)) {}
+                    calls_compute(1_000_000)
+                    // This thread counts as searching while the other scope forks, so that fork calls nobody. Then it
+                    // looks for a sleeper for a task of its own, which the other scope's scheduler may not take.
+                    calls_begin()
+                    step.store(1, std.sync.Ordering.Release)
+                    while step.load(std.sync.Ordering.Acquire) != 2 {}
+                    calls_compute(1_000_000)
+                    let _ = std.rt.atomic_fetch_sub_at<u32>(fiber_shared() + FG_SEARCHING, 1u32, std.sync.Ordering.SeqCst)
+                    fiber_call_idle_now(fiber_sched_here(), fiber_shared(), fiber_sched_here())
+                }
+            }
+            assert other.join_ok()
+        }
+    }
+}

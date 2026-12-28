@@ -1,0 +1,62 @@
+/// The forms on the page NAMES.md that a look at the name alone does not prove, from outside `std`.
+namespace names
+
+fn as_said(what: str, ok: bool) -> bool needs { std.sys.Stdio } {
+    if !ok { say("names page: $what is not as the page says") }
+    ok
+}
+
+fn page_text() -> bool {
+    let s = "Ä key=value=x"
+    let two: Vec<str> = s.splitn("=", 2)
+    let upper = s.upper() == "Ä KEY=VALUE=X" && "äb".ascii_upper_str() == "äB"
+    let found = (try s.find("nope")).ok().is_none() && (try s.find("key")).ok() == .Some(3)
+    let bytes: [u8] = "a,b"
+    let parts: Vec<str> = ["a", "b"]
+    upper && found && two.len() == 2 && two[1] == "value=x" && std.text.join(parts, ",") == "a,b" && bytes.len == 3
+}
+
+fn page_lists() -> bool {
+    let v: Vec<u32> = [1, 2, 3]
+    let sum = 0u32
+    while v.try_pop() is .Some(x) { sum += x }
+    let fails = (try v.pop()) is .Err && (try v.insert(1, 9)) is .Err
+    v.resize(3, 7)
+    let four: [u32; 4] = [1, 2, 3, 4]
+    v.extend_from_slice(four)
+    sum == 6 && fails && v == [7, 7, 7, 1, 2, 3, 4] && four.contains(4) && std.text.show(four) == "[1, 2, 3, 4]"
+}
+
+fn page_maps() -> bool {
+    let m: Map<[u8; 16], u64> = Map.new()
+    let k: [u8; 16] = [9; 16]
+    m.insert(k, 1)
+    let old = m.replace(k, 2)
+    let t: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    t.insert("b", 2)
+    t.insert("a", 1)
+    let states: Set<std.BTreeMap<str, u64>> = Set.new()
+    let first = states.insert(t.clone())
+    let again = states.insert(move t)
+    old == .Some(1) && m.lookup(k) == .Some(2) && m.contains(k) && first && !again
+}
+
+fn page_values() -> bool {
+    let done: Result<(), str> = .Ok(())
+    let a = std.sync.Atomic.new(1u64)
+    let was = a.fetch_max(5, .AcqRel)
+    let (seen, stored) = a.compare_exchange(5, 6, .AcqRel, .Acquire)
+    let id = std.Uuid.from_bytes([1; 16])
+    done == .Ok(()) && was == 1 && seen == 5 && stored && id.to_bytes() == ([1; 16])
+        && std.time.micros(5_000).ns / 1_000_000 == 5 && std.u16.MAX_U64 == 65_535 && std.u8.MAX_U64 == 255
+}
+
+/// Whether every form is as the page says; prints the group that is not.
+fn page() -> bool needs { std.sys.Stdio } {
+    let text = as_said("text", page_text())
+    let lists = as_said("lists", page_lists())
+    let maps = as_said("maps", page_maps())
+    let values = as_said("values", page_values())
+    if text && lists && maps && values { say("names page: forms ok") }
+    text && lists && maps && values
+}

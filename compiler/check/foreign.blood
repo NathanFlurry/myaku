@@ -274,6 +274,33 @@ priv fn foreign_cb_node(types: blood.Types, ty: blood.TyId) -> Option<u64> {
     } else { .None }
 }
 
+/// Marks each closure literal passed for a callback of the C op, so that a capture, or a use of a
+/// service of the function around it, is refused once the body is known (`v_close_bodies`). A captured value is read through the calling
+/// frame, and nothing in a C declaration says that C drops the callback before it returns: reading
+/// it later reads a dead frame. `std.Unsafe` in reach is the author's word that C does. An escaping
+/// Objective-C block copies its captures and has a rule of its own (`lower_block_cap_may_escape`).
+priv fn foreign_mark_callbacks(env: Env, mut s: State, r: Request, types: blood.Types, op: blood.SigOp, args: Vec<std.meta.CallArg>, at: blood.Site) fails { blood.Rejected, blood.Unsupported } {
+    if op.symbol is .Some(sym) && blood.ffi_binding(sym) is blood.FfiBinding.ObjcBlock { return }
+    for i in 0..args.len() {
+        if i >= op.params.len() { break }
+        let e = args[i].value.id
+        if foreign_cb_node(types, op.params[i].ty) is .None || e >= env.d.exprs.len() { continue }
+        let std.meta.ExprNode.Closure { closure } = env.d.exprs[e] else { continue }
+        if foreign_holds_unsafe(env, s, r, at)? { return }
+        for b: u64 in 1..s.bodies.len() {
+            // A literal checked in place opens its body at the expression inside it.
+            if s.bodies[b].origin != closure.body.id.to_u32() && s.bodies[b].origin != e.to_u32() { continue }
+            s.bodies[b].c_callback = .Some(CCallbackBody { at: site(args[i].value), expr: e.to_u32(), op: op.name.clone() })
+        }
+    }
+}
+
+/// Whether `std.Unsafe` is provided around this call or handed to this function.
+priv fn foreign_holds_unsafe(env: Env, s: State, r: Request, at: blood.Site) -> bool fails { blood.Rejected, blood.Unsupported } {
+    if agg_has_unsafe(env, s, r, r.provided, at)? { return true }
+    !r.in_plain_fn && env.own.node is blood.SigNode.Fn { needs, .. } && agg_has_unsafe(env, s, r, needs, at)?
+}
+
 /// Rejects a non-static argument (parameter, local, branch, or call result) passed to a foreign
 /// service's `fn`/closure callback slot. C calls enter through a statically generated trampoline,
 /// so only a closure literal or named `fn` (`call_arg_access`) lowers to a bindable target.

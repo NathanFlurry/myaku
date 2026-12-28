@@ -1,0 +1,34 @@
+/// Translated from tests/process_issue_42.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 1 test: 1 translated, 0 dropped. The head of `process_helpers_tests.blood` says what stands for Tokio's calls. The source
+/// throws the results of its waits away, here all 100 children have to end well.
+namespace myaku_tokio_tests
+
+/// One child from its start to its end.
+priv fn proc_echo_one(i: u64) -> bool needs { std.sys.Process } {
+    let c = std.sys.spawn_io(proc_cmd("echo", ["I am spawned process #$i"]), proc_streams(false, false, false)) catch { std.sys.IoError { .. } => return false }
+    (try c.wait()) is .Ok(e) && e == std.sys.Exit.Code { code: 0 }
+}
+
+/// Ten children that end at about the same time, each with a task that waits for it.
+priv fn proc_echo_batch() -> u64 needs { std.sys.Process, std.tasks.Tasks } {
+    let well: u64 = 0
+    scope {
+        let tasks: Vec<std.tasks.Task<bool, std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<bool, std.tasks.NoError>>()
+        for i in 0u64..10 { tasks.push_linear(fork { proc_echo_one(i) }) }
+        for t in move tasks { if t.join_ok() { well += 1 } }
+    }
+    well
+}
+
+test "process_issue_42: issue_42" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let well: u64 = 0
+        scope {
+            let tasks: Vec<std.tasks.Task<u64, std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<u64, std.tasks.NoError>>()
+            for _ in 0u64..10 { tasks.push_linear(fork { proc_echo_batch() }) }
+            for t in move tasks { well += t.join_ok() }
+        }
+        assert well == 100
+    }
+}

@@ -547,3 +547,465 @@ test "SystemStdio skips enter_blocking on is_tty and zero-length calls" {
         if std.rt.pool_width() >= 2 { assert rc == 0 } else { assert rc == 0 || rc == 100 }
     }
 }
+
+// ---- Standard streams, the file watcher, Env and Signals on cheap tasks (fork:fiber) --------------------------------
+
+/// A pipe's two ends as raw numbers, `(read, write)`.
+priv fn stdio_raw_pipe() -> (i32, i32) needs { std.r#test.TrapChild } fails { std.os.Errno } {
+    let fds = std.sys.PipePair { read: -1, write: -1 }
+    let _ = std.r#test.TrapChild.pipe(mut fds)?
+    (fds.read, fds.write)
+}
+
+priv fn stdio_close(fd: i32) { std.rt.fiber_fd_forget(fd); provide { std.os.Libc } { std.sys.close_raw(fd) } }
+
+/// Sleeps 10 ms over and over until `stop` is set and keeps the longest such sleep, in ns, in `worst`.
+priv fn stdio_ticker(stop: std.sync.Atomic<u64>, worst: std.sync.Atomic<u64>, ticks: std.sync.Atomic<u64>) needs { std.tasks.Tasks } {
+    while std.sync.Atomic.load(stop, .SeqCst) == 0 {
+        let t0 = std.rt.monotonic_ns()
+        let _ = try std.tasks.sleep(std.time.millis(10))
+        let took = std.rt.monotonic_ns() - t0
+        if took > std.sync.Atomic.load(worst, .SeqCst) { std.sync.Atomic.store(worst, took, .SeqCst) }
+        let _ = std.sync.Atomic.fetch_add(ticks, 1, .SeqCst)
+    }
+}
+
+/// Byte `i` of a test line, letters from `first` on. It differs by position, and no page starts like the one before, so a
+/// piece that is lost, repeated or out of place shows.
+priv fn stdio_letter(first: u8, i: u64) -> u8 { first + (i % 23).to_u8() }
+
+priv fn stdio_line(first: u8, len: u64) -> std.bytes.Bytes {
+    let line = std.bytes.Bytes.new()
+    for i in 0..len { line.push_byte(stdio_letter(first, i)) }
+    line
+}
+
+/// Whether `all` is lines of `len` bytes, each whole and either from `a` or from `A` on.
+priv fn stdio_whole(all: std.bytes.Bytes, len: u64) -> bool {
+    for i in 0..all.len() {
+        let first = if all.byte(i - i % len) == 'a' { 'a' } else { 'A' }
+        if all.byte(i) != stdio_letter(first, i % len) { return false }
+    }
+    true
+}
+
+/// Two tasks write three lines of `len` bytes each into a pipe that nobody reads for 300 ms. Answers `(longest 10 ms sleep of
+/// a third task until the reader came, whether every line arrived whole and in one piece)`.
+priv fn stdio_slow_reader(len: u64) -> (u64, bool) needs { std.tasks.Tasks, std.r#test.TrapChild } fails { std.os.Errno } {
+    let (r, w) = stdio_raw_pipe()?
+    let stop = std.sync.Atomic.new<u64>(0)
+    let worst = std.sync.Atomic.new<u64>(0)
+    let ticks = std.sync.Atomic.new<u64>(0)
+    let failed = std.sync.Atomic.new<u64>(0)
+    let seen = scope {
+        let tick = fork { stdio_ticker(stop, worst, ticks) }
+        let a = fork { stdio_lines(w, 'a', len, failed) }
+        let b = fork { stdio_lines(w, 'A', len, failed) }
+        let _ = try std.tasks.sleep(std.time.millis(300))
+        let gap = std.sync.Atomic.load(worst, .SeqCst)
+        let all = std.bytes.Bytes.new()
+        let buf = std.bytes.Bytes.zeroed(8192)
+        while all.len() < 6 * len {
+            let n = { let tail = buf.slice_mut(0, 8192); std.rt.stream_read(r, mut tail) }
+            if n <= 0 { break }
+            all.push_bytes(buf.view_range(0, n.to_u64()))
+        }
+        a.join_ok()
+        b.join_ok()
+        std.sync.Atomic.store(stop, 1, .SeqCst)
+        tick.join_ok()
+        (gap, move all)
+    }
+    stdio_close(r)
+    stdio_close(w)
+    let (gap, all) = move seen
+    (gap, all.len() == 6 * len && std.sync.Atomic.load(failed, .SeqCst) == 0 && stdio_whole(all, len))
+}
+
+priv fn stdio_lines(fd: i32, letter: u8, len: u64, failed: std.sync.Atomic<u64>) {
+    let line = stdio_line(letter, len)
+    for _ in 0..3u64 { if std.rt.stream_write(fd, line) != 0 { let _ = std.sync.Atomic.fetch_add(failed, 1, .SeqCst) } }
+}
+
+test "a stream that is full parks its writer, and lines written in parts stay whole" {
+    if !std.rt.fiber_supported() { return }
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.FiberTasks, std.r#test.TrapChild } {
+        let (gap, whole) = stdio_slow_reader(50_001)?
+        assert whole
+        assert gap < 200_000_000
+    }
+}
+
+test "a short line waits for the end of a long one that is written in parts" {
+    if !std.rt.fiber_supported() { return }
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.FiberTasks, std.r#test.TrapChild } {
+        let (r, w) = stdio_raw_pipe()?
+        let all = scope {
+            let long = stdio_line('a', 100_000)
+            let a = fork { std.rt.stream_write(w, long) }
+            let _ = try std.tasks.sleep(std.time.millis(20))
+            let all = std.bytes.Bytes.new()
+            let buf = std.bytes.Bytes.zeroed(8192)
+            // Room for the short line, which is ready to run before the long one hears of it.
+            let first = { let tail = buf.slice_mut(0, 8192); std.rt.stream_read(r, mut tail) }
+            if first > 0 { all.push_bytes(buf.view_range(0, first.to_u64())) }
+            let b = fork { std.rt.stream_write(w, b"short") }
+            let _ = try std.tasks.sleep(std.time.millis(20))
+            while all.len() < 100_005 {
+                let n = { let tail = buf.slice_mut(0, 8192); std.rt.stream_read(r, mut tail) }
+                if n <= 0 { break }
+                all.push_bytes(buf.view_range(0, n.to_u64()))
+            }
+            let (long_code, short_code) = (a.join_ok(), b.join_ok())
+            if long_code == 0 && short_code == 0 { move all } else { std.bytes.Bytes.new() }
+        }
+        stdio_close(r)
+        stdio_close(w)
+        assert all.len() == 100_005
+        assert std.bytes.eq(all.view_range(0, 100_000), stdio_line('a', 100_000))
+        assert std.bytes.eq(all.view_range(100_000, 100_005), b"short")
+    }
+}
+
+@target(os = "linux", os = "macos")
+priv shareable extern service StdioTestFds {
+    fn dup(fd: i32) -> i32 = "dup";
+    fn dup2(from: i32, to: i32) -> i32 = "dup2";
+}
+
+/// Two tasks write 100,000 bytes each into one full pipe, one of them through stderr, whose lock is another: with
+/// [[std.rt.stream_write]], or with what `dbg` calls if `dbg`. A helper thread takes four single pages with 300 ms after each,
+/// then the rest. Each page wakes both writers and has room for one, and six waits say so when there is no room at all, which on
+/// one scheduler only another process could bring about. With `old` the kernel stops to take the call that never waits when
+/// each text is half written. Answers `(longest 10 ms sleep of a third task, whether
+/// both texts arrived whole)`.
+priv fn stdio_two_writers(dbg: bool, old: bool) -> (u64, bool) needs { std.tasks.Tasks, std.sys.Clock, std.os.Libc, std.r#test.TrapChild } fails { std.os.Errno } {
+    let (r, w) = stdio_raw_pipe()?
+    let kept = provide { StdioTestFds } { StdioTestFds.dup(2) }
+    let _ = provide { StdioTestFds } { StdioTestFds.dup2(w, 2) }
+    let stop = std.sync.Atomic.new<u64>(0)
+    let worst = std.sync.Atomic.new<u64>(0)
+    let ticks = std.sync.Atomic.new<u64>(0)
+    let failed = std.sync.Atomic.new<u64>(0)
+    // A `dbg` ends its line.
+    let want: u64 = if dbg { 200_001 } else { 200_000 }
+    let all = scope {
+        let tick = fork { stdio_ticker(stop, worst, ticks) }
+        let a = fork { if std.rt.stream_write(w, stdio_line('a', 100_000)) != 0 { let _ = std.sync.Atomic.fetch_add(failed, 1, .SeqCst) } }
+        let b = fork {
+            let line = stdio_line('A', 100_000)
+            if dbg { std.rt.diag_write(0, std.text.from_utf8_lossy(line)) } else if std.rt.stream_write(2, line) != 0 { let _ = std.sync.Atomic.fetch_add(failed, 1, .SeqCst) }
+        }
+        let _ = try std.tasks.sleep(std.time.millis(100))
+        std.rt.stream_false_room(6)
+        std.rt.stream_refuse_nowait(old)
+        let all = std.rt.fiber_blocking() {
+            let all = std.bytes.Bytes.new()
+            let buf = std.bytes.Bytes.zeroed(4096)
+            let pages: u64 = 0
+            while all.len() < want {
+                let n = { let tail = buf.slice_mut(0, 4096); try { std.os.Libc.read(r, mut tail)? } catch { std.os.Errno { .. } => 0 } }
+                if n <= 0 { break }
+                all.push_bytes(buf.view_range(0, n.to_u64()))
+                pages += 1
+                if pages <= 4 { std.sys.Clock.sleep(std.time.millis(300)) }
+            }
+            all
+        }
+        a.join_ok()
+        b.join_ok()
+        std.sync.Atomic.store(stop, 1, .SeqCst)
+        tick.join_ok()
+        std.rt.stream_refuse_nowait(false)
+        move all
+    }
+    let _ = provide { StdioTestFds } { StdioTestFds.dup2(kept, 2) }
+    stdio_close(kept)
+    stdio_close(r)
+    stdio_close(w)
+    let small: u64 = 0
+    let big: u64 = 0
+    let whole = all.len() == want && std.sync.Atomic.load(failed, .SeqCst) == 0
+    for i in 0..all.len() {
+        let c = all.byte(i)
+        if c >= 'a' { if c != stdio_letter('a', small) { whole = false }; small += 1 }
+        else if c >= 'A' { if c != stdio_letter('A', big) { whole = false }; big += 1 }
+    }
+    (std.sync.Atomic.load(worst, .SeqCst), whole && small == 100_000 && big == 100_000)
+}
+
+test "a writer that finds the room taken by another writer waits again" {
+    if !std.rt.fiber_supported() { return }
+    provide { std.sys.Host, std.os.Libc, std.tasks.Tasks = std.tasks.FiberTasks, std.r#test.TrapChild } {
+        let (gap, whole) = stdio_two_writers(false, false)?
+        assert whole
+        assert gap < 200_000_000
+    }
+}
+
+test "a dbg into a full stderr parks its task, also when another writer takes the room" {
+    if !std.rt.fiber_supported() { return }
+    provide { std.sys.Host, std.os.Libc, std.tasks.Tasks = std.tasks.FiberTasks, std.r#test.TrapChild } {
+        let (gap, whole) = stdio_two_writers(true, false)?
+        assert whole
+        assert gap < 200_000_000
+    }
+}
+
+test "two writers of one full pipe leave their scheduler on a kernel without a call that never waits" {
+    if !std.rt.fiber_supported() { return }
+    provide { std.sys.Host, std.os.Libc, std.tasks.Tasks = std.tasks.FiberTasks, std.r#test.TrapChild } {
+        for dbg in [false, true] {
+            let (gap, whole) = stdio_two_writers(dbg, true)?
+            assert whole
+            assert gap < 200_000_000
+        }
+    }
+}
+
+test "a dbg of a task into a file is written" {
+    if !std.rt.fiber_supported() { return }
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.FiberTasks } {
+        let t = std.r#test.TempDir.with_prefix("stdio_dbg")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = std.path.join(t.path(), "err")
+        let fd = std.sys.Fs.open(path, .Truncate)?
+        let kept = provide { StdioTestFds } { StdioTestFds.dup(2) }
+        let _ = provide { StdioTestFds } { StdioTestFds.dup2(fd.borrow().raw_fd(), 2) }
+        scope { let a = fork { std.rt.diag_write(0, "one"); std.rt.diag_write(0, "two") }; a.join_ok() }
+        let _ = provide { StdioTestFds } { StdioTestFds.dup2(kept, 2) }
+        stdio_close(kept)
+        std.sys.Fs.close(move fd)?
+        assert std.sys.Fs.read_text(path)? == "one\ntwo\n"
+    }
+}
+
+test "a stream that is full parks its writer on a kernel without a call that never waits" {
+    if !std.rt.fiber_supported() { return }
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.FiberTasks, std.r#test.TrapChild } {
+        std.rt.stream_refuse_nowait(true)
+        // Its reads would go to a helper thread, which is the caller's part, so this one only writes.
+        let (r, w) = stdio_raw_pipe()?
+        let stop = std.sync.Atomic.new<u64>(0)
+        let worst = std.sync.Atomic.new<u64>(0)
+        let ticks = std.sync.Atomic.new<u64>(0)
+        let failed = std.sync.Atomic.new<u64>(0)
+        let gap = scope {
+            let tick = fork { stdio_ticker(stop, worst, ticks) }
+            let a = fork { stdio_lines(w, 'a', 50_001, failed) }
+            let _ = try std.tasks.sleep(std.time.millis(300))
+            let gap = std.sync.Atomic.load(worst, .SeqCst)
+            let buf = std.bytes.Bytes.zeroed(65_536)
+            let left = 150_003u64
+            while left > 0 {
+                std.rt.stream_refuse_nowait(false)
+                let n = { let tail = buf.slice_mut(0, 65_536); std.rt.stream_read(r, mut tail) }
+                std.rt.stream_refuse_nowait(true)
+                if n <= 0 { break }
+                left = left.saturating_sub(n.to_u64())
+            }
+            a.join_ok()
+            std.sync.Atomic.store(stop, 1, .SeqCst)
+            tick.join_ok()
+            if left == 0 { gap } else { std.u64.MAX }
+        }
+        std.rt.stream_refuse_nowait(false)
+        stdio_close(r)
+        stdio_close(w)
+        assert std.sync.Atomic.load(failed, .SeqCst) == 0
+        assert gap < 200_000_000
+    }
+}
+
+test "a cancel ends the wait for input, and what comes later is still there to read" {
+    if !std.rt.fiber_supported() { return }
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.FiberTasks, std.r#test.TrapChild } {
+        let (r, w) = stdio_raw_pipe()?
+        let ended = std.sync.Atomic.new<u64>(0)
+        let (code, t0) = scope {
+            let tok = std.tasks.scope_token()
+            let t = fork {
+                let buf = std.bytes.Bytes.zeroed(16)
+                let n = { let tail = buf.slice_mut(0, 16); std.rt.stream_read(r, mut tail) }
+                std.sync.Atomic.store(ended, std.rt.monotonic_ns(), .SeqCst)
+                n
+            }
+            std.sys.Clock.sleep(std.time.millis(50))
+            let t0 = std.rt.monotonic_ns()
+            tok.cancel()
+            (t.join_ok(), t0)
+        }
+        assert code == -125
+        assert std.sync.Atomic.load(ended, .SeqCst) - t0 < 100_000_000
+        assert std.rt.stream_write(w, b"late") == 0
+        stdio_close(r)
+        stdio_close(w)
+    }
+}
+
+test "a write to a pipe whose reader is gone answers EPIPE and the process goes on" {
+    if !std.rt.fiber_supported() { return }
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.FiberTasks, std.r#test.TrapChild } {
+        std.sys.sigpipe_start()
+        let (r, w) = stdio_raw_pipe()?
+        stdio_close(r)
+        let code = scope { let t = fork { std.rt.stream_write(w, b"nobody reads this") }; t.join_ok() }
+        stdio_close(w)
+        assert code == std.os.EPIPE
+    }
+}
+
+/// Puts a child where a program starts that nobody has touched: the runtime has not decided about `SIGPIPE`, and its action
+/// is `action`. The process that runs the tests may itself have been started with the signal ignored, as CI does.
+priv fn stdio_sigpipe_fresh(action: u64) {
+    for s in [std.rt.STREAM_SIGPIPE_OURS, std.rt.STREAM_SIGPIPE_DEFAULT, std.rt.STREAM_SIGPIPE_THEIRS] { let _ = std.rt.stream_sigpipe_move(s, 0) }
+    let _ = provide { std.sys.ProcSys } { std.sys.ProcSys.signal(std.sys.SIGPIPE, action) }
+}
+
+/// Whether a program that this one starts ends by `SIGPIPE`, when the signal had `action` at the start and the runtime then
+/// set it up for cheap tasks. A shell cannot undo an ignored signal it was started with.
+priv fn stdio_sigpipe_inherited(action: u64) -> i32 needs { std.r#test.TrapChild } fails { std.os.Errno } {
+    std.r#test.run_child() {
+        provide { std.sys.SystemProcess } {
+            stdio_sigpipe_fresh(action)
+            std.sys.sigpipe_start()
+            let argv: Vec<std.bytes.Bytes> = Vec.new()
+            for word in ["/bin/sh", "-c", "kill -PIPE $$$$; exit 3"] { let b = std.bytes.Bytes.new(); b.push_str(word); argv.push(b) }
+            let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: false }
+            let code = match (try std.sys.run_raw_inherit(std.sys.RawCommand.new(move argv), opts)) {
+                .Ok(ended) => match ended { .Signal { number } => number, .Code { code } => 100 + code, _ => 98u8 }
+                .Err(_) => 99u8
+            }
+            std.sys.Process.exit(code)
+        }
+    }?
+}
+
+test "a child starts with the SIGPIPE its parent was started with, not with the runtime's" {
+    if !std.rt.fiber_supported() { return }
+    provide { std.r#test.TrapChild } {
+        assert (stdio_sigpipe_inherited(std.os.SIG_DFL)? >> 8) == 13
+        assert (stdio_sigpipe_inherited(std.os.SIG_IGN)? >> 8) == 103
+    }
+}
+
+/// How a child ends that writes to a closed pipe, with `keep` after [[std.sys.keep_sigpipe]]: its raw wait status.
+priv fn stdio_sigpipe_child(keep: bool) -> i32 needs { std.r#test.TrapChild } fails { std.os.Errno } {
+    std.r#test.run_child() {
+        provide { std.sys.SystemProcess, std.os.Libc, std.r#test.TrapChild } {
+            stdio_sigpipe_fresh(std.os.SIG_DFL)
+            std.sys.sigpipe_start()
+            if keep { std.sys.keep_sigpipe() }
+            let code = if (try stdio_raw_pipe()) is .Ok((r, w)) { stdio_close(r); if (try std.os.write_raw_all(w, b"x")) is .Ok(_) { 1u8 } else { 0u8 } } else { 2u8 }
+            std.sys.Process.exit(code)
+        }
+    }?
+}
+
+test "keep_sigpipe leaves the end by signal to a program that wants it" {
+    if !std.rt.fiber_supported() { return }
+    provide { std.r#test.TrapChild } {
+        assert stdio_sigpipe_child(false)? == 0
+        assert (stdio_sigpipe_child(true)? & 127) == 13
+    }
+}
+
+test "a wait for file changes leaves its scheduler to the other tasks, and a change ends it" {
+    if !std.rt.fiber_supported() { return }
+    provide { std.sys.Host, std.os.Libc, std.tasks.Tasks = std.tasks.FiberTasks } {
+        let dir = std.os.temp_dir("/tmp", "blood-watch-park")?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let h = std.sys.pal_watch_linux_open()?
+        defer std.sys.pal_watch_linux_close(h.ifd, h.ep)
+        assert std.sys.pal_watch_linux_add_watch(h.ifd, dir, 0x0FFF) >= 0
+        let stop = std.sync.Atomic.new<u64>(0)
+        let worst = std.sync.Atomic.new<u64>(0)
+        let ticks = std.sync.Atomic.new<u64>(0)
+        let t0 = std.rt.monotonic_ns()
+        let quiet = scope {
+            let tick = fork { stdio_ticker(stop, worst, ticks) }
+            let w = fork { (try std.sys.pal_watch_linux_wait(h.ep, 1_000)) is .Ok(false) }
+            let quiet = w.join_ok()
+            std.sync.Atomic.store(stop, 1, .SeqCst)
+            tick.join_ok()
+            quiet
+        }
+        assert quiet
+        assert std.rt.monotonic_ns() - t0 >= 999_000_000
+        // A busy machine may drop some of the 100 ticks; a watch that holds the scheduler leaves one, a second late.
+        assert std.sync.Atomic.load(ticks, .SeqCst) > 30
+        assert std.sync.Atomic.load(worst, .SeqCst) < 500_000_000
+        let t1 = std.rt.monotonic_ns()
+        let changed = scope {
+            let w = fork { (try std.sys.pal_watch_linux_wait(h.ep, 20_000)) is .Ok(true) }
+            let _ = try std.tasks.sleep(std.time.millis(20))
+            std.sys.Fs.write("$dir/new", std.bytes.of_str("x")) ?? ()
+            w.join_ok()
+        }
+        assert changed
+        assert std.rt.monotonic_ns() - t1 < 10_000_000_000
+        // The change above is still unread, so this looks at a set of its own.
+        let own = std.sys.pal_watch_linux_open()?
+        defer std.sys.pal_watch_linux_close(own.ifd, own.ep)
+        let cancelled = scope {
+            let tok = std.tasks.scope_token()
+            let w = fork { if (try std.sys.pal_watch_linux_wait(own.ep, -1)) is .Err(e) { e.is_cancelled() } else { false } }
+            std.sys.Clock.sleep(std.time.millis(20))
+            tok.cancel()
+            w.join_ok()
+        }
+        assert cancelled
+    }
+}
+
+test "a file watch that closes leaves nothing behind for the next descriptor of its number" {
+    if !std.rt.fiber_supported() { return }
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.FiberTasks } {
+        let (before, waited, after) = scope {
+            let t = fork {
+                if (try std.sys.pal_watch_linux_open()) is .Ok(h) {
+                    let before = std.rt.stream_test_watched(h.ep)
+                    let _ = try std.sys.pal_watch_linux_wait(h.ep, 5)
+                    let waited = std.rt.stream_test_watched(h.ep)
+                    std.sys.pal_watch_linux_close(h.ifd, h.ep)
+                    (before, waited, std.rt.stream_test_watched(h.ep))
+                } else { (true, false, true) }
+            }
+            t.join_ok()
+        }
+        assert !before && waited && !after
+    }
+}
+
+priv fn stdio_task_signal() -> bool needs { std.sys.Signals, std.sys.Process } fails { std.sys.IoError } {
+    let w = std.sys.Signals.open([std.sys.Signal.Usr2])?
+    let _ = try std.sys.Process.kill(std.sys.Process.pid().to_u64(), std.sys.Signal.Usr2.number())
+    let got = try std.sys.Signals.wait(w, .Some(5_000_000_000))
+    w.close()?
+    got? is .Some(.Usr2)
+}
+
+test "a forked task reads the environment, checks with Asserts and opens Signals of its own" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let want = std.sys.Env.var("PATH")
+        let (path, signal) = scope {
+            let env = fork { std.sys.Env.var("PATH") }
+            let sig = fork { try { stdio_task_signal()? } catch { std.sys.IoError { .. } => false } }
+            let sum = fork { std.r#test.assert_eq<u64>("in a fork", 1 + 1, 2) }
+            sum.join_ok()
+            (env.join_ok(), sig.join_ok())
+        }
+        assert path is .Some(_) && path == want
+        assert signal
+    }
+}
+
+namespace std.rt
+
+/// Whether the table of watched descriptors says that `raw` is watched.
+@overflow(wrap)
+pub fn stream_test_watched(raw: i32) -> bool {
+    let e = fiber_fd_entry(raw.to_u64())
+    fiber_fd_covered(e)
+}

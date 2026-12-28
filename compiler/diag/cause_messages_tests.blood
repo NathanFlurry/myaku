@@ -1,0 +1,112 @@
+/// Refusals of the later stages, as a reader sees them: a sentence about the code and what to write
+/// instead, never the name of an internal rule.
+namespace blood.diag;
+
+priv fn cmd_line(stage: blood.drive_core.Stage, gap: blood.Unsupported) -> str {
+    render_fault(blood.drive_core.Fault.unsupported(stage, "app.walk", gap), RenderFormat.Tty)
+}
+
+test "every ownership rule of the written function prints a sentence with a way out and no rule name" {
+    let rules: Vec<(blood.prove.OwnRule, str, str)> = [
+        (.Missing, "Missing", "small `fn` of its own"),
+        (.Dimensions, "Dimensions", "small `fn` of its own"),
+        (.BorrowedDef, "BorrowedDef", "bind the borrowed view to a name first"),
+        (.BorrowedReturn, "BorrowedReturn", "return `x.clone()`"),
+        (.HoleAtDrop, "HoleAtDrop", "take the whole value apart"),
+        (.HoleAtReturn, "HoleAtReturn", "before the return"),
+        (.FillOccupied, "FillOccupied", "`std.mem.replace(mut place, new)`"),
+        (.LivenessMismatch, "LivenessMismatch", "small `fn` of its own"),
+        (.SlotMismatch, "SlotMismatch", "move it on every branch, or on none"),
+        (.UseUninit, "UseUninit", "use `x.clone()` for the first use"),
+        (.BorrowedWrite, "BorrowedWrite", "loop by index"),
+        (.LenderKilled, "LenderKilled", "clone the borrowed part before this step"),
+        (.BorrowWithoutLoan, "BorrowWithoutLoan", "bind the owner with its own `let` first"),
+        (.LinearAtExit, "LinearAtExit", "pass it on with `move x`"),
+    ]
+    let seen = Set.new<str>()
+    for (rule, name, way_out) in rules {
+        let line = cmd_line(.Lower, blood.Unsupported { feature: blood.Feature.Ownership, site: blood.Site.Whole, rule: blood.prove.own_rule_code(rule) })
+        assert line.contains("[lower] unsupported ownership: ") && line.contains(way_out)
+        assert !line.contains(name) && !line.contains("BIR") && !line.contains("ownership rule")
+        assert seen.insert(line)
+    }
+    assert seen.len() == 14u64
+}
+
+test "a refused call on an element of a borrowed list shows the two-step form" {
+    let line = cmd_line(.Lower, blood.Unsupported { feature: blood.Feature.Ownership, site: blood.Site.Whole, rule: blood.prove.own_rule_code(.BorrowedDef) })
+    assert line.contains("such as a lock, an atomic or a `linear` value")
+    assert line.contains("`let view = xs.view_linear()`, then `view[0].f()`, not `xs.view_linear()[0].f()`")
+}
+
+test "unsupported budget and the constructs that had no fix say what to write" {
+    let budget = cmd_line(.Access, blood.Unsupported { feature: blood.Feature.Budget, site: blood.Site.Whole })
+    assert budget.contains("unsupported budget: ") && budget.contains("64 types inside each other")
+    for (what, want) in [
+        (blood.Construct.Provide, "names a layer"),
+        (blood.Construct.LayerStep, "takes only `let` and `defer`"),
+        (blood.Construct.IndexNominal, "`x.view_of()[0]`"),
+        (blood.Construct.GenericTrait, "one `fn` for each concrete type"),
+        (blood.Construct.Malformed, "small named `fn`"),
+        (blood.Construct.InvalidBir, "fault of the compiler"),
+    ] {
+        let line = cmd_line(.Check, blood.Unsupported { feature: blood.Feature.Construct { what }, site: blood.Site.Whole })
+        assert line.contains(want)
+    }
+    let callback = cmd_line(.Solve, blood.Unsupported { feature: blood.Feature.Link { stop: blood.link.LinkStop.BadCallback }, site: blood.Site.Whole })
+    assert callback.contains("bad_callback") && callback.contains("may not call itself")
+}
+
+/// The view_escapes refusal of the block in `item`, with its own source in reach.
+priv fn cmd_block_escape(item: str) -> str fails { std.NotFound, std.Malformed, blood.drive_core.Corrupt, blood.Unsupported } {
+    let (def, ctx) = ds_stage_span_ctx("src/lane.blood", "namespace lane;\n\n$item", "lane.general")?
+    let at: Option<u32> = for i in 0..def.exprs.len() { if def.exprs[i] is std.meta.ExprNode.Closure { .. } { break Option.Some(i.to_u32()) } } else { Option<u32>.None }
+    let id = at ?? fail std.NotFound {}
+    let diag = blood.Diag { code: blood.Code.ViewEscapes, site: blood.Site.Expr { id }, args: [
+        blood.DiagArg.Word { text: "local" }, blood.DiagArg.Num { n: 0 }, blood.DiagArg.Word { text: "borrow_expr" }, blood.DiagArg.Num { n: id.to_u64() },
+    ] }
+    render_fault_with_store_context(blood.drive_core.Fault.rejected(blood.drive_core.Stage.Access, "lane.general", [diag]), ctx, RenderFormat.Tty)
+}
+
+test "a block that changes a value of unknown type through another block is told what to write instead" {
+    let text = cmd_block_escape("fn run(f: || -> u64) -> u64 { f() }\nfn general<V>(mut v: V, d: |mut V| -> u64) -> u64 { run(|| d(mut v)) }\n")?
+    assert text.contains("the block written here changes `v`") && text.contains("type parameter")
+    assert text.contains("`fn f<V: Hook>(mut v: V)`") && text.contains("`fn f(run: || -> u64 from {})`")
+    assert text.contains("`.clone()` does not help") && !text.contains("give the owner up with `move`")
+    let trailing = cmd_block_escape("fn run(f: || -> u64) -> u64 { f() }\nfn general<V>(mut v: V, d: |mut V| -> u64) -> u64 { run() { d(mut v) } }\n")?
+    assert trailing.contains("the block written here changes `v`")
+}
+
+test "a limit travels in the reason word with the type it was met on" {
+    let limits: Vec<(blood.BudgetLimit, str)> = [
+        (.TypeWalk, "the type `app.Big` is too large to follow"),
+        (.ViewPaths, "the type `app.Big` holds or returns more than 256 borrowed views"),
+        (.OrPattern, "this `match` has more than 1024 alternatives"),
+        (.CatchPattern, "this `catch` has more than 1024 alternatives"),
+        (.MatchTests, "this `match` needs more tests"),
+        (.ValueSteps, "a value used here is reached through too many steps"),
+        (.TypeNest, "the type `app.Big` holds more than 128 types inside each other"),
+    ]
+    let codes = Set.new<u32>()
+    for (limit, want) in limits {
+        let code = blood.budget_limit_code(limit)
+        assert codes.insert(code)
+        assert blood.bir_own_rule_text(code) == "" && blood.partial_gap_reason(code) is Option.None
+        assert blood.budget_rule_limit(code) == Option.Some(limit) && blood.budget_rule_slot(code) is Option.None
+        for slot in [0u32, 7u32, 70000u32] {
+            let rule = blood.budget_limit_rule(limit, slot)
+            assert blood.budget_rule_limit(rule) == Option.Some(limit) && blood.budget_rule_slot(rule) == Option.Some(slot)
+        }
+        assert blood.budget_limit_rule(limit, std.u32.MAX) == code
+        assert blood.budget_limit_text(limit, "app.Big").starts_with(want)
+    }
+    assert blood.budget_rule_limit(0u32) is Option.None && blood.budget_rule_limit(blood.BIR_OWN_RULE_BASE + 3u32) is Option.None
+}
+
+test "a private method says which file it belongs to" {
+    assert blood.private_method_text("secret", "pm.T", "pm/a.blood", false) == "`pm.T.secret` is private to pm/a.blood; mark it `pub` to call it from another file"
+    assert blood.private_method_text("get", "ph.H", "ph/a.blood", true).contains("`ph.H` is private to ph/a.blood, and so are its methods")
+    let inner = blood.private_method_text("raw", "std.Vec", "std/vec.blood", false)
+    assert inner == "`std.Vec.raw` is private to std/vec.blood; it is internal to `std`, so use a `pub` declaration of `std` instead"
+    assert !blood.private_name_text("std.rt.park", "std.rt", "park", "std/rt/park.blood", false, false).contains("mark it")
+}

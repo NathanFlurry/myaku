@@ -790,6 +790,51 @@ test "a guided prefix continues deterministically once exhausted" {
     assert replayed == prefix
 }
 
+/// The lowest free slot found the slow way, `slots.len()` for none. (fork:fiber)
+priv fn lowest_free(slots: Vec<bool>) -> u64 {
+    for i in 0..slots.len() { if !slots[i] { return i } }
+    slots.len()
+}
+
+test "spawn takes the lowest free slot, in whatever order tasks end" (seed: u64) {
+    let s = DetSchedCore.new(DetSchedConfig { seed, max_tasks: 1_024u64 })
+    let rng = std.rand.seeded(seed)
+    let ids: Vec<DetTaskId> = []
+    // Whether each slot has a task.
+    let taken: Vec<bool> = []
+    for _ in 0..600u64 {
+        // Drifts up and down, so that the free slots fill and run out several times.
+        if ids.len() == 0u64 || rng.below(100u64) < (if (s.turns() / 100u64) % 2u64 == 0u64 { 65u64 } else { 35u64 }) {
+            let want = lowest_free(taken)
+            let .Some(id) = s.spawn() else { assert false; return }
+            assert id.slot_index() == want
+            if want == taken.len() { taken.push(true) } else { taken[want] = true }
+            ids.push(id)
+        } else {
+            let at = rng.below(ids.len())
+            let id = ids[at]
+            ids[at] = ids[ids.len() - 1u64]
+            ids.truncate(ids.len() - 1u64)
+            taken[id.slot_index()] = false
+            assert s.finish(id)
+        }
+        let _ = s.next_runnable()
+    }
+}
+
+test "a spawn costs the same with 20,000 free slots as with none" {
+    let s = DetSchedCore.new(DetSchedConfig { seed: 1u64, max_tasks: DET_HARD_MAX_TASKS })
+    let ids: Vec<DetTaskId> = []
+    let from = std.rt.monotonic_ns()
+    for _ in 0..20_000u64 { ids.push(s.spawn().unwrap_or(DET_NO_TASK)) }
+    let first = std.rt.monotonic_ns() - from
+    for id in ids { assert s.finish(id) }
+    from = std.rt.monotonic_ns()
+    for _ in 0..20_000u64 { let _ = s.spawn() }
+    assert std.rt.monotonic_ns() - from < first * 10u64 + 50_000_000u64
+    assert s.active_count() == 20_000u64
+}
+
 test "guided divergence is flagged and falls back to the lowest slot" {
     let s = DetSchedCore.new(DetSchedConfig { seed: 1u64, policy: .Guided })
     let .Some(t0) = s.spawn() else { assert false; return }
@@ -1082,3 +1127,44 @@ test "fresh_like resets the address registry that reseed keeps, and both clear g
     let recorded = s.recorded_choices()
     assert recorded == [DetChoice.RunSlot { slot: 0u32 }]
 }
+
+// What follows is this fork's. (fork:fiber)
+
+@target(os: "linux", os: "macos") // fork:fiber
+priv shareable extern service DetForeignThreadSym { // fork:fiber
+    @c_symbol("det_test_foreign_wake") fn entry() -> std.ffi.CFn<u64>; // fork:fiber
+} // fork:fiber
+
+/// A thread std did not start: after 50 ms of real time it ends the sleep of the scheduler named behind `word`, for nothing.
+/// After 50 ms more it sets the word at `word` and wakes who waits on it. (fork:fiber)
+@c_fn("det_test_foreign_wake") // fork:fiber
+priv fn det_test_foreign_wake(word: u64) -> u64 { // fork:fiber
+    if word == 0u64 { return 0u64 } // fork:fiber
+    fallback_sleep_ns(50_000_000u64) // fork:fiber
+    fiber_io_kick(rt_load_u64(word, 8u64)) // fork:fiber
+    fallback_sleep_ns(50_000_000u64) // fork:fiber
+    std.rt.atomic_store_at<u32>(word, 1u32, std.sync.Ordering.SeqCst) // fork:fiber
+    std.rt.wake_all_u32(word) // fork:fiber
+    0u64 // fork:fiber
+} // fork:fiber
+
+test "a paused clock gives a thread std did not start time to wake a task, also when its own sleep ends early" { // fork:fiber
+    if !fiber_supported() { return } // fork:fiber
+    provide { std.tasks.FiberTasks } { // fork:fiber
+        std.tasks.clock_pause() // fork:fiber
+        // Keeps the entry in the program: nothing else calls it from Blood. (fork:fiber)
+        let _ = det_test_foreign_wake(0u64) // fork:fiber
+        let word = rt_alloc_host(16u64) // fork:fiber
+        defer rt_free_host(word) // fork:fiber
+        rt_store_u64(word, 0u64, 0u64) // fork:fiber
+        let s = tls_get(TLS_FIBER_CACHE) // fork:fiber
+        // From the first wait on a descriptor on, a scheduler sleeps in the kernel's poll, which any event ends. (fork:fiber)
+        fiber_io_start(s) // fork:fiber
+        rt_store_u64(word, 8u64, s) // fork:fiber
+        let entry: u64 = std.ffi.CFn.raw(provide { DetForeignThreadSym } { DetForeignThreadSym.entry() }) // fork:fiber
+        let tid: u64 = 0u64 // fork:fiber
+        assert provide { ThreadSys } { ThreadSys.create(mut tid, .None, thread_ptr(entry), thread_ptr(word)) } == 0i32 // fork:fiber
+        while std.rt.atomic_load_at<u32>(word, std.sync.Ordering.SeqCst) == 0u32 { std.rt.park_u32(word, 0u32) } // fork:fiber
+        assert provide { ThreadSys } { ThreadSys.join(thread_ptr(tid), .None) } == 0i32 // fork:fiber
+    } // fork:fiber
+} // fork:fiber

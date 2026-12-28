@@ -1,0 +1,1 @@
+Workspace { members: ["myaku", "tests", "examples/*"] }

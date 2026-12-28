@@ -1,0 +1,31 @@
+/// Translated from tests/process_issue_7144.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 1 test: 1 translated, 0 dropped. As the source does, it checks nothing where `strace` is not installed. The source
+/// takes any end of the child; here it has to be the signal. The head of `process_helpers_tests.blood` says what stands
+/// for Tokio's calls.
+namespace myaku_tokio_tests
+
+/// A child that another process traces ends by SIGINT, and the wait for it ends too.
+priv fn proc_traced_one() -> bool needs { std.sys.Process, std.tasks.Tasks } {
+    // A command that a shell started in the background ignores SIGINT, and so do its children: `env` puts that back.
+    let cmd = proc_cmd("env", ["--default-signal=INT", "strace", "-o", "/dev/null", "-D", "sleep", "5"])
+    let c = std.sys.spawn_io(cmd, proc_streams(false, false, false)) catch { std.sys.IoError { .. } => return false }
+    defer std.sys.IoChild.abort(move c)
+    let _ = try std.tasks.sleep(std.time.millis(100))
+    let _ = try std.sys.Process.kill(c.pid().to_u64(), std.os.SIGINT)
+    // Not any end: `sleep` ends by itself within the wait, and then no signal was needed.
+    proc_wait(mut c) is .Some(e) && e == std.sys.Exit.Signal { number: 2 }
+}
+
+test "process_issue_7144: issue_7144" {
+    if std.os.linux() {
+        provide { std.sys.Host, std.tasks.PoolTasks } {
+            if std.sys.which("strace", .BinaryOnly) is .None { return }
+            scope {
+                let tasks: Vec<std.tasks.Task<bool, std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<bool, std.tasks.NoError>>()
+                for _ in 0u64..20 { tasks.push_linear(fork { proc_traced_one() }) }
+                for t in move tasks { assert t.join_ok() }
+            }
+        }
+    }
+}

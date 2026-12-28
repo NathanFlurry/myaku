@@ -1,0 +1,114 @@
+/// A clock of its own for a tree of tasks, in test mode: ahead of the scheduler's, behind it, or standing still while the
+/// others go on. So one process can hold several nodes of a simulated cluster whose clocks disagree.
+///
+/// A task names its clock in `FB_CLOCK`, `0` for the scheduler's, and a fork takes over its parent's. The task reads that
+/// clock and sets its timers by it. The scheduler keeps one heap in its own time, so each timer is there under the
+/// scheduler's time at which the task's clock will show the timer's; a clock that stands still puts its timers at the end
+/// of time, which the heap reads as none. When a clock is stopped or goes on, all its timers are put where they belong.
+///
+/// Rejected: a heap for each clock. The scheduler would look at every heap at each turn, in live mode too, and a wake
+/// would have to find the one a timer is in.
+namespace std.rt;
+
+/// Task words: the clock, and the time on it at which the timer is due.
+priv const FB_CLOCK: u64 = 880u64;
+priv const FB_CLOCK_DUE: u64 = 888u64;
+/// The same two words of a deadline's record.
+priv const DEADLINE_CLOCK: u64 = 88u64;
+
+/// A clock: how far it is ahead of the scheduler's, modulo 2^64, and the time it stands at, `0` while it goes.
+priv const CLOCK_BYTES: u64 = 16u64;
+priv const CLOCK_AHEAD: u64 = 0u64;
+priv const CLOCK_STANDS: u64 = 8u64;
+
+/// A new clock, `ahead_ns` ahead of the calling task's, or behind it if that is negative; it shows at least 1, since `std`
+/// reads 0 as "no clock". It is never given back: a task
+/// that outlives the caller may still read it, and a test makes few. `0` where there are no cheap tasks.
+@overflow(wrap)
+pub fn fiber_clock_new(ahead_ns: i64) -> u64 {
+    if std.perf.steps() != 0u64 { return 0u64 }
+    the_clock_is_not_paused(fiber_test_mode())
+    let c = rt_alloc_host(CLOCK_BYTES)
+    fiber_check(c != 0u64)
+    let here = fiber_clock()
+    let shows = if ahead_ns >= 0 { here.saturating_add(ahead_ns.to_u64()) } else { std.num.max<u64>(here.saturating_sub(0u64 - ahead_ns.to_u64()), 1u64) }
+    fb_set(c, CLOCK_AHEAD, shows - fb_get(tls_get(TLS_FIBER_CACHE), FS_NOW))
+    fb_set(c, CLOCK_STANDS, 0u64)
+    c
+}
+
+/// Makes `c` the clock of the calling task, `0` the scheduler's, and answers the one it had.
+pub fn fiber_clock_enter(c: u64) -> u64 {
+    if std.perf.steps() != 0u64 || !fiber_test_mode() { return 0u64 }
+    let cur = fb_get(tls_get(TLS_FIBER_CACHE), FS_CUR)
+    let was = fb_get(cur, FB_CLOCK)
+    fb_set(cur, FB_CLOCK, c)
+    was
+}
+
+/// Stops the clock `c`, or lets it go on from where it stands. Its tasks run on in both cases: only their timers wait.
+@overflow(wrap)
+pub fn fiber_clock_stand(c: u64, stand: bool) {
+    if c == 0u64 || !fiber_test_mode() || (fb_get(c, CLOCK_STANDS) != 0u64) == stand { return }
+    let s = tls_get(TLS_FIBER_CACHE)
+    if stand { fb_set(c, CLOCK_STANDS, fiber_clock_reads(s, c)) } else {
+        fb_set(c, CLOCK_AHEAD, fb_get(c, CLOCK_STANDS) - fb_get(s, FS_NOW))
+        fb_set(c, CLOCK_STANDS, 0u64)
+    }
+    fiber_heap_lock(s)
+    let base = fb_get(s, FS_TIMERS)
+    let len = fb_get(s, FS_TIMERS_LEN)
+    for i in 1u64..=len {
+        let f = fb_get(base, i * 8u64)
+        let at = fiber_clock_at(f)
+        if fb_get(at, 0u64) == c { fb_set(f, FB_DEADLINE, fiber_clock_key(s, c, fb_get(at, 8u64))) }
+    }
+    // Any of them may stand anywhere now: from the last that has a child up to the first.
+    loop (i: u64 = len / 2u64) {
+        if i == 0u64 { break }
+        fiber_timer_down(base, len, i, fb_get(base, i * 8u64))
+        continue(i - 1u64)
+    }
+    fiber_heap_unlock(s)
+}
+
+/// What the clock `c` shows, `0` the scheduler's.
+@inline
+@overflow(wrap)
+priv fn fiber_clock_reads(s: u64, c: u64) -> u64 {
+    if c == 0u64 { return fb_get(s, FS_NOW) }
+    let stands = fb_get(c, CLOCK_STANDS)
+    if stands != 0u64 { stands } else { fb_get(s, FS_NOW) + fb_get(c, CLOCK_AHEAD) }
+}
+
+/// The time by which the running task of `s` waits: its clock's in test mode.
+@inline
+priv fn fiber_task_now(s: u64) -> u64 {
+    if (fb_get(s, FS_TEST) & TEST_CLOCK) == 0u64 { return std.rt.monotonic_ns() }
+    fiber_clock_reads(s, fb_get(fb_get(s, FS_CUR), FB_CLOCK))
+}
+
+/// Where `f`, a task or a deadline, names its clock.
+@inline
+@overflow(wrap)
+priv fn fiber_clock_at(f: u64) -> u64 { f + (if rt_atomic_load_u64(f, FB_WADDR) == FIBER_KEY_DEADLINE { DEADLINE_CLOCK } else { FB_CLOCK }) }
+
+/// The scheduler's time at which `c` shows `due`.
+@overflow(wrap)
+priv fn fiber_clock_key(s: u64, c: u64, due: u64) -> u64 {
+    if c == 0u64 || due == std.u64.MAX { return due }
+    if fb_get(c, CLOCK_STANDS) != 0u64 { return if due <= fb_get(c, CLOCK_STANDS) { fb_get(s, FS_NOW) } else { std.u64.MAX } }
+    let shows = fiber_clock_reads(s, c)
+    fb_get(s, FS_NOW).saturating_add(due.saturating_sub(shows))
+}
+
+/// The place in the heap of `s` for a timer of `f` that the running task sets for `due` on its own clock.
+@cold
+@overflow(wrap)
+priv fn fiber_clock_due(s: u64, f: u64, due: u64) -> u64 {
+    let c = fb_get(fb_get(s, FS_CUR), FB_CLOCK)
+    let at = fiber_clock_at(f)
+    fb_set(at, 0u64, c)
+    fb_set(at, 8u64, due)
+    fiber_clock_key(s, c, due)
+}

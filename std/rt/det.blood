@@ -557,16 +557,7 @@ pub fn DetSchedCore.spawn(mut s: DetSchedCore) -> Option<DetTaskId> {
     if s.free_slots.len() == 0u64 && s.slots.len() >= s.cfg.max_tasks { return .None }
     let prio = alloc_priority(mut s)
     let id: DetTaskId = if s.free_slots.len() > 0u64 {
-        let best: u64 = 0u64
-        for i in 1..s.free_slots.len() {
-            if s.free_slots[i] < s.free_slots[best] { best = i }
-        }
-        let slot = s.free_slots[best]
-        let last = s.free_slots.len() - 1u64
-        if best != last {
-            s.free_slots[best] = s.free_slots[last]
-        }
-        s.free_slots.truncate(last)
+        let slot = free_slot_take(mut s) // fork:fiber
         let si = slot.to_u64()
         let next_gen = wrap_inc_u32(s.slots[si].gen)
         s.slots[si] = DetSlot {
@@ -607,7 +598,7 @@ pub fn DetSchedCore.finish(mut s: DetSchedCore, id: DetTaskId) -> bool {
     let si = id.slot.to_u64()
     s.slots[si].occupied = false
     s.slots[si].state = .Finished
-    s.free_slots.push(id.slot)
+    free_slot_put(mut s, id.slot) // fork:fiber
     s.backend.on_finish(id)
     record_event(mut s, id, .Finish, id.slot.to_u64())
     true

@@ -1,0 +1,212 @@
+/// Uses every public name the fork adds, from outside `std`, so a renamed or missing one fails the build.
+/// `names` runs the ones that answer alike on both layers. `names <name>` runs one of those that tell of the
+/// schedulers, `names page` the forms that NAMES.md promises (page.blood).
+namespace names
+
+fn say(s: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$s\n") }
+
+fn after(ms: u64) -> u64 { std.sync.wait_clock_ns() + ms * 1_000_000 }
+
+fn hour() needs { std.tasks.Tasks } fails { std.tasks.Cancelled } { std.tasks.sleep(std.time.seconds(3600))? }
+
+/// A set of members that echo their state: every operation of the owner and the spawner.
+fn sets() -> u64 needs { std.tasks.Tasks, std.sys.Poll } {
+    let opts = std.tasks.SetOpts { stack_kib: 256, spread: true, keep_results: true }
+    std.tasks.TaskSet.run<u64, u64, u64>(opts, { move s => { if s == 0 { let _ = try hour() }; s } }) { set =>
+        let first = set.spawner()
+        let second = first.share()
+        first.release()
+        let slot = std.sync.IoSlot.new()
+        let inbox: std.sync.WaitSource = slot.inbox()
+        let sleeper: Option<std.tasks.TaskKey> = match second.start(0) { .Ok(k) => .Some(k), .Err(_) => .None }
+        if slot.inbox_signal(inbox) is .Some(sig) {
+            let _ = second.start_signal(7, sig)
+            std.sync.InboxSignal.release(move sig)
+        }
+        let won: Option<Option<u32>> = try std.sync.wait_any(mut slot, [inbox], .Some(after(5_000)))
+        let hit = won is .Some(.Some(_))
+        let known = set.len()
+        let hit_key = if sleeper is .Some(k) {
+            while !set.is_parked(k) { let _ = try std.tasks.sleep(std.time.millis(1)) }
+            let hit = second.cancel(k)
+            let _ = set.cancel(k)
+            hit
+        } else { false }
+        set.cancel_all()
+        let idle = (try set.wait_idle()) is .Ok
+        set.close()
+        let refused = second.start(9) is .Err
+        second.release()
+        let _ = try std.sync.IoSlot.close(move slot)
+        let sum = 0u64
+        let ended: std.sync.Receiver<std.tasks.TaskDone<u64>> = set.done()
+        for _ in 0..2u64 {
+            let d = ended.recv() ?? break
+            match d.end {
+                std.tasks.TaskEnd.Finished(v) => { sum += v },
+                std.tasks.TaskEnd.Trapped { .. } => (),
+                std.tasks.TaskEnd.Cancelled => { if sleeper is .Some(k) && d.key == k { sum += 100 } },
+            }
+        }
+        std.sync.Receiver.release(move ended)
+        let over = sleeper is .Some(k) && set.is_finished(k) && set.shutdown(std.time.millis(1)).is_empty()
+        if hit && known == 1 && hit_key && idle && refused && over { sum } else { 0 }
+    }
+}
+
+/// A member started in a cancelled scope does not run its body: `true` once its state came back.
+fn returned() -> bool needs { std.tasks.Tasks } {
+    let sum = std.sync.Atomic.new(0u64)
+    scope {
+        std.tasks.scope_token().cancel()
+        std.tasks.TaskSet.run_or_return<u64, (), ()>(.{}, { move _s => () }, { move s => { let _ = sum.fetch_add(s, std.sync.Ordering.SeqCst) } }) { set =>
+            let sp = set.spawner()
+            if sp.start(3) is .Ok(k) { let _ = sp.is_finished(k) }
+            sp.release()
+        }
+    }
+    sum.load(std.sync.Ordering.SeqCst) == 3
+}
+
+fn note_trap(word: u64) { let _ = std.sync.Atomic.new(word) }
+fn note_value(move v: Vec<u64>) { let _ = v.len() }
+
+/// A member of an isolated set that ends well under three trap guards, none of which runs. `true` as well where
+/// [[std.tasks.isolates]] says no.
+fn isolated() -> bool needs { std.tasks.Tasks } {
+    let before = std.tasks.trap_counts()
+    let sum = std.sync.Atomic.new(0u64)
+    std.tasks.TaskSet.run<u64, (), ()>(.{ isolate: true }, { move s => {
+        let g = std.tasks.trap_guard(note_trap, s)
+        let _ = sum.fetch_add(std.tasks.with_trap_guard<u64>(note_trap, s) { s }, std.sync.Ordering.SeqCst)
+        std.tasks.TrapGuard.release(move g)
+        let kept = std.tasks.trap_guard_of<Vec<u64>>(note_value, [s])
+        let _ = sum.fetch_add(std.tasks.TrapHold.release<Vec<u64>>(move kept).len() - 1, std.sync.Ordering.SeqCst)
+    } }) { set =>
+        let sp = set.spawner()
+        let _ = sp.start(3)
+        sp.release()
+        let _ = set.len()
+        while set.len() != 0 { let _ = try std.tasks.sleep(std.time.millis(1)) }
+    }
+    let after = std.tasks.trap_counts()
+    let _ = std.tasks.isolates()
+    sum.load(std.sync.Ordering.SeqCst) == 3 && after.tasks == before.tasks && after.stacks == before.stacks
+}
+
+fn blocks() -> bool needs { std.tasks.Tasks } {
+    let late = std.tasks.with_deadline<u64>(after(2)) { { let _ = try hour() }; 1 }
+    let slow = std.tasks.with_deadline_cut<u64>(after(2)) { { let _ = try hour() }; 1 }
+    let strict = std.tasks.with_deadline_strict<u64>(after(2)) { { let _ = try hour() }; 1 }
+    let src = std.tasks.CancelSource.new()
+    let before = std.tasks.with_cancel<u64>(src) { 1 }
+    src.cancel()
+    let after_cancel = std.tasks.with_cancel<u64>(src) { 1 }
+    let told = std.tasks.with_cancel_cut<u64>(src) { 1 }
+    std.tasks.CancelSource.close(move src)
+    let kept = std.tasks.shielded<u64>() { 2 } + std.tasks.pinned<u64>() { 0 }
+    let away = std.tasks.blocking<u64>() { 3 }
+    (try std.tasks.checkpoint()) is .Ok && late is .None && slow == (1, true) && strict is .None && told == (1, false) && before == .Some(1) && after_cancel is .None && kept == 2 && away == 3
+}
+
+fn waits() -> bool needs { std.tasks.Tasks } {
+    let sem = std.sync.Semaphore.new(1)
+    let latch = std.sync.Latch.new(0)
+    let e = std.sys.io(std.sys.IoKind.NotFound, "x")
+    let there = (try sem.acquire_cancel(1)) is .Ok && (try latch.wait_cancel()) is .Ok
+    let shut = std.sync.Latch.new(1)
+    let told = scope {
+        std.tasks.scope_token().cancel()
+        let before = std.tasks.scope_cut()
+        !before && (try sem.acquire_cancel(1)) is .Err && (try shut.wait_cancel()) is .Err && std.tasks.scope_cut()
+    }
+    there && told && !e.is_cancelled()
+}
+
+/// A value that follows a task.
+fn values() -> bool needs { std.tasks.Tasks } {
+    let key = std.tasks.LocalKey.new()
+    std.tasks.local_set(key, 1)
+    let inside = std.tasks.with_local<u64>(key, 2) { scope { let t = fork { std.tasks.local_get(key) }; t.join_ok() } }
+    let spare = if std.tasks.LocalKey.try_new() is .Some(other) { std.tasks.local_get(other) == 0 } else { false }
+    inside == 2 && std.tasks.local_get(key) == 1 && spare
+}
+
+/// A channel among an [[std.sync.IoSlot]]'s sources.
+fn chan_source() -> bool needs { std.sys.Poll } {
+    let ch = std.sync.Channel.new<u64>(1)
+    let _ = ch.send(5)
+    let slot = std.sync.IoSlot.new()
+    let src: std.sync.ChanSource<u64> = ch.with_receiver() { rx => slot.chan(rx) }
+    let got = slot.chan_recv(src)
+    let _ = slot.remove_chan(move src)
+    let _ = try std.sync.IoSlot.close(move slot)
+    std.sync.Channel.release(move ch)
+    got is .Ok(5)
+}
+
+/// The test clock and a recorded order.
+fn test_mode() -> bool needs { std.tasks.Tasks } {
+    std.tasks.fiber_seed(1)
+    std.tasks.record_schedule(1)
+    let start = std.sync.wait_clock_ns()
+    scope {
+        let t = fork { let _ = try std.tasks.sleep(std.time.seconds(1)) }
+        std.tasks.run_until_idle()
+        let parked = std.tasks.parked_tasks()
+        std.tasks.clock_advance(std.time.seconds(1))
+        let left = std.tasks.parked_tasks()
+        t.join_ok()
+        parked == 1 && left == 0 && std.sync.wait_clock_ns() == start + 1_000_000_000
+            && std.tasks.schedule_digest() != 0 && again(std.tasks.recorded_schedule())
+    }
+}
+
+fn again(_s: std.tasks.Schedule) -> bool { !std.tasks.schedule_diverged() }
+
+/// The scheduler count, asked inside a layer's operation: this package declares no `.Ffi`, so a C call that the name
+/// lets out fails the build.
+pub shareable service Ask { fn schedulers() -> u64; }
+pub layer Ask.Live: Ask needs { std.tasks.Tasks } { fn schedulers() -> u64 { std.tasks.schedulers() } }
+
+fn configured(n: u64) -> bool { (try std.tasks.configure(std.tasks.RuntimeConfig { schedulers: n })) is .Ok }
+
+/// The names that tell of the schedulers. Before the first scope there is nothing to tell.
+fn observed(name: str) needs { std.tasks.Tasks, std.sys.Stdio } {
+    match name {
+        "runtime_stats" => { let st: std.tasks.RuntimeStats = std.tasks.runtime_stats(); say("${st}") },
+        "dump_tasks" => std.tasks.dump_tasks(),
+        _ => say("no such name"),
+    }
+}
+
+fn all() -> str needs { std.tasks.Tasks, std.sys.Poll } {
+    "sets=${sets()} blocks=${blocks() && returned() && isolated()} waits=${waits()} values=${values()} chan_source=${chan_source()}"
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    std.sys.keep_sigpipe()
+    let args = std.os.args()
+    if args.len() > 0 && args[0] == "page" { return if page() { 0 } else { 1 } }
+    if args.len() > 0 {
+        provide { std.tasks.Tasks = std.tasks.PoolTasks } { observed(args[0]) }
+        return 0
+    }
+    // Before any scope of cheap tasks, and once more when they run.
+    let set = configured(3)
+    let count = provide { std.tasks.Tasks = std.tasks.FiberTasks, Ask.Live } { Ask.schedulers() }
+    let config = set && count == 3 && !configured(4)
+    let fibers_are = provide { std.tasks.Tasks = std.tasks.FiberTasks } { std.tasks.layer() }
+    let threads_are = provide { std.tasks.Tasks = std.tasks.PoolTasks } { std.tasks.layer() }
+    say("config: $config $fibers_are $threads_are")
+    let threads = provide { std.tasks.Tasks = std.tasks.PoolTasks } { all() }
+    say("threads: $threads")
+    let fibers = provide { std.tasks.Tasks = std.tasks.FiberTasks } { scope {
+        let t = fork { all() }
+        t.join_ok()
+    } }
+    say("fibers:  $fibers")
+    let tested = provide { std.tasks.Tasks = std.tasks.FiberTasks } { test_mode() }
+    say("test mode: $tested")
+    0
+}

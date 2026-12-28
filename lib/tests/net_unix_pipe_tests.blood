@@ -1,0 +1,370 @@
+/// Translated from tests/net_unix_pipe.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 23 tests: 16 translated, 7 dropped. A pipe is a descriptor that is read with the same call as a socket, and it is
+/// opened, named or not, through std's C layer. Tokio's ends never block; here a pipe may be set either way.
+///
+/// from_file and anon_pipe_from_owned_fd: there is no pipe type to make from a file, so what stays is that a pipe that
+/// was opened by hand works, set to non-blocking or not.
+///
+/// try_read_write_vectored: std has no call that writes several parts to a pipe, or reads into several. The parts go
+/// one by one.
+///
+/// anon_pipe_spawn_echo: std gives a child no open descriptor, so the child opens the pipe by its name under `/proc`.
+///
+/// shutdown_closes_pipe: closing a descriptor takes it away from the caller, so writing after it does not compile.
+///
+/// Dropped:
+/// - open_detects_not_a_fifo, from_file_detects_not_a_fifo, from_file_detects_wrong_access_mode: they check what
+///   Tokio's own pipe types refuse. A descriptor has no such type.
+/// - try_io_writable, try_io_readable: they check when a remembered readiness is cleared. The kernel is asked each time.
+/// - as_raw_fd_panics_after_shutdown, as_fd_panics_after_shutdown: a closed descriptor cannot be named any more, which
+///   the compiler checks.
+namespace myaku_tokio_tests
+
+priv const PIPE_DATA: str = "this is some data to write to the fifo"
+/// `O_DIRECT` of Linux on x86_64: each write to a pipe is a packet of its own.
+priv const PIPE_O_DIRECT: i32 = 16384
+/// Linux's "no such device or address": nobody has the other end open.
+priv const PIPE_ENXIO: i32 = 6
+
+/// Makes a named pipe in `dir`, and gives its name.
+priv fn pipe_name(dir: NetDir) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let name = net_dir_at(dir, "fifo")
+    // The name goes through a descriptor of this process, which the shell reaches by its number.
+    let us = std.sys.Fs.read_link("/proc/self")?
+    let far = name.replace("/proc/self/", "/proc/$us/")
+    assert pipe_shell("mkfifo -m 700 $far")
+    name
+}
+/// Runs one line in a shell. Whether it went well.
+priv fn pipe_shell(line: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", line.clone()]
+    let out = std.sys.run_bytes(cmd, 0) catch { std.sys.IoError { .. } => return false }
+    out.status == std.sys.Exit.Code { code: 0 }
+}
+/// Opens a named pipe with `flags`, never waiting for the other end.
+priv fn pipe_named(path: str, flags: i32) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    std.os.from_raw(std.os.Libc.open(path, flags | std.os.O_NONBLOCK | std.os.O_CLOEXEC, 0)?)
+}
+/// The number of the failure of such an open, 0 if it went well.
+priv fn pipe_refuses(path: str, flags: i32) -> i32 needs { std.os.Libc, std.sys.Net } {
+    let fd = pipe_named(path, flags) catch { std.os.Errno { code } => return code }
+    std.sys.Net.close_quiet(move fd)
+    0
+}
+/// A pipe without a name: the end to write to and the end to read from.
+priv fn pipe_ends() -> (std.os.Fd, std.os.Fd) needs { PipeSys } {
+    let e = pipe_open()
+    (std.os.from_raw(e.w), std.os.from_raw(e.r))
+}
+/// One write that does not wait on a pipe set to non-blocking: `None` when no room is left.
+priv fn pipe_try_write(fd: std.os.Fd, data: [u8]) -> Option<u64> needs { std.os.Libc } {
+    let n = std.os.Libc.write(fd.borrow().raw_fd(), data) catch { e => { assert e.code == std.os.EAGAIN; return .None } }
+    .Some(n.to_u64())
+}
+/// Writes all of `data`, waiting for room.
+priv fn pipe_write(fd: std.os.Fd, data: [u8]) needs { std.os.Libc, std.sys.Poll } {
+    let at: u64 = 0
+    while at < data.len() {
+        match pipe_try_write(fd, data[at..]) {
+            .Some(n) => { at += n },
+            .None => { assert net_wait(fd.borrow(), .Writable) },
+        }
+    }
+}
+/// Exactly `n` bytes, or what came before the end.
+priv fn pipe_exact(fd: std.os.Fd, n: u64) -> str needs { std.sys.Net, std.sys.Poll } {
+    let buf = std.bytes.Bytes.new()
+    while buf.len() < n {
+        match net_try_read(fd, mut buf, n - buf.len()) {
+            .Some(0) => break,
+            .Some(_) => (),
+            .None => { assert net_wait(fd.borrow(), .Readable) },
+        }
+    }
+    buf.to_str() catch { std.Malformed { .. } => "not text" }
+}
+/// Opens the pipe, writes, and closes it again.
+priv fn pipe_write_and_close(path: str, data: str) needs { std.os.Libc, std.sys.Net, std.sys.Poll } fails { std.os.Errno } {
+    let w = pipe_named(path, std.os.O_WRONLY)?
+    pipe_write(w, data)
+    std.sys.Net.close_quiet(move w)
+}
+/// Whether calls on `fd` fail when they would have to wait.
+priv fn pipe_nonblocking(fd: std.os.Fd) -> bool needs { std.os.Libc } {
+    let flags: i32 = std.os.Libc.fcntl(fd.borrow().raw_fd(), std.os.F_GETFL, 0) catch { std.os.Errno { .. } => { assert false; 0 } }
+    (flags & std.os.O_NONBLOCK) != 0
+}
+/// A task waits for data that is written a moment later. Whether it was still waiting before that, and what it got.
+priv fn pipe_wakes_a_reader(w: std.os.Fd, r: std.os.Fd) -> (bool, str) needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+    let done = Atomic.new<u32>(0)
+    scope {
+        let t = fork {
+            let got = pipe_exact(r, PIPE_DATA.len())
+            done.store(1, std.sync.Ordering.SeqCst)
+            got
+        }
+        let _ = try std.tasks.sleep(std.time.millis(10))
+        let waited = done.load(std.sync.Ordering.SeqCst) == 0
+        pipe_write(w, PIPE_DATA)
+        (waited, t.join_ok())
+    }
+}
+
+test "net_unix_pipe: fifo_simple_send" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let dir = net_dir()?
+        defer net_dir_close(move dir)
+        let path = pipe_name(dir)?
+        let r = pipe_named(path, std.os.O_RDONLY)?
+        defer std.sys.Net.close_quiet(move r)
+        let w = pipe_named(path, std.os.O_WRONLY)?
+        defer std.sys.Net.close_quiet(move w)
+        assert pipe_wakes_a_reader(w, r) == (true, PIPE_DATA)
+    }
+}
+
+test "net_unix_pipe: fifo_simple_send_sender_first" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let dir = net_dir()?
+        defer net_dir_close(move dir)
+        let path = pipe_name(dir)?
+        // Nobody reads yet.
+        assert pipe_refuses(path, std.os.O_WRONLY) == PIPE_ENXIO
+        let w = pipe_named(path, std.os.O_RDWR)?
+        defer std.sys.Net.close_quiet(move w)
+        pipe_write(w, PIPE_DATA)
+        let r = pipe_named(path, std.os.O_RDONLY)?
+        defer std.sys.Net.close_quiet(move r)
+        assert pipe_exact(r, PIPE_DATA.len()) == PIPE_DATA
+    }
+}
+
+/// A reader sees the end when the last writer goes, and data again when another one comes.
+test "net_unix_pipe: fifo_multiple_writes" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let dir = net_dir()?
+        defer net_dir_close(move dir)
+        let path = pipe_name(dir)?
+        let r = pipe_named(path, std.os.O_RDONLY)?
+        defer std.sys.Net.close_quiet(move r)
+        pipe_write_and_close(path, PIPE_DATA)?
+        assert net_wait(r.borrow(), .Readable)
+        assert pipe_exact(r, PIPE_DATA.len()) == PIPE_DATA
+        assert pipe_exact(r, PIPE_DATA.len()) == ""
+        pipe_write_and_close(path, PIPE_DATA)?
+        assert pipe_exact(r, PIPE_DATA.len()) == PIPE_DATA
+    }
+}
+
+/// A reader that also holds the pipe open for writing never sees the end.
+test "net_unix_pipe: fifo_resilient_reader" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let dir = net_dir()?
+        defer net_dir_close(move dir)
+        let path = pipe_name(dir)?
+        let r = pipe_named(path, std.os.O_RDWR)?
+        defer std.sys.Net.close_quiet(move r)
+        pipe_write_and_close(path, PIPE_DATA)?
+        assert net_wait(r.borrow(), .Readable)
+        assert net_state(r.borrow(), std.sys.Interest.of(.Readable)) is .Some(e) && !e.hangup
+        assert pipe_exact(r, PIPE_DATA.len()) == PIPE_DATA
+        assert !net_ready(r.borrow(), .Readable)
+        let w = pipe_named(path, std.os.O_WRONLY)?
+        defer std.sys.Net.close_quiet(move w)
+        assert pipe_wakes_a_reader(w, r) == (true, PIPE_DATA)
+    }
+}
+
+test "net_unix_pipe: from_file" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let dir = net_dir()?
+        defer net_dir_close(move dir)
+        let path = pipe_name(dir)?
+        // The end to read is std's own file, the other one is opened by hand.
+        let r = std.sys.Fs.open(path, .ReadNonBlock)?
+        defer std.sys.Net.close_quiet(move r)
+        let w = pipe_named(path, std.os.O_WRONLY)?
+        defer std.sys.Net.close_quiet(move w)
+        assert pipe_wakes_a_reader(w, r) == (true, PIPE_DATA)
+    }
+}
+
+test "net_unix_pipe: from_file_sets_nonblock" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = net_dir()?
+        defer net_dir_close(move dir)
+        let path = pipe_name(dir)?
+        // With both ends open already, an open that may wait does not.
+        let both = pipe_named(path, std.os.O_RDWR)?
+        defer std.sys.Net.close_quiet(move both)
+        let r = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Net.close_quiet(move r)
+        let w = std.sys.Fs.open(path, .WriteOnly)?
+        defer std.sys.Net.close_quiet(move w)
+        assert !pipe_nonblocking(r) && !pipe_nonblocking(w)
+        net_set_nonblocking(r, true)
+        net_set_nonblocking(w, true)
+        assert pipe_nonblocking(r) && pipe_nonblocking(w)
+    }
+}
+
+/// Writes `parts` over and over until the pipe is full, reads it all, and compares the two.
+priv fn pipe_fill_and_drain(w: std.os.Fd, r: std.os.Fd, parts: [str]) -> bool needs { std.os.Libc, std.sys.Net, std.sys.Poll } {
+    let written = std.bytes.Bytes.new()
+    let full = false
+    while !full {
+        for part in parts {
+            match pipe_try_write(w, part) {
+                .Some(n) => { let b: [u8] = part; written.push_bytes(b[0..n]) },
+                .None => { full = true; break },
+            }
+        }
+    }
+    if written.is_empty() || net_ready(w.borrow(), .Writable) { return false }
+    let read = std.bytes.Bytes.new()
+    while read.len() < written.len() {
+        if !net_wait(r.borrow(), .Readable) { return false }
+        let _ = net_try_read(r, mut read, 65_536)
+    }
+    read.view_of() == written.view_of() && !net_ready(r.borrow(), .Readable) && net_wait(w.borrow(), .Writable)
+}
+/// The same on a new named pipe.
+priv fn pipe_try_calls(parts: [str]) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc, std.sys.Net, std.sys.Poll } fails { std.sys.IoError, std.os.Errno } {
+    let dir = net_dir()?
+    defer net_dir_close(move dir)
+    let path = pipe_name(dir)?
+    let r = pipe_named(path, std.os.O_RDONLY)?
+    defer std.sys.Net.close_quiet(move r)
+    let w = pipe_named(path, std.os.O_WRONLY)?
+    defer std.sys.Net.close_quiet(move w)
+    pipe_fill_and_drain(w, r, parts)
+}
+
+test "net_unix_pipe: try_read_write" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert pipe_try_calls([PIPE_DATA])? }
+}
+
+test "net_unix_pipe: try_read_write_vectored" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert pipe_try_calls(["this is ", "some data ", "to write to the fifo"])? }
+}
+
+/// The buffer grows behind what it holds already.
+test "net_unix_pipe: try_read_buf" {
+    provide { std.sys.Host, std.os.Libc, PipeSys, std.tasks.PoolTasks } {
+        let (w, r) = pipe_ends()
+        net_set_nonblocking(r, true)
+        let buf = net_bytes("kept,")
+        let nothing = net_try_read(r, mut buf, 64)
+        pipe_write(w, PIPE_DATA)
+        let came = net_wait(r.borrow(), .Readable)
+        let got = net_try_read(r, mut buf, 64)
+        std.sys.Net.close_quiet(move w)
+        std.sys.Net.close_quiet(move r)
+        assert nothing is .None && came && got == .Some(PIPE_DATA.len())
+        assert buf.to_str()? == "kept,$PIPE_DATA"
+    }
+}
+
+test "net_unix_pipe: anon_pipe_simple_send" {
+    provide { std.sys.Host, std.os.Libc, PipeSys, std.tasks.PoolTasks } {
+        let (w, r) = pipe_ends()
+        // This end may wait: the read itself parks the task.
+        let (waited, got) = pipe_wakes_a_reader(w, r)
+        std.sys.Net.close_quiet(move w)
+        std.sys.Net.close_quiet(move r)
+        assert waited && got == PIPE_DATA
+    }
+}
+
+test "net_unix_pipe: anon_pipe_spawn_echo" {
+    provide { std.sys.Host, std.os.Libc, PipeSys, std.tasks.PoolTasks } {
+        let us = std.sys.Fs.read_link("/proc/self")?
+        let (w, r) = pipe_ends()
+        let line = "printf %s '$PIPE_DATA' > /proc/$us/fd/${w.borrow().raw_fd()}"
+        let (went, got) = all { pipe_shell(line), pipe_exact(r, PIPE_DATA.len()) }
+        std.sys.Net.close_quiet(move w)
+        let end = net_recv(r, mut std.bytes.Bytes.new(), 16)
+        std.sys.Net.close_quiet(move r)
+        assert went && got == PIPE_DATA
+        assert end == 0
+    }
+}
+
+test "net_unix_pipe: anon_pipe_from_owned_fd" {
+    provide { std.sys.Host, std.os.Libc, PipeSys, std.tasks.PoolTasks } {
+        let (w, r) = pipe_ends()
+        net_set_nonblocking(w, true)
+        net_set_nonblocking(r, true)
+        pipe_write(w, PIPE_DATA)
+        let got = pipe_exact(r, PIPE_DATA.len())
+        std.sys.Net.close_quiet(move w)
+        std.sys.Net.close_quiet(move r)
+        assert got == PIPE_DATA
+    }
+}
+
+/// Whether both ends of a pipe say `on` after they were set to it, coming from the other state.
+priv fn pipe_ends_set_to(on: bool) -> bool needs { std.os.Libc, std.sys.Net, PipeSys } {
+    let (w, r) = pipe_ends()
+    net_set_nonblocking(w, !on)
+    net_set_nonblocking(r, !on)
+    let before = pipe_nonblocking(w) != on && pipe_nonblocking(r) != on
+    net_set_nonblocking(w, on)
+    net_set_nonblocking(r, on)
+    let after = pipe_nonblocking(w) == on && pipe_nonblocking(r) == on
+    std.sys.Net.close_quiet(move w)
+    std.sys.Net.close_quiet(move r)
+    before && after
+}
+
+test "net_unix_pipe: anon_pipe_into_nonblocking_fd" {
+    provide { std.sys.Host, std.os.Libc, PipeSys } { assert pipe_ends_set_to(true) }
+}
+
+test "net_unix_pipe: anon_pipe_into_blocking_fd" {
+    provide { std.sys.Host, std.os.Libc, PipeSys } { assert pipe_ends_set_to(false) }
+}
+
+/// A read with room for both packets gets one, and the next read must not wait for an event that has passed.
+test "net_unix_pipe: read_every_packet_of_a_packet_mode_pipe" {
+    provide { std.sys.Host, std.os.Libc, PipeSys, std.tasks.PoolTasks } {
+        let (w, r) = pipe_ends()
+        let raw = w.borrow().raw_fd()
+        let set = try {
+            let flags = std.os.Libc.fcntl(raw, std.os.F_GETFL, 0)?
+            std.os.Libc.fcntl(raw, std.os.F_SETFL, flags | PIPE_O_DIRECT)?
+        }
+        let good: u64 = 0
+        let packets: Vec<std.bytes.Bytes> = []
+        for packet in 0u64..2 {
+            let b = std.bytes.Bytes.new()
+            for _ in 0..4096 { b.push_byte(packet.to_u8()) }
+            if pipe_try_write(w, b.view_of()) == .Some(4096) { good += 1 }
+            packets.push(move b)
+        }
+        for i in 0u64..2 {
+            let buf = std.bytes.Bytes.new()
+            if net_wait(r.borrow(), .Readable) && net_recv(r, mut buf, 65_536) == 4096 && buf.view_of() == packets[i].view_of() { good += 1 }
+        }
+        std.sys.Net.close_quiet(move w)
+        std.sys.Net.close_quiet(move r)
+        assert set is .Ok
+        assert good == 4
+    }
+}
+
+test "net_unix_pipe: shutdown_closes_pipe" {
+    provide { std.sys.Host, std.os.Libc, PipeSys, std.tasks.PoolTasks } {
+        let (w, r) = pipe_ends()
+        let got = scope {
+            let t = fork { pipe_exact(r, 1000) }
+            pipe_write(w, "hi")
+            std.sys.Net.close_quiet(move w)
+            t.join_ok()
+        }
+        std.sys.Net.close_quiet(move r)
+        assert got == "hi"
+    }
+}

@@ -1,0 +1,23 @@
+/// Translated from tests/macros_rename_test.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 3 tests: 1 translated, 2 dropped. The file checks the `crate = "..."` argument of Tokio's attribute
+/// macros. Blood has no attribute that starts a runtime, and a package is always named by its own name.
+///
+/// Dropped:
+/// - crate_rename_test, crate_path_test: they give the attribute another name for the package. Their body is the same
+///   call as in the test below.
+namespace myaku_tokio_tests
+
+priv fn rename_compute() -> u64 needs { std.tasks.Tasks } {
+    scope {
+        let join = fork { 1u64 }
+        join.join_ok()
+    }
+}
+
+// macros_rename_test.rs: crate_rename_main. There `#[tokio::main]` starts the runtime inside a function
+// that is not `main`. Here only `main` and a test can pick a task layer, so the test does.
+test "macros_rename_test: crate_rename_main" {
+    let got = provide { std.tasks.PoolTasks } { rename_compute() }
+    assert got == 1
+}

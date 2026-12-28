@@ -643,6 +643,7 @@ test "par_map traps cleanly without forging Vec<str> when a custom Tasks layer d
 
 priv fn std_fixture_skip_root_dir(name: str) -> bool {
     name == "compress" || name == "cli" || name == "ws" || name == "perf" || name == "sim" || name == "url" || name == "bigint" || name == "hot"
+        || name == "extras" // fork:fiber: nothing in std uses it, and it names files that are left out here
 }
 
 priv fn std_fixture_skip_root_file(name: str) -> bool {
@@ -885,6 +886,11 @@ test "parallel maps and mutable chunks borrow a frozen record only until join" {
     }
 }
 
+/// Whether the unknown name `name` was refused in `file`. A name that exists and is private is told so.
+priv fn hidden_name_refused(why: str, name: str, file: str) -> bool {
+    why.contains("unbound_name: $name ($file)") || why.contains("unbound_name: `$name` is private to ") // fork:fiber
+}
+
 test "external packages can map and cancel but cannot name task internals or test hooks" {
     provide { std.os.Libc, std.sys.ProcSys, std.sys.SystemFs, std.sys.SystemProcess } {
         let compiler = provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_WS_TEST_COMPILER") } ?? ""
@@ -941,11 +947,11 @@ test "external packages can map and cancel but cannot name task internals or tes
             assert !(rejected.status is .Code(0))
             let why = "${rejected.stdout}${rejected.stderr}"
             for name in types {
-                assert why.contains("unbound_name: std.$ns.$name (client/bad.blood)")
+                assert hidden_name_refused(why, "std.$ns.$name", "client/bad.blood") // fork:fiber
                 assert why.contains("fn raw_$name(")
             }
             for (name, _) in calls {
-                assert why.contains("unbound_name: std.$ns.$name (client/bad.blood)")
+                assert hidden_name_refused(why, "std.$ns.$name", "client/bad.blood") // fork:fiber
                 assert why.contains("fn raw_$name(")
             }
         }
@@ -2478,7 +2484,7 @@ test "R4: exported callback-capturing fork, det nested raw forks, race, par_map,
 priv fn hub_waiters_are(hub_a: u64, want: Vec<u64>) -> bool {
     let ha = cancel_hub_addrs(hub_a)
     loop (cur: u64 = std.rt.atomic_load_at<u64>(ha.waiters_a, std.sync.Ordering.Acquire), prev: u64 = 0u64, i: u64 = 0u64) {
-        if cur == 0u64 { break i == want.len() }
+        if cur == 0u64 { break i == want.len() && cancel_lists_empty(hub_a) } // fork:fiber
         if i >= want.len() || want[i] != cur { break false }
         let wn = cancel_wait_node_addrs(cur)
         if std.rt.atomic_load_at<u64>(wn.prev_a, std.sync.Ordering.Relaxed) != prev { break false }
@@ -4104,6 +4110,48 @@ test "R5 P1-6: custom wrapper hiding TLS_PENDING_BOX beside unwrapped PoolTasks/
     assert std.rt.task_tls_read(std.rt.TLS_UNWIND_BOX_HEAD) == 0u64
 }
 
+// fork:fiber
+/// Computes for 20 ms, so that the scope's owner waits first.
+priv fn slow_child() {
+    let end = std.rt.monotonic_ns() + 20_000_000u64
+    while std.rt.monotonic_ns() < end { }
+}
+
+/// The end of a scope hears of a child that a layer sent to a thread and that nobody joins. The owner may be a cheap
+/// task, which sleeps on the scope's live word and not in the pool. With one core the pool has no thread of its own, and
+/// a pool job runs only on a thread that waits in the pool: nothing to test there.
+test "a scope ends after a child on another layer's thread that nobody joins" {
+    if std.os.target() is .Wasm { return () }
+    if std.rt.pool_width() < 2 { return () }
+    provide { Tasks = PoolTasks } {
+        for i in 0u64..6u64 {
+            let frame = Tasks.scope_enter(make_cancel_token(0u64, 0u64), std.Option<u64>.None)
+            // On threads the pool's waits and those of the helper threads do not know each other.
+            if i % 2u64 == 0u64 || !std.rt.fiber_gate() { provide { Tasks = WrapPoolTasks } { task_forget(Tasks.fork(frame, || -> () { slow_child() })) } }
+            else { provide { Tasks = WrapOffPoolTasks } { task_forget(Tasks.fork(frame, || -> () { slow_child() })) } }
+            Tasks.scope_exit(frame)
+        }
+    }
+}
+
+/// The same for a fork that waits for a free slot.
+test "a fork past the limit hears of a child on another layer's thread" {
+    if std.os.target() is .Wasm { return () }
+    if std.rt.pool_width() < 2 { return () }
+    let ran: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    provide { Tasks = PoolTasks } {
+        for i in 0u64..4u64 {
+            let frame = Tasks.scope_enter(make_cancel_token(0u64, 0u64), .Some(1u64))
+            // On threads the pool's waits and those of the helper threads do not know each other.
+            if i % 2u64 == 0u64 || !std.rt.fiber_gate() { provide { Tasks = WrapPoolTasks } { task_forget(Tasks.fork(frame, || -> () { slow_child() })) } }
+            else { provide { Tasks = WrapOffPoolTasks } { task_forget(Tasks.fork(frame, || -> () { slow_child() })) } }
+            task_forget(Tasks.fork(frame, || -> () { let _ = ran.fetch_add(1u64, std.sync.Ordering.Relaxed) }))
+            Tasks.scope_exit(frame)
+        }
+    }
+    assert ran.load(std.sync.Ordering.Relaxed) == 4u64
+}
+
 test "R5 P1-5: par_map and par_map_dynamic trap cleanly under HalfDropTasks and DropTasks inside tracked export" {
     if std.os.target() is .Wasm { return () }
     let items: Vec<u64> = []
@@ -4824,11 +4872,26 @@ test "scope_cancelled and scope_watches stay pure without Tasks or fibers" {
     assert !scope_watches(live)
 }
 
+/// Waiters of the hub at `hub_a`: on its own list and on the lists for stackful tasks. (fork:fiber)
 priv fn hub_waiter_count(hub_a: u64) -> u64 {
     let ha = cancel_hub_addrs(hub_a)
     std.rt.mutex_lock_at(ha.lock_a, ha.owner_a)
     defer std.rt.mutex_unlock_at(ha.lock_a, ha.owner_a)
-    loop (cur: u64 = std.rt.atomic_load_at<u64>(ha.waiters_a, std.sync.Ordering.Relaxed), n: u64 = 0u64) {
+    let n = hub_chain_count(ha.waiters_a) // fork:fiber
+    if std.perf.steps() == 0u64 { // fork:fiber
+        for i in 0u64..CANCEL_LISTS { // fork:fiber
+            let list_a = cancel_list_at(hub_a, i) // fork:fiber
+            std.rt.mutex_lock_raw(list_a) // fork:fiber
+            n += hub_chain_count(list_a + CANCEL_LIST_HEAD) // fork:fiber
+            std.rt.mutex_unlock_raw(list_a) // fork:fiber
+        } // fork:fiber
+    } // fork:fiber
+    n // fork:fiber
+}
+
+/// Nodes from the head at `head_a` on. Its lock is held.
+priv fn hub_chain_count(head_a: u64) -> u64 { // fork:fiber
+    loop (cur: u64 = std.rt.atomic_load_at<u64>(head_a, std.sync.Ordering.Relaxed), n: u64 = 0u64) { // fork:fiber
         if cur == 0u64 || n >= 1024u64 { break n }
         let next = std.rt.atomic_load_at<u64>(cancel_wait_node_addrs(cur).next_a, std.sync.Ordering.Relaxed)
         continue(next, n + 1u64)

@@ -1,0 +1,119 @@
+/// A scripted byte stream for tests: it hands out the bytes it was told to and checks the bytes it is
+/// given. Tokio's io tests use `tokio_test::io::Builder` for the same job.
+///
+/// ```blood
+/// fn ping_script() -> myaku.testkit.Script {
+///     let s = myaku.testkit.Script.new()
+///     s.read(b"ping")
+///     s.write(b"pong")
+///     s
+/// }
+/// ```
+namespace myaku.testkit
+
+/// The scripted stream was used in a way its script does not have, or the script told it to fail.
+@derive(std.Eq, std.Show, Copy) pub struct Broken {}
+
+/// A list of steps, and the stream that plays them in order.
+///
+/// ```blood
+/// fn play(mut s: myaku.testkit.Script) -> bool needs { std.tasks.Tasks } fails { myaku.testkit.Broken, std.tasks.Cancelled } {
+///     s.wait(std.time.millis(1))
+///     s.fail()
+///     let buf = std.bytes.Bytes.new()
+///     let _ = s.play_read(mut buf, 64)?
+///     s.play_write(b"pong")?
+///     s.is_done()
+/// }
+/// ```
+pub struct Script {
+    priv steps: Vec<ScriptStep>,
+    /// The step that is next.
+    priv at: u64,
+    /// How much of a `Read` or `Write` step was played.
+    priv done: u64,
+}
+
+priv enum ScriptStep { Read(Vec<u8>), Write(Vec<u8>), Wait(std.time.Duration), Fail }
+
+/// What to do about the next step. Decided first and done second, because a sleep in the middle of a look at the
+/// list would hold on to the list.
+@derive(Copy) priv enum ScriptTurn { Sleep(std.time.Duration), Refuse, Over }
+
+priv fn script_next(mut s: Script) {
+    s.at += 1
+    s.done = 0
+}
+
+/// Plays `Wait` and `Fail` steps up to the first step that moves bytes. `false` at the end of the script.
+priv fn script_ready(mut s: Script) -> bool needs { std.tasks.Tasks } fails { Broken, std.tasks.Cancelled } {
+    while s.at < s.steps.len() {
+        let turn = match s.steps[s.at] {
+            .Wait(d) => ScriptTurn.Sleep(d),
+            .Fail => ScriptTurn.Refuse,
+            _ => ScriptTurn.Over,
+        }
+        match turn {
+            // The step stays if the sleep is cancelled.
+            .Sleep(d) => { std.tasks.sleep(d)?; script_next(mut s) },
+            .Refuse => { script_next(mut s); fail Broken {} },
+            _ => return true,
+        }
+    }
+    false
+}
+
+/// An empty script: the first read returns 0, and any write fails.
+pub fn Script.new() -> Script { Script { steps: [], at: 0, done: 0 } }
+/// Next, a read returns these bytes, in pieces if the reader asks for fewer. No bytes means that one read
+/// returns 0, the end of the stream, and the script goes on after it.
+pub fn Script.read(mut s: Script, data: [u8]) { s.steps.push(ScriptStep.Read(data.to_vec())) }
+/// Next, exactly these bytes must be written, in any number of writes.
+pub fn Script.write(mut s: Script, data: [u8]) { if data.len() > 0 { s.steps.push(ScriptStep.Write(data.to_vec())) } }
+/// Next, whoever reads or writes waits for `d`.
+pub fn Script.wait(mut s: Script, d: std.time.Duration) { s.steps.push(ScriptStep.Wait(d)) }
+/// Next, the read or write fails [[Broken]].
+pub fn Script.fail(mut s: Script) { s.steps.push(ScriptStep.Fail) }
+/// Plays a read: appends up to `max` bytes to `buf` and returns how many, 0 at the end of the script. It
+/// fails [[Broken]] if the script wants a write next. Tokio's mock waits there for another task to write; a
+/// script has one owner, so nobody could. As every wait it gives turns, and fails in a cancelled scope without
+/// playing anything.
+pub fn Script.play_read(mut s: Script, mut buf: std.bytes.Bytes, max: u64) -> u64 needs { std.tasks.Tasks } fails { Broken, std.tasks.Cancelled } {
+    std.tasks.checkpoint()?
+    if max == 0 || !script_ready(mut s)? { return 0 }
+    let from = s.done
+    let (n, last) = match s.steps[s.at] {
+        .Read(data) => {
+            let left = data.len() - from
+            let n = if left < max { left } else { max }
+            buf.push_bytes(data[from..from + n])
+            (n, n == left)
+        },
+        _ => fail Broken {},
+    }
+    if last { script_next(mut s) } else { s.done += n }
+    n
+}
+/// Plays a write. Fails [[Broken]] at the first byte the script does not have there. In a scope that is cancelled
+/// already it plays nothing.
+pub fn Script.play_write(mut s: Script, data: [u8]) needs { std.tasks.Tasks } fails { Broken, std.tasks.Cancelled } {
+    std.tasks.checkpoint()?
+    let at: u64 = 0
+    while at < data.len() {
+        if !script_ready(mut s)? { fail Broken {} }
+        let from = s.done
+        let (n, last) = match s.steps[s.at] {
+            .Write(want) => {
+                let left = want.len() - from
+                let n = if left < data.len() - at { left } else { data.len() - at }
+                if want[from..from + n] != data[at..at + n] { fail Broken {} }
+                (n, n == left)
+            },
+            _ => fail Broken {},
+        }
+        if last { script_next(mut s) } else { s.done += n }
+        at += n
+    }
+}
+/// Whether every step was played. Check it at the end of a test.
+pub fn Script.is_done(s: Script) -> bool { s.at == s.steps.len() }

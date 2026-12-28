@@ -1,0 +1,497 @@
+/// Started tasks that an idle scheduler takes from a busy one. The first tests use the ring alone, on pages made here and
+/// from plain threads. The others need `BLOOD_FIBER_STEAL=1` and several schedulers, and say nothing without: the last
+/// ones hold only then or only otherwise.
+namespace std.rt
+
+/// Whether started tasks are stolen among `n` schedulers or more.
+priv fn steal_among(n: u64) -> bool { fiber_supported() && provide { std.tasks.Tasks = std.tasks.FiberTasks } { scope { fiber_steals() && fiber_workers() >= n } } }
+
+/// Tasks to join together.
+priv fn steal_tasks() -> Vec<std.tasks.Task<(), std.tasks.NoError>> { Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>() }
+priv fn steal_join(move ts: Vec<std.tasks.Task<(), std.tasks.NoError>>) needs { std.tasks.Tasks } { ts.drain_with { move t => t.join_ok() } }
+
+// ---- The ring ----------------------------------------------------------------------------------
+
+/// A scheduler's page with a ring, which no thread runs, for a queue with others.
+priv fn steal_page() -> u64 {
+    let s = fiber_map(FS_BYTES)
+    assert s != 0
+    fb_set(s, FS_MANY, 1)
+    fb_set(s, FS_RING, fiber_map(FIBER_RING_PLACES * 16))
+    s
+}
+
+/// `n` blocks of tasks that never started, one after another. Their word `FB_CODE` counts how often one was taken.
+priv fn steal_blocks(n: u64) -> u64 { let at = fiber_map(n * FIBER_BLOCK); assert at != 0; at }
+
+/// Counts that `f` was taken.
+@overflow(wrap)
+priv fn steal_mark(f: u64) { let _ = atomic_fetch_add_at<u64>(f + FB_CODE, 1, std.sync.Ordering.SeqCst) }
+
+@overflow(wrap)
+priv fn steal_once(blocks: u64, n: u64) -> bool {
+    for i in 0..n { if rt_atomic_load_u64(blocks + i * FIBER_BLOCK, FB_CODE) != 1 { return false } }
+    true
+}
+
+test "a ring gives its tasks in order, and those that find it full wait behind them" {
+    if !fiber_supported() { return }
+    let s = steal_page()
+    let n = FIBER_RING_PLACES * 2 + 10
+    let blocks = steal_blocks(n)
+    for i in 0..n { fiber_ring_push(s, blocks + i * FIBER_BLOCK) }
+    assert fiber_ring_len(s) == FIBER_RING_PLACES
+    assert fiber_queue_len(s + FS_WOKEN) == FIBER_RING_PLACES + 10
+    for i in 0..n {
+        // As at each turn.
+        if fiber_inbox_waiting(s) { fiber_inbox_drain(s) }
+        assert fiber_ring_pop(s) == blocks + i * FIBER_BLOCK
+    }
+    assert fiber_ring_pop(s) == 0 && !fiber_shared_any(s)
+}
+
+test "300 tasks that yield all get turns, those that found the ring full too" {
+    if !fiber_supported() { return }
+    let s = steal_page()
+    let blocks = steal_blocks(300)
+    for i in 0..300 { fiber_ring_push(s, blocks + i * FIBER_BLOCK) }
+    let cur = fiber_ring_pop(s)
+    for _ in 0..3_000 {
+        steal_mark(cur)
+        // As at each turn: the one that ran is queued, then the inbox is drained, then the next is taken.
+        fiber_ring_push(s, cur)
+        if fiber_inbox_waiting(s) { fiber_inbox_drain(s) }
+        cur = fiber_ring_pop(s)
+        assert cur != 0
+    }
+    // 3,000 turns are 10 for each.
+    for i in 0..300 { assert rt_atomic_load_u64(blocks + i * FIBER_BLOCK, FB_CODE) == 10 }
+}
+
+test "a thief takes half of a ring, and only the front that is of its tree" {
+    if !fiber_supported() { return }
+    let v = steal_page()
+    let s = steal_page()
+    let blocks = steal_blocks(9)
+    for i in 0..9 {
+        let f = blocks + i * FIBER_BLOCK
+        fb_set(f, FB_TREE, if i < 2 || i == 6 { s } else { v })
+        fiber_ring_push(v, f)
+    }
+    // Five would be half.
+    assert fiber_ring_grab(s, v, s)
+    assert fiber_ring_len(s) == 2 && fiber_ring_len(v) == 7
+    assert !fiber_ring_grab(s, v, s)
+    assert fiber_ring_tree(v) == v
+    assert fiber_ring_pop(s) == blocks && fiber_ring_pop(s) == blocks + FIBER_BLOCK
+    assert fiber_ring_grab(s, v, 0)
+    assert fiber_ring_len(s) == 4 && fiber_ring_len(v) == 3
+}
+
+/// Steals from `v` to a ring of its own until `left` is 0, and marks what it gets.
+@overflow(wrap)
+priv fn steal_thief(v: u64, left: std.sync.Atomic<u64>) {
+    let s = steal_page()
+    while left.load(std.sync.Ordering.SeqCst) != 0 {
+        let _ = fiber_ring_grab(s, v, 0)
+        loop {
+            let f = fiber_ring_pop(s)
+            if f == 0 { break }
+            steal_mark(f)
+            let _ = left.fetch_sub(1, std.sync.Ordering.SeqCst)
+        }
+    }
+}
+
+/// One owner that adds `n` tasks and takes some itself, against three thieves on threads of their own.
+@overflow(wrap)
+priv fn steal_storm(n: u64, burst: u64) {
+    let v = steal_page()
+    let blocks = steal_blocks(n)
+    let left = std.sync.Atomic.new(n)
+    provide { std.tasks.Tasks = OffPoolTasks } {
+        scope {
+            let ts = steal_tasks()
+            for _ in 0..3 { ts.push_linear(fork { steal_thief(v, left) }) }
+            for i in 0..n {
+                fiber_ring_push(v, blocks + i * FIBER_BLOCK)
+                if fiber_inbox_waiting(v) { fiber_inbox_drain(v) }
+                if i % burst != 0 { continue }
+                for _ in 0..(burst / 2) {
+                    let f = fiber_ring_pop(v)
+                    if f == 0 { break }
+                    steal_mark(f)
+                    let _ = left.fetch_sub(1, std.sync.Ordering.SeqCst)
+                }
+            }
+            while left.load(std.sync.Ordering.SeqCst) != 0 {
+                if fiber_inbox_waiting(v) { fiber_inbox_drain(v) }
+                let f = fiber_ring_pop(v)
+                if f == 0 { continue }
+                steal_mark(f)
+                let _ = left.fetch_sub(1, std.sync.Ordering.SeqCst)
+            }
+            steal_join(move ts)
+        }
+    }
+    assert steal_once(blocks, n)
+    let _ = provide { FiberStackSys } { FiberStackSys.munmap(blocks, n * FIBER_BLOCK) }
+}
+
+test "of 200,000 tasks in a nearly empty ring, three thieves and the owner take each one once" {
+    if fiber_supported() { steal_storm(200_000, 2) }
+}
+
+test "of 200,000 tasks in a ring that runs over, three thieves and the owner take each one once" {
+    if fiber_supported() { steal_storm(200_000, 1_000) }
+}
+
+// ---- Schedulers --------------------------------------------------------------------------------
+
+/// Computes for `ms`, without a wait.
+priv fn steal_compute(ms: u64) {
+    let end = monotonic_ns() + ms * 1_000_000
+    while monotonic_ns() < end {}
+}
+
+/// Starts `n` tasks that all wait at one gate, opens it, and has each compute `ms`. Answers how long that took in ms.
+priv fn steal_gate(n: u64, ms: u64) -> u64 needs { std.tasks.Tasks } {
+    let here = std.sync.Atomic.new(0u64)
+    let gate = std.sync.Atomic.new(0u32)
+    let start: u64 = 0
+    scope {
+        let ts = steal_tasks()
+        for _ in 0..n {
+            ts.push_linear(fork {
+                let _ = here.fetch_add(1, std.sync.Ordering.SeqCst)
+                while gate.load(std.sync.Ordering.SeqCst) == 0 { park_u32(atomic_addr<u32>(gate), 0) }
+                steal_compute(ms)
+            })
+        }
+        while here.load(std.sync.Ordering.SeqCst) != n { let _ = try std.tasks.sleep(std.time.millis(1)) }
+        start = monotonic_ns()
+        gate.store(1, std.sync.Ordering.SeqCst)
+        wake_all_u32(atomic_addr<u32>(gate))
+        steal_join(move ts)
+    }
+    (monotonic_ns() - start) / 1_000_000
+}
+
+test "8 started tasks that compute 300 ms each end within 900 ms on 4 schedulers" {
+    if !steal_among(4) { return }
+    provide { std.tasks.Tasks = std.tasks.FiberTasks } { assert steal_gate(8, 300) <= 900 }
+}
+
+/// How late a 10 ms sleep ends, in ms, that began before 3 neighbours compute.
+priv fn steal_sleep_beside(ms: u64) -> u64 needs { std.tasks.Tasks } {
+    scope {
+        let sleeper = fork {
+            let from = monotonic_ns()
+            let _ = try std.tasks.sleep(std.time.millis(10))
+            (monotonic_ns() - from) / 1_000_000
+        }
+        std.tasks.fiber_yield()
+        let ts = steal_tasks()
+        for _ in 0..3 { ts.push_linear(fork { steal_compute(ms) }) }
+        let late = sleeper.join_ok()
+        steal_join(move ts)
+        late
+    }
+}
+
+test "a 10 ms sleep beside 3 tasks that compute ends within 50 ms on 4 schedulers" {
+    if !steal_among(4) { return }
+    provide { std.tasks.Tasks = std.tasks.FiberTasks } {
+        // Four rounds of at most 15: where the process may use 4 cores and other tests compute too, the kernel stops all of it
+        // for up to 90 ms now and then. A sleep that waits for its neighbours takes 200 ms, and none may.
+        let good: u64 = 0
+        for _ in 0..15 {
+            let ms = steal_sleep_beside(200)
+            assert ms <= 150
+            if ms <= 50 { good += 1 }
+            if good == 4 { break }
+        }
+        assert good == 4
+    }
+}
+
+test "a sleep beside 3 tasks that compute does not wait for them, after a time when all schedulers slept" {
+    if !steal_among(4) { return }
+    provide { std.tasks.Tasks = std.tasks.FiberTasks } {
+        scope {
+            // Its timer is the only one while the others sleep, and far away: the wake comes from a helper thread. A
+            // scheduler that was on call for it was on call for nothing else, and the sleep waited for its neighbours.
+            let far = fork { let _ = try std.tasks.sleep(std.time.seconds(60)) }
+            let stuck: u64 = 0
+            for _ in 0..24 {
+                std.tasks.blocking() { steal_compute(3) }
+                if steal_sleep_beside(200) > 150 { stuck += 1 }
+            }
+            far.cancel()
+            assert stuck == 0
+        }
+    }
+}
+
+/// How many of 20 deadlines of 50 ms end after more than 150 ms while 3 neighbours of their tasks compute.
+priv fn steal_deadlines_beside(ms: u64) -> u64 needs { std.tasks.Tasks } {
+    let late = std.sync.Atomic.new(0u64)
+    scope {
+        let ts = steal_tasks()
+        for _ in 0..20 {
+            ts.push_linear(fork {
+                let from = monotonic_ns()
+                let _ = std.tasks.with_deadline<()>(from + 50_000_000) { let _ = try std.tasks.sleep(std.time.seconds(5)) }
+                if monotonic_ns() - from > 150_000_000 { let _ = late.fetch_add(1, std.sync.Ordering.SeqCst) }
+            })
+        }
+        let _ = try std.tasks.sleep(std.time.millis(20))
+        for _ in 0..3 { ts.push_linear(fork { steal_compute(ms) }) }
+        steal_join(move ts)
+    }
+    late.load(std.sync.Ordering.SeqCst)
+}
+
+test "deadlines of 50 ms beside 3 tasks that compute end within 150 ms on 4 schedulers" {
+    if !steal_among(4) { return }
+    provide { std.tasks.Tasks = std.tasks.FiberTasks } {
+        let late: u64 = 0
+        for _ in 0..5 { if steal_deadlines_beside(400) != 0 { late += 1 } }
+        assert late <= 1
+    }
+}
+
+/// Sets a deadline of 10 ms and computes 200 ms from `lead` ns before it on. Answers after how many ns that ended the sleep of
+/// a task beside it.
+///
+/// A function of its own (RT-fk-steal-a-03): a scope takes the one written around it for its parent, not the deadline's.
+priv fn steal_late_cancel(lead: u64) -> u64 needs { std.tasks.Tasks } {
+    let took = std.sync.Atomic.new(0u64)
+    let from = monotonic_ns()
+    let _ = std.tasks.with_deadline<()>(from + 10_000_000) {
+        scope {
+            let beside = fork {
+                let _ = try std.tasks.sleep(std.time.seconds(1))
+                took.store(monotonic_ns() - from, std.sync.Ordering.SeqCst)
+            }
+            // Where one look at the heap finds this sleep over and the deadline due, this task has the first turn.
+            let _ = try std.tasks.sleep(std.time.nanos((from + 10_000_000 - lead).saturating_sub(monotonic_ns())))
+            steal_compute(200)
+            beside.join_ok()
+        }
+    }
+    took.load(std.sync.Ordering.SeqCst)
+}
+
+test "a deadline cancels a sleeper although the task that set it computes from just before on" {
+    if !steal_among(4) { return }
+    provide { std.tasks.Tasks = std.tasks.FiberTasks } {
+        let stuck: u64 = 0
+        // Without a scope a second thread would watch the time.
+        scope { for i in 1..=10u64 { if steal_late_cancel(i * 10_000) > 150_000_000 { stuck += 1 } } }
+        // One of 10 may be the fault of a busy machine.
+        assert stuck <= 1
+    }
+}
+
+// ---- Two threads, each with a scope open -------------------------------------------------------
+// The scheduler of a thread takes only what belongs to its own scope. Where it is the one on call it has to call another for
+// the rest.
+
+/// Runs `one` and `two` on an OS thread each, both with cheap tasks.
+priv fn steal_two_threads(late: std.sync.Atomic<u64>, one: fn(std.sync.Atomic<u64>) -> (), two: fn(std.sync.Atomic<u64>) -> ()) {
+    provide { std.tasks.Tasks = OffPoolTasks } {
+        scope {
+            let a = fork { one(late) }
+            let b = fork { two(late) }
+            a.join_ok()
+            b.join_ok()
+        }
+    }
+}
+
+/// How many ns after it was set a deadline of 60 ms ended the sleep of a task, beside one that computes from 2 ms on.
+///
+/// A function of its own, as [[steal_late_cancel]] is.
+priv fn steal_cancel_beside() -> u64 needs { std.tasks.Tasks } {
+    let took = std.sync.Atomic.new(0u64)
+    let from = monotonic_ns()
+    let _ = std.tasks.with_deadline<()>(from + 60_000_000) {
+        scope {
+            let beside = fork {
+                let _ = try std.tasks.sleep(std.time.seconds(1))
+                took.store(monotonic_ns() - from, std.sync.Ordering.SeqCst)
+            }
+            let _ = try std.tasks.sleep(std.time.millis(2))
+            steal_compute(300)
+            beside.join_ok()
+        }
+    }
+    took.load(std.sync.Ordering.SeqCst)
+}
+
+/// All schedulers compute, then all but the one that has the deadline come to rest while the other thread's is on call.
+priv fn steal_deadline_thread(late: std.sync.Atomic<u64>) {
+    provide { std.tasks.Tasks = std.tasks.FiberTasks } {
+        scope {
+            let ts = steal_tasks()
+            ts.push_linear(fork { if steal_cancel_beside() > 200_000_000 { let _ = late.fetch_add(1, std.sync.Ordering.SeqCst) } })
+            let _ = try std.tasks.sleep(std.time.millis(4))
+            for _ in 0..3 { ts.push_linear(fork { steal_compute(36) }) }
+            steal_join(move ts)
+        }
+    }
+}
+
+/// Falls asleep at 20 ms, while the others compute.
+priv fn steal_sleepy_thread(late: std.sync.Atomic<u64>) {
+    provide { std.tasks.Tasks = std.tasks.FiberTasks } {
+        scope {
+            let _ = try std.tasks.sleep(std.time.millis(20))
+            let _ = try std.tasks.sleep(std.time.millis(350))
+        }
+    }
+}
+
+test "a deadline does not wait for a task that computes while the scheduler on call is of another thread" {
+    if !steal_among(4) { return }
+    let late = std.sync.Atomic.new(0u64)
+    for _ in 0..12 { steal_two_threads(late, steal_deadline_thread, steal_sleepy_thread) }
+    // One may be the fault of a busy machine.
+    assert late.load(std.sync.Ordering.SeqCst) <= 1
+}
+
+/// Has every worker compute from 20 ms on, and its own thread too.
+priv fn steal_busy_thread(late: std.sync.Atomic<u64>) {
+    provide { std.tasks.Tasks = std.tasks.FiberTasks } {
+        scope {
+            let ts = steal_tasks()
+            let _ = try std.tasks.sleep(std.time.millis(20))
+            for _ in 0..3 { ts.push_linear(fork { steal_compute(300) }) }
+            // The workers take them meanwhile. Then this scheduler is on call for a moment, and then nobody is.
+            steal_compute(5)
+            let _ = try std.tasks.sleep(std.time.millis(10))
+            steal_compute(260)
+            steal_join(move ts)
+        }
+    }
+}
+
+/// Its task sleeps under a worker until 60 ms, and its thread waits for that task.
+priv fn steal_waiting_thread(late: std.sync.Atomic<u64>) {
+    provide { std.tasks.Tasks = std.tasks.FiberTasks } {
+        scope {
+            let from = monotonic_ns()
+            let t = fork {
+                let _ = try std.tasks.sleep(std.time.millis(60))
+                if monotonic_ns() - from > 160_000_000 { let _ = late.fetch_add(1, std.sync.Ordering.SeqCst) }
+            }
+            // Long enough for a worker to take it.
+            steal_compute(5)
+            t.join_ok()
+        }
+    }
+}
+
+test "a sleep in one thread's scope does not wait while all workers and another thread compute" {
+    if !steal_among(4) { return }
+    let late = std.sync.Atomic.new(0u64)
+    for _ in 0..12 { steal_two_threads(late, steal_busy_thread, steal_waiting_thread) }
+    assert late.load(std.sync.Ordering.SeqCst) <= 1
+}
+
+test "a task that spins until a neighbour it woke has run does not wait for ever" {
+    if !steal_among(2) { return }
+    provide { std.tasks.Tasks = std.tasks.FiberTasks } {
+        for _ in 0..50 {
+            let turn = std.sync.Atomic.new(0u32)
+            scope {
+                let other = fork {
+                    while turn.load(std.sync.Ordering.SeqCst) == 0 { park_u32(atomic_addr<u32>(turn), 0) }
+                    turn.store(2, std.sync.Ordering.SeqCst)
+                }
+                let _ = try std.tasks.sleep(std.time.millis(1))
+                let one = fork {
+                    turn.store(1, std.sync.Ordering.SeqCst)
+                    wake_all_u32(atomic_addr<u32>(turn))
+                    while turn.load(std.sync.Ordering.SeqCst) != 2 {}
+                }
+                one.join_ok()
+                other.join_ok()
+            }
+        }
+    }
+}
+
+/// Stays where it is through `n` yields: answers the OS threads it saw beyond the first.
+priv fn steal_strays(n: u64) -> u64 {
+    let tid = steal_tid()
+    let strays: u64 = 0
+    for _ in 0..n { std.tasks.fiber_yield(); if steal_tid() != tid { strays += 1 } }
+    strays
+}
+
+@inline(never)
+priv fn steal_tid() -> u64 { fiber_os_tid() }
+
+test "pinned tasks stay on their threads while idle schedulers look for work" {
+    if !steal_among(2) { return }
+    provide { std.tasks.Tasks = std.tasks.FiberTasks } {
+        let strays = std.sync.Atomic.new(0u64)
+        scope {
+            let ts = steal_tasks()
+            for i in 0..16 {
+                ts.push_linear(fork {
+                    if i % 2 == 0 { let _ = strays.fetch_add(std.tasks.pinned() { steal_strays(5_000) }, std.sync.Ordering.SeqCst) }
+                    else { let _ = steal_strays(5_000) }
+                })
+            }
+            steal_join(move ts)
+        }
+        assert strays.load(std.sync.Ordering.SeqCst) == 0
+    }
+}
+
+/// The turns of each scheduler while 256 tasks, all started by one, yield 200 times each: the most and the sum.
+priv fn steal_burst() -> (u64, u64) needs { std.tasks.Tasks } {
+    scope {
+        let g = fiber_shared()
+        let end = rt_atomic_load_u64(g, FG_SLOTS_END)
+        let slots: Vec<u64> = [rt_atomic_load_u64(g, FG_SLOTS + i * 8) for i in 0u64..end]
+        let before: Vec<u64> = [if s == 0 { 0u64 } else { rt_atomic_load_u64(s, FS_SWITCHES) } for s in slots]
+        let ts = steal_tasks()
+        for _ in 0..256 { ts.push_linear(fork { for _ in 0..200 { steal_work(); std.tasks.fiber_yield() } }) }
+        steal_join(move ts)
+        let most: u64 = 0
+        let sum: u64 = 0
+        for i in 0..end {
+            if slots[i] == 0 { continue }
+            let n = rt_atomic_load_u64(slots[i], FS_SWITCHES) - before[i]
+            most = std.num.max<u64>(most, n)
+            sum += n
+        }
+        (most, sum)
+    }
+}
+
+/// About 5 us.
+priv fn steal_work() { let end = monotonic_ns() + 5_000; while monotonic_ns() < end {} }
+
+test "the busiest of 4 schedulers runs under 2.5 times the mean number of turns of a burst" {
+    if !steal_among(4) { return }
+    provide { std.tasks.Tasks = std.tasks.FiberTasks } {
+        let (most, sum) = steal_burst()
+        assert most * 2 * fiber_workers() < 5 * sum
+    }
+}
+
+test "started tasks are taken when stealing is on, and never otherwise" {
+    if !fiber_supported() { return }
+    provide { std.tasks.Tasks = std.tasks.FiberTasks } {
+        let _ = steal_gate(64, 1)
+        let taken = scope { fiber_count(FS_TAKEN) + fiber_count(FS_RESCUES) }
+        if !steal_among(2) { assert taken == 0 } else { assert taken != 0 }
+        // Only a program that carries the stamp, whatever the environment says.
+        assert !fiber_steals() || fiber_reload_stamp() != 0
+    }
+}

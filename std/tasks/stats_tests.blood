@@ -1,0 +1,658 @@
+/// The counters of the schedulers, the times and the list of tasks. Run them with `BLOOD_FIBER_WORKERS` at 1 and at 4,
+/// and on threads, where only the last test has something to look at.
+namespace std.tasks
+
+@target(os: "linux")
+priv shareable extern service StatsRaiseSys {
+    fn raise(sig: i32) -> i32 = "raise";
+    fn signal(sig: i32, handler: u64) -> u64 = "signal";
+}
+
+priv const HOUR_NS: u64 = 3_600_000_000_000
+
+/// Whether cheap tasks have one scheduler. Asked in a scope: the number is 0 before the first.
+fn stats_one_scheduler() -> bool { std.rt.fiber_supported() && provide { Tasks = FiberTasks } { scope { std.rt.fiber_workers() == 1 } } }
+
+/// A counter summed over the schedulers.
+priv fn over_all(st: RuntimeStats, one: (SchedulerStats) -> u64 from {}) -> u64 {
+    let sum = 0u64
+    for s in st.schedulers { sum += one(s) }
+    sum
+}
+
+/// Parks until `gate` is no longer 0, for at most `ns` a wait; `0` for ever.
+priv fn at_gate(gate: Atomic<u32>, ns: u64) {
+    let at = std.rt.atomic_addr<u32>(gate)
+    while gate.load(std.sync.Ordering.SeqCst) == 0 {
+        if ns == 0 { std.rt.park_u32(at, 0u32) } else { std.rt.park_u32_timeout(at, 0u32, ns) }
+    }
+}
+
+priv fn open_gate(gate: Atomic<u32>) {
+    gate.store(1, std.sync.Ordering.SeqCst)
+    std.rt.wake_all_u32(std.rt.atomic_addr<u32>(gate))
+}
+
+/// Waits until `n` more waiters stand in the wait table than `before`.
+priv fn until_parked(before: u64, n: u64) {
+    for _ in 0..20_000 {
+        if std.rt.fiber_stats_parked() >= before + n { return }
+        std.rt.fiber_block_nap(1_000_000)
+    }
+}
+
+/// Computes for `ns` without giving the thread away.
+fn compute(ns: u64) {
+    let end = std.rt.monotonic_ns() + ns
+    let x = 1u64
+    while std.rt.monotonic_ns() < end { x = std.u64.black_box(x ^ (x << 5) ^ 77) }
+}
+
+test "a known workload is counted exactly: forks, ends, waits and stacks" {
+    if !std.rt.fiber_supported() { return }
+    provide { Tasks = FiberTasks } {
+        scope {
+            let before = runtime_stats()
+            scope {
+                let tasks = Vec.new_linear<Task<(), NoError>>()
+                for _ in 0..1_000 { tasks.push_linear(fork { for _ in 0..3 { std.rt.fiber_block_nap(1_000_000) } }) }
+                tasks.drain_with { move t => t.join_ok() }
+            }
+            let after = runtime_stats()
+            assert after.forks - before.forks == 1_000
+            assert after.alive == before.alive
+            // Three waits each, and the caller waits at most once for each end.
+            let parks = over_all(after, |s| s.parks) - over_all(before, |s| s.parks)
+            assert parks >= 3_000 && parks <= 4_001
+            assert over_all(after, |s| s.switches) - over_all(before, |s| s.switches) >= 1_000
+            assert over_all(after, |s| s.ready) == 0
+            assert after.schedulers.len() == std.rt.fiber_workers()
+            for s in after.schedulers { assert s.thread != 0 && s.longest_turn_ns <= s.busy_ns }
+            assert after.stacks.len() == 4 && after.helpers.len() == 4
+            if std.rt.fiber_workers() == 1 { assert over_all(after, |s| s.steals) == 0 }
+        }
+    }
+}
+
+test "tasks that wait are alive and parked, their timers are counted, and all of it goes back" {
+    if !std.rt.fiber_supported() { return }
+    provide { Tasks = FiberTasks } {
+        let gate = Atomic.new(0u32)
+        scope {
+            let before = runtime_stats()
+            let tasks = Vec.new_linear<Task<(), NoError>>()
+            for i in 0u64..100 { tasks.push_linear(fork { at_gate(gate, if i < 40 { HOUR_NS } else { 0 }) }) }
+            until_parked(before.parked, 100)
+            let there = runtime_stats()
+            open_gate(gate)
+            tasks.drain_with { move t => t.join_ok() }
+            let after = runtime_stats()
+            assert there.alive == before.alive + 100 && there.parked == before.parked + 100
+            let timers = over_all(there, |s| s.timers) - over_all(before, |s| s.timers)
+            // Each scheduler may have set one of its own meanwhile, for its unused stacks.
+            assert timers >= 40 && timers <= 40 + std.rt.fiber_workers()
+            assert after.alive == before.alive && after.parked == before.parked
+            let mapped = 0u64
+            for c in there.stacks { mapped += c.mapped; assert c.unused <= c.mapped }
+            assert mapped >= 100
+        }
+    }
+}
+
+test "each kind of blocking call is counted with its own helpers" {
+    if !std.rt.fiber_supported() { return }
+    provide { Tasks = FiberTasks } {
+        scope {
+            let before = runtime_stats()
+            for i in 0u64..3 { let got: u64 = blocking() { i }; assert got == i }
+            let after = runtime_stats()
+            assert after.helpers[0].kind == .Files && after.helpers[1].kind == .Names
+            assert after.helpers[2].kind == .Blocking && after.helpers[3].kind == .Log
+            assert after.helpers[2].calls + after.calls_on_scheduler >= before.helpers[2].calls + before.calls_on_scheduler + 3
+            assert after.helpers[1].calls == before.helpers[1].calls
+        }
+    }
+}
+
+test "a thread that sleeps is not busy, and one that computes is" {
+    if !std.rt.fiber_supported() { return }
+    provide { Tasks = FiberTasks } {
+        scope {
+            fiber_yield()
+            let before = runtime_stats()
+            std.rt.fiber_block_nap(400_000_000)
+            let slept = runtime_stats()
+            compute(100_000_000)
+            let after = runtime_stats()
+            // Each scheduler by itself: nothing runs anywhere for 400 ms.
+            for i in 0..slept.schedulers.len() {
+                for s in before.schedulers { if s.thread == slept.schedulers[i].thread { assert slept.schedulers[i].busy_ns - s.busy_ns < 200_000_000 } }
+            }
+            assert over_all(after, |s| s.busy_ns) - over_all(slept, |s| s.busy_ns) >= 100_000_000
+        }
+    }
+}
+
+test "turns given up for a spent budget are counted" {
+    if !std.rt.fiber_supported() { return }
+    provide { Tasks = FiberTasks } {
+        scope {
+            let before = over_all(runtime_stats(), |s| s.budget_yields)
+            for _ in 0..12_800 { std.rt.fiber_budget_tick() }
+            assert over_all(runtime_stats(), |s| s.budget_yields) - before == 100
+        }
+    }
+}
+
+test "a sleeper held up by a computing task is an overdue timer and one stall" {
+    if !stats_one_scheduler() { return }
+    provide { Tasks = FiberTasks } {
+        scope {
+            let before = runtime_stats()
+            let t = fork { std.rt.fiber_block_nap(20_000_000) }
+            std.rt.fiber_block_nap(1_000_000)
+            compute(10_000)
+            let early = runtime_stats()
+            // Also writes the line that names this test on standard error.
+            compute(400_000_000)
+            let held = runtime_stats()
+            t.join_ok()
+            let after = runtime_stats()
+            assert over_all(early, |s| s.overdue_timers) == 0
+            assert over_all(held, |s| s.overdue_timers) == 1
+            assert over_all(after, |s| s.overdue_timers) == 0
+            assert over_all(after, |s| s.stalls) - over_all(before, |s| s.stalls) == 1
+            // Seen by the watch, which looks every 10 to 80 ms.
+            assert over_all(after, |s| s.longest_turn_ns) >= 200_000_000
+        }
+    }
+}
+
+/// The turns of 2^20 ns and more, so of 1 ms, between two readings.
+priv fn long_since(now: RuntimeStats, before: RuntimeStats) -> u64 {
+    let n = 0u64
+    for i in 21..32 { n += now.turns.counts[i] - before.turns.counts[i] }
+    n
+}
+
+test "times are counted while they are on: a turn by its length and a wake by its delay" {
+    if !std.rt.fiber_supported() { return }
+    provide { Tasks = FiberTasks } {
+        let gate = Atomic.new(0u32)
+        scope {
+            let before = runtime_stats()
+            assert !before.timed
+            measure_times(true)
+            let tasks = Vec.new_linear<Task<(), NoError>>()
+            // Each computes for 2 ms after the wake, so on one scheduler the last waits for 18 ms and more.
+            for _ in 0..10 { tasks.push_linear(fork { at_gate(gate, 0); compute(2_000_000) }) }
+            until_parked(before.parked, 10)
+            open_gate(gate)
+            tasks.drain_with { move t => t.join_ok() }
+            fiber_yield()
+            // A worker tells of an end before it counts the turn that ended with it.
+            let on = loop (n: u64 = 0) {
+                let on = runtime_stats()
+                if n == 5_000 || long_since(on, before) >= 10 { break on }
+                std.rt.fiber_block_nap(1_000_000)
+                continue(n + 1)
+            }
+            measure_times(false)
+            assert on.timed && on.delays.total() - before.delays.total() >= 10
+            assert long_since(on, before) >= 10
+            assert over_all(on, |s| s.longest_turn_ns) >= 2_000_000
+            if std.rt.fiber_workers() == 1 {
+                let late = 0u64
+                for i in 24..32 { late += on.delays.counts[i] - before.delays.counts[i] }
+                // 2^23 ns is 8.4 ms: at least the last five.
+                assert late >= 1
+            }
+            // Off: no more of either. A scheduler may still end the turn it is in.
+            fiber_yield()
+            let off = runtime_stats()
+            for _ in 0..1_000 { fiber_yield() }
+            for _ in 0..10 { std.rt.fiber_block_nap(100_000) }
+            let end = runtime_stats()
+            assert !end.timed && end.turns == off.turns && end.delays == off.delays
+        }
+    }
+}
+
+test "the depth of the ready queue is that of the queue, and 0 once a seed keeps the tasks" {
+    if !stats_one_scheduler() { return }
+    provide { Tasks = FiberTasks } {
+        let gate = Atomic.new(0u32)
+        for round in 0u64..2 {
+            scope {
+                if round == 1 { fiber_seed(7) }
+                let tasks = Vec.new_linear<Task<(), NoError>>()
+                for _ in 0..5 { tasks.push_linear(fork { at_gate(gate, 0) }) }
+                // Forked and not started: they stand in line, in the second round in the seeded one.
+                assert over_all(runtime_stats(), |s| s.ready) == (if round == 0 { 5 } else { 0 })
+                open_gate(gate)
+                tasks.drain_with { move t => t.join_ok() }
+                assert over_all(runtime_stats(), |s| s.ready) == 0
+            }
+        }
+    }
+}
+
+test "each task that leaves the ready queue takes one off its depth" {
+    if !stats_one_scheduler() { return }
+    provide { Tasks = FiberTasks } {
+        let gate = Atomic.new(0u32)
+        let left = Atomic.new(0u64)
+        scope {
+            let before = std.rt.fiber_stats_parked()
+            let tasks = Vec.new_linear<Task<(), NoError>>()
+            for _ in 0..5 { tasks.push_linear(fork { at_gate(gate, 0); let _ = left.fetch_add(over_all(runtime_stats(), |s| s.ready), std.sync.Ordering.SeqCst) }) }
+            until_parked(before, 5)
+            open_gate(gate)
+            // All five run while this one sleeps: 4, 3, 2, 1 and 0 are left behind them.
+            std.rt.fiber_block_nap(200_000_000)
+            tasks.drain_with { move t => t.join_ok() }
+        }
+        assert left.load(std.sync.Ordering.SeqCst) == 10
+    }
+}
+
+test "a histogram puts a time in the bucket its doc names, and reads percentiles from that" {
+    let h = TimeHistogram { counts: [0u64; 32] }
+    assert h.total() == 0 && h.below_ns(50) == 0
+    h.counts[10] = 90
+    h.counts[20] = 10
+    assert h.total() == 100
+    assert h.below_ns(50) == 1_024 && h.below_ns(90) == 1_024 && h.below_ns(91) == 1_048_576
+}
+
+// ---- The list ----------------------------------------------------------------------------------
+
+/// What is written while `ask` runs and until no scheduler owes its list. Inside a scope.
+priv fn listed(dir: str, ask: || -> () from {}) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let path = std.path.join(dir, "tasks")
+    let raw = std.os.into_raw(std.sys.Fs.open(path, .Truncate)?)
+    std.rt.fiber_dump_to(raw)
+    ask()
+    let text = listed_in(path)?
+    std.rt.fiber_dump_to(-1)
+    std.sys.Fs.close(std.os.from_raw(raw))?
+    text
+}
+
+/// What the file at `path` holds once no scheduler owes its list.
+priv fn listed_in(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    loop (n: u64 = 0) {
+        // Whoever writes the first list has asked every scheduler by then. Read once more, since the rest may have come
+        // between the two looks.
+        let begun = std.sys.Fs.read_text(path)?.contains("blood: thread ")
+        if n == 2_000 || (begun && std.rt.fiber_dump_owed() == 0) { break std.sys.Fs.read_text(path)? }
+        std.rt.fiber_block_nap(5_000_000)
+        continue(n + 1)
+    }
+}
+
+/// The number after `mark` in `line`, `0` if it is not there.
+priv fn number_after(line: str, mark: str) -> u64 {
+    let at = line.find(mark) catch { _ => return 0 }
+    let n = 0u64
+    for i in at + mark.len()..line.len() {
+        let c = line.byte(i)
+        if c < 48 || c > 57 { break }
+        n = n * 10 + (c - 48).to_u64()
+    }
+    n
+}
+
+priv const LISTED: u64 = 10_000
+
+/// Waits at the gate: for ever, for an hour, or for a task of its own that does.
+priv fn waiter(i: u64, gate: Atomic<u32>) needs { Tasks } {
+    match i % 4 {
+        0 => at_gate(gate, 0),
+        1 => at_gate(gate, HOUR_NS),
+        2 => scope { let t = fork { at_gate(gate, 0) }; t.join_ok() },
+        _ => { std.rt.fiber_block_nap(1_000); at_gate(gate, 0) },
+    }
+}
+
+test "a list of 12,500 waiting tasks has each once, with its state, start and place" {
+    if !std.rt.fiber_supported() { return }
+    let dir = provide { std.os.Libc } { std.os.temp_dir("/tmp", "blood_dump")? }
+    defer { let _ = try { provide { std.os.Libc } { std.os.remove_all(dir)? } } }
+    provide { std.sys.Host, Tasks = FiberTasks } {
+        let gate = Atomic.new(0u32)
+        let text = scope {
+            let before = std.rt.fiber_stats_parked()
+            let tasks = Vec.new_linear<Task<(), NoError>>()
+            for i in 0..LISTED { tasks.push_linear(fork { waiter(i, gate) }) }
+            until_parked(before, LISTED + LISTED / 4)
+            let text = listed(dir, || -> () { dump_tasks() }) catch { _ => "" }
+            open_gate(gate)
+            tasks.drain_with { move t => t.join_ok() }
+            text
+        }
+        let ids: Set<u64> = Set.new()
+        let lines = 0u64
+        let timed = 0u64
+        let total = 0u64
+        let roots = 0u64
+        for line in text.lines() {
+            if line.starts_with("blood: thread ") { total += number_after(line, " listed "); continue }
+            if line.starts_with("scope of thread ") { roots += 1; assert line.contains(" is ready"); continue }
+            assert line.starts_with("task ")
+            lines += 1
+            ids.insert(number_after(line, "task "))
+            assert line.contains(" waits for ") && line.contains(", stack ") && line.contains(" bytes used), started in ") && line.contains(", at ")
+            if line.contains(" us left") { timed += 1 }
+        }
+        assert lines == LISTED + LISTED / 4
+        assert ids.len() == lines && timed == LISTED / 4 && roots == 1
+        assert total == lines + roots
+    }
+}
+
+test "a list has the tasks that are ready and may not leave their thread" {
+    if !std.rt.fiber_supported() { return }
+    let dir = provide { std.os.Libc } { std.os.temp_dir("/tmp", "blood_held")? }
+    defer { let _ = try { provide { std.os.Libc } { std.os.remove_all(dir)? } } }
+    provide { std.sys.Host, Tasks = FiberTasks } {
+        let gate = Atomic.new(0u32)
+        let second = Atomic.new(0u32)
+        let text = scope {
+            let before = std.rt.fiber_stats_parked()
+            let tasks = Vec.new_linear<Task<(), NoError>>()
+            for _ in 0..40 { tasks.push_linear(fork { pinned<()>() { at_gate(gate, 0); at_gate(second, 0) } }) }
+            until_parked(before, 40)
+            // Awake, and most have not run again when their scheduler lists them.
+            let text = listed(dir, || -> () { open_gate(gate); dump_tasks() }) catch { _ => "" }
+            open_gate(second)
+            tasks.drain_with { move t => t.join_ok() }
+            text
+        }
+        let held = 0u64
+        for line in text.lines() { if line.starts_with("task ") && line.contains(", held: pinned") { held += 1 } }
+        assert held == 40
+    }
+}
+
+test "a list has the tasks that have not started" {
+    if !std.rt.fiber_supported() { return }
+    let dir = provide { std.os.Libc } { std.os.temp_dir("/tmp", "blood_fresh")? }
+    defer { let _ = try { provide { std.os.Libc } { std.os.remove_all(dir)? } } }
+    provide { std.sys.Host, Tasks = FiberTasks } {
+        let path = std.path.join(dir, "tasks")
+        let go = Atomic.new(0u32)
+        let busy = Atomic.new(0u64)
+        let raw = std.os.into_raw(std.sys.Fs.open(path, .Truncate)?)
+        let text = scope {
+            let tasks = Vec.new_linear<Task<(), NoError>>()
+            // Every other scheduler gets a task that keeps it, so that none takes what is forked next.
+            for i in 1..std.rt.fiber_workers() {
+                tasks.push_linear(fork { let _ = busy.fetch_add(1, std.sync.Ordering.SeqCst); while go.load(std.sync.Ordering.SeqCst) == 0 { compute(100_000) } })
+                while busy.load(std.sync.Ordering.SeqCst) < i { compute(10_000) }
+            }
+            std.rt.fiber_dump_to(raw)
+            for _ in 0..5 { tasks.push_linear(fork { fiber_yield() }) }
+            dump_tasks()
+            go.store(1, std.sync.Ordering.SeqCst)
+            let text = listed_in(path) catch { _ => "" }
+            std.rt.fiber_dump_to(-1)
+            tasks.drain_with { move t => t.join_ok() }
+            text
+        }
+        std.sys.Fs.close(std.os.from_raw(raw))?
+        let fresh = 0u64
+        for line in text.lines() { if line.starts_with("task ") && line.contains(" has not started, stack ") { fresh += 1 } }
+        assert fresh == 5
+    }
+}
+
+test "a list says which descriptor a task waits to read, and which to write" {
+    if !std.rt.fiber_supported() { return }
+    let dir = provide { std.os.Libc } { std.os.temp_dir("/tmp", "blood_fds")? }
+    defer { let _ = try { provide { std.os.Libc } { std.os.remove_all(dir)? } } }
+    provide { std.sys.Host, Tasks = FiberTasks } {
+        let (a, b) = std.sys.Unix.pair()?
+        let Result.Ok(ends) = try std.sys.Unix.pair() else { std.sys.Net.close_quiet(move a); std.sys.Net.close_quiet(move b); assert false; return }
+        let (c, d) = move ends
+        let reads = a.borrow().raw_fd().to_u64()
+        let writes = c.borrow().raw_fd().to_u64()
+        let data = Vec.filled<u8>(2_000_000, 7)
+        let text = scope {
+            let reader = fork { let buf = std.bytes.Bytes.new(); let _ = try std.sys.Net.recv_upto(a, mut buf, 1) }
+            // More than the socket takes, and nobody reads until the list is made.
+            let writer = fork { let _ = try std.sys.Net.send(c, data) }
+            std.rt.fiber_block_nap(200_000_000)
+            let text = listed(dir, || -> () { dump_tasks() }) catch { _ => "" }
+            let _ = try std.sys.Fs.write_all(b, "x")
+            let got = 0u64
+            let buf = std.bytes.Bytes.new()
+            while got < 2_000_000 {
+                buf.clear()
+                let n = (try std.sys.Fs.read_some(d, mut buf)).ok() ?? 0
+                if n == 0 { break }
+                got += n
+            }
+            reader.join_ok()
+            writer.join_ok()
+            text
+        }
+        std.sys.Net.close_quiet(move a)
+        std.sys.Net.close_quiet(move b)
+        std.sys.Net.close_quiet(move c)
+        std.sys.Net.close_quiet(move d)
+        assert reads != writes && number_after(text, " waits to read descriptor ") == reads && number_after(text, " waits to write descriptor ") == writes
+    }
+}
+
+test "SIGQUIT lists the tasks once the program asked for it, and the program goes on" {
+    if !std.rt.fiber_supported() { return }
+    let dir = provide { std.os.Libc } { std.os.temp_dir("/tmp", "blood_quit")? }
+    defer { let _ = try { provide { std.os.Libc } { std.os.remove_all(dir)? } } }
+    provide { std.sys.Host, Tasks = FiberTasks } {
+        // One the program handles (never called here) is left alone; one it was started with ignored, as behind `&` in a script, is taken.
+        let _ = provide { StatsRaiseSys } { StatsRaiseSys.signal(3, 4_096) }
+        assert !dump_on_signal()
+        let _ = provide { StatsRaiseSys } { StatsRaiseSys.signal(3, 1) }
+        assert dump_on_signal() && dump_on_signal()
+        let gate = Atomic.new(0u32)
+        let text = scope {
+            let before = std.rt.fiber_stats_parked()
+            let tasks = Vec.new_linear<Task<(), NoError>>()
+            for _ in 0..3 { tasks.push_linear(fork { at_gate(gate, 0) }) }
+            until_parked(before, 3)
+            let text = listed(dir, || -> () { let _ = provide { StatsRaiseSys } { StatsRaiseSys.raise(3) } }) catch { _ => "" }
+            open_gate(gate)
+            tasks.drain_with { move t => t.join_ok() }
+            text
+        }
+        let waits = 0u64
+        for line in text.lines() { if line.starts_with("task ") && line.contains(" waits for a word at 0x") && line.contains(", started in ") { waits += 1 } }
+        assert waits == 3
+    }
+}
+
+test "a scheduler whose task does not give way is listed by the watch" {
+    if !std.rt.fiber_supported() { return }
+    let dir = provide { std.os.Libc } { std.os.temp_dir("/tmp", "blood_busy")? }
+    defer { let _ = try { provide { std.os.Libc } { std.os.remove_all(dir)? } } }
+    provide { std.sys.Host, Tasks = FiberTasks } {
+        let gate = Atomic.new(0u32)
+        let text = scope {
+            let before = std.rt.fiber_stats_parked()
+            let tasks = Vec.new_linear<Task<(), NoError>>()
+            for _ in 0..3 { tasks.push_linear(fork { at_gate(gate, 0) }) }
+            until_parked(before, 3)
+            // The signal, and then half a second in which this scheduler does not turn.
+            let text = listed(dir, || -> () { let _ = dump_on_signal(); let _ = provide { StatsRaiseSys } { StatsRaiseSys.raise(3) }; compute(500_000_000) }) catch { _ => "" }
+            open_gate(gate)
+            tasks.drain_with { move t => t.join_ok() }
+            text
+        }
+        let waits = 0u64
+        for line in text.lines() { if line.starts_with("task ") && line.contains(" waits for a word at 0x") { waits += 1 } }
+        assert waits == 3 && text.contains("; one more keeps it busy")
+    }
+}
+
+/// Element `at` of a list of one: a trap for any other.
+fn one_of(words: Vec<str>, at: u64) -> str { words[at].clone() }
+
+test "a contained trap is counted, and a member that ends well is not" {
+    if !isolates() { return }
+    provide { Tasks = FiberTasks } {
+        // Other tests of this process may have trapped before.
+        let before = scope { runtime_stats().trapped }
+        TaskSet.run<u64, str, ()>(.{ isolate: true }, { move at => one_of(["a"], at) }) { set =>
+            let p = set.spawner()
+            for at in 0u64..4 { let _ = p.start(at) }
+            p.release()
+            while set.len() != 0 { fiber_yield() }
+        }
+        let st = runtime_stats()
+        assert st.trapped - before == 3 && st.trapped == trap_counts().tasks
+    }
+}
+
+test "on threads there is nothing to count, and asking does no harm" {
+    provide { Tasks = PoolTasks } {
+        scope {
+            let t = fork { let _ = runtime_stats() }
+            t.join_ok()
+            measure_times(false)
+            let st = runtime_stats()
+            assert st.trapped == trap_counts().tasks && !st.timed
+        }
+    }
+}
+
+// ================================================================================================
+// With the runtime's own words.
+namespace std.rt
+
+test "a thread that was woken and has no processor yet has no turn and no stall" {
+    if !std.tasks.stats_one_scheduler() { return }
+    provide { std.tasks.FiberTasks } {
+        scope {
+            let t = fork { std.rt.fiber_block_nap(1_000_000) }
+            std.rt.fiber_block_nap(3_000_000)
+            t.join_ok()
+            let s = fiber_sched_here()
+            let stalls = rt_atomic_load_u64(s, FS_STALLS)
+            // What another thread sees between the wake, which clears `FS_IDLE`, and the first step of the thread.
+            fb_set(s, FS_SLEEP_AT, monotonic_ns())
+            let waits = fork { () }
+            let end = monotonic_ns() + 400_000_000
+            while monotonic_ns() < end { pool_spin_pause(7u64) }
+            fb_set(s, FS_SLEEP_AT, 0u64)
+            let seen = rt_atomic_load_u64(s, FS_SEEN_MAX)
+            waits.join_ok()
+            assert !fiber_asleep(s)
+            assert rt_atomic_load_u64(s, FS_STALLS) == stalls
+            assert seen < 200_000_000
+        }
+    }
+}
+
+test "the turn and the late timer of a worker that computes are seen too" {
+    if !fiber_supported() { return }
+    provide { std.tasks.Tasks = std.tasks.FiberTasks } {
+        scope {
+            if fiber_workers() == 1 { return }
+            let done = std.sync.Atomic.new(0u32)
+            let t = fork {
+                let s = fiber_sched_here()
+                let (code, env, _) = rt_job_parts_fn(|| -> () { () })
+                let stalls = fiber_stats_read(s)[10]
+                let block = fiber_deadline_add(monotonic_ns() + 20_000_000, code, env)
+                std.tasks.compute(400_000_000)
+                let seen = fiber_stats_read(s)
+                fiber_deadline_remove(block)
+                done.store(1, std.sync.Ordering.SeqCst)
+                (fb_get(s, FS_OUTSIDE), seen[9], seen[10] - stalls, seen[12])
+            }
+            // This thread is kept too, so a worker takes the task.
+            while done.load(std.sync.Ordering.SeqCst) == 0 { std.tasks.compute(100_000) }
+            let (outside, longest, stalls, overdue) = t.join_ok()
+            assert outside == 0
+            assert longest >= 200_000_000
+            // A scheduler with nothing to do takes the timer out of the heap, though this job has to wait for its own thread.
+            assert stalls == 1 && (overdue == 1 || fiber_steals())
+        }
+    }
+}
+
+/// The turns of `s` that were counted with 2^27 ns or more, which is 134 ms.
+priv fn long_turns(s: u64) -> u64 {
+    let n: u64 = 0
+    for i in 28u64..32 { n += fiber_stats_times(s, i).0 }
+    n
+}
+
+test "the time in which nothing was measured is no turn, whenever a switch wrote its own time" {
+    if !fiber_supported() { return }
+    provide { std.tasks.FiberTasks } {
+        scope {
+            let s = fiber_sched_here()
+            let before = long_turns(s)
+            std.tasks.measure_times(true)
+            fiber_yield_now()
+            std.tasks.measure_times(false)
+            // A switch that had begun before the word was cleared writes its time only now.
+            fb_set(s, FS_TURN_AT, monotonic_ns())
+            fiber_block_nap(300_000_000)
+            std.tasks.measure_times(true)
+            fiber_yield_now()
+            assert long_turns(s) == before
+            // The same when it began after the next measuring had, whose word this scheduler has not got yet.
+            let _ = fiber_looks_drop(s, LOOK_TIMES)
+            fiber_block_nap(300_000_000)
+            let _ = std.rt.atomic_fetch_or_at<u64>(s + FS_LOOKS, LOOK_TIMES, std.sync.Ordering.SeqCst)
+            fiber_yield_now()
+            // Off and on again within one turn, which had begun before the second time.
+            std.tasks.measure_times(false)
+            std.tasks.compute(300_000_000)
+            std.tasks.measure_times(true)
+            fiber_yield_now()
+            std.tasks.measure_times(false)
+            assert long_turns(s) == before
+        }
+    }
+}
+
+test "a turn at whose end a timer comes due is counted" {
+    if !fiber_supported() { return }
+    provide { std.tasks.FiberTasks } {
+        scope {
+            let s = fiber_sched_here()
+            let (code, env, _) = rt_job_parts_fn(|| -> () { () })
+            std.tasks.measure_times(true)
+            fiber_yield_now()
+            let before = long_turns(s)
+            let block = fiber_deadline_add(monotonic_ns() + 20_000_000, code, env)
+            std.tasks.compute(300_000_000)
+            // Nothing is ready: the scheduler finds the timer, and looks at its queue once more.
+            fiber_block_nap(1_000_000)
+            let after = long_turns(s)
+            std.tasks.measure_times(false)
+            fiber_deadline_remove(block)
+            assert after == before + 1
+        }
+    }
+}
+
+test "the depth of the ready queue has the held tasks too" {
+    if !fiber_supported() { return }
+    // A page of its own, that no thread runs, and 8 blocks for tasks.
+    let s = fiber_map(FS_BYTES)
+    let blocks = fiber_map(8 * FIBER_BLOCK)
+    fb_set(s, FS_MANY, 1)
+    for round in 0..2u64 {
+        for i in 0..8u64 {
+            fb_set(blocks + i * FIBER_BLOCK, FB_HELD, if i % 3 == round { HELD_PIN } else { 0 })
+            fiber_ready_push(s, blocks + i * FIBER_BLOCK)
+            assert fiber_queue_depth(s) == i + 1
+        }
+        for i in 0..8u64 { assert fiber_ready_pop(s) == blocks + i * FIBER_BLOCK && fiber_queue_depth(s) == 7 - i }
+    }
+}

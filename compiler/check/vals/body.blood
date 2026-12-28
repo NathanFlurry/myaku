@@ -37,9 +37,75 @@ pub struct OpenBody {
     /// For a `fork { ... }` task: the frame local of the `scope` whose exit joins it. A task no
     /// scope joins (`Tasks.fork`) may outlive every scope around it.
     joined_by: Option<u32> = Option.None
+    /// For a closure handed to a C function: that function. The closure's captures are cells of
+    /// the calling frame, which C may outlive.
+    c_callback: Option<CCallbackBody> = Option.None
     /// Adapter role assigned when passing this closure to a forwarding formal.
     adapter: blood.cfg.CallbackAdapter = blood.cfg.CallbackAdapter.None
     origin: u32 = 0
+}
+
+/// What `v_close_bodies` needs to refuse a capture of a closure handed to C (`foreign_mark_callbacks`).
+pub struct CCallbackBody { at: blood.Site, expr: u32, op: str }
+
+/// The refusal of a closure handed to C that captures: the first captured local the author wrote is
+/// named by its presentation slot, which the printer spells. A capture with no slot is the state of
+/// a layer the body uses.
+priv fn c_callback_refusal(cb: CCallbackBody, b: CfgBuilder, captures: Vec<blood.LocalId>) -> blood.Rejected {
+    let named: Option<u32> = for l in captures {
+        let i = blood.Ordinal.index(l)
+        if i < b.g.locals.rows.len() && b.g.locals.rows[i].pres_local is Option.Some(k) { break Option.Some(k) }
+    } else { Option<u32>.None }
+    let what = if named is Option.Some { "a value" } else { "the state of a layer" }
+    let args: Vec<blood.DiagArg> = [blood.DiagArg.Word { text: "this closure captures $what of the calling frame, and the C function `${cb.op}` may keep the closure after the call returns, when that frame is gone: hand the state to C yourself, or, if `${cb.op}` calls it only before it returns, vouch for that with `needs { std.Unsafe }`" }]
+    if named is Option.Some(k) {
+        args.push(blood.DiagArg.Word { text: "lender" }); args.push(blood.DiagArg.Num { n: k.to_u64() })
+        args.push(blood.DiagArg.Word { text: "borrow_expr" }); args.push(blood.DiagArg.Num { n: cb.expr.to_u64() })
+    }
+    reject(cb.at, blood.Code.ViewEscapes, args)
+}
+
+/// The refusal of a closure handed to C that uses the service at parameter `param` of the function
+/// around it. The state of the layer behind it is a cell of whichever caller provided it, read
+/// through the calling frame, and this function cannot see whether that layer has any.
+priv fn c_callback_service_refusal(env: Env, cb: CCallbackBody, param: u32) -> blood.Rejected fails { blood.Unsupported } {
+    let needs = match env.own.node { blood.SigNode.Fn { needs } => blood_needs(env, blood.SlotPath { slots: [] }, needs, cb.at)?, _ => [] }
+    let i = param.to_u64() - env.own.generics.len()
+    let raw = if i < needs.len() { provide_row_name(env, needs[i]) } else { "" }
+    let svc = if raw != "" { "the service `$raw`" } else { "a service" }
+    reject(cb.at, blood.Code.ViewEscapes, [blood.DiagArg.Word { text: "this closure uses $svc of the function around it, whose layer may keep its state in a calling frame, and the C function `${cb.op}` may keep the closure after that frame is gone: provide a layer without state inside the closure, or, if `${cb.op}` calls it only before it returns, vouch for that with `needs { std.Unsafe }`" }])
+}
+
+/// The first need of the enclosing function that `ops` reaches, in a call's evidence or through a
+/// closure nested in it. Trait evidence is static and does not count, an `extern service` and
+/// `std.Unsafe` pass none, and a test's own need (`Asserts`) is met by a layer without state.
+priv fn c_callback_need(env: Env, b: CfgBuilder, ops: Vec<blood.cfg.Op>, depth: u64, at: blood.Site) -> Option<u32> fails { blood.Unsupported } {
+    if env.own.node is blood.SigNode.Test { return Option.None }
+    if depth >= 64 { fail missing(at, blood.Construct.Malformed) }
+    for op in ops {
+        match op {
+            blood.cfg.Op.Call { evidence, .. } => for ev in evidence {
+                if evidence_need(b.g.evidence, ev, env.own.generics.len(), 0, at)? is Option.Some(p) { return Option.Some(p) }
+            }
+            blood.cfg.Op.Closure { closure, .. } => if c_callback_need(env, b, b.g.closure_view(closure).body.ops.rows, depth + 1, at)? is Option.Some(p) { return Option.Some(p) }
+            _ => ()
+        }
+    }
+    Option.None
+}
+
+/// The need of the enclosing function that evidence `id` stands on, itself or through the needs of
+/// its layer. The first `generics` parameters are the trait bounds'.
+priv fn evidence_need(evs: Vec<blood.Evidence>, id: blood.EvidenceId, generics: u64, depth: u64, at: blood.Site) -> Option<u32> fails { blood.Unsupported } {
+    let i = blood.Ordinal.index(id)
+    if i >= evs.len() || depth >= 64 { fail missing(at, blood.Construct.Malformed) }
+    match evs[i] {
+        blood.Evidence.Bound { param, .. } => if param.to_u64() >= generics { Option.Some(param) } else { Option.None }
+        blood.Evidence.Impl { inner, .. } => {
+            for ev in inner { if evidence_need(evs, ev, generics, depth + 1, at)? is Option.Some(p) { return Option.Some(p) } }
+            Option.None
+        }
+    }
 }
 
 /// Makes body `to` current: its builder moves into `s.b` and the one current until now parks in
@@ -364,6 +430,12 @@ pub fn v_close_bodies(env: Env, mut s: State) fails { blood.Rejected, blood.Unsu
                     fail reject(at, blood.Code.SecondClassClosure, [blood.DiagArg.Word { text: "cannot capture or call an outer callback inside `std.tasks.fiber_spawn`: the spawned fiber cannot capture or call ambient-service callbacks because it may outlive enclosing `provide` scopes" }])
                 }
             }
+        }
+        if s.bodies[bi_id].c_callback is Option.Some(cb) && frame.captures.len() != 0 {
+            fail c_callback_refusal(cb, s.b, frame.captures)
+        }
+        if s.bodies[bi_id].c_callback is Option.Some(cb) && c_callback_need(env, s.b, s.b.g.ops.rows, 0, at)? is Option.Some(param) {
+            fail c_callback_service_refusal(env, cb, param)?
         }
         if snapshot_bits { frame.snapshot_bits = true }
         // Only the ceilings of callables the body captured stay (`v_open_body` inherits them all).

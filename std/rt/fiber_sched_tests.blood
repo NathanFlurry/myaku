@@ -1,0 +1,326 @@
+/// Tasks spread over several schedulers. Written for `PoolTasks`, so that threads give the answer too; run
+/// them with `BLOOD_TASKS=fibers` and `BLOOD_FIBER_WORKERS` at 1 and above.
+namespace std.tasks
+
+/// Whether forks may run on another core: more than one scheduler, or the thread pool.
+priv fn cores_many() -> bool {
+    if std.rt.fiber_sched_here() == 0u64 { std.rt.cpu_count() > 1u64 } else { std.rt.fiber_workers() > 1u64 }
+}
+
+/// Forks `n` jobs onto `target` and waits for them on `live`; each adds 1 to `hits` if it runs there, before a yield and
+/// after it. With `any` it may run anywhere: another scheduler takes it while `target` has more to do.
+priv fn cores_fork_placed(target: u64, n: u64, any: bool, hits: Atomic<u64>) {
+    let live = Atomic.new(n)
+    let at = std.rt.atomic_addr<u64>(live)
+    for _ in 0..n {
+        cores_fork(target, at, || -> () {
+            if any || std.rt.fiber_sched_here() == target { let _ = hits.fetch_add(1, std.sync.Ordering.Relaxed) }
+            fiber_yield()
+            if any || std.rt.fiber_sched_here() == target { let _ = hits.fetch_add(1, std.sync.Ordering.Relaxed) }
+        })
+    }
+    loop {
+        let left = live.load(std.sync.Ordering.SeqCst)
+        if left == 0 { break }
+        std.rt.park_u32(at, left.to_u32())
+    }
+}
+
+priv fn cores_fork(target: u64, live: u64, job: || -> ()) {
+    let (code, env, pay) = job_parts(job)
+    let _ = std.rt.fiber_fork_on(target, live, code, env, pay)
+}
+
+test "a task placed on another scheduler runs there and stays there, unless started tasks are taken" {
+    if !std.rt.fiber_supported() { return }
+    provide { Tasks = FiberTasks } {
+        scope {
+            let target = std.rt.fiber_worker_at(0)
+            assert (target != 0) == (std.rt.fiber_workers() > 1)
+            if target != 0 {
+                let hits = Atomic.new(0u64)
+                let sent = std.rt.fiber_count(std.rt.FS_POSTS)
+                cores_fork_placed(target, 5_000, std.rt.fiber_steals(), hits)
+                assert hits.load(std.sync.Ordering.SeqCst) == 10_000
+                // One push for each task placed, and one at most for each time this task was woken;
+                // where started tasks move, those that move are pushed too.
+                let pushed = std.rt.fiber_count(std.rt.FS_POSTS) - sent
+                assert pushed >= 5_000 && (std.rt.fiber_steals() || pushed <= 10_001)
+            }
+        }
+    }
+}
+
+test "work is cut into one piece for each scheduler" {
+    provide { PoolTasks } {
+        let width = Tasks.width()
+        if std.rt.fiber_gate() { assert width == std.rt.fiber_workers() }
+        let xs: Vec<u64> = [i for i in 0u64..1_000]
+        let out = par_map(xs) { x => x + 1 }
+        assert out.len() == 1_000 && out[999] == 1_000
+    }
+}
+
+/// Answers `n` turns: parks until `turn` is odd, makes it even.
+priv fn cores_answer(turn: Atomic<u32>, n: u64) {
+    let at = std.rt.atomic_addr<u32>(turn)
+    for _ in 0..n {
+        loop {
+            let v = turn.load(std.sync.Ordering.SeqCst)
+            if v % 2 == 1 { break }
+            std.rt.park_u32(at, v)
+        }
+        let _ = turn.fetch_add(1, std.sync.Ordering.SeqCst)
+        std.rt.wake_all_u32(at)
+    }
+}
+
+test "a wake for a task of another scheduler is one push on that scheduler's inbox and no other's" {
+    if !std.rt.fiber_supported() { return }
+    provide { Tasks = FiberTasks } {
+        scope {
+            let target = std.rt.fiber_worker_at(0)
+            // Where started tasks are taken a woken one goes on beside its waker, and nothing is pushed.
+            if target != 0 && !std.rt.fiber_steals() {
+                let turn = Atomic.new(0u32)
+                let at = std.rt.atomic_addr<u32>(turn)
+                let live = Atomic.new(1u64)
+                let live_at = std.rt.atomic_addr<u64>(live)
+                let sent = std.rt.fiber_count(std.rt.FS_POSTS)
+                let got = std.rt.fiber_count(std.rt.FS_RECEIVED)
+                cores_fork(target, live_at, || -> () { cores_answer(turn, 1_000) })
+                for _ in 0..1_000 {
+                    // Long enough for the other side to park, so that nearly every wake has a waiter.
+                    let past = std.sync.wait_clock_ns() + 5_000
+                    while std.sync.wait_clock_ns() < past {}
+                    let v = turn.fetch_add(1, std.sync.Ordering.SeqCst) + 1
+                    std.rt.wake_all_u32(at)
+                    while turn.load(std.sync.Ordering.SeqCst) == v { std.rt.park_u32(at, v) }
+                }
+                while live.load(std.sync.Ordering.SeqCst) != 0 { std.rt.park_u32(live_at, 1u32) }
+                let pushed = std.rt.fiber_count(std.rt.FS_POSTS) - sent
+                // The placement, a wake each way per turn, and the end.
+                assert pushed > 500 && pushed <= 2_002
+                assert std.rt.fiber_count(std.rt.FS_RECEIVED) - got == pushed
+            }
+        }
+    }
+}
+
+priv fn cores_relay_stage(from: std.sync.Channel<u64>, to: std.sync.Channel<u64>) {
+    loop {
+        let x = from.recv() catch { _ => break }
+        let _ = to.send(x + 1)
+    }
+    to.close()
+}
+
+test "a relay of 64 tasks over channels delivers every message in order" {
+    provide { PoolTasks } {
+        let chans = Vec.new_linear<std.sync.Channel<u64>>()
+        for i in 0..65 { chans.push_linear(std.sync.Channel.new<u64>(if i % 2 == 0 { 4 } else { 1 })) }
+        scope {
+            let stages = Vec.new_linear<Task<(), NoError>>()
+            for i in 0..64 { stages.push_linear(fork { cores_relay_stage(chans[i], chans[i + 1]) }) }
+            let feed = fork {
+                for x in 0..2_000 { let _ = chans[0].send(x) }
+                chans[0].close()
+            }
+            for x in 0..2_000 { assert (chans[64].recv() ?? 0) == x + 64 }
+            let after: u64 = chans[64].recv() ?? 7
+            assert after == 7
+            feed.join_ok()
+            stages.drain_with { move t => t.join_ok() }
+        }
+        chans.drain_with { move c => std.sync.Channel.release(move c) }
+    }
+}
+
+/// A tree of tasks: at every level the parent joins children that may end on any scheduler. Spelled out per
+/// level, since a function that forks itself is refused here.
+priv fn cores_twig() -> u64 needs { Tasks } { scope { let a = fork { 1u64 }; let b = fork { 1u64 }; a.join_ok() + b.join_ok() } }
+priv fn cores_branch() -> u64 needs { Tasks } { cores_join_all(8) { cores_twig() } }
+priv fn cores_tree() -> u64 needs { Tasks } { cores_join_all(8) { cores_branch() } }
+priv fn cores_join_all(n: u64, f: || -> u64) -> u64 needs { Tasks } {
+    scope {
+        let ts = Vec.new_linear<Task<u64, NoError>>()
+        for _ in 0..n { ts.push_linear(fork { f() }) }
+        let sum = 0u64
+        ts.drain_with { move t => { sum += t.join_ok() } }
+        sum
+    }
+}
+
+test "parents join children that ended on other schedulers" {
+    provide { PoolTasks } { for _ in 0..50 { assert cores_tree() == 128 } }
+}
+
+/// Waits on `flag` for at most `ns`, again and again, until it is set; answers how often it ran out.
+priv fn cores_wait_short(flag: std.sync.WaitFlag, ns: u64) -> u64 {
+    let out: u64 = 0
+    while !flag.wait_timeout(ns) { out += 1 }
+    out
+}
+
+test "timed waits that run out while another task wakes them neither hang nor end twice" {
+    provide { PoolTasks } {
+        for round in 0..40 {
+            let flag = std.sync.WaitFlag.new()
+            scope {
+                let ts = Vec.new_linear<Task<u64, NoError>>()
+                for i in 0..32 { ts.push_linear(fork { cores_wait_short(flag, 20_000 + i * 1_000) }) }
+                let _ = try sleep(std.time.nanos((round % 8) * 50_000))
+                flag.notify_all()
+                ts.drain_with { move t => { let _ = t.join_ok() } }
+            }
+            std.sync.WaitFlag.close(move flag)
+        }
+    }
+}
+
+test "sleeps on every scheduler end in time" {
+    provide { PoolTasks } {
+        let start = std.sync.wait_clock_ns()
+        scope {
+            let ts = Vec.new_linear<Task<bool, NoError>>()
+            for i in 0..400 {
+                ts.push_linear(fork {
+                    let ns = 1_000_000 + (i % 50) * 1_000_000
+                    let from = std.sync.wait_clock_ns()
+                    let _ = try sleep(std.time.nanos(ns))
+                    std.sync.wait_clock_ns() - from >= ns
+                })
+            }
+            ts.drain_with { move t => { assert t.join_ok() } }
+        }
+        assert std.sync.wait_clock_ns() - start < 2_000_000_000
+    }
+}
+
+/// Signals inbox after inbox, each once the other side has said on `turns` that it is about to wait.
+priv fn cores_signal(sig: std.sync.InboxSignal, turns: std.sync.Channel<u64>, n: u64) needs { Tasks } {
+    for i in 0..n {
+        let _ = turns.recv() catch { _ => 0 }
+        if i % 3 == 0 { let _ = try sleep(std.time.nanos(100_000)) }
+        let _ = sig.signal()
+    }
+}
+
+test "an inbox signal from another scheduler wakes a task parked in wait_any" {
+    provide { std.sys.Host, PoolTasks } {
+        let turns = std.sync.Channel.new<u64>(1)
+        let s = std.sync.IoSlot.new()
+        let src = s.inbox()
+        match s.inbox_signal(src) {
+            .None => { assert false },
+            .Some(sig) => {
+                scope {
+                    let t = fork { cores_signal(sig, turns, 300) }
+                    for _ in 0..300 {
+                        let _ = turns.send(1)
+                        let deadline = std.sync.wait_clock_ns() + 5_000_000_000
+                        let got: u32 = (std.sync.wait_any(mut s, [src], .Some(deadline)) catch { _ => .None }) ?? 9
+                        assert got == 0
+                    }
+                    t.join_ok()
+                }
+                std.sync.InboxSignal.release(move sig)
+            },
+        }
+        std.sync.IoSlot.close(move s) catch { _ => { assert false } }
+        std.sync.Channel.release(move turns)
+    }
+}
+
+test "a task that spins until its child has run does not hold up the child" {
+    provide { PoolTasks } {
+        for _ in 0..200 {
+            let done = Atomic.new(0u64)
+            scope {
+                if cores_many() {
+                    let t = fork { done.store(1, std.sync.Ordering.Release) }
+                    while done.load(std.sync.Ordering.Acquire) == 0 {}
+                    t.join_ok()
+                }
+            }
+        }
+    }
+}
+
+test "scopes opened from several plain threads at once keep their own tasks" {
+    provide { Tasks = PoolTasks } {
+        let sum = Atomic.new(0u64)
+        scope {
+            let ts = Vec.new_linear<Task<(), NoError>>()
+            for _ in 0..4 {
+                ts.push_linear(fork {
+                    for _ in 0..20 {
+                        let n = provide { Tasks = FiberTasks } { cores_tree() }
+                        let _ = sum.fetch_add(n, std.sync.Ordering.Relaxed)
+                    }
+                })
+            }
+            ts.drain_with { move t => t.join_ok() }
+        }
+        assert sum.load(std.sync.Ordering.SeqCst) == 4 * 20 * 128
+    }
+}
+
+/// Sleeps for moments until `stop` is set, so that its scheduler looks for work again and again.
+priv fn cores_doze(stop: Atomic<bool>) {
+    provide { Tasks = FiberTasks } {
+        scope { while !stop.load(std.sync.Ordering.Acquire) { let _ = try sleep(std.time.nanos(3_000)) } }
+    }
+}
+
+/// Forks a child `n` times and spins until it has run, with a pause before each fork that lets every worker
+/// fall asleep.
+priv fn cores_spin_on_child(n: u64) {
+    provide { Tasks = FiberTasks } {
+        scope {
+            for _ in 0..n {
+                let past = std.sync.wait_clock_ns() + 60_000
+                while std.sync.wait_clock_ns() < past {}
+                let done = Atomic.new(false)
+                scope {
+                    let t = fork { done.store(true, std.sync.Ordering.Release) }
+                    while !done.load(std.sync.Ordering.Acquire) {}
+                    t.join_ok()
+                }
+            }
+        }
+    }
+}
+
+test "a thread that may not take a task does not keep the workers from it" {
+    let many = std.rt.fiber_supported() && provide { Tasks = FiberTasks } { scope { std.rt.fiber_workers() > 1 } }
+    if !many { return }
+    provide { Tasks = std.rt.OffPoolTasks } {
+        let stop = Atomic.new(false)
+        scope {
+            let doze = fork { cores_doze(stop) }
+            let spin = fork { cores_spin_on_child(5_000) }
+            spin.join_ok()
+            stop.store(true, std.sync.Ordering.Release)
+            doze.join_ok()
+        }
+    }
+}
+
+test "forks beyond the live tasks reuse the stacks of tasks that ended elsewhere" {
+    if !std.rt.fiber_supported() { return }
+    provide { Tasks = FiberTasks } {
+        scope {
+            for _ in 0..300 {
+                scope {
+                    let ts = Vec.new_linear<Task<(), NoError>>()
+                    for _ in 0..50 { ts.push_linear(fork { fiber_yield() }) }
+                    ts.drain_with { move t => t.join_ok() }
+                }
+            }
+            // 15,000 tasks, at most 50 at once.
+            assert std.rt.fiber_count(std.rt.FS_STACKS) <= 1_000
+            assert std.rt.fiber_count(std.rt.FS_STARTS) >= 15_000
+        }
+    }
+}

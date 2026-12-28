@@ -2451,7 +2451,7 @@ test "taped TestBatch emits prop helper declarations, null-tape guards, trailing
     assert ir.contains("%pw1 = call fastcc i8 @pt_slot_write(i64 %pslot_h, i8 1, i8 %p_cflags, i64 %pnonce, i64 %pi, i64 %p_cseed, i64 %pacc, i64 %prej)")
     assert ir.contains("%pw2 = call fastcc i8 @pt_slot_write(i64 %pslot_h, i8 2, i8 0, i64 %pnonce, i64 %pi, i64 %pseed, i64 %pacc, i64 %prej)")
     assert ir.contains("%pc_r = call fastcc i8 @pt_slot_close(i64 %pslot_h)")
-    assert ir.contains("%pwm_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_wm)")
+    assert ir.contains("%pwm_p = ${tls_addr_call(RtMode.Program, LlvmTarget.X86_64Linux, "@__blood_arena_wm")}")
     assert ir.contains("%p_wm0 = load i64, ptr %pwm_p, align 8")
     assert ir.contains("call void @__blood_arena_restore(i64 %p_wm0)")
 

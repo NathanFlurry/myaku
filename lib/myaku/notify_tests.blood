@@ -1,0 +1,1505 @@
+// The cases that name a file of Tokio follow Tokio 1.55.0, tokio/tests/sync_notify.rs and
+// tokio/src/sync/tests/loom_notify.rs. Copyright (c) Tokio Contributors, MIT license, see NOTICE.
+/// What this module promises. Every test runs on the task layer the test command picks; see the
+/// README.
+namespace myaku
+
+/// Whether `w` has a wake it has not taken yet. Reads the list instead of waiting, so a test can say
+/// "not woken" without a clock.
+priv fn notified(w: Waiter) -> bool {
+    let i = w.id.to_u64()
+    Shared.with_mutex(w.st) { l => l.places[i].mark != NotifyMark.Waiting }
+}
+priv fn wake_stored(n: Notify) -> bool { Shared.with_mutex(n.st) { l => l.permit } }
+/// How many are in line, waiters and arms, counted from both ends; 999,999 if the
+/// two counts differ.
+priv fn notify_in_line(n: Notify) -> u64 {
+    Shared.with_mutex(n.st) { l => {
+        let ahead: u64 = 0
+        let at = l.head
+        while at != NOTIFY_END { ahead += 1; at = l.places[at.to_u64()].next }
+        let back: u64 = 0
+        at = l.tail
+        while at != NOTIFY_END { back += 1; at = l.places[at.to_u64()].prev }
+        if ahead == back { ahead } else { 999_999 }
+    } }
+}
+/// How many places the list has made, used or free.
+priv fn places_made(n: Notify) -> u64 { Shared.with_mutex(n.st) { l => l.places.len() } }
+/// Waits where a wake is known to be there. `false` if the scope was cancelled.
+priv fn got(mut w: Waiter) -> bool needs { std.sys.Poll } {
+    let r = try w.wait()
+    r is .Ok(_)
+}
+
+priv fn got_one(n: Notify) -> bool needs { std.sys.Poll } {
+    let r = try n.wait()
+    r is .Ok(_)
+}
+
+test "notify: notify_one with nobody waiting is stored, once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let n = Notify.new()
+        n.notify_one()
+        n.notify_one()
+        assert wake_stored(n)
+        assert got_one(n)
+        assert !wake_stored(n)
+        let w = n.waiter()
+        assert !notified(w)
+        Waiter.close(move w)
+        Notify.release(move n)
+    }
+}
+
+test "notify: notify_one wakes the longest-waiting waiter first" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let n = Notify.new()
+        let a = n.waiter()
+        let b = n.waiter()
+        let c = n.waiter()
+        n.notify_one()
+        assert notified(a) && !notified(b) && !notified(c)
+        n.notify_one()
+        assert notified(b) && !notified(c)
+        // `a` takes its wake and is in line again, behind `c`.
+        assert got(mut a)
+        assert !notified(a)
+        n.notify_one()
+        assert notified(c) && !notified(a)
+        n.notify_one()
+        assert notified(a)
+        assert !wake_stored(n)
+        assert got(mut a) && got(mut b) && got(mut c)
+        assert notify_in_line(n) == 3
+        Waiter.close(move a)
+        Waiter.close(move b)
+        Waiter.close(move c)
+        assert notify_in_line(n) == 0 && !wake_stored(n)
+        Notify.release(move n)
+    }
+}
+
+test "notify: notify_all wakes everyone registered and stores nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let n = Notify.new()
+        let a = n.waiter()
+        let b = n.waiter()
+        n.notify_all()
+        assert notified(a) && notified(b)
+        assert !wake_stored(n)
+        let late = n.waiter()
+        assert !notified(late)
+        assert got(mut a) && got(mut b)
+        // One call gives each waiter one wake, not two.
+        assert !notified(a) && !notified(b)
+        Waiter.close(move a)
+        Waiter.close(move b)
+        Waiter.close(move late)
+        Notify.release(move n)
+    }
+}
+
+test "notify: a wake between waiter() and wait() is not lost" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let n = Notify.new()
+        let w = n.waiter()
+        n.notify_all()
+        assert got(mut w)
+        n.notify_one()
+        assert got(mut w)
+        // Also between two waits.
+        n.notify_all()
+        assert got(mut w)
+        Waiter.close(move w)
+        Notify.release(move n)
+    }
+}
+
+test "notify: a waiter closed after notify_one picked it passes the wake on" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let n = Notify.new()
+        let a = n.waiter()
+        let b = n.waiter()
+        let c = n.waiter()
+        n.notify_one()
+        Waiter.close(move a)
+        assert notified(b) && !notified(c)
+        Waiter.close(move b)
+        assert notified(c)
+        // Nobody is left, so the wake is stored.
+        Waiter.close(move c)
+        assert wake_stored(n)
+        // A waiter that took the stored wake and left without waiting gives it back.
+        let d = n.waiter()
+        assert notified(d) && !wake_stored(n)
+        Waiter.close(move d)
+        assert wake_stored(n)
+        Notify.release(move n)
+    }
+}
+
+test "notify: a waiter closed after notify_all woke it passes nothing on" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // sync_notify.rs, notify_one_after_dropped_all.
+        let n = Notify.new()
+        let a = n.waiter()
+        n.notify_all()
+        let b = n.waiter()
+        Waiter.close(move a)
+        assert !notified(b) && !wake_stored(n)
+        Waiter.close(move b)
+        let c = n.waiter()
+        n.notify_all()
+        n.notify_one()
+        Waiter.close(move c)
+        assert got_one(n)
+        assert !wake_stored(n)
+        Notify.release(move n)
+    }
+}
+
+test "notify: a waiter that notify_all woke leaves a stored wake for others" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // sync_notify.rs, unpolled_future_completed_by_notify_waiters_preserves_notify_one_permit.
+        let n = Notify.new()
+        let a = n.waiter()
+        n.notify_all()
+        n.notify_one()
+        assert wake_stored(n)
+        n.notify_all()
+        assert wake_stored(n)
+        let b = n.waiter()
+        assert got(mut b)
+        assert got(mut a)
+        assert !wake_stored(n)
+        Waiter.close(move a)
+        Waiter.close(move b)
+        Notify.release(move n)
+    }
+}
+
+test "notify: a waiter that leaves from the middle keeps the others in order" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let n = Notify.new()
+        let a = n.waiter()
+        let b = n.waiter()
+        let c = n.waiter()
+        let d = n.waiter()
+        Waiter.close(move b)
+        assert notify_in_line(n) == 3
+        n.notify_one()
+        n.notify_one()
+        assert notified(a) && notified(c) && !notified(d)
+        // The freed place is used again, at the end of the line.
+        let e = n.waiter()
+        assert places_made(n) == 4
+        n.notify_one()
+        assert notified(d) && !notified(e)
+        Waiter.close(move a)
+        Waiter.close(move c)
+        Waiter.close(move d)
+        Waiter.close(move e)
+        Notify.release(move n)
+    }
+}
+
+/// Waits in a scope that times out after `ms`. 1: woken. 2: the wait failed `Cancelled`. 3: neither
+/// was seen.
+priv fn wait_cut_short(n: Notify, ms: u64) -> u64 needs { std.tasks.Tasks, std.sys.Poll } {
+    let seen = Atomic.new<u64>(3)
+    let _ = try {
+        with_timeout(std.time.millis(ms.to_i64())) {
+            let r = try n.wait()
+            seen.store(if r is .Ok(_) { 1 } else { 2 }, std.sync.Ordering.SeqCst)
+        }
+    }
+    seen.load(std.sync.Ordering.SeqCst)
+}
+
+test "notify: a cancelled wait fails Cancelled and leaves the list" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let n = Notify.new()
+        assert wait_cut_short(n, 10) == 2
+        assert notify_in_line(n) == 0 && !wake_stored(n)
+        // The next wake is not spent on the one that left.
+        let w = n.waiter()
+        n.notify_one()
+        assert got(mut w)
+        Waiter.close(move w)
+        Notify.release(move n)
+    }
+}
+
+/// A [[Waiter]] whose first wait is cancelled. Says whether it still held its place, and whether a
+/// wake sent after that was passed on when it closed.
+priv fn waiter_outlives_cancel(n: Notify) -> (bool, bool) needs { std.tasks.Tasks, std.sys.Poll } {
+    let kept = Atomic.new<u64>(0)
+    let _ = try {
+        with_timeout(std.time.millis(10)) {
+            let w = n.waiter()
+            let r = try w.wait()
+            if r is .Err(_) && notify_in_line(n) == 1 { kept.store(1, std.sync.Ordering.SeqCst) }
+            n.notify_one()
+            // Cancel comes before a wake that is there, as in every other wait.
+            let again = try w.wait()
+            if notified(w) && again is .Err(_) { let _ = kept.fetch_add(1, std.sync.Ordering.SeqCst) }
+            Waiter.close(move w)
+        }
+    }
+    (kept.load(std.sync.Ordering.SeqCst) == 2, wake_stored(n))
+}
+
+test "notify: a cancelled waiter keeps its place and its wake until it is closed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let n = Notify.new()
+        let (kept, passed_on) = waiter_outlives_cancel(n)
+        assert kept
+        assert passed_on
+        assert notify_in_line(n) == 0
+        Notify.release(move n)
+    }
+}
+
+test "notify: an arm fires on a wake, and at once on a stored one" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let n = Notify.new()
+        let sel = Select.new()
+        let a = n.arm(mut sel)
+        assert poll_arm(mut sel) == 99
+        n.notify_one()
+        assert next_arm(mut sel) == a.index()
+        assert poll_arm(mut sel) == 99
+        // It stays bound, for both kinds of wake.
+        n.notify_all()
+        assert next_arm(mut sel) == a.index()
+        n.notify_one()
+        n.notify_all()
+        assert next_arm(mut sel) == a.index()
+        assert poll_arm(mut sel) == 99
+        assert !wake_stored(n)
+
+        let m = Notify.new()
+        m.notify_one()
+        let b = m.arm(mut sel)
+        assert next_arm(mut sel) == b.index()
+        assert !wake_stored(m)
+        sel.close()
+        Notify.release(move n)
+        Notify.release(move m)
+    }
+}
+
+test "notify: attach keeps the priority of an arm made earlier" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let urgent = Notify.new()
+        let normal = Notify.new()
+        let sel = Select.new()
+        let first = sel.signal()
+        let second = normal.arm(mut sel)
+        urgent.attach(sel, first)
+        normal.notify_one()
+        urgent.notify_one()
+        assert next_arm(mut sel) == first.index()
+        assert next_arm(mut sel) == second.index()
+        // Not a signal arm: nothing is bound, and a stored wake stays where it is.
+        let t = sel.timer()
+        let idle = Notify.new()
+        idle.notify_one()
+        idle.attach(sel, t)
+        assert notify_in_line(idle) == 0 && wake_stored(idle)
+        sel.close()
+        Notify.release(move urgent)
+        Notify.release(move normal)
+        Notify.release(move idle)
+    }
+}
+
+test "notify: notify_one goes around arms and waiters, and past an arm that has not looked yet" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let n = Notify.new()
+        let s1 = Select.new()
+        let s2 = Select.new()
+        let a = n.arm(mut s1)
+        let _ = n.arm(mut s2)
+        let w = n.waiter()
+        n.notify_one()
+        n.notify_one()
+        assert !notified(w)
+        n.notify_one()
+        assert notified(w)
+        // Both arms hold a wake they have not looked at, and nobody else is in line: it joins one of
+        // those. Stored, it would lie there while both arms park.
+        n.notify_one()
+        assert !wake_stored(n)
+        assert next_arm(mut s1) == a.index()
+        assert poll_arm(mut s1) == 99
+        assert poll_arm(mut s2) == 0
+        // The wake of a waiter that leaves goes to an arm as well.
+        Waiter.close(move w)
+        assert poll_arm(mut s1) == 0 && !wake_stored(n)
+        s1.close()
+        s2.close()
+        Notify.release(move n)
+    }
+}
+
+test "notify: an arm that was picked goes to the back of the line" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let n = Notify.new()
+        let s1 = Select.new()
+        let s2 = Select.new()
+        let _ = n.arm(mut s1)
+        let _ = n.arm(mut s2)
+        for _ in 0..3 {
+            n.notify_one()
+            assert poll_arm(mut s1) == 0 && poll_arm(mut s2) == 99
+            n.notify_one()
+            assert poll_arm(mut s1) == 99 && poll_arm(mut s2) == 0
+        }
+        s1.close()
+        s2.close()
+        Notify.release(move n)
+    }
+}
+
+test "notify: an arm whose select is gone takes no wake" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let n = Notify.new()
+        let sel = Select.new()
+        let _ = n.arm(mut sel)
+        let removed = n.arm(mut sel)
+        let w = n.waiter()
+        assert sel.remove(removed)
+        sel.close()
+        n.notify_one()
+        assert notified(w)
+        assert got(mut w)
+        assert notify_in_line(n) == 1
+        Waiter.close(move w)
+        n.notify_one()
+        assert wake_stored(n)
+        Notify.release(move n)
+    }
+}
+
+test "notify: wakes that come before an arm looks count as one, and none is stored beside it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let n = Notify.new()
+        let sel = Select.new()
+        let _ = n.arm(mut sel)
+        n.notify_one()
+        n.notify_one()
+        assert !wake_stored(n)
+        assert poll_arm(mut sel) == 0
+        assert poll_arm(mut sel) == 99
+        // The same after a wake for everyone.
+        n.notify_all()
+        n.notify_one()
+        assert !wake_stored(n)
+        assert poll_arm(mut sel) == 0
+        assert poll_arm(mut sel) == 99
+        // Once it has looked, the next wake is a new one.
+        n.notify_one()
+        assert poll_arm(mut sel) == 0
+        sel.close()
+        Notify.release(move n)
+    }
+}
+
+test "notify: a stored wake joins the unseen one of the arm it is bound to" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let x = Notify.new()
+        let y = Notify.new()
+        let sel = Select.new()
+        let a = sel.signal()
+        x.attach(sel, a)
+        x.notify_one()
+        y.notify_one()
+        y.attach(sel, a)
+        // Not left stored beside an arm that would park over it.
+        assert !wake_stored(y)
+        assert poll_arm(mut sel) == 0
+        assert poll_arm(mut sel) == 99
+        // It is still y's wake while nobody has seen it.
+        y.detach(mut sel, a)
+        let b = sel.signal()
+        x.attach(sel, b)
+        x.notify_one()
+        y.notify_one()
+        y.attach(sel, b)
+        y.detach(mut sel, b)
+        assert wake_stored(y)
+        sel.close()
+        Notify.release(move x)
+        Notify.release(move y)
+    }
+}
+
+test "notify: a detached arm hands an unseen notify_one wake to the next in line" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // sync_notify.rs, notified_multi_notify_drop_one.
+        let n = Notify.new()
+        let sel = Select.new()
+        let other = Select.new()
+        let a = n.arm(mut sel)
+        let w = n.waiter()
+        let _ = n.arm(mut other)
+        n.notify_one()
+        assert !notified(w)
+        n.detach(mut sel, a)
+        assert notified(w) && poll_arm(mut other) == 99
+        // From a waiter to an arm, and from that arm, with nobody left, into the store.
+        Waiter.close(move w)
+        assert poll_arm(mut other) == 0 && notify_in_line(n) == 1
+        let b = n.arm(mut sel)
+        other.close()
+        n.notify_one()
+        n.detach(mut sel, b)
+        assert wake_stored(n) && notify_in_line(n) == 0
+        // The arm is gone from its select, and asking twice changes nothing.
+        assert poll_arm(mut sel) == 99
+        n.detach(mut sel, b)
+        assert wake_stored(n)
+        // The stored wake goes through an arm and back too.
+        let c = n.arm(mut sel)
+        assert !wake_stored(n)
+        n.detach(mut sel, c)
+        assert wake_stored(n)
+        sel.close()
+        Notify.release(move n)
+    }
+}
+
+test "notify: a detached arm hands on nothing it saw, and nothing notify_all sent" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let n = Notify.new()
+        let sel = Select.new()
+        let a = n.arm(mut sel)
+        n.notify_one()
+        assert poll_arm(mut sel) == 0
+        n.detach(mut sel, a)
+        assert !wake_stored(n)
+        let b = n.arm(mut sel)
+        n.notify_all()
+        n.detach(mut sel, b)
+        assert !wake_stored(n)
+        // A notify_one that joined the wake for everyone still counts.
+        let c = n.arm(mut sel)
+        n.notify_all()
+        n.notify_one()
+        n.detach(mut sel, c)
+        assert wake_stored(n)
+        // Not a signal arm: it stays, and nothing moves.
+        let t = sel.timer()
+        n.detach(mut sel, t)
+        sel.set_timer(t, 1)
+        assert poll_arm(mut sel) == t.index().to_u64()
+        sel.close()
+        Notify.release(move n)
+    }
+}
+
+test "notify: detaching an arm leaves the same arm number of another select alone" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let n = Notify.new()
+        let gone = Select.new()
+        let s1 = Select.new()
+        let s2 = Select.new()
+        let _ = n.arm(mut gone)
+        let a = n.arm(mut s1)
+        let _ = n.arm(mut s2)
+        n.notify_one()
+        // The wake of the select that closes goes to `s1`, and from there to `s2`, each time once.
+        gone.close()
+        assert notify_in_line(n) == 2 && !wake_stored(n)
+        n.detach(mut s1, a)
+        assert !wake_stored(n) && notify_in_line(n) == 1
+        assert poll_arm(mut s2) == 0
+        assert poll_arm(mut s2) == 99
+        n.notify_one()
+        assert poll_arm(mut s2) == 0
+        s1.close()
+        s2.close()
+        Notify.release(move n)
+    }
+}
+
+test "notify: a wake for an arm that lost to another arm is there for the next select" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let n = Notify.new()
+        let sel = Select.new()
+        let t = sel.timer()
+        let a = n.arm(mut sel)
+        sel.set_timer(t, 1)
+        n.notify_one()
+        assert next_arm(mut sel) == t.index()
+        n.detach(mut sel, a)
+        sel.close()
+        let again = Select.new()
+        let _ = n.arm(mut again)
+        assert poll_arm(mut again) == 0
+        again.close()
+        Notify.release(move n)
+    }
+}
+
+test "notify: arms of selects that came and went do not pile up" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let n = Notify.new()
+        let keep = Select.new()
+        let kept = n.arm(mut keep)
+        for _ in 0..1000 {
+            let sel = Select.new()
+            let _ = n.arm(mut sel)
+            sel.close()
+        }
+        assert places_made(n) == 2 && notify_in_line(n) == 1
+        n.notify_one()
+        assert next_arm(mut keep) == kept.index()
+        n.notify_all()
+        assert notify_in_line(n) == 1
+        assert next_arm(mut keep) == kept.index()
+        keep.close()
+        Notify.release(move n)
+    }
+}
+
+/// A task that waits for `n` in a select for at most 5 seconds. Says whether it was woken.
+priv fn woken_in_time(n: Notify, ready: Atomic<u64>) -> bool needs { std.sys.Poll } {
+    let sel = Select.new()
+    let _ = n.arm(mut sel)
+    let _ = ready.fetch_add(1, std.sync.Ordering.SeqCst)
+    let hit = sel.wait_until(.Some(std.sync.wait_clock_ns() + 5_000_000_000)) catch { std.tasks.Cancelled { .. } => .None }
+    sel.close()
+    hit is .Some(_)
+}
+
+/// The same with [[Notify.wait]].
+priv fn plain_woken_in_time(n: Notify, ready: Atomic<u64>) -> bool needs { std.tasks.Tasks, std.sys.Poll } {
+    let r = try {
+        with_timeout(std.time.seconds(5)) {
+            let _ = ready.fetch_add(1, std.sync.Ordering.SeqCst)
+            got_one(n)
+        }
+    }
+    r is .Ok(got) && got
+}
+
+/// Waits until `count` are in line, so that a test knows that the task it means to wake is there.
+priv fn notify_until_in_line(n: Notify, count: u64) needs { std.tasks.Tasks } {
+    while notify_in_line(n) < count { let _ = try std.tasks.sleep(std.time.nanos(20_000)) }
+}
+
+test "notify: notify_one goes past an arm that is off to a parked task, 1,000 of 1,000 times" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let woken = Atomic.new<u64>(0)
+        for round in 0..1000 {
+            let n = Notify.new()
+            let ready = Atomic.new<u64>(0)
+            let sel = Select.new()
+            let a = n.arm(mut sel)
+            sel.enable(a, false)
+            scope {
+                let t = fork {
+                    let ok = if round % 2 == 0 { woken_in_time(n, ready) } else { plain_woken_in_time(n, ready) }
+                    if ok { let _ = woken.fetch_add(1, std.sync.Ordering.SeqCst) }
+                }
+                notify_until_in_line(n, 2)
+                n.notify_one()
+                t.join_ok()
+            }
+            assert !wake_stored(n)
+            sel.enable(a, true)
+            assert poll_arm(mut sel) == 99
+            sel.close()
+            Notify.release(move n)
+        }
+        assert woken.load(std.sync.Ordering.SeqCst) == 1000
+    }
+}
+
+test "notify: a select that closes passes on a wake it has not seen, 1,000 of 1,000 times" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let woken = Atomic.new<u64>(0)
+        for _ in 0..1000 {
+            let n = Notify.new()
+            let ready = Atomic.new<u64>(0)
+            let sel = Select.new()
+            let _ = n.arm(mut sel)
+            scope {
+                let t = fork { if plain_woken_in_time(n, ready) { let _ = woken.fetch_add(1, std.sync.Ordering.SeqCst) } }
+                notify_until_in_line(n, 2)
+                n.notify_one()
+                // No detach.
+                sel.close()
+                t.join_ok()
+            }
+            assert notify_in_line(n) == 0 && !wake_stored(n)
+            Notify.release(move n)
+        }
+        assert woken.load(std.sync.Ordering.SeqCst) == 1000
+    }
+}
+
+test "notify: an arm that is turned off hands on a wake it has not seen, and none that it saw" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let n = Notify.new()
+        let sel = Select.new()
+        let a = n.arm(mut sel)
+        let w = n.waiter()
+        n.notify_one()
+        assert !notified(w)
+        sel.enable(a, false)
+        assert notified(w)
+        // Turned off already: nothing more to hand on.
+        sel.enable(a, false)
+        assert got(mut w) && !notified(w)
+        // Its select sees that wake too, once.
+        sel.enable(a, true)
+        assert poll_arm(mut sel) == 0 && poll_arm(mut sel) == 99
+        // Seen, so it stays here. `w` is ahead in line now, so the arm gets the second wake.
+        for _ in 0..3 {
+            n.notify_one()
+            assert got(mut w)
+            n.notify_one()
+            assert poll_arm(mut sel) == 0
+            sel.enable(a, false)
+            assert !notified(w) && !wake_stored(n)
+            sel.enable(a, true)
+            assert poll_arm(mut sel) == 99
+            // The arm went to the back when it was turned on, so `w` is first again.
+        }
+        // Handed on, not looked at, and turned off again: it is handed on once.
+        n.notify_one()
+        assert got(mut w)
+        n.notify_one()
+        sel.enable(a, false)
+        assert got(mut w)
+        sel.enable(a, true)
+        sel.enable(a, false)
+        assert !notified(w) && !wake_stored(n)
+        Waiter.close(move w)
+        sel.close()
+        assert !wake_stored(n) && notify_in_line(n) == 0
+        Notify.release(move n)
+    }
+}
+
+test "notify: with only an arm that is off in line, a wake is stored until the arm is on" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let n = Notify.new()
+        let sel = Select.new()
+        let a = n.arm(mut sel)
+        sel.enable(a, false)
+        n.notify_one()
+        n.notify_one()
+        assert wake_stored(n) && poll_arm(mut sel) == 99
+        sel.enable(a, true)
+        assert !wake_stored(n) && poll_arm(mut sel) == 0
+        assert poll_arm(mut sel) == 99
+        // The stored wake can go to somebody else first.
+        sel.enable(a, false)
+        n.notify_one()
+        assert got_one(n)
+        sel.enable(a, true)
+        assert poll_arm(mut sel) == 99
+        // A wake for everyone waits in the arm, and is nobody else's.
+        sel.enable(a, false)
+        n.notify_all()
+        assert !wake_stored(n) && poll_arm(mut sel) == 99
+        sel.enable(a, true)
+        assert poll_arm(mut sel) == 0 && poll_arm(mut sel) == 99
+        n.notify_all()
+        sel.enable(a, false)
+        assert !wake_stored(n)
+        sel.close()
+        assert !wake_stored(n) && notify_in_line(n) == 0
+        Notify.release(move n)
+    }
+}
+
+test "notify: an arm that is off when it is bound stays out of line until it is on" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let n = Notify.new()
+        n.notify_one()
+        let sel = Select.new()
+        let a = sel.signal()
+        sel.enable(a, false)
+        n.attach(sel, a)
+        assert wake_stored(n)
+        sel.enable(a, true)
+        assert !wake_stored(n) && poll_arm(mut sel) == 0
+        sel.close()
+        Notify.release(move n)
+    }
+}
+
+test "notify: binding an arm again changes nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let n = Notify.new()
+        let same = n.share()
+        let other = Notify.new()
+        let sel = Select.new()
+        let a = n.arm(mut sel)
+        for i in 0..10_000 { if i % 2 == 0 { n.attach(sel, a) } else { same.attach(sel, a) } }
+        assert places_made(n) == 1 && notify_in_line(n) == 1
+        other.attach(sel, a)
+        other.attach(sel, a)
+        assert places_made(other) == 1 && notify_in_line(n) == 1
+        n.notify_one()
+        assert poll_arm(mut sel) == 0
+        other.notify_one()
+        assert poll_arm(mut sel) == 0 && poll_arm(mut sel) == 99
+        // Off, or gone, for both of them.
+        sel.enable(a, false)
+        n.notify_one()
+        other.notify_one()
+        assert wake_stored(n) && wake_stored(other)
+        sel.enable(a, true)
+        assert !wake_stored(n) && !wake_stored(other)
+        sel.close()
+        assert wake_stored(n) && wake_stored(other)
+        assert notify_in_line(n) == 0 && notify_in_line(other) == 0
+        Notify.release(move n)
+        Notify.release(move same)
+        Notify.release(move other)
+    }
+}
+
+/// Fires arm `a` by a handle of its own, as a type other than `Notify` does.
+priv fn notify_fire_by_handle(mut t: Select, a: Arm) {
+    if t.signal_of(a) is .Some(s) { let _ = s.signal(); std.sync.InboxSignal.release(move s) }
+}
+
+test "notify: an arm that a handle fired before still hands on its wake when it is turned off" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for back_on in 0..2 {
+            let n = Notify.new()
+            let sel = Select.new()
+            let a = n.arm(mut sel)
+            for _ in 0..3 {
+                notify_fire_by_handle(mut sel, a)
+                assert poll_arm(mut sel) == 0
+            }
+            let w = n.waiter()
+            n.notify_one()
+            assert !notified(w)
+            sel.enable(a, false)
+            assert notified(w)
+            if back_on == 1 { sel.enable(a, true) }
+            let _ = sel.remove(a)
+            // Handed on once, not a second time by the end of the arm.
+            assert got(mut w) && !notified(w) && !wake_stored(n)
+            Waiter.close(move w)
+            sel.close()
+            Notify.release(move n)
+        }
+    }
+}
+
+test "notify: an arm whose handle fired and was not seen still hands on a wake that joined it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let n = Notify.new()
+        let sel = Select.new()
+        let a = n.arm(mut sel)
+        notify_fire_by_handle(mut sel, a)
+        // Joins what is in the arm already, because nobody else is in line.
+        n.notify_one()
+        assert !wake_stored(n)
+        sel.enable(a, false)
+        assert wake_stored(n) && got_one(n)
+        sel.close()
+        Notify.release(move n)
+    }
+}
+
+test "notify: an arm bound to a watch as well hands on its wake when it is turned off" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = watch.new<u64>(0)
+        let n = Notify.new()
+        let sel = Select.new()
+        let a = n.arm(mut sel)
+        rx.attach(sel, a)
+        let _ = try tx.send(1)
+        assert poll_arm(mut sel) == 0
+        let _ = rx.take()
+        let w = n.waiter()
+        n.notify_one()
+        assert !notified(w)
+        sel.enable(a, false)
+        assert notified(w)
+        Waiter.close(move w)
+        sel.close()
+        tx.close()
+        rx.close()
+        Notify.release(move n)
+    }
+}
+
+test "notify: an arm bound to two hands on the wake of each, whichever was seen before" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for first in 0..2 {
+            let n = Notify.new()
+            let m = Notify.new()
+            let sel = Select.new()
+            let a = n.arm(mut sel)
+            m.attach(sel, a)
+            // One wake of the other is seen, so the wins of the arm are no longer the wakes of either.
+            if first == 0 { m.notify_one() } else { n.notify_one() }
+            assert poll_arm(mut sel) == 0
+            let wn = n.waiter()
+            let wm = m.waiter()
+            if first == 0 { n.notify_one() } else { m.notify_one() }
+            assert !notified(wn) && !notified(wm)
+            sel.enable(a, false)
+            assert (if first == 0 { notified(wn) } else { notified(wm) })
+            Waiter.close(move wn)
+            Waiter.close(move wm)
+            sel.close()
+            Notify.release(move n)
+            Notify.release(move m)
+        }
+    }
+}
+
+test "notify: turning an arm off and on does not make wakes out of one that was seen" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // Bound to two, then with a handle out: both ways the arm has to be asked. One wake may show once more
+        // for that, not on every turn: a loop that sets its guard would never sleep.
+        for kind in 0..2 {
+            let n = Notify.new()
+            let m = Notify.new()
+            let sel = Select.new()
+            let a = n.arm(mut sel)
+            if kind == 0 { m.attach(sel, a) } else { notify_give_back(sel.signal_of(a)) }
+            n.notify_one()
+            let looks: u64 = 0
+            for _ in 0..20 {
+                if poll_arm(mut sel) == 0 { looks += 1 }
+                sel.enable(a, false)
+                sel.enable(a, true)
+            }
+            let _ = dbg((kind, looks))
+            assert looks >= 1 && looks <= 2
+            // Seen, so nobody else gets it when the arm goes.
+            sel.enable(a, false)
+            sel.close()
+            assert !wake_stored(n) && !wake_stored(m)
+            Notify.release(move n)
+            Notify.release(move m)
+        }
+    }
+}
+
+test "notify: an arm that is removed leaves every Notify it was bound to" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let sel = Select.new()
+        let all = Vec.new_linear<Notify>()
+        for _ in 0..5 { all.push_linear(Notify.new()) }
+        let keep = sel.signal()
+        let a = sel.signal()
+        // The bindings of the arm that goes stand at both ends and side by side, with one of another between.
+        all[0].attach(sel, a)
+        all[1].attach(sel, a)
+        all[2].attach(sel, keep)
+        all[3].attach(sel, a)
+        all[4].attach(sel, a)
+        for i in 0..5 { all[i].notify_one() }
+        let _ = sel.remove(a)
+        for i in 0..5 {
+            assert notify_in_line(all[i]) == (if i == 2 { 1 } else { 0 })
+            assert wake_stored(all[i]) == (i != 2)
+        }
+        assert poll_arm(mut sel) == keep.index().to_u64()
+        sel.close()
+        assert notify_in_line(all[2]) == 0
+        all.drain_with { move n => Notify.release(move n) }
+    }
+}
+
+/// One random number below `below`.
+@overflow(wrap)
+priv fn notify_rand(mut s: u64, below: u64) -> u64 {
+    s ^= s << 13
+    s ^= s >> 7
+    s ^= s << 17
+    (s >> 11) % below
+}
+
+/// Runs 300 random steps in one task: up to 3 selects whose arm is bound to `n`, and for some to `m` too, up to 2
+/// waiters at each, wakes, handles fired, guards turned. Every `notify_one` leaves something to do for its `Notify`,
+/// and whoever is awake does all of it. Says whether at any point something was left to do with nobody awake for it.
+priv fn notify_random_steps(from: u64) -> bool needs { std.sys.Poll } {
+    let seed = from * 7919 + 1
+    let n = Notify.new()
+    let m = Notify.new()
+    let sels = Vec.new_linear<Select>()
+    let arms: Vec<Arm> = []
+    let ons: Vec<bool> = []
+    let wn = Vec.new_linear<Waiter>()
+    let wm = Vec.new_linear<Waiter>()
+    let owed_n = false
+    let owed_m = false
+    let lost = false
+    for _ in 0..300 {
+        let op = notify_rand(mut seed, 12)
+        let pick = notify_rand(mut seed, 6)
+        let have = sels.len_linear()
+        if op == 0 { n.notify_one(); owed_n = true }
+        else if op == 1 { m.notify_one(); owed_m = true }
+        else if op == 2 && wn.len_linear() < 2 { wn.push_linear(n.waiter()) }
+        else if op == 3 && wm.len_linear() < 2 { wm.push_linear(m.waiter()) }
+        else if op == 4 && wn.len_linear() > 0 { if (try wn.swap_remove(0)).ok() is .Some(w) { Waiter.close(move w) } }
+        else if op == 5 && have < 3 {
+            let t = Select.new()
+            let a = n.arm(mut t)
+            if pick % 2 == 0 { m.attach(t, a) }
+            sels.push_linear(move t)
+            arms.push(a)
+            ons.push(true)
+        }
+        else if op == 6 && have > 0 && pick < 2 {
+            let i = pick % have
+            if (try sels.swap_remove(i)).ok() is .Some(t) { t.close() }
+            let _ = try arms.swap_remove(i)
+            let _ = try ons.swap_remove(i)
+        }
+        else if op == 7 && have > 0 { let a = arms[pick % have]; notify_fire_by_handle(mut sels[pick % have], a) }
+        else if op == 8 && have > 0 {
+            if ons[pick % have] && poll_arm(mut sels[pick % have]) == 0 { owed_n = false; owed_m = false }
+        }
+        else if op <= 10 && have > 0 {
+            let i = pick % have
+            let a = arms[i]
+            ons[i] = !ons[i]
+            sels[i].enable(a, ons[i])
+        }
+        else if op == 11 && pick == 0 {
+            // Everyone who is awake looks. An arm that is off is not looked at.
+            for i in 0..have { if ons[i] && poll_arm(mut sels[i]) == 0 { owed_n = false; owed_m = false } }
+            for i in 0..wn.len_linear() { if notified(wn[i]) { let _ = got(mut wn[i]); owed_n = false } }
+            for i in 0..wm.len_linear() { if notified(wm[i]) { let _ = got(mut wm[i]); owed_m = false } }
+            if (owed_n && !wake_stored(n)) || (owed_m && !wake_stored(m)) { lost = true; break }
+        }
+    }
+    sels.drain_with { move t => t.close() }
+    for i in 0..wn.len_linear() { if notified(wn[i]) { owed_n = false } }
+    for i in 0..wm.len_linear() { if notified(wm[i]) { owed_m = false } }
+    if (owed_n && !wake_stored(n)) || (owed_m && !wake_stored(m)) { lost = true }
+    wn.drain_with { move w => Waiter.close(move w) }
+    wm.drain_with { move w => Waiter.close(move w) }
+    let left = notify_in_line(n) + notify_in_line(m)
+    Notify.release(move n)
+    Notify.release(move m)
+    !lost && left == 0
+}
+
+test "notify: 10,000 random programs over arms with two Notify values and a handle lose no wake" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let bad: u64 = 0
+        for seed in 1..=10_000 { if !notify_random_steps(seed) { bad += 1 } }
+        let _ = dbg(bad)
+        assert bad == 0
+    }
+}
+
+/// The resident memory of this process, in pages.
+priv fn notify_resident() -> u64 needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("/proc/self/statm") catch { _ => "" }
+    let fields = text.split(" ")
+    if fields.len() < 2 { return 0 }
+    std.num.parse_u64(fields[1]) catch { _ => 0 }
+}
+
+test "notify: 1,000,000 attach and detach pairs do not grow the memory in use" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let n = Notify.new()
+        let keep = Select.new()
+        let _ = n.arm(mut keep)
+        let sel = Select.new()
+        let early: u64 = 0
+        for i in 0..1_000_000 {
+            let a = sel.signal()
+            n.attach(sel, a)
+            n.detach(mut sel, a)
+            if i == 10_000 { early = notify_resident() }
+        }
+        let late = notify_resident()
+        let _ = dbg((early, late))
+        // The process may take a block or two of its own meanwhile, so 1 MiB is free. One word lost in each pair would be 8 MiB.
+        assert early > 0 && late <= early + 256
+        assert places_made(n) == 2
+        sel.close()
+        keep.close()
+        Notify.release(move n)
+    }
+}
+
+/// One round: a wake races an arm that is turned off, and a parked task must get it. `holder` never handles
+/// a wake: one that it sees it sends again.
+priv fn switch_race(n: Notify, looks: bool) -> bool needs { std.tasks.Tasks, std.sys.Poll } {
+    let ready = Atomic.new<u64>(0)
+    let woken = Atomic.new<u64>(0)
+    scope {
+        let holder = fork {
+            let sel = Select.new()
+            let a = n.arm(mut sel)
+            let _ = ready.fetch_add(1, std.sync.Ordering.SeqCst)
+            for _ in 0..3 {
+                std.tasks.fiber_yield()
+                if looks && poll_arm(mut sel) != 99 { n.notify_one() }
+                sel.enable(a, false)
+                std.tasks.fiber_yield()
+                sel.enable(a, true)
+            }
+            std.tasks.fiber_yield()
+            sel.enable(a, false)
+            // It stays bound until the wake has arrived, so that closing cannot be what saves it.
+            while woken.load(std.sync.Ordering.SeqCst) == 0 { let _ = try std.tasks.sleep(std.time.nanos(100_000)) }
+            sel.close()
+        }
+        let parked = fork {
+            let ok = woken_in_time(n, ready)
+            woken.store(if ok { 1 } else { 2 }, std.sync.Ordering.SeqCst)
+        }
+        let sender = fork {
+            while ready.load(std.sync.Ordering.SeqCst) < 2 { let _ = try std.tasks.sleep(std.time.nanos(1_000)) }
+            for _ in 0..3 { std.tasks.fiber_yield() }
+            n.notify_one()
+        }
+        sender.join_ok()
+        parked.join_ok()
+        holder.join_ok()
+    }
+    woken.load(std.sync.Ordering.SeqCst) == 1
+}
+
+test "notify: a wake that races an arm being turned off is never lost, 200 seeded orders" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let bad = testkit.sweep(200) { seed =>
+            let n = Notify.new()
+            let ok = switch_race(n, seed % 2 == 1)
+            Notify.release(move n)
+            ok
+        }
+        assert bad is .None
+    }
+}
+
+test "notify: a wake that races an arm being turned off is never lost, on every core" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for round in 0..500 {
+            let n = Notify.new()
+            assert switch_race(n, round % 2 == 1)
+            Notify.release(move n)
+        }
+    }
+}
+
+/// Takes items when its arm fires. Between two waits its arm is off for a moment.
+priv fn work_with_guard(n: Notify, items: Atomic<u64>, taken: Atomic<u64>, stop: Atomic<u64>) needs { std.tasks.Tasks, std.sys.Poll } {
+    let sel = Select.new()
+    let a = n.arm(mut sel)
+    while stop.load(std.sync.Ordering.SeqCst) == 0 {
+        sel.enable(a, true)
+        let hit = sel.wait_until(.Some(std.sync.wait_clock_ns() + 60_000)) catch { std.tasks.Cancelled { .. } => .None }
+        if hit is .Some(_) { while take_item(items) { let _ = taken.fetch_add(1, std.sync.Ordering.SeqCst) } }
+        sel.enable(a, false)
+        let _ = try std.tasks.sleep(std.time.nanos(40_000))
+    }
+    sel.close()
+}
+
+test "notify: no item is left lying while arms go on and off" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // The next item comes only after the last one was taken, so one lost wake shows.
+        let n = Notify.new()
+        let items = Atomic.new<u64>(0)
+        let taken = Atomic.new<u64>(0)
+        let stop = Atomic.new<u64>(0)
+        let left: u64 = 0
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for _ in 0..3 {
+                let t = fork { work_with_guard(n, items, taken, stop) }
+                tasks.push_linear(move t)
+            }
+            for sent in 1..=2000 {
+                let _ = items.fetch_add(1, std.sync.Ordering.SeqCst)
+                n.notify_one()
+                let until = std.sync.wait_clock_ns() + 10_000_000_000
+                while taken.load(std.sync.Ordering.SeqCst) < sent && std.sync.wait_clock_ns() < until {
+                    let _ = try std.tasks.sleep(std.time.nanos((sent % 7) * 10_000 + 5_000))
+                }
+                if taken.load(std.sync.Ordering.SeqCst) < sent { left += 1; break }
+            }
+            stop.store(1, std.sync.Ordering.SeqCst)
+            for t in move tasks { t.join_ok() }
+        }
+        assert left == 0
+        assert notify_in_line(n) == 0
+        Notify.release(move n)
+    }
+}
+
+test "notify: a waiter outlives the handle it came from" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let n = Notify.new()
+        let other = n.share()
+        let w = n.waiter()
+        Notify.release(move n)
+        other.notify_one()
+        Notify.release(move other)
+        assert got(mut w)
+        Waiter.close(move w)
+    }
+}
+
+/// Starts `count` tasks that each wait once, and wakes them with `wake` once all are in line. Returns
+/// how many woke.
+priv fn wake_crowd(n: Notify, count: u64, one_by_one: bool) -> u64 needs { std.tasks.Tasks, std.sys.Poll } {
+    let woken = Atomic.new<u64>(0)
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..count {
+            let t = fork { if got_one(n) { let _ = woken.fetch_add(1, std.sync.Ordering.SeqCst) } }
+            tasks.push_linear(move t)
+        }
+        while notify_in_line(n) < count { let _ = try std.tasks.sleep(std.time.millis(1)) }
+        if one_by_one { for _ in 0..count { n.notify_one() } } else { n.notify_all() }
+        for t in move tasks { t.join_ok() }
+    }
+    woken.load(std.sync.Ordering.SeqCst)
+}
+
+test "notify: 100 waiters in 100 tasks all wake" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let n = Notify.new()
+        assert wake_crowd(n, 100, false) == 100
+        assert notify_in_line(n) == 0 && !wake_stored(n)
+        assert wake_crowd(n, 100, true) == 100
+        assert notify_in_line(n) == 0 && !wake_stored(n)
+        assert places_made(n) == 100
+        Notify.release(move n)
+    }
+}
+
+/// One of eight: waits for its turn, then hands on, `rounds` times.
+priv fn take_turns(n: Notify, turn: Atomic<u64>, me: u64, rounds: u64) needs { std.sys.Poll } {
+    let w = n.waiter()
+    for r in 0..rounds {
+        while turn.load(std.sync.Ordering.SeqCst) != r * 8 + me {
+            if !got(mut w) { break }
+        }
+        let _ = turn.fetch_add(1, std.sync.Ordering.SeqCst)
+        n.notify_all()
+    }
+    Waiter.close(move w)
+}
+
+test "notify: register, check, wait loses no wake among 8 tasks that hand a turn around" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let n = Notify.new()
+        let turn = Atomic.new<u64>(0)
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for me in 0..8 {
+                let t = fork { take_turns(n, turn, me, 300) }
+                tasks.push_linear(move t)
+            }
+            for t in move tasks { t.join_ok() }
+        }
+        assert turn.load(std.sync.Ordering.SeqCst) == 2400
+        Notify.release(move n)
+    }
+}
+
+priv fn take_item(items: Atomic<u64>) -> bool {
+    loop {
+        let have = items.load(std.sync.Ordering.SeqCst)
+        if have == 0 { return false }
+        let (_, won) = items.compare_exchange(have, have - 1, std.sync.Ordering.SeqCst, std.sync.Ordering.SeqCst)
+        if won { return true }
+    }
+}
+
+/// Takes items until `done` says all `total` are taken. Each item is announced with one `notify_one`.
+priv fn consume(n: Notify, items: Atomic<u64>, done: Atomic<u64>, total: u64) needs { std.sys.Poll } {
+    let w = n.waiter()
+    loop {
+        if take_item(items) {
+            if done.fetch_add(1, std.sync.Ordering.SeqCst) + 1 == total { n.notify_all() }
+            continue
+        }
+        if done.load(std.sync.Ordering.SeqCst) == total { break }
+        if !got(mut w) { break }
+    }
+    Waiter.close(move w)
+}
+
+test "notify: 4 tasks that add items and 4 that take them finish on notify_one alone" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let n = Notify.new()
+        let items = Atomic.new<u64>(0)
+        let done = Atomic.new<u64>(0)
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for _ in 0..4 {
+                let t = fork { consume(n, items, done, 4000) }
+                tasks.push_linear(move t)
+            }
+            for _ in 0..4 {
+                let t = fork {
+                    for i in 0..1000 {
+                        let _ = items.fetch_add(1, std.sync.Ordering.SeqCst)
+                        n.notify_one()
+                        if i % 100 == 0 { let _ = try std.tasks.sleep(std.time.millis(1)) }
+                    }
+                }
+                tasks.push_linear(move t)
+            }
+            for t in move tasks { t.join_ok() }
+        }
+        assert done.load(std.sync.Ordering.SeqCst) == 4000
+        assert items.load(std.sync.Ordering.SeqCst) == 0
+        Notify.release(move n)
+    }
+}
+
+/// Takes items until `stop`. The stop arm goes first, so a stop hides a wake that came with it.
+priv fn work_until(stop: Notify, n: Notify, items: Atomic<u64>, taken: Atomic<u64>) needs { std.sys.Poll } {
+    let sel = Select.new()
+    let s = stop.arm(mut sel)
+    let a = n.arm(mut sel)
+    loop {
+        if take_item(items) { let _ = taken.fetch_add(1, std.sync.Ordering.SeqCst); continue }
+        if next_arm(mut sel) != a.index() { break }
+    }
+    n.detach(mut sel, a)
+    stop.detach(mut sel, s)
+    sel.close()
+}
+
+/// Two workers share `n`. One is stopped in the same moment as an item comes. Says whether the item
+/// was taken within 2 seconds.
+priv fn item_survives_stop(n: Notify, stop_one: Notify, stop_two: Notify) -> bool needs { std.tasks.Tasks, std.sys.Poll } {
+    let items = Atomic.new<u64>(0)
+    let taken = Atomic.new<u64>(0)
+    scope {
+        let one = fork { work_until(stop_one, n, items, taken) }
+        while notify_in_line(n) < 1 { let _ = try std.tasks.sleep(std.time.nanos(50_000)) }
+        let two = fork { work_until(stop_two, n, items, taken) }
+        while notify_in_line(n) < 2 { let _ = try std.tasks.sleep(std.time.nanos(50_000)) }
+        // Time for both to park.
+        let _ = try std.tasks.sleep(std.time.millis(2))
+        stop_one.notify_one()
+        let _ = items.fetch_add(1, std.sync.Ordering.SeqCst)
+        n.notify_one()
+        one.join_ok()
+        for _ in 0..300 {
+            if taken.load(std.sync.Ordering.SeqCst) == 1 { break }
+            let _ = try std.tasks.sleep(std.time.millis(1))
+        }
+        let done = taken.load(std.sync.Ordering.SeqCst) == 1
+        stop_two.notify_one()
+        two.join_ok()
+        done
+    }
+}
+
+test "notify: of two workers one stops, and the other gets its wake" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let n = Notify.new()
+        let one = Notify.new()
+        let two = Notify.new()
+        for _ in 0..20 { assert item_survives_stop(n, one, two) }
+        assert notify_in_line(n) == 0
+        Notify.release(move n)
+        Notify.release(move one)
+        Notify.release(move two)
+    }
+}
+
+/// Like [[wait_impatiently]], with a new select for each wait and a timer arm that goes first.
+priv fn select_impatiently(n: Notify, seen: Atomic<u64>, stop: Atomic<u64>) needs { std.sys.Poll } {
+    while stop.load(std.sync.Ordering.SeqCst) == 0 {
+        let sel = Select.new()
+        let t = sel.timer()
+        let a = n.arm(mut sel)
+        sel.set_timer(t, std.sync.wait_clock_ns() + 300_000)
+        if next_arm(mut sel) == a.index() { let _ = seen.fetch_add(1, std.sync.Ordering.SeqCst) }
+        n.detach(mut sel, a)
+        sel.close()
+    }
+}
+
+test "notify: no wake is lost or doubled while selects with an arm come and go" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let n = Notify.new()
+        let seen = Atomic.new<u64>(0)
+        let stop = Atomic.new<u64>(0)
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for _ in 0..4 {
+                let t = fork { select_impatiently(n, seen, stop) }
+                tasks.push_linear(move t)
+            }
+            for sent in 1..=500 {
+                n.notify_one()
+                let _ = try std.tasks.sleep(std.time.nanos((sent % 10) * 40_000))
+                while seen.load(std.sync.Ordering.SeqCst) < sent { let _ = try std.tasks.sleep(std.time.nanos(50_000)) }
+            }
+            stop.store(1, std.sync.Ordering.SeqCst)
+            for t in move tasks { t.join_ok() }
+        }
+        assert seen.load(std.sync.Ordering.SeqCst) == 500
+        assert notify_in_line(n) == 0 && !wake_stored(n)
+        Notify.release(move n)
+    }
+}
+
+/// Waits for wakes under a short timeout, over and over, until `stop`. Counts the wakes it got.
+priv fn wait_impatiently(n: Notify, seen: Atomic<u64>, stop: Atomic<u64>) needs { std.tasks.Tasks, std.sys.Poll } {
+    while stop.load(std.sync.Ordering.SeqCst) == 0 {
+        let _ = try {
+            with_timeout(std.time.millis(1)) {
+                if got_one(n) { let _ = seen.fetch_add(1, std.sync.Ordering.SeqCst) }
+            }
+        }
+    }
+}
+
+test "notify: no wake is lost while the waits it could go to are being cancelled" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // loom_notify.rs, notify_drop, at speed. The next wake is sent only after the last one arrived,
+        // so one that is lost with a cancelled wait stops the test.
+        let n = Notify.new()
+        let seen = Atomic.new<u64>(0)
+        let stop = Atomic.new<u64>(0)
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for _ in 0..4 {
+                let t = fork { wait_impatiently(n, seen, stop) }
+                tasks.push_linear(move t)
+            }
+            for sent in 1..=200 {
+                n.notify_one()
+                // A pause of 0 to 0.9 ms moves the wake across the moment the waits run out.
+                let _ = try std.tasks.sleep(std.time.nanos((sent % 10) * 100_000))
+                while seen.load(std.sync.Ordering.SeqCst) < sent { let _ = try std.tasks.sleep(std.time.nanos(50_000)) }
+            }
+            stop.store(1, std.sync.Ordering.SeqCst)
+            for t in move tasks { t.join_ok() }
+        }
+        assert seen.load(std.sync.Ordering.SeqCst) == 200
+        assert notify_in_line(n) == 0 && !wake_stored(n)
+        Notify.release(move n)
+    }
+}
+
+test "notify: an arm in another task's select wakes it from a park" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let ping = Notify.new()
+        let pong = Notify.new()
+        let turns = Atomic.new<u64>(0)
+        scope {
+            let t = fork {
+                let sel = Select.new()
+                let a = ping.arm(mut sel)
+                for _ in 0..200 {
+                    if next_arm(mut sel) == a.index() { let _ = turns.fetch_add(1, std.sync.Ordering.SeqCst) }
+                    pong.notify_one()
+                }
+                sel.close()
+            }
+            for _ in 0..200 {
+                ping.notify_one()
+                let _ = try pong.wait()
+            }
+            t.join_ok()
+        }
+        assert turns.load(std.sync.Ordering.SeqCst) == 200
+        Notify.release(move ping)
+        Notify.release(move pong)
+    }
+}
+
+/// Whether a `notify_all` in another task was seen by both waiters or by neither, looking at `a` first.
+priv fn both_or_neither(n: Notify) -> bool needs { std.tasks.Tasks } {
+    let a = n.waiter()
+    let b = n.waiter()
+    let ok = scope {
+        let t = fork { n.notify_all() }
+        let first = notified(a)
+        let second = notified(b)
+        t.join_ok()
+        !first || second
+    }
+    let end = notified(a) && notified(b)
+    Waiter.close(move a)
+    Waiter.close(move b)
+    ok && end
+}
+
+test "notify: notify_all wakes everyone at the same moment" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // loom_notify.rs, notify_waiters_poll_consistency.
+        let n = Notify.new()
+        for _ in 0..500 { assert both_or_neither(n) }
+        assert notify_in_line(n) == 0 && !wake_stored(n)
+        Notify.release(move n)
+    }
+}
+
+/// Whether a parked wait succeeds when its scope is cancelled and a wake comes before the waiting task runs again.
+/// With `keeps` it is a [[Waiter]] that waits, and is then closed. `turns` is how far the task gets before: on one scheduler
+/// it is parked after 20.
+priv fn notify_order(n: Notify, keeps: bool, scope_first: bool, turns: u64) -> bool needs { std.tasks.Tasks, std.sys.Poll } {
+    scope {
+        let own = std.tasks.scope_token()
+        let t = fork {
+            if keeps {
+                let w = n.waiter()
+                let ok = got(mut w)
+                Waiter.close(move w)
+                ok
+            } else { got_one(n) }
+        }
+        for _ in 0..turns { std.tasks.fiber_yield() }
+        if scope_first { own.cancel() }
+        n.notify_one()
+        own.cancel()
+        t.join_ok()
+    }
+}
+
+test "notify: a wait fails in a scope that was cancelled first, and leaves the wake to the next" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // With few turns, some waits begin just as the cancel and the wake come; see the same test for a token.
+        let rounds: u64 = if std.tasks.layer() is .Threads { 300 } else { 6000 }
+        for keeps in [false, true] {
+            for i in 0..rounds {
+                let n = Notify.new()
+                assert !notify_order(n, keeps, true, i % 21)
+                assert wake_stored(n) && notify_in_line(n) == 0
+                Notify.release(move n)
+            }
+        }
+    }
+}
+
+test "notify: a wait that a wake and then a cancel reach before its task runs fails, and the wake goes on" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.tasks.fiber_seed(1)
+        let one = scope { std.tasks.fiber_now() != 0 }
+        for keeps in [false, true] {
+            let n = Notify.new()
+            let ok = notify_order(n, keeps, false, 20)
+            // With threads the task may run between the two and have its wake in time. It is never both or neither.
+            assert !ok || !one
+            assert wake_stored(n) != ok && notify_in_line(n) == 0
+            Notify.release(move n)
+        }
+    }
+}

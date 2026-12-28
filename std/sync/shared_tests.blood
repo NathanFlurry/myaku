@@ -894,6 +894,13 @@ test "P0-4 Part 1: Shared.with non-escaping trailing block passes at runtime and
         let bad_clos = std.tasks.run_blood_isolated(compiler, db, ws, "check", "ok_len")?;
         assert !(bad_clos.status is std.sys.Exit.Code { code: 0 });
         assert bad_clos.stdout.contains("view_escapes") || bad_clos.stderr.contains("view_escapes");
+
+        // fork:fiber
+        // A view from `Shared.view` keeps its handle from being released while the view is in use.
+        std.sys.Fs.write("$ws/ok_len/main.blood", std.bytes.of_str("namespace ok_len;\nfn main() {\n    let s = std.sync.Shared.new<std.Vec<u8>>([1u8, 2u8, 3u8]);\n    let v: view std.Vec<u8> = s.view();\n    std.sync.Shared.release<std.Vec<u8>>(move s);\n    let _ = v.len();\n}\n"))?;
+        let bad_view = std.tasks.run_blood_isolated(compiler, db, ws, "check", "ok_len")?;
+        assert !(bad_view.status is std.sys.Exit.Code { code: 0 });
+        assert bad_view.stdout.contains("live_view") || bad_view.stderr.contains("live_view");
     }
 }
 
@@ -1304,4 +1311,91 @@ test "Shared<Mutex<T>> supports ?Discard payloads and returns across non-droppin
 
     assert Atomic.into_inner<u64>(move h_drops) == 2u64;
     assert Atomic.into_inner<u64>(move o_drops) == 2u64;
+}
+
+// fork:fiber
+@derive(std.Eq, std.Show, Copy)
+priv struct SharedViewBad { len: u64 }
+
+/// A function that lends a shared value to a block that may fail, which [[Shared.with]] cannot do.
+priv fn shared_look<T: std.Portable + std.Shareable, R>(s: Shared<T>, f: |T| -> R from { f } fails E) -> R fails E {
+    f(s.view())?
+}
+
+/// Stays inside the block until `n` tasks are in it; false when they do not all come in 2 s.
+priv fn shared_view_meet(s: Shared<Vec<u64>>, inside: Atomic<u64>, n: u64) -> bool needs { std.tasks.Tasks } {
+    let met = try shared_look(s) { v => {
+        let _ = inside.fetch_add(1u64, Ordering.SeqCst);
+        for _ in 0u64..2_000u64 {
+            if inside.load(Ordering.SeqCst) == n { return v.len() == 2u64 && v[1] == 5u64 }
+            std.tasks.sleep(std.time.millis(1))?;
+        }
+        false
+    } };
+    met is .Ok(ok) && ok
+}
+
+test "Shared.view lends to a block that fails and to several tasks at once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let s = Shared.new<Vec<u64>>([4u64, 5u64]);
+        let failed = try shared_look(s) { v => if v.len() == 2u64 { fail SharedViewBad { len: v.len() } } else { v.len() } };
+        assert failed is .Err(e) && e.len == 2u64;
+        let inside = Atomic.new<u64>(0u64);
+        scope {
+            let a = fork { shared_view_meet(s, inside, 3u64) };
+            let b = fork { shared_view_meet(s, inside, 3u64) };
+            let c = fork { shared_view_meet(s, inside, 3u64) };
+            assert a.join_ok();
+            assert b.join_ok();
+            assert c.join_ok();
+        }
+        assert s.strong_count() == 1u64;
+        s.release();
+    }
+}
+
+priv fn shared_view_add(a: Atomic<u64>) { let _ = a.fetch_add(1u64, Ordering.Relaxed); }
+priv fn shared_view_load(a: Atomic<u64>) -> u64 { a.load(Ordering.Relaxed) }
+
+test "Shared.view reads aligned, linear and atomic payloads in place" {
+    let al = Shared.new<SharedAlign16>(SharedAlign16 { a: 19u64, b: 23u64 });
+    assert al.view().a + al.view().b == 42u64;
+    al.release();
+
+    let hits = Shared.new_atomic<u64>(0u64);
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        scope {
+            let a = fork { for _ in 0u64..1_000u64 { shared_view_add(hits.view()); } };
+            let b = fork { for _ in 0u64..1_000u64 { shared_view_add(hits.view()); } };
+            a.join_ok();
+            b.join_ok();
+        }
+    }
+    assert shared_view_load(hits.view()) == 2_000u64;
+    Shared.release_atomic<u64>(move hits);
+
+    let drops = Atomic.new<u64>(0u64);
+    let cell = Shared.new<SharedLinearCell>(move SharedLinearCell { value: Atomic.new<u64>(55u64), consumed_a: atomic_addr_of(drops), seal: std.rt.AtomicCell.new(0u64) });
+    assert shared_view_load(cell.view().value) == 55u64;
+    Shared.release_with<SharedLinearCell>(move cell, |move v: SharedLinearCell| { let _ = shared_lin_cell_consume(move v); });
+    assert Atomic.into_inner<u64>(move drops) == 1u64;
+}
+
+test "Shared.view works on the BIR VM's fibers" {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let s = Shared.new<Vec<u64>>([4u64, 5u64]);
+        let n = Shared.new<u64>(42u64);
+        let p = Shared.new<SharedPoint>(SharedPoint { x: 1u64, y: 2u64, z: 3u64 });
+        scope {
+            let a = fork { s.view().len() + s.view()[1] + n.view() };
+            let b = fork { p.view().x + p.view().y * 10u64 + p.view().z * 100u64 };
+            let held: view Vec<u64> = s.view();
+            assert a.join_ok() == 49u64;
+            assert b.join_ok() == 321u64;
+            assert held[0] == 4u64 && held.len() == 2u64;
+        }
+        p.release();
+        n.release();
+        s.release();
+    }
 }

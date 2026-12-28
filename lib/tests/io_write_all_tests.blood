@@ -1,0 +1,37 @@
+/// Translated from tests/io_write_all.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 2 tests: 2 translated. `Copier` is the function here that goes on until a writer took all of a buffer.
+namespace myaku_tokio_tests
+
+test "io_write_all: write_all" {
+    let left = std.bytes.Bytes.new()
+    left.push_str("hello world")
+    let out = std.bytes.Bytes.new()
+    let calls: u64 = 0
+    let c = myaku.io.Copier.new()
+    let n = c.run({ buf, max => {
+        let n = std.num.min(max, left.len())
+        buf.push_bytes(left.view_range(0, n))
+        left.consume(n)
+        n
+    } }, { data => {
+        let n = std.num.min(4u64, data.len())
+        if n > 0 { calls += 1; out.push_bytes(data[0..n]) }
+        n
+    } })?
+    assert n == 11
+    assert out.view_of() == b"hello world"
+    assert calls == 3
+}
+
+test "io_write_all: write_all_retries_interrupted" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let to = myaku.testkit.Script.new()
+        to.write(b"he")
+        to.fail()
+        to.write(b"llo")
+        let c = myaku.io.Copier.new()
+        assert io_copy_through(mut c, b"hello", mut to, 1) == 1
+        assert to.is_done()
+    }
+}

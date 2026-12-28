@@ -1,0 +1,100 @@
+/// Translated from tests/io_read_line.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 8 tests: 7 translated, 1 dropped. Lines are read with `std.io.FdLineReader`, which hands out each line as a new text
+/// without its end. Tokio appends the line and its end to a text of the caller, so the parts about what that text held
+/// before are not here. After a failure Tokio's caller has the first part of the line; here the reader keeps it, and
+/// the next call gives the whole line.
+///
+/// Dropped:
+/// - read_line_panic_in_consume: it catches a panic and goes on with the same reader. A trap ends the process.
+namespace myaku_tokio_tests
+
+test "io_read_line: read_line" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, PipeSys } {
+        let r = line_all(b"hello\nworld\n\n", std.io.Options {})
+        assert line_next(mut r) == LineGot.Line("hello")
+        assert line_next(mut r) == LineGot.Line("world")
+        assert line_next(mut r) == LineGot.Line("")
+        assert r.line() == 4
+        assert line_next(mut r) == LineGot.End
+        r.close_quiet()
+    }
+}
+
+test "io_read_line: read_line_not_all_ready" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, PipeSys } {
+        let (w, r) = line_pipe(std.io.Options {})
+        line_put(w, b"Hello Wor")
+        assert line_next(mut r) == LineGot.Failed
+        line_put(w, b"ld\nFizzBuz")
+        assert line_next(mut r) == LineGot.Line("Hello World")
+        assert line_next(mut r) == LineGot.Failed
+        line_put(w, b"z\n1\n2")
+        std.sys.Net.close_quiet(move w)
+        assert line_next(mut r) == LineGot.Line("FizzBuzz")
+        assert line_next(mut r) == LineGot.Line("1")
+        // The last line has no end.
+        assert line_next(mut r) == LineGot.Line("2")
+        assert line_next(mut r) == LineGot.End
+        r.close_quiet()
+    }
+}
+
+test "io_read_line: read_line_invalid_utf8" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, PipeSys } {
+        let r = line_all(b"Hello Wor\xffld.\n", std.io.Options {})
+        assert line_next(mut r) == LineGot.NotText
+        assert line_next(mut r) == LineGot.End
+        r.close_quiet()
+    }
+}
+
+test "io_read_line: read_line_fail" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, PipeSys } {
+        let (w, r) = line_pipe(std.io.Options {})
+        line_put(w, b"Hello Wor")
+        for _ in 0u64..3 { assert line_next(mut r) == LineGot.Failed }
+        line_put(w, b"ld\n")
+        assert line_next(mut r) == LineGot.Line("Hello World")
+        std.sys.Net.close_quiet(move w)
+        r.close_quiet()
+    }
+}
+
+test "io_read_line: read_line_fail_and_utf8_fail" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, PipeSys } {
+        let (w, r) = line_pipe(std.io.Options {})
+        line_put(w, b"Hello Wor")
+        line_put(w, b"\xff\xff\xff")
+        // The io failure is told first. Whether the bytes are text is asked once the line is whole.
+        assert line_next(mut r) == LineGot.Failed
+        line_put(w, b"\nnext\n")
+        assert line_next(mut r) == LineGot.NotText
+        assert line_next(mut r) == LineGot.Line("next")
+        std.sys.Net.close_quiet(move w)
+        r.close_quiet()
+    }
+}
+
+test "io_read_line: read_line_appends_char_split_across_reads" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, PipeSys } {
+        let (w, r) = line_pipe(std.io.Options {})
+        line_put(w, b"caf\xc3")
+        assert line_next(mut r) == LineGot.Failed
+        line_put(w, b"\xa9\n")
+        assert line_next(mut r) == LineGot.Line("café")
+        std.sys.Net.close_quiet(move w)
+        r.close_quiet()
+    }
+}
+
+// A line that starts with the second byte of a character is no text, also when the line before it ended with a whole one.
+test "io_read_line: read_line_invalid_utf8_after_multibyte_char" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, PipeSys } {
+        let r = line_all(b"caf\xc3\xa9\n\xa9\n", std.io.Options {})
+        assert line_next(mut r) == LineGot.Line("café")
+        assert line_next(mut r) == LineGot.NotText
+        assert line_next(mut r) == LineGot.End
+        r.close_quiet()
+    }
+}

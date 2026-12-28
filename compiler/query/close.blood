@@ -461,6 +461,7 @@ priv fn close_walk_body<R: blood_core.Reads + FrontReads>(mut ctx: R, mut f: Fro
     }
     SigsView.complete(mut f.rows, mut ctx)?
     if names is .Header { close_row_names(mut ctx, mut f.rows)? }
+    if names is .Dispatch { close_error_names(mut ctx, mut f.rows, cone, members)? }
     let env = SigsView.finish(move f.rows)
     f.rows = SigsView {}
     close_normalize(mut env)
@@ -477,6 +478,48 @@ fn close_row_names<R: blood_core.Reads + FrontReads>(mut ctx: R, mut v: SigsView
     for row in 0..v.env.names.len() {
         if v.env.names[row] != "" || row >= v.env.lineages.len() { continue }
         let .Definition { hi, lo } = v.env.lineages[row] else { continue }
+        try {
+            if FrontReads.binding(mut ctx, blood_core.DefId { hi, lo })? is .Some(name) {
+                let trusted = name.pkg == "std" && v.is_std_trusted(mut ctx)?
+                v.env.names[row] = close_row_label(name, trusted)
+            }
+        } catch {
+            fault => record_need(mut ctx, mut waiting, fault)?
+        }
+    }
+    if waiting is .Some(fault) { fail fault }
+}
+
+/// A failed test prints the name of the error it raised, so the rows of the error types its own
+/// unit can fail with get their names. No other row does: a name read here is part of what the
+/// test's program depends on, and naming every row would rerun each test after any rename.
+fn close_error_names<R: blood_core.Reads + FrontReads>(mut ctx: R, mut v: SigsView, cone: CloseCone, tests: Vec<blood_core.DefId>) fails { blood_core.ReadFault } {
+    let test_ids = Set.with_capacity<blood.Hash>(tests.len())
+    for id in tests { let _ = test_ids.insert(close_identity(id)) }
+    let raised = Set.new<blood.Hash>()
+    for lu in cone.units {
+        if !test_ids.contains(lu.id) { continue }
+        // A body that does not decode is reported by the stages that need it; here it has no names.
+        let .Some(f) = (try blood.link.decode_unit_body(lu)).ok() else { continue }
+        let .Some(fen) = f.fails else { continue }
+        // Variant 0 is `Ok`.
+        for i in 1..fen.variants.len() {
+            for field in fen.variants[i].fields {
+                if field.ty.to_u64() >= lu.unit.types.len() { continue }
+                let def = match lu.unit.types[field.ty.to_u64()] {
+                    compiler.BirTypeNode.Struct { def } | compiler.BirTypeNode.Enum { def } => def.to_u64()
+                    _ => continue
+                }
+                if def < lu.refs.len() && lu.refs[def] is .Some(h) { let _ = raised.insert(h) }
+            }
+        }
+    }
+    if raised.len() == 0 { return }
+    let waiting: Option<blood_core.ReadFault> = .None
+    for row in 0..v.env.names.len() {
+        if v.env.names[row] != "" || row >= v.env.lineages.len() { continue }
+        let .Definition { hi, lo } = v.env.lineages[row] else { continue }
+        if !raised.contains(blood.DefSubject.id(v.env.lineages[row])) && !raised.contains(v.env.defs[row]) { continue }
         try {
             if FrontReads.binding(mut ctx, blood_core.DefId { hi, lo })? is .Some(name) {
                 let trusted = name.pkg == "std" && v.is_std_trusted(mut ctx)?

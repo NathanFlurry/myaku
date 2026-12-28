@@ -1,0 +1,594 @@
+// The ring, the rule of when a receiver has lagged and by how much, and "a value goes away with its last
+// reader" follow src/sync/broadcast.rs of tokio 1.55.0 (MIT, see NOTICE).
+
+/// `broadcast`: every receiver gets every value, or learns how many it missed.
+///
+/// A ring of `capacity` values. Sending never waits; a receiver that falls behind skips to the oldest
+/// value still kept and gets [[myaku.Lagged]] with the count.
+///
+/// ```blood
+/// fn heard() -> u64 needs { std.sys.Poll } {
+///     let tx = myaku.broadcast.new<u64>(16)
+///     let rx = tx.subscribe()
+///     let sent: Option<u64> = (try tx.send(1)).ok()
+///     let got = rx.recv() catch { myaku.Lagged { missed } => missed, myaku.Closed { .. } => 0, std.tasks.Cancelled { .. } => 0 }
+///     rx.close()
+///     tx.close()
+///     if sent is .Some(_) { got } else { 0 }
+/// }
+/// ```
+namespace myaku.broadcast
+
+/// A sending side. Every handle must end in [[Sender.close]].
+///
+/// ```blood
+/// fn second_sender(tx: myaku.broadcast.Sender<str>) {
+///     let other = tx.share()
+///     let _ = try other.send("hello")
+///     other.close()
+/// }
+/// ```
+///
+/// `id` tells the senders of one queue apart, for the arms that end with theirs.
+pub struct Sender<T> { priv st: Shared<Mutex<Ring<T>>>, priv id: u64 }
+
+/// One reader with its own place in the ring. Must end in [[Receiver.close]]: a receiver that nobody
+/// reads or closes makes the ring keep its last `capacity` values.
+///
+/// Several tasks may read one receiver at the same time. They share its place, so each value and each
+/// gap goes to exactly one of them. For a task that needs every value, make a receiver of its own.
+///
+/// ```blood
+/// fn poll_once(rx: myaku.broadcast.Receiver<u64>, mut sel: myaku.Select) -> Option<u64> needs { std.sys.Poll } fails { myaku.Closed, myaku.Lagged, std.tasks.Cancelled } {
+///     let first = sel.signal()
+///     rx.attach(sel, first)
+///     let _ = rx.arm(mut sel)
+///     let _ = sel.wait()?
+///     rx.try_recv()?
+/// }
+/// ```
+pub struct Receiver<T> {
+    priv st: Shared<Mutex<Ring<T>>>,
+    /// This receiver's place in `Ring.readers`.
+    priv id: u64,
+}
+
+/// The values, and whom to wake. Positions count the values ever sent, from 0; the value at position
+/// `p` sits in slot `p % keep`.
+///
+/// Each value has a shared cell of its own, made before the lock is taken and read after it is given back.
+/// So nobody clones or frees a value under this lock, and a value that is slow to clone holds up only the
+/// receivers that read that same value. It is also what the compiler asks for: it does not let a block
+/// that runs under a lock move a value of an unknown `T` in or out. The price is one allocation per send.
+/// Rejected: the values themselves in the slots, which would take a clone on every send.
+priv linear struct Ring<T> {
+    /// Grows with the first `keep` sends, so a large capacity costs nothing until it is used.
+    slots: Vec<Kept<T>>,
+    /// How many values are kept at most.
+    keep: u64,
+    /// The position of the next value to be sent.
+    tail: u64,
+    senders: u64,
+    receivers: u64,
+    /// One signal for each [[Receiver.recv]] that waits. Emptied by every send.
+    parked: Vec<std.sync.InboxSignal>,
+    /// The length at which `parked` is next searched for waits that were given up.
+    sweep_at: u64,
+    /// By receiver id.
+    readers: Vec<Reader>,
+    free: Vec<u64>,
+    /// Who to tell once there is no receiver: waits in [[Sender.wait_closed]] and arms of a select. An entry
+    /// stays until its select is closed.
+    leavers: Vec<Leaver>,
+    /// The `id` of the next sender.
+    next_id: u64,
+    /// The number of arms in `readers`, so that a send with none does not look at every receiver.
+    arms: u64,
+}
+/// An arm for "no receiver", made from the sender `id`. It ends with that sender. `word` says whether it is so.
+priv struct Leaver { id: u64, sig: std.sync.InboxSignal, word: Shared<Atomic<u32>> }
+/// `left`: how many receivers have not read the value yet. At 0 the value is gone.
+priv struct Kept<T> { value: Option<Shared<Mutex<T>>>, left: u64 }
+/// Where a receiver is, and the select arms bound to it. They stay bound, unlike what is in `parked`.
+///
+/// All that changes is here and not in [[Receiver]], so that a receiver can be lent to several tasks: Blood
+/// does not let a forked task use a handle that it could change.
+priv struct Reader {
+    /// The position of the next value to read.
+    next: u64,
+    /// How often [[Receiver.recv]] answered in a row without waiting.
+    streak: u32,
+    arms: Vec<std.sync.InboxSignal>,
+    /// Whether a read would answer something, for the arms.
+    more: Option<Shared<Atomic<u32>>>,
+}
+
+/// What a receiver finds at its position.
+priv enum Turn<T> { Value(Shared<Mutex<T>>), Missed(u64), Closed, Empty }
+
+/// A receiver that never has to wait gives other tasks a turn after this many values. Tokio's waits
+/// spend a budget of the same size.
+priv const STREAK_MAX: u32 = 128
+
+priv fn fire_all(move sigs: Vec<std.sync.InboxSignal>) {
+    sigs.drain_with { move s => { let _ = s.signal(); std.sync.InboxSignal.release(move s) } }
+}
+
+/// The position of the oldest value a receiver can still get.
+priv fn oldest<T>(r: Ring<T>) -> u64 { if r.tail > r.keep { r.tail - r.keep } else { 0 } }
+
+/// The word that says whether a state holds, for the arms that read it. Made with the first arm, so a value that no
+/// select waits on pays nothing for it.
+priv fn cast_word(mut w: Option<Shared<Atomic<u32>>>, on: bool) -> Shared<Atomic<u32>> {
+    if w is .Some(s) { return s.share() }
+    let own = Shared.new_atomic<u32>(if on { 1 } else { 0 })
+    cast_word_drop(std.mem.replace(mut w, .Some(own.share())))
+    own
+}
+/// Sets the word. `true` if the state has begun with this, so that sleeping selects have to be woken: the word
+/// goes first and the signals second, or a select that wakes would read the old word and sleep again.
+priv fn cast_word_set(w: Option<Shared<Atomic<u32>>>, on: bool) -> bool {
+    let .Some(s) = w else { return false }
+    let before = Shared.with(s) { v => v.swap(if on { 1 } else { 0 }, std.sync.Ordering.SeqCst) }
+    on && before == 0
+}
+/// Lets go of the word with the object it belongs to. An arm that is still there is quiet from then on, or a loop
+/// that kept it on would never sleep again.
+priv fn cast_word_drop(move w: Option<Shared<Atomic<u32>>>) {
+    let _ = cast_word_set(w, false)
+    if move w is .Some(s) { Shared.release_atomic<u32>(move s) }
+}
+
+/// Whether there is no receiver, for the arms of senders. They are quiet once there is no sender either.
+priv fn is_alone<T>(r: Ring<T>) -> bool { r.receivers == 0 }
+/// Brings the arms of the senders in line, after each change of `receivers`.
+priv fn leavers_tell<T>(mut r: Ring<T>) {
+    let on = is_alone<T>(r)
+    for i in 0..r.leavers.len() { if leaver_word_set(r.leavers[i].word, on) { let _ = r.leavers[i].sig.signal() } }
+}
+priv fn leaver_word_set(word: Shared<Atomic<u32>>, on: bool) -> bool {
+    let before = Shared.with(word) { v => v.swap(if on { 1 } else { 0 }, std.sync.Ordering.SeqCst) }
+    on && before == 0
+}
+priv fn leaver_drop(move l: Leaver) {
+    let Leaver { id, sig, word } = l
+    let _ = id
+    // Off for good, or a loop that kept the arm on would never sleep again.
+    let _ = leaver_word_set(word, false)
+    std.sync.InboxSignal.release(move sig)
+    Shared.release_atomic<u32>(move word)
+}
+priv fn drop_leavers(move all: Vec<Leaver>) { all.drain_with { move l => leaver_drop(move l) } }
+/// Drops the arms of the sender `id`, if one is given, and those whose select is gone.
+priv fn leavers_sweep<T>(mut r: Ring<T>, id: Option<u64>) {
+    let i: u64 = 0
+    while i < r.leavers.len() {
+        if r.leavers[i].sig.is_closed() || id == .Some(r.leavers[i].id) {
+            match (try r.leavers.swap_remove(i)) { .Ok(l) => leaver_drop(move l), .Err(_) => () }
+        } else { i += 1 }
+    }
+}
+/// Tells the arms bound to receiver `id` that there is something to read, if they do not know, and drops those whose
+/// select is gone.
+priv fn fire_arms<T>(mut r: Ring<T>, id: u64) {
+    if r.arms == 0 { return }
+    let news = cast_word_set(r.readers[id].more, has_more<T>(r, id))
+    let i: u64 = 0
+    while i < r.readers[id].arms.len() {
+        if r.readers[id].arms[i].is_closed() { drop_arm<T>(mut r, id, i) } else {
+            if news { let _ = r.readers[id].arms[i].signal() }
+            i += 1
+        }
+    }
+}
+priv fn drop_arm<T>(mut r: Ring<T>, id: u64, i: u64) {
+    match (try r.readers[id].arms.swap_remove(i)) {
+        .Ok(s) => { std.sync.InboxSignal.release(move s); r.arms -= 1 },
+        .Err(_) => (),
+    }
+}
+
+/// Fires every arm, and returns the signals of those that wait in `recv`, to be fired once the lock is
+/// given back: a woken receiver takes the lock first thing. Arms are fired here because they stay in the
+/// ring.
+priv fn wake<T>(mut r: Ring<T>) -> Vec<std.sync.InboxSignal> {
+    if r.arms > 0 { for id in 0..r.readers.len() { fire_arms<T>(mut r, id) } }
+    std.mem.replace(mut r.parked, Vec.new_linear<std.sync.InboxSignal>())
+}
+
+/// Adds the signal of a wait. A wait that is given up leaves its signal behind, and those are cleared out
+/// each time the list has doubled. Rejected: taking it out on the way out, which needs an id for each.
+priv fn park<T>(mut r: Ring<T>, move sig: std.sync.InboxSignal) {
+    if r.parked.len() >= r.sweep_at {
+        let i: u64 = 0
+        while i < r.parked.len() {
+            if r.parked[i].is_closed() {
+                match (try r.parked.swap_remove(i)) { .Ok(s) => std.sync.InboxSignal.release(move s), .Err(_) => () }
+            } else { i += 1 }
+        }
+        r.sweep_at = std.num.max(8, r.parked.len() * 2)
+    }
+    r.parked.push_linear(move sig)
+}
+
+priv fn free_value<T>(move v: Option<Shared<Mutex<T>>>) { if move v is .Some(own) { Shared.release_mutex<T>(move own) } }
+
+/// Puts `v` in the ring for `r.receivers` receivers. Returns the value it replaces, if somebody had yet to
+/// read that one.
+priv fn put<T>(mut r: Ring<T>, move v: Shared<Mutex<T>>) -> Option<Shared<Mutex<T>>> {
+    let at = r.tail % r.keep
+    r.tail += 1
+    if r.slots.len() < r.keep {
+        r.slots.push_linear(Kept<T> { value: .Some(move v), left: r.receivers })
+        return .None
+    }
+    r.slots[at].left = r.receivers
+    std.mem.replace(mut r.slots[at].value, .Some(move v))
+}
+
+/// Counts one reader off the value in slot `i`. The last one gets the ring's own hold on it.
+priv fn count_off<T>(mut r: Ring<T>, i: u64) -> Option<Shared<Mutex<T>>> {
+    r.slots[i].left -= 1
+    if r.slots[i].left == 0 { std.mem.replace(mut r.slots[i].value, .None) } else { .None }
+}
+
+/// Reads for receiver `id` and moves it on.
+priv fn read_next<T: std.Clone + std.Portable>(mut r: Ring<T>, id: u64) -> Turn<T> {
+    let next = r.readers[id].next
+    let first = oldest<T>(r)
+    if next < first {
+        let missed = first - next
+        r.readers[id].next = first
+        return Turn.Missed(missed)
+    }
+    if next == r.tail { return if r.senders == 0 { Turn.Closed } else { Turn.Empty } }
+    let i = next % r.keep
+    r.readers[id].next = next + 1
+    if count_off<T>(mut r, i) is .Some(last) { return Turn.Value(move last) }
+    match r.slots[i].value {
+        .Some(v) => Turn.Value(v.share()),
+        // A value stays until everyone who may read it has, so this does not happen.
+        .None => Turn.Empty,
+    }
+}
+
+/// Whether a read by receiver `id` would answer something.
+priv fn has_more<T>(r: Ring<T>, id: u64) -> bool { r.readers[id].next < r.tail || r.senders == 0 }
+/// [[read_next]], and tells the receiver's arms once it has caught up. Until then they stay ready.
+priv fn read_and_tell<T: std.Clone + std.Portable>(mut r: Ring<T>, id: u64) -> Turn<T> {
+    let turn = read_next<T>(mut r, id)
+    let _ = cast_word_set(r.readers[id].more, has_more<T>(r, id))
+    turn
+}
+/// [[read_and_tell]] for [[Receiver.recv]]. `None` if the caller must give other tasks a turn first.
+priv fn read_in_streak<T: std.Clone + std.Portable>(mut r: Ring<T>, id: u64) -> Option<Turn<T>> {
+    if r.readers[id].streak >= STREAK_MAX {
+        r.readers[id].streak = 0
+        return .None
+    }
+    let turn = read_and_tell<T>(mut r, id)
+    if turn is Turn.Empty { r.readers[id].streak = 0 } else { r.readers[id].streak += 1 }
+    .Some(move turn)
+}
+
+priv fn add_reader<T>(mut r: Ring<T>) -> u64 {
+    r.receivers += 1
+    if r.receivers == 1 { leavers_tell<T>(mut r) }
+    match r.free.try_pop() {
+        .Some(id) => {
+            r.readers[id].next = r.tail
+            r.readers[id].streak = 0
+            id
+        },
+        .None => {
+            r.readers.push_linear(Reader { next: r.tail, streak: 0, arms: Vec.new_linear<std.sync.InboxSignal>(), more: .None })
+            r.readers.len() - 1
+        },
+    }
+}
+
+/// Takes a receiver out: it counts as having read everything, and its arms are let go. Returns the values
+/// it was the last to wait for.
+priv fn remove_reader<T>(mut r: Ring<T>, id: u64) -> Vec<Option<Shared<Mutex<T>>>> {
+    let gone = Vec.new_linear<Option<Shared<Mutex<T>>>>()
+    for p in std.num.max(r.readers[id].next, oldest<T>(r))..r.tail {
+        if count_off<T>(mut r, p % r.keep) is .Some(v) { gone.push_linear(.Some(move v)) }
+    }
+    while r.readers[id].arms.len() > 0 { drop_arm<T>(mut r, id, 0) }
+    let _ = cast_word_set(r.readers[id].more, false)
+    cast_word_drop(std.mem.replace(mut r.readers[id].more, .None))
+    r.free.push(id)
+    r.receivers -= 1
+    if r.receivers == 0 { leavers_tell<T>(mut r) }
+    gone
+}
+
+priv fn drop_signals(move sigs: Vec<std.sync.InboxSignal>) { sigs.drain_with { move s => std.sync.InboxSignal.release(move s) } }
+priv fn drop_ring<T>(move r: Ring<T>) {
+    let Ring { slots, keep, tail, senders, receivers, parked, sweep_at, readers, free, leavers, arms, next_id } = r
+    let _ = (keep, tail, senders, receivers, sweep_at, free, arms, next_id)
+    slots.drain_with { move k => { let Kept { value, left } = k; let _ = left; free_value<T>(move value) } }
+    drop_signals(move parked)
+    drop_leavers(move leavers)
+    readers.drain_with { move b => { let Reader { next, streak, arms, more } = b; let _ = (next, streak); drop_signals(move arms); cast_word_drop(move more) } }
+}
+priv fn let_go<T>(move st: Shared<Mutex<Ring<T>>>) { Shared.release_mutex_with<Ring<T>>(move st) { move r => drop_ring<T>(move r) } }
+
+/// A broadcast that keeps the last `capacity` values. The capacity is exact; Tokio rounds it up to a power of
+/// two. 0 is a bug of the caller and traps.
+pub fn new<T: std.Clone + std.Portable>(capacity: u64) -> Sender<T>
+    requires capacity >= 1
+{
+    Sender { st: Shared.new_mutex<Ring<T>>(Ring {
+        slots: Vec.new_linear<Kept<T>>(), keep: capacity, tail: 0, senders: 1, receivers: 0,
+        parked: Vec.new_linear<std.sync.InboxSignal>(), sweep_at: 8, readers: Vec.new_linear<Reader>(), free: [],
+        leavers: Vec.new_linear<Leaver>(), arms: 0, next_id: 1,
+    }), id: 0 }
+}
+/// Sends to every receiver there is now and returns how many. Fails [[myaku.Closed]] with none, and the
+/// value is gone; a later send works again once somebody subscribes.
+pub fn Sender.send<T: std.Clone + std.Portable>(tx: Sender<T>, move v: T) -> u64 fails { myaku.Closed } {
+    let own = Shared.new_mutex<T>(move v)
+    let (n, wakes, old) = Shared.with_mutex(tx.st) { mut r => {
+        if r.receivers == 0 { (0u64, Vec.new_linear<std.sync.InboxSignal>(), none_kept<T>()) } else {
+            let old = put<T>(mut r, own.share())
+            (r.receivers, wake<T>(mut r), old)
+        }
+    } }
+    // Before the wakes: a receiver that finds this hold still there has to clone.
+    Shared.release_mutex<T>(move own)
+    free_value<T>(move old)
+    fire_all(move wakes)
+    if n == 0 { fail myaku.Closed {} }
+    n
+}
+priv fn none_kept<T>() -> Option<Shared<Mutex<T>>> { .None }
+/// A new receiver. It gets the values sent from now on.
+pub fn Sender.subscribe<T: std.Clone + std.Portable>(tx: Sender<T>) -> Receiver<T> {
+    let id = Shared.with_mutex(tx.st) { mut r => add_reader<T>(mut r) }
+    Receiver { st: tx.st.share(), id }
+}
+/// How many receivers there are.
+pub fn Sender.receivers<T: std.Clone + std.Portable>(tx: Sender<T>) -> u64 { Shared.with_mutex(tx.st) { mut r => r.receivers } }
+/// How many of the kept values some receiver has yet to read. That is how far behind the slowest one is, up
+/// to the capacity.
+pub fn Sender.len<T: std.Clone + std.Portable>(tx: Sender<T>) -> u64 { Shared.with_mutex(tx.st) { mut r => unread<T>(r) } }
+priv fn unread<T>(r: Ring<T>) -> u64 {
+    // Receivers read in order, so once somebody has yet to read a value, the same is true of all after it.
+    let low = oldest<T>(r)
+    let high = r.tail
+    while low < high {
+        let mid = low + (high - low) / 2
+        if r.slots[mid % r.keep].left == 0 { low = mid + 1 } else { high = mid }
+    }
+    r.tail - low
+}
+/// Another sender for the same ring.
+pub fn Sender.share<T: std.Clone + std.Portable>(tx: Sender<T>) -> Sender<T> {
+    let id = Shared.with_mutex(tx.st) { mut r => { r.senders += 1; r.next_id += 1; r.next_id - 1 } }
+    Sender { st: tx.st.share(), id }
+}
+/// Gives this sender up. After the last one, receivers read what is left and then get
+/// [[myaku.Closed]].
+pub fn Sender.close<T: std.Clone + std.Portable>(move tx: Sender<T>) {
+    let Sender { st, id } = tx
+    let wakes = Shared.with_mutex(st) { mut r => {
+        r.senders -= 1
+        leavers_sweep<T>(mut r, .Some(id))
+        if r.senders == 0 { wake<T>(mut r) } else { Vec.new_linear<std.sync.InboxSignal>() }
+    } }
+    fire_all(move wakes)
+    let_go<T>(move st)
+}
+
+/// Returns once there is no receiver. In a cancelled scope it fails, also when there is none.
+///
+/// ```blood
+/// fn feed(tx: myaku.broadcast.Sender<u64>) -> u64 needs { std.sys.Poll } fails { std.tasks.Cancelled } {
+///     let rx = tx.subscribe()
+///     let more = rx.resubscribe()
+///     let _ = try tx.send(1)
+///     // Two receivers, each one value behind: one value is kept for them.
+///     let kept = tx.len() + rx.len() * tx.receivers() + more.senders()
+///     rx.close()
+///     more.close()
+///     tx.wait_closed()?
+///     kept
+/// }
+/// ```
+pub fn Sender.wait_closed<T: std.Clone + std.Portable>(tx: Sender<T>) needs { std.sys.Poll } fails { std.tasks.Cancelled } {
+    let sel = myaku.Select.new()
+    defer myaku.Select.close(move sel)
+    let _ = tx.arm_closed(mut sel)
+    // First of all, so that it fails in a cancelled scope and lets others run also when there is no receiver.
+    std.tasks.checkpoint()?
+    // The arm is bound, so a last receiver that leaves after the look fires it.
+    while tx.receivers() > 0 { let _ = sel.wait()? }
+}
+/// Binds "there is no receiver" to a signal arm made earlier, so the arm keeps the priority it was made with.
+/// It is ready on every wait while there is none. Bind it once, before the loop: it stays bound until its
+/// select or this sender is closed, so keep the sender for as long as you wait on its arm. Ignored if `a` is not a
+/// signal arm or was removed.
+///
+/// Somebody may have subscribed since it fired, so ask [[Sender.receivers]] before giving up. An arm bound in
+/// this way may fire once more after that.
+///
+/// ```blood
+/// fn unheard(tx: myaku.broadcast.Sender<u64>, mut sel: myaku.Select) -> bool needs { std.sys.Poll } fails { std.tasks.Cancelled } {
+///     let nobody = sel.signal()
+///     tx.attach_closed(sel, nobody)
+///     sel.wait_until(.Some(0))? == .Some(nobody)
+/// }
+/// ```
+pub fn Sender.attach_closed<T: std.Clone + std.Portable>(tx: Sender<T>, sel: myaku.Select, a: myaku.Arm) {
+    let alone = Shared.new_atomic<u32>(0)
+    sel.add_state(a, alone)
+    enlist_leaver<T>(tx, sel, a, move alone)
+}
+/// Has the queue keep `word` up to date and fire `a` each time it is set.
+priv fn enlist_leaver<T: std.Clone + std.Portable>(tx: Sender<T>, sel: myaku.Select, a: myaku.Arm, move word: Shared<Atomic<u32>>) {
+    let .Some(sig) = sel.wake_of(a) else { Shared.release_atomic<u32>(move word); return }
+    Shared.with_mutex(tx.st) { mut r => {
+        leavers_sweep<T>(mut r, .None)
+        // No signal for what holds already: the select reads the word on its next look.
+        let _ = leaver_word_set(word, is_alone<T>(r))
+        r.leavers.push_linear(Leaver { id: tx.id, sig: sig.share(), word: word.share() })
+    } }
+    Shared.release_atomic<u32>(move word)
+    std.sync.InboxSignal.release(move sig)
+}
+/// Makes an arm for "there is no receiver" and binds it, as [[Sender.attach_closed]] does.
+///
+/// ```blood
+/// fn tick_while_heard(tx: myaku.broadcast.Sender<u64>, every: std.time.Duration) -> u64 needs { std.sys.Poll } fails { std.tasks.Cancelled } {
+///     let sel = myaku.Select.new()
+///     defer myaku.Select.close(move sel)
+///     let unheard = tx.arm_closed(mut sel)
+///     let n: u64 = 0
+///     loop {
+///         let fired = sel.wait_until(.Some(myaku.time.Deadline.after(every).ns()))?
+///         if fired == .Some(unheard) && tx.receivers() == 0 { return n }
+///         n += tx.send(n) catch { myaku.Closed { .. } => 0 }
+///     }
+/// }
+/// ```
+pub fn Sender.arm_closed<T: std.Clone + std.Portable>(tx: Sender<T>, mut sel: myaku.Select) -> myaku.Arm {
+    let alone = Shared.new_atomic<u32>(0)
+    let a = sel.state(alone)
+    enlist_leaver<T>(tx, sel, a, move alone)
+    a
+}
+
+/// Waits for the next value and returns a clone of it. After [[myaku.Lagged]] the next call returns the
+/// oldest value still kept. A cancelled wait takes nothing: the next call gets the value. In a scope that
+/// is already cancelled it fails also when a value is there, as every wait does.
+pub fn Receiver.recv<T: std.Clone + std.Portable>(rx: Receiver<T>) -> T needs { std.sys.Poll } fails { myaku.Closed, myaku.Lagged, std.tasks.Cancelled } {
+    loop {
+        if std.tasks.scope_cancelled() { fail std.tasks.Cancelled {} }
+        let turn = Shared.with_mutex(rx.st) { mut r => read_in_streak<T>(mut r, rx.id) }
+        match move turn {
+            // A call that finds a value never reaches a std wait, so it has to give way by itself. Rejected: a
+            // std wait on every call, as other modules do. It makes a wait set each time, and reading a
+            // backlog is what a receiver does most.
+            // The yield is for cheap tasks. The checkpoint is for threads with one core, where one task runs at a time.
+            .None => { std.tasks.fiber_yield(); std.tasks.checkpoint()? },
+            .Some(t) => match (answer<T>(move t)?) {
+                .Some(v) => return v,
+                .None => wait_for_more<T>(rx)?,
+            },
+        }
+    }
+}
+/// What a turn means to the caller.
+priv fn answer<T: std.Clone + std.Portable>(move turn: Turn<T>) -> Option<T> fails { myaku.Closed, myaku.Lagged } {
+    match move turn {
+        Turn.Value(v) => .Some(value_of<T>(move v)),
+        Turn.Empty => .None,
+        Turn.Missed(missed) => fail myaku.Lagged { missed },
+        Turn.Closed => fail myaku.Closed {},
+    }
+}
+/// The value for one reader: the cell's own if this was the last hold on it, a clone if not. So a receiver
+/// that is alone rarely clones.
+priv fn value_of<T: std.Clone + std.Portable>(move cell: Shared<Mutex<T>>) -> T {
+    match Shared.try_unwrap_mutex<T>(move cell) {
+        .Ok(v) => v,
+        .Err(held) => {
+            let v = held.with_mutex { mut v => { let c: T = v.clone(); c } }
+            Shared.release_mutex<T>(move held)
+            v
+        },
+    }
+}
+/// Waits until there is something to read, or returns at once if there is.
+priv fn wait_for_more<T: std.Clone + std.Portable>(rx: Receiver<T>) needs { std.sys.Poll } fails { std.tasks.Cancelled } {
+    let sel = myaku.Select.new()
+    defer myaku.Select.close(move sel)
+    let a = sel.signal()
+    let .Some(sig) = sel.signal_of(a) else { return }
+    // Looking and joining the list happen under one lock, so no send falls between them.
+    let ready = Shared.with_mutex(rx.st) { mut r => {
+        let ready = has_more<T>(r, rx.id)
+        if !ready { park<T>(mut r, sig.share()) }
+        ready
+    } }
+    std.sync.InboxSignal.release(move sig)
+    if !ready { let _ = sel.wait()? }
+}
+/// The next value if there is one now.
+pub fn Receiver.try_recv<T: std.Clone + std.Portable>(rx: Receiver<T>) -> Option<T> fails { myaku.Closed, myaku.Lagged } {
+    let turn = Shared.with_mutex(rx.st) { mut r => read_and_tell<T>(mut r, rx.id) }
+    answer<T>(move turn)?
+}
+/// How far behind this receiver is: the values it has yet to read, and the ones it has missed but was not told
+/// of. So it can be more than the capacity. After the [[myaku.Lagged]] that counts the missed ones, it is not.
+pub fn Receiver.len<T: std.Clone + std.Portable>(rx: Receiver<T>) -> u64 { Shared.with_mutex(rx.st) { mut r => r.tail - r.readers[rx.id].next } }
+/// How many senders there are. At 0 nothing new comes, but there can be values left to read.
+pub fn Receiver.senders<T: std.Clone + std.Portable>(rx: Receiver<T>) -> u64 { Shared.with_mutex(rx.st) { mut r => r.senders } }
+/// A new receiver for the same ring. Like one of [[Sender.subscribe]] it gets the values sent from now on,
+/// not what this one has yet to read.
+pub fn Receiver.resubscribe<T: std.Clone + std.Portable>(rx: Receiver<T>) -> Receiver<T> {
+    let id = Shared.with_mutex(rx.st) { mut r => add_reader<T>(mut r) }
+    Receiver { st: rx.st.share(), id }
+}
+/// Gives this receiver up. An arm bound to it does not fire any more.
+pub fn Receiver.close<T: std.Clone + std.Portable>(move rx: Receiver<T>) {
+    let Receiver { st, id } = rx
+    let gone = Shared.with_mutex(st) { mut r => remove_reader<T>(mut r, id) }
+    gone.drain_with { move v => free_value<T>(move v) }
+    let_go<T>(move st)
+}
+/// Binds "a value, a gap, or closed" to a signal arm made earlier, so the arm keeps the priority it was
+/// made with. It is ready on every wait while there is something to get, and always after the close. Bind it
+/// once, before the loop: it stays bound until its select or this receiver is closed. An arm bound in this way
+/// may fire once more after the last value was read; [[Receiver.try_recv]] is then `None`. Ignored if `a` is
+/// not a signal arm or was removed.
+pub fn Receiver.attach<T: std.Clone + std.Portable>(rx: Receiver<T>, sel: myaku.Select, a: myaku.Arm) {
+    let more = more_word<T>(rx)
+    sel.add_state(a, more)
+    Shared.release_atomic<u32>(move more)
+    enlist_reader<T>(rx, sel, a)
+}
+priv fn more_word<T: std.Clone + std.Portable>(rx: Receiver<T>) -> Shared<Atomic<u32>> {
+    Shared.with_mutex(rx.st) { mut r => { let on = has_more<T>(r, rx.id); cast_word(mut r.readers[rx.id].more, on) } }
+}
+priv fn enlist_reader<T: std.Clone + std.Portable>(rx: Receiver<T>, sel: myaku.Select, a: myaku.Arm) {
+    let .Some(sig) = sel.wake_of(a) else { return }
+    Shared.with_mutex(rx.st) { mut r => bind<T>(mut r, rx.id, sig.share()) }
+    std.sync.InboxSignal.release(move sig)
+}
+priv fn bind<T>(mut r: Ring<T>, id: u64, move sig: std.sync.InboxSignal) {
+    // Arms of selects that are gone leave here too, or a receiver that nobody sends to would keep one
+    // for every select it was ever bound to.
+    let i: u64 = 0
+    while i < r.readers[id].arms.len() { if r.readers[id].arms[i].is_closed() { drop_arm<T>(mut r, id, i) } else { i += 1 } }
+    // A ring without arms does not keep the word. Nobody has to be told: the arms there were are gone, and the select
+    // of this one reads the word on its next look.
+    let _ = cast_word_set(r.readers[id].more, has_more<T>(r, id))
+    r.readers[id].arms.push_linear(move sig)
+    r.arms += 1
+}
+/// Makes an arm for "a value, a gap, or closed" and binds it. When it fires, call
+/// [[Receiver.try_recv]] once: the arm is ready on every wait as long as there is more to get, and
+/// so it is after the close, like an arm of a closed queue. Turn it off or leave the loop then.
+///
+/// ```blood
+/// fn sum(rx: myaku.broadcast.Receiver<u64>) -> u64 needs { std.sys.Poll } fails { std.tasks.Cancelled } {
+///     let sel = myaku.Select.new()
+///     defer myaku.Select.close(move sel)
+///     let news = rx.arm(mut sel)
+///     let total: u64 = 0
+///     loop {
+///         if sel.wait()? != news { continue }
+///         let got = rx.try_recv() catch { myaku.Lagged { .. } => .None, myaku.Closed { .. } => return total }
+///         total += got ?? 0
+///     }
+/// }
+/// ```
+pub fn Receiver.arm<T: std.Clone + std.Portable>(rx: Receiver<T>, mut sel: myaku.Select) -> myaku.Arm {
+    let more = more_word<T>(rx)
+    let a = sel.state(more)
+    Shared.release_atomic<u32>(move more)
+    enlist_reader<T>(rx, sel, a)
+    a
+}

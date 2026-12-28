@@ -1,0 +1,1087 @@
+/// The stacks of the stackful tasks in `std/rt/fiber.blood` and the code that switches between them. A
+/// stack is a range of memory with a guard below it and the task's block at its top. Memory is charged by the
+/// pages a task touches, so a large stack costs address space only.
+///
+/// - **Mapping.** A scheduler reserves room for [[FIBER_BATCH]] stacks of a class with one `mmap`, without access.
+///   A stack it cuts from that takes one `mprotect`, and what is left as it was between two stacks is the guard. So
+///   a stack costs the kernel two maps, and `vm.max_map_count` limits how many there are. An unused stack is
+///   unmapped alone, whatever became of its neighbours.
+/// - **Linux 6.13 and later** can put a guard into a mapping without splitting it, and then a whole batch is one
+///   map. **Nothing here has run that path yet:** the kernels this was tested on refuse the call.
+/// - **Classes.** 64 KiB, 256 KiB, 1 MiB and 8 MiB. A fork takes the process's default ([[fiber_stack_default]])
+///   unless [[fiber_stack_ask]] came just before it.
+/// - **An ended task's stack** goes to its scheduler's hot list as it is. Past [[FIBER_HOT]] of them, or fewer where the map
+///   limit is low, the one below the newest moves to the pool all schedulers take from; not the newest, on which the ended task runs until
+///   the switch away from it. A stack nobody takes from the pool within [[FIBER_KEEP_NS]] loses its pages. Not
+///   at once: a thousand tasks that start and end together again and again took 2.0 us each that way, and 0.8
+///   us before.
+/// - **The top page always stays:** it holds the task's block, and a join reads `FB_GEN` there long after the
+///   task has ended. So a stack is unmapped only once it has lain in the pool for a while and nothing names its
+///   last tasks any more (`FB_NAMES`).
+/// - **A task that waits for seconds** gives back what is below its stack pointer. Every switch stamps the task it
+///   goes to, and a job on the scheduler's deadline task looks at the stamps ([[fiber_keep_step]]). A task that
+///   has given its pages back is off that list until it runs again, so a scheduler whose tasks all wait is not
+///   woken for this.
+///
+/// The switch is machine code written into an executable page at start: Blood has no inline assembly,
+/// and a C source in `std` would tie the sealed store to a C toolchain.
+namespace std.rt;
+
+@target(os = "linux")
+priv shareable extern service FiberStackSys {
+    fn mmap(hint: u64, bytes: u64, prot: i32, flags: i32, fd: i32, off: u64) -> u64 = "mmap";
+    fn mprotect(addr: u64, bytes: u64, prot: i32) -> i32 = "mprotect";
+    fn madvise(addr: u64, bytes: u64, advice: i32) -> i32 = "madvise";
+    fn munmap(addr: u64, bytes: u64) -> i32 = "munmap";
+    fn open(path: str, flags: i32, ...mode: u32) -> i32 = "open";
+    fn read(fd: i32, to: u64, bytes: u64) -> i64 = "read";
+    fn close(fd: i32) -> i32 = "close";
+    fn say(fd: i32, format: str, ...v: u64) -> i32 = "dprintf";
+    fn sigaction(signal: i32, new: u64, old: u64) -> i32 = "sigaction";
+    @c_symbol("blood_rt_fiber_fault") fn fault() -> std.ffi.CFn<u64>;
+}
+
+/// What the fault handler may call.
+@target(os = "linux")
+priv shareable extern service FiberFaultSys {
+    fn say(fd: i32, format: str, ...v: u64) -> i32 = "dprintf";
+    fn sigaction(signal: i32, new: u64, old: u64) -> i32 = "sigaction";
+}
+
+priv const FIBER_PAGE: u64 = 4096u64;
+/// What lies below each stack and traps. More than a page, because C code makes a large frame without touching
+/// every page of it, and one page is easily stepped over into the next task's stack.
+priv const FIBER_GUARD: u64 = 65_536u64;
+/// Stacks reserved with one `mmap`. No smaller piece is tried when the host refuses one: what is left of the
+/// address space then is for everything else the process does.
+priv const FIBER_BATCH: u64 = 64u64;
+/// Fewer tasks than this at once are worth a word at start.
+priv const FIBER_STACKS_ENOUGH: u64 = 100_000u64;
+/// The task words. They end with a page and are less than one, which a task's id counts on ([[fiber_id]]), and a multiple of
+/// 16, as the stack begins below them.
+priv const FIBER_BLOCK: u64 = 1536u64;
+
+priv const FIBER_CLASSES: u64 = 4u64;
+/// The class of 256 KiB.
+priv const FIBER_CLASS_USUAL: u64 = 1u64;
+/// Ended tasks' stacks a scheduler keeps for itself, with their pages. Fewer where the map limit is low: no other
+/// scheduler reaches them, so all of them together stay within a quarter of the stacks there may be
+/// ([[fiber_hot_more]]). Rejected: a lock on each list, which every fork and every end of a task would take.
+priv const FIBER_HOT: u32 = 256u32;
+/// How many places for them a scheduler takes at a time.
+priv const FIBER_HOT_PLACES: u32 = 32u32;
+/// Most stacks one step of [[fiber_keep_step]] trims, and most it unmaps: well under a millisecond of either.
+priv const FIBER_KEEP_STEP: u64 = 128u64;
+/// From one look at the waiting tasks to the next: a task is trimmed at the second look that finds it waiting,
+/// so after one to two of these. Also how long a stack in the pool keeps its pages.
+priv const FIBER_KEEP_NS: u64 = 2_000_000_000u64;
+/// How long a stack lies in the pool before it is unmapped.
+priv const FIBER_UNUSED_NS: u64 = 30_000_000_000u64;
+/// Before the next step of a look that is not done: other tasks run in between.
+priv const FIBER_KEEP_PAUSE_NS: u64 = 1_000_000u64;
+
+// Scheduler words, 768 to 1023: the switch code, then the hot lists, one word a class, linked by `FB_QNEXT`.
+priv const FS_CODE: u64 = 768u64;
+priv const FS_HOT: u64 = 776u64;
+/// Two `u32`: how many are on the hot lists, and how many may be.
+priv const FS_HOT_LEN: u64 = 808u64;
+priv const FS_HOT_MOST: u64 = 812u64;
+/// What [[fiber_stack_ask]] asked for: a class and 1, and [[ASK_UNNAMED]]. `0`: nothing.
+priv const FS_ASKED: u64 = 816u64;
+/// The task that gave its stack to the hot list last. It may still run on it.
+priv const FS_GIVEN: u64 = 824u64;
+/// Tasks that ran here since they last gave their pages back, linked by `FB_LNEXT`, and where a look at them stands.
+/// Under `FS_RAN_LOCK`, since a scheduler that takes a task from here takes it off.
+priv const FS_RAN: u64 = 832u64;
+priv const FS_LOOK: u64 = 840u64;
+/// Counts the looks, from 1.
+priv const FS_EPOCH: u64 = 848u64;
+/// The deadline of the next step, `0` before the first one, and `1` while it is set.
+priv const FS_KEEPER: u64 = 856u64;
+priv const FS_KEEPING: u64 = 864u64;
+/// Stacks taken off a list of `FS_RETURNED` and not sorted yet, linked by `FB_QNEXT`. Only `s` puts a list here, when
+/// there is none; whoever takes takes all of it, with a swap.
+priv const FS_BACK: u64 = 880u64;
+/// When the next look may begin.
+priv const FS_LOOK_AT: u64 = 872u64;
+/// `u32`: the lock of `FS_RAN`, `FS_LOOK` and the links of the tasks between them.
+priv const FS_RAN_LOCK: u64 = 1744u64;
+// Counters, for [[fiber_count]].
+/// Stacks ever mapped, and unmapped.
+pub const FS_STACKS: u64 = 896u64;
+pub const FS_UNMAPS: u64 = 904u64;
+/// Stacks moved to the pool, and taken from it.
+pub const FS_SHARED: u64 = 912u64;
+pub const FS_UNSHARED: u64 = 920u64;
+/// Waiting tasks that gave pages back.
+pub const FS_TRIMS: u64 = 928u64;
+
+/// For each class the next stack to cut from its batch, and the batch's end.
+priv const FS_UNCUT: u64 = 936u64;
+
+// Task words, 424 to 447, and one in the last line of the words that every switch loads anyway.
+/// The look during which the task was last switched to; `0` while it is not on the list of `FS_RAN`.
+priv const FB_RAN: u64 = 376u64;
+/// `u32`, beside `FB_NAMES`. Written once, when the stack is made.
+priv const FB_CLASS: u64 = 444u64;
+/// `u32`: handles that may still ask whether a task of this stack has ended. Not cleared for the next task: a
+/// handle of the last one may be left.
+priv const FB_NAMES: u64 = 440u64;
+priv const FB_LNEXT: u64 = 424u64;
+priv const FB_LPREV: u64 = 432u64;
+/// The scheduler whose `FS_RAN` list the task is on, `0` for none. Such a task runs on that scheduler only: any other
+/// takes it off first.
+priv const FB_RAN_ON: u64 = 656u64;
+/// The class of the task's own forks and 1, `0`: the process's default. It is `0` again when the task ends.
+priv const FB_FORKS: u64 = 904u64;
+/// In `FB_NAMES`: named for good.
+priv const NAMED_FOR_GOOD: u32 = 0x8000_0000u32;
+
+priv const ASK_UNNAMED: u64 = 16u64;
+
+// Words of the shared mapping's second page (`fiber_sched.blood`): a pool for each class, then the rest.
+priv const FG_POOLS: u64 = 4096u64;
+priv const FG_POOL_BYTES: u64 = 64u64;
+/// `u32`: how a guard page is made, `0` not known yet, `GUARD_`.
+priv const FG_GUARD: u64 = 4352u64;
+/// The default class and 1, `0` before the environment was read.
+priv const FG_CLASS: u64 = 4360u64;
+/// Stacks mapped now.
+priv const FG_MAPPED: u64 = 4368u64;
+/// `FIBER_KEEP_NS` and `FIBER_UNUSED_NS` for a test, `0`: as they are.
+priv const FG_KEEP_NS: u64 = 4376u64;
+priv const FG_UNUSED_NS: u64 = 4384u64;
+
+/// `u32`: `1` once [[fiber_fault_entry]] is installed. Then the `struct sigaction` before it, and its own.
+priv const FG_FAULT: u64 = 4400u64;
+priv const FG_FAULT_OLD: u64 = 4408u64;
+priv const FG_FAULT_NEW: u64 = 4568u64;
+
+/// The most stacks there may be and 1, `0`: not known yet.
+priv const FG_STACK_ROOM: u64 = 4864u64;
+/// The map limit a test sets, `0`: the kernel's.
+priv const FG_MAPS_TEST: u64 = 4872u64;
+/// Places on hot lists that the schedulers have taken, all together.
+priv const FG_HOT_PLACES: u64 = 4880u64;
+
+priv const GUARD_ADVICE: u32 = 1u32;
+priv const GUARD_PROTECT: u32 = 2u32;
+
+// A pool: a `u32` lock, and a ring of stacks with the time each came, oldest first. Taken from the new end.
+priv const SP_RING: u64 = 8u64;
+priv const SP_OLD: u64 = 16u64;
+priv const SP_NEW: u64 = 24u64;
+/// The first stack that still has its pages: those before it came earlier.
+priv const SP_WARM: u64 = 32u64;
+/// Twice what two maps a stack allow under the highest `vm.max_map_count` in use here.
+priv const FIBER_RING: u64 = 1_048_576u64;
+
+@overflow(wrap)
+priv fn fiber_map(bytes: u64) -> u64 {
+    // PROT_READ | PROT_WRITE; MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE.
+    let at = provide { FiberStackSys } { FiberStackSys.mmap(0u64, bytes, 3i32, 0x4022i32, -1i32, 0u64) }
+    if at > 0xFFFF_FFFF_FFFF_F000u64 { 0u64 } else { at }
+}
+
+/// Writes the stack switch and the first-run stub into a page and makes it executable.
+/// `switch(save_sp, load_sp)`: push rbp rbx r12-r15, save mxcsr and the x87 control word, store
+/// rsp, load rsp, restore, ret. The stub at +56 is `mov rdi, r12; call r13; ud2`.
+@overflow(wrap)
+priv fn fiber_code_page() -> u64 {
+    let at = fiber_map(FIBER_PAGE)
+    fiber_check(at != 0u64)
+    fb_set(at, 0u64, 0x5641554154415355u64)
+    fb_set(at, 8u64, 0xAE0F08EC83485741u64)
+    fb_set(at, 16u64, 0x894804247CD9241Cu64)
+    fb_set(at, 24u64, 0x2414AE0FF4894827u64)
+    fb_set(at, 32u64, 0x08C4834804246CD9u64)
+    fb_set(at, 40u64, 0x5C415D415E415F41u64)
+    fb_set(at, 48u64, 0x9090909090C35D5Bu64)
+    fb_set(at, 56u64, 0x0B0FD5FF41E7894Cu64)
+    fiber_check(provide { FiberStackSys } { FiberStackSys.mprotect(at, FIBER_PAGE, 5i32) } == 0i32)
+    at
+}
+
+/// Prepares the stack words of a new scheduler and its idle stack, which is mapped like a task's and stays. The thread's
+/// own stack is in use.
+@overflow(wrap)
+priv fn fiber_stack_init(s: u64) {
+    fb_set(s, FS_CODE, fiber_code_page())
+    fb_set(s, FS_EPOCH, 1u64)
+    if false { let _ = fiber_idle_entry(0u64) }
+    let len = fiber_class_bytes(FIBER_CLASS_USUAL) + FIBER_PAGE
+    let at = provide { FiberStackSys } { FiberStackSys.mmap(0u64, len, 3i32, 0x2_4022i32, -1i32, 0u64) }
+    fiber_check(at <= 0xFFFF_FFFF_FFFF_F000u64 && fiber_guard_set(at))
+    let own = at + len - FIBER_BLOCK
+    fb_set(own, FB_ID, own)
+    fb_set(own, FB_SCHED, s)
+    std.rt.atomic_store_at<u32>(own + FB_CLASS, FIBER_CLASS_USUAL.to_u32(), std.sync.Ordering.Relaxed)
+    fb_set(own, FB_SP, fiber_stack_frame(s, own, provide { FiberIdleSys } { FiberIdleSys.entry() }.raw(), own))
+    fiber_tls_init(own)
+    fb_set(s, FS_IDLE_TASK, own)
+    std.rt.atomic_store_at<u32>(s + FS_ROOT + FB_STACK, STACK_BUSY, std.sync.Ordering.Relaxed)
+    if fiber_env_has("BLOOD_FIBER_MIGRATE=1") { fb_set(s, FS_MIGRATE, 1u64) }
+}
+
+/// The switch, as [[fiber_code_page]] documents it. Called right before the one to a task, which `FS_CUR` names.
+@inline
+@overflow(wrap)
+priv fn fiber_switch_code(s: u64) -> u64 {
+    let next = fb_get(s, FS_CUR)
+    if fb_get(next, FB_RAN) == 0u64 { fiber_ran_first(s, next) }
+    fb_set(next, FB_RAN, fb_get(s, FS_EPOCH))
+    fb_get(s, FS_CODE)
+}
+
+/// Builds the frame the switch pops when a task first runs, below `top`: `main(f)` with nothing to
+/// return to. Answers the stack pointer to switch to.
+@overflow(wrap)
+priv fn fiber_stack_frame(s: u64, top: u64, main: u64, f: u64) -> u64 {
+    // Control words, r15 r14 r13 r12 rbx rbp, return address. After it, rsp is `sp + 64`, which the
+    // stub's `call` needs 16-byte aligned.
+    let sp = top - 80u64
+    fb_set(sp, 0u64, 0x0000_037F_0000_1F80u64)
+    fb_set(sp, 8u64, 0u64)
+    fb_set(sp, 16u64, 0u64)
+    fb_set(sp, 24u64, main)
+    fb_set(sp, 32u64, f)
+    fb_set(sp, 40u64, 0u64)
+    fb_set(sp, 48u64, 0u64)
+    fb_set(sp, 56u64, fb_get(s, FS_CODE) + 56u64)
+    sp
+}
+
+// ---- Classes -----------------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+priv fn fiber_class_bytes(class: u64) -> u64 { if class == 3u64 { 8_388_608u64 } else { 65_536u64 << (class * 2u64) } }
+
+@inline
+@overflow(wrap)
+priv fn fiber_class_of(f: u64) -> u64 { std.rt.atomic_load_at<u32>(f + FB_CLASS, std.sync.Ordering.Relaxed).to_u64() }
+
+/// The smallest class of at least `kib` KiB; the largest for more than it holds.
+@overflow(wrap)
+priv fn fiber_class_for(kib: u64) -> u64 {
+    loop (class: u64 = 0u64) {
+        if class + 1u64 == FIBER_CLASSES || fiber_class_bytes(class) >= kib.saturating_mul(1024u64) { break class }
+        continue(class + 1u64)
+    }
+}
+
+/// The class of a task that asks for none: what the running task set for its forks ([[fiber_class_forks]]), else
+/// the process's.
+@inline
+@overflow(wrap)
+priv fn fiber_class_default() -> u64 {
+    let s = fiber_sched_here()
+    let forks = if s == 0u64 { 0u64 } else { fb_get(fb_get(s, FS_CUR), FB_FORKS) }
+    if forks != 0u64 { forks - 1u64 } else { fiber_class_usual() }
+}
+
+/// The process's class: `BLOOD_FIBER_STACK_KIB`, or 256 KiB.
+@inline
+@overflow(wrap)
+priv fn fiber_class_usual() -> u64 {
+    let known = rt_atomic_load_u64(fiber_shared(), FG_CLASS)
+    if known != 0u64 { known - 1u64 } else { fiber_class_read() }
+}
+
+@cold
+@overflow(wrap)
+priv fn fiber_class_read() -> u64 {
+    let kib = fiber_env_number("BLOOD_FIBER_STACK_KIB=")
+    let class = if kib == 0u64 { FIBER_CLASS_USUAL } else { fiber_class_for(kib) }
+    std.rt.atomic_store_at<u64>(fiber_shared() + FG_CLASS, class + 1u64, std.sync.Ordering.SeqCst)
+    class
+}
+
+/// Has every fork of the running task that asks for no size take a stack of at least `kib` KiB, `0`: the process's
+/// default. Answers what to give [[fiber_class_forks_back]].
+@overflow(wrap)
+pub fn fiber_class_forks(kib: u64) -> u64 {
+    let s = fiber_sched_here()
+    if s == 0u64 { return 0u64 }
+    let f = fb_get(s, FS_CUR)
+    let before = fb_get(f, FB_FORKS)
+    fb_set(f, FB_FORKS, if kib == 0u64 { 0u64 } else { fiber_class_for(kib) + 1u64 })
+    before
+}
+
+/// Ends what [[fiber_class_forks]] began.
+@overflow(wrap)
+pub fn fiber_class_forks_back(before: u64) {
+    let s = fiber_sched_here()
+    if s != 0u64 { fb_set(fb_get(s, FS_CUR), FB_FORKS, before) }
+}
+
+/// The stack of a task that asks for none, in KiB.
+@overflow(wrap)
+pub fn fiber_stack_default() -> u64 { fiber_class_bytes(fiber_class_default()) / 1024u64 }
+
+/// Asks for a stack of at least `kib` KiB (`0`: the default) for this thread's next fork, which must follow at
+/// once. `joined`: the fork's id is kept, to join the task by. Without, the stack may be unmapped as soon as the
+/// task has ended. Does nothing outside a fiber scope.
+@overflow(wrap)
+pub fn fiber_stack_ask(kib: u64, joined: bool) {
+    let s = fiber_sched_here()
+    if s == 0u64 { return }
+    let class = if kib == 0u64 { fiber_class_default() } else { fiber_class_for(kib) }
+    fb_set(s, FS_ASKED, (class + 1u64) | (if joined { 0u64 } else { ASK_UNNAMED }))
+}
+
+/// Notes that the caller has joined the task of the block `f` and will not ask about it again.
+@inline
+@overflow(wrap)
+priv fn fiber_stack_unname(f: u64) { let _ = std.rt.atomic_fetch_sub_at<u32>(f + FB_NAMES, 1u32, std.sync.Ordering.Release) }
+
+/// Keeps the running task's stack mapped for good: something may use the address of its block after it has
+/// ended, as a waker does.
+@overflow(wrap)
+pub fn fiber_stack_pin() {
+    let s = fiber_sched_here()
+    if s == 0u64 { return }
+    let f = fb_get(s, FS_CUR)
+    if (std.rt.atomic_load_at<u32>(f + FB_NAMES, std.sync.Ordering.Relaxed) & NAMED_FOR_GOOD) == 0u32 {
+        let _ = std.rt.atomic_fetch_or_at<u32>(f + FB_NAMES, NAMED_FOR_GOOD, std.sync.Ordering.SeqCst)
+    }
+}
+
+// ---- Taking and giving -------------------------------------------------------------------------
+
+/// A stack for a new task of `s`: the address of its task block. Traps, and says why, when the host is out of
+/// memory or mappings.
+@overflow(wrap)
+priv fn fiber_stack_take(s: u64) -> u64 {
+    let asked = fb_get(s, FS_ASKED)
+    let class: u64 = 0u64
+    if asked == 0u64 { class = fiber_class_default() } else {
+        class = (asked & (ASK_UNNAMED - 1u64)) - 1u64
+        fb_set(s, FS_ASKED, 0u64)
+    }
+    let f = fiber_hot_pop(s, class)
+    if f == 0u64 {
+        f = fiber_back_take(s, class)
+        if f == 0u64 { f = fiber_pool_take(s, class) }
+        if f == 0u64 { f = fiber_stack_new(s, class) }
+    }
+    if (asked & ASK_UNNAMED) == 0u64 { let _ = std.rt.atomic_fetch_add_at<u32>(f + FB_NAMES, 1u32, std.sync.Ordering.Relaxed) }
+    f
+}
+
+@inline
+@overflow(wrap)
+priv fn fiber_hot_pop(s: u64, class: u64) -> u64 {
+    let list = s + FS_HOT + class * 8u64
+    let f = fb_get(list, 0u64)
+    if f != 0u64 {
+        fb_set(list, 0u64, fb_get(f, FB_QNEXT))
+        std.rt.atomic_store_at<u32>(s + FS_HOT_LEN, fiber_hot_len(s) - 1u32, std.sync.Ordering.Relaxed)
+    }
+    f
+}
+
+@inline
+@overflow(wrap)
+priv fn fiber_hot_len(s: u64) -> u32 { std.rt.atomic_load_at<u32>(s + FS_HOT_LEN, std.sync.Ordering.Relaxed) }
+
+/// Whether the hot lists of `s`, which are full, may hold more. The places are given back when a thread ends
+/// ([[fiber_end_strip]]): one that has left its scope still has its stacks.
+@cold
+@overflow(wrap)
+priv fn fiber_hot_more(s: u64) -> bool {
+    let g = fiber_shared()
+    let most = std.rt.atomic_load_at<u32>(s + FS_HOT_MOST, std.sync.Ordering.Relaxed)
+    if most >= FIBER_HOT { return false }
+    let all = fiber_stacks_room_most() / 4u64
+    // An equal share for each worker, so that the first ones to ask do not take it all.
+    let share = std.num.min<u64>(FIBER_HOT.to_u64(), all / std.num.max<u64>(rt_atomic_load_u64(g, FG_WORKERS), 1u64)).to_u32()
+    if most >= share { return false }
+    let more = std.num.min<u32>(FIBER_HOT_PLACES, share - most)
+    if std.rt.atomic_fetch_add_at<u64>(g + FG_HOT_PLACES, more.to_u64(), std.sync.Ordering.Relaxed) + more.to_u64() > all {
+        let _ = std.rt.atomic_fetch_sub_at<u64>(g + FG_HOT_PLACES, more.to_u64(), std.sync.Ordering.Relaxed)
+        return false
+    }
+    std.rt.atomic_store_at<u32>(s + FS_HOT_MOST, most + more, std.sync.Ordering.Relaxed)
+    true
+}
+
+/// Takes back the stack of `f`, which has ended but may still run on it until its next switch: only `s` itself
+/// may hand it out again. Every other stack on the list was left by a switch since.
+@overflow(wrap)
+priv fn fiber_stack_give(s: u64, f: u64) {
+    if fb_get(f, FB_RAN) != 0u64 { fiber_ran_drop(s, f) }
+    let list = s + FS_HOT + fiber_class_of(f) * 8u64
+    let under = fb_get(list, 0u64)
+    fb_set(f, FB_QNEXT, under)
+    fb_set(list, 0u64, f)
+    fb_set(s, FS_GIVEN, f)
+    let len = fiber_hot_len(s)
+    if len < std.rt.atomic_load_at<u32>(s + FS_HOT_MOST, std.sync.Ordering.Relaxed) || under == 0u64 || fiber_hot_more(s) {
+        std.rt.atomic_store_at<u32>(s + FS_HOT_LEN, len + 1u32, std.sync.Ordering.Relaxed)
+        return
+    }
+    fb_set(f, FB_QNEXT, fb_get(under, FB_QNEXT))
+    fiber_pool_give(s, under)
+}
+
+/// A stack of `class` among those of tasks that ended on other schedulers.
+@overflow(wrap)
+priv fn fiber_back_take(s: u64, class: u64) -> u64 {
+    for _ in 0u64..8u64 {
+        let f = fiber_back_pop(s)
+        if f == 0u64 {
+            if !fiber_back_fill(s, s) { return 0u64 }
+            continue
+        }
+        if fiber_class_of(f) == class { return f }
+        fiber_stack_give(s, f)
+    }
+    0u64
+}
+
+/// The first of the stacks that `s` has not sorted, `0` when there is none, also because another scheduler took them.
+@inline
+@overflow(wrap)
+priv fn fiber_back_pop(s: u64) -> u64 {
+    let f = fiber_back_all(s + FS_BACK)
+    if f != 0u64 { std.rt.atomic_store_at<u64>(s + FS_BACK, fb_get(f, FB_QNEXT), std.sync.Ordering.Release) }
+    f
+}
+
+/// Takes a whole list.
+@inline
+@overflow(wrap)
+priv fn fiber_back_all(list: u64) -> u64 {
+    if rt_atomic_load_u64(list, 0u64) == 0u64 { 0u64 } else { std.rt.atomic_swap_at<u64>(list, 0u64, std.sync.Ordering.SeqCst) }
+}
+
+/// Makes what was returned to `from`, or what it has not sorted, the list of `s`, which is empty. `false` when that is
+/// nothing. A thread that has left its scope sorts no more, so the others do it.
+@overflow(wrap)
+priv fn fiber_back_fill(s: u64, from: u64) -> bool {
+    let first = fiber_back_all(from + FS_RETURNED)
+    if first == 0u64 && from != s { first = fiber_back_all(from + FS_BACK) }
+    if first != 0u64 { std.rt.atomic_store_at<u64>(s + FS_BACK, first, std.sync.Ordering.Release) }
+    first != 0u64
+}
+
+/// A stack of `class` among all that lie unsorted, on whichever scheduler, for when no other can be had. What is of
+/// another class goes to the pool on the way.
+@cold
+@overflow(wrap)
+priv fn fiber_back_take_any(s: u64, class: u64) -> u64 {
+    loop (from: u64 = fiber_sched_head()) {
+        while rt_atomic_load_u64(s, FS_BACK) != 0u64 {
+            let f = fiber_back_take(s, class)
+            if f != 0u64 { return f }
+        }
+        // Another scheduler may have sorted some meanwhile.
+        if from == 0u64 { break fiber_pool_take(s, class) }
+        // Twice from the same one when it has both lists.
+        continue(if fiber_back_fill(s, from) { from } else { fb_get(from, FS_NEXT) })
+    }
+}
+
+/// Sorts up to [[FIBER_KEEP_STEP]] returned stacks into the hot lists of `s` and the pool: those returned to any
+/// scheduler, since one that forks no more would leave them with all their pages. Each scheduler that ended a
+/// task has a step still to come. Answers how long until there is more to do, `0` for never.
+@overflow(wrap)
+priv fn fiber_back_sort(s: u64) -> u64 {
+    let from = fiber_sched_head()
+    let left = FIBER_KEEP_STEP
+    loop {
+        while rt_atomic_load_u64(s, FS_BACK) != 0u64 {
+            if left == 0u64 { return FIBER_KEEP_PAUSE_NS }
+            left -= 1u64
+            let f = fiber_back_pop(s)
+            if f != 0u64 { fiber_stack_give(s, f) }
+        }
+        if from == 0u64 { break 0u64 }
+        if !fiber_back_fill(s, from) { from = fb_get(from, FS_NEXT) }
+    }
+}
+
+/// The lowest address of the stack of `f`, its guard page.
+@inline
+@overflow(wrap)
+priv fn fiber_stack_base(f: u64) -> u64 { f + FIBER_BLOCK - fiber_class_bytes(fiber_class_of(f)) - FIBER_PAGE }
+
+/// Gives the pages of the stack of `f` below the one that holds `from` back to the kernel.
+@overflow(wrap)
+priv fn fiber_stack_trim(f: u64, from: u64) {
+    let low = fiber_stack_base(f) + FIBER_PAGE
+    let high = from & ~(FIBER_PAGE - 1u64)
+    // MADV_DONTNEED. Refused for locked memory, which then stays.
+    if high > low { let _ = provide { FiberStackSys } { FiberStackSys.madvise(low, high - low, 4i32) } }
+}
+
+@cold
+@overflow(wrap)
+priv fn fiber_stack_new(s: u64, class: u64) -> u64 {
+    let f = fiber_stack_map(s, class)
+    if f == 0u64 { f = fiber_back_take_any(s, class) }
+    if f == 0u64 { fiber_stack_none_left() }
+    no_room_for_another_task(f != 0u64)
+    f
+}
+
+/// A stack that no task had before, `0` when the host gives no more.
+@cold
+@overflow(wrap)
+priv fn fiber_stack_map(s: u64, class: u64) -> u64 {
+    let g = fiber_shared()
+    if std.rt.atomic_load_at<u32>(g + FG_FAULT, std.sync.Ordering.Relaxed) == 0u32 { fiber_fault_install() }
+    let _ = fiber_stacks_room_most()
+    let forced = rt_atomic_load_u64(g, FG_MAPS_TEST)
+    if forced != 0u64 && (fiber_stacks_mapped() + 1u64) * 2u64 > forced { return 0u64 }
+    if !fiber_pool_ready(class) { return 0u64 }
+    let bytes = fiber_class_bytes(class)
+    let uncut = s + FS_UNCUT + class * 16u64
+    let at = fb_get(uncut, 0u64)
+    // The idle stack's guard has settled which it is.
+    let advice = std.rt.atomic_load_at<u32>(g + FG_GUARD, std.sync.Ordering.Relaxed) == GUARD_ADVICE
+    provide { FiberStackSys } {
+        if at == fb_get(uncut, 8u64) {
+            let len = (bytes + FIBER_GUARD) * FIBER_BATCH
+            // As [[fiber_map]], with MAP_STACK: no huge page, which would charge a task for 2 MiB at its first touch.
+            // Without access where each stack gets it by itself: a host that counts what is writable counts no more.
+            at = FiberStackSys.mmap(0u64, len, if advice { 3i32 } else { 0i32 }, 0x2_4022i32, -1i32, 0u64)
+            if at > 0xFFFF_FFFF_FFFF_F000u64 { return 0u64 }
+            fb_set(uncut, 0u64, at)
+            fb_set(uncut, 8u64, at + len)
+        }
+        // MADV_GUARD_INSTALL, or access to all but the guard. A stack that is refused stays uncut.
+        let done = if advice { FiberStackSys.madvise(at, FIBER_GUARD, 102i32) } else { FiberStackSys.mprotect(at + FIBER_GUARD, bytes, 3i32) }
+        if done != 0i32 { return 0u64 }
+    }
+    fb_set(uncut, 0u64, at + FIBER_GUARD + bytes)
+    fiber_bump(s, FS_STACKS, 1u64)
+    let _ = std.rt.atomic_fetch_add_at<u64>(g + FG_MAPPED, 1u64, std.sync.Ordering.Relaxed)
+    let _ = std.rt.atomic_fetch_add_at<u64>(g + FG_MAPPED_BY + class * 8u64, 1u64, std.sync.Ordering.Relaxed)
+    let f = at + FIBER_GUARD + bytes - FIBER_BLOCK
+    fb_set(f, FB_ID, f)
+    std.rt.atomic_store_at<u32>(f + FB_CLASS, class.to_u32(), std.sync.Ordering.Relaxed)
+    f
+}
+
+/// Makes the page at `at` one that traps, and settles how guards are made ([[FG_GUARD]]). Linux 6.13 can do that without a mapping of its own for it, and then
+/// `vm.max_map_count` no longer limits how many tasks there are.
+@overflow(wrap)
+priv fn fiber_guard_set(at: u64) -> bool {
+    let how = fiber_shared() + FG_GUARD
+    let known = std.rt.atomic_load_at<u32>(how, std.sync.Ordering.Relaxed)
+    provide { FiberStackSys } {
+        if known != GUARD_PROTECT {
+            // MADV_GUARD_INSTALL
+            if FiberStackSys.madvise(at, FIBER_PAGE, 102i32) == 0i32 {
+                if known == 0u32 { std.rt.atomic_store_at<u32>(how, GUARD_ADVICE, std.sync.Ordering.Relaxed) }
+                return true
+            }
+            if known == GUARD_ADVICE { return false }
+            std.rt.atomic_store_at<u32>(how, GUARD_PROTECT, std.sync.Ordering.Relaxed)
+        }
+        FiberStackSys.mprotect(at, FIBER_PAGE, 0i32) == 0i32
+    }
+}
+
+priv fn no_room_for_another_task(ok: bool) requires ok {}
+
+@cold
+@overflow(wrap)
+priv fn fiber_stack_none_left() {
+    let maps = fiber_map_limit()
+    provide { FiberStackSys } {
+        let _ = FiberStackSys.say(2i32, "blood: no stack for another task: %llu are mapped. ", fiber_stacks_mapped())
+        let _ = FiberStackSys.say(2i32, "vm.max_map_count is %llu, ", maps)
+        let _ = FiberStackSys.say(2i32, "room for about %llu tasks at two maps each.\n", maps / 2u64)
+    }
+}
+
+// ---- Room --------------------------------------------------------------------------------------
+
+/// The most stacks that starts which can be refused may bring the process to. A sixteenth of the kernel's maps is
+/// left for the rest of the process and for plain forks, which trap when there are none. The first call reads the
+/// limit, and says so when it is low.
+@overflow(wrap)
+priv fn fiber_stacks_room_most() -> u64 {
+    let known = rt_atomic_load_u64(fiber_shared(), FG_STACK_ROOM)
+    if known != 0u64 { known - 1u64 } else { fiber_stacks_room_read() }
+}
+
+@cold
+@overflow(wrap)
+priv fn fiber_stacks_room_read() -> u64 {
+    let g = fiber_shared()
+    if rt_atomic_load_u64(g, FG_MAPS_TEST) == 0u64 {
+        std.rt.atomic_store_at<u64>(g + FG_MAPS_TEST, fiber_env_number("BLOOD_FIBER_TEST_MAPS="), std.sync.Ordering.SeqCst)
+    }
+    let maps = fiber_map_limit()
+    let ours = maps - maps / 16u64
+    let most = if maps == 0u64 { 0xFFFF_FFFFu64 }
+        else if std.rt.atomic_load_at<u32>(g + FG_GUARD, std.sync.Ordering.Relaxed) == GUARD_ADVICE { ours * FIBER_BATCH }
+        else { ours / 2u64 }
+    let first = std.rt.atomic_swap_at<u64>(g + FG_STACK_ROOM, most + 1u64, std.sync.Ordering.SeqCst) == 0u64
+    if first && most < FIBER_STACKS_ENOUGH {
+        provide { FiberStackSys } {
+            let _ = FiberStackSys.say(2i32, "blood: vm.max_map_count is %llu, ", maps)
+            let _ = FiberStackSys.say(2i32, "which leaves room for about %llu tasks at once\n", most)
+        }
+    }
+    most
+}
+
+/// For tests: goes on as if `vm.max_map_count` were `maps`, `0`: as it is. So does `BLOOD_FIBER_TEST_MAPS` from the
+/// start of the process.
+@overflow(wrap)
+pub fn fiber_stacks_room_test(maps: u64) {
+    std.rt.atomic_store_at<u64>(fiber_shared() + FG_MAPS_TEST, maps, std.sync.Ordering.SeqCst)
+    std.rt.atomic_store_at<u64>(fiber_shared() + FG_STACK_ROOM, 0u64, std.sync.Ordering.SeqCst)
+}
+
+/// How many stacks a pool holds.
+@inline
+@overflow(wrap)
+priv fn fiber_pool_len(p: u64) -> u64 { rt_atomic_load_u64(p, SP_NEW).saturating_sub(rt_atomic_load_u64(p, SP_OLD)) }
+
+/// How many more stacks of the process's class there may be, for a thread that runs no tasks: without those a
+/// scheduler keeps for itself. The largest number while nothing is known.
+@overflow(wrap)
+pub fn fiber_stacks_room_far() -> u64 {
+    let g = rt_atomic_load_u64(root_at(ROOT_FIBER_SHARED), 0u64)
+    if g == 0u64 { return 0xFFFF_FFFF_FFFF_FFFFu64 }
+    let most = rt_atomic_load_u64(g, FG_STACK_ROOM)
+    if most == 0u64 { return 0xFFFF_FFFF_FFFF_FFFFu64 }
+    let class = rt_atomic_load_u64(g, FG_CLASS)
+    let pool = g + FG_POOLS + (if class == 0u64 { FIBER_CLASS_USUAL } else { class - 1u64 }) * FG_POOL_BYTES
+    (most - 1u64).saturating_sub(rt_atomic_load_u64(g, FG_MAPPED)) + fiber_pool_len(pool)
+}
+
+/// Operations of the [[det_sched_dispatch]] hook for a start that can be refused.
+/// A stack of at least `a0` KiB (`0`: the process's default) that belongs to the caller: the address of its task
+/// block, or [[FIBER_STACK_NONE]].
+pub const FIBER_OP_ROOM_TAKE: u64 = 91u64;
+/// Gives the stack `a0` of [[FIBER_OP_ROOM_TAKE]] back, and answers its size in KiB. A fork that asks for that size
+/// before the task waits runs on it.
+pub const FIBER_OP_ROOM_GIVE: u64 = 92u64;
+/// How many more tasks of the process's class can be started from here.
+pub const FIBER_OP_ROOM: u64 = 93u64;
+pub const FIBER_STACK_NONE: u64 = 1u64;
+
+/// The three operations above. Behind the hook because they map stacks: see [[fiber_fork_far]].
+@overflow(wrap)
+priv fn fiber_stacks_room_op(s: u64, op: u64, a0: u64) -> u64 {
+    if op == FIBER_OP_ROOM_GIVE {
+        let kib = fiber_class_bytes(fiber_class_of(a0)) / 1024u64
+        fiber_stack_give(s, a0)
+        return kib
+    }
+    if op == FIBER_OP_ROOM { return fiber_stacks_room_here(s) }
+    let class = if a0 == 0u64 { fiber_class_usual() } else { fiber_class_for(a0) }
+    let f = fiber_hot_pop(s, class)
+    if f == 0u64 { f = fiber_back_take(s, class) }
+    if f == 0u64 { f = fiber_pool_take(s, class) }
+    if f == 0u64 && fiber_stacks_mapped() < fiber_stacks_room_most() { f = fiber_stack_map(s, class) }
+    if f == 0u64 { f = fiber_back_take_any(s, class) }
+    if f == 0u64 { FIBER_STACK_NONE } else { f }
+}
+
+@overflow(wrap)
+priv fn fiber_stacks_room_here(s: u64) -> u64 {
+    let most = fiber_stacks_room_most()
+    // Those that came back from other schedulers, where the count below finds them.
+    for _ in 0u64..FIBER_KEEP_STEP {
+        let f = fiber_back_pop(s)
+        if f != 0u64 { fiber_stack_give(s, f) } else if !fiber_back_fill(s, s) { break }
+    }
+    let class = fiber_class_usual()
+    let hot = loop (n: u64 = 0u64, f: u64 = fb_get(s, FS_HOT + class * 8u64)) {
+        if f == 0u64 { break n }
+        continue(n + 1u64, fb_get(f, FB_QNEXT))
+    }
+    most.saturating_sub(fiber_stacks_mapped()) + hot + fiber_pool_len(fiber_pool(class))
+}
+
+/// `vm.max_map_count`, or what [[fiber_stacks_room_test]] says; `0` when it cannot be read.
+@cold
+@overflow(wrap)
+pub fn fiber_map_limit() -> u64 {
+    let forced = rt_atomic_load_u64(fiber_shared(), FG_MAPS_TEST)
+    if forced != 0u64 { return forced }
+    let word: u64 = 0u64
+    let text = rt_alloc_host(32u64)
+    if text == 0u64 { return 0u64 }
+    let n: i64 = provide { FiberStackSys } {
+        let fd = FiberStackSys.open("/proc/sys/vm/max_map_count", 0i32, 0u32)
+        if fd < 0i32 { 0i64 } else {
+            let n = FiberStackSys.read(fd, text, 31u64)
+            let _ = FiberStackSys.close(fd)
+            n
+        }
+    }
+    for i in 0u64..(if n > 0i64 { n.to_u64() } else { 0u64 }) {
+        let b = rt_load_u8(text, i)
+        if b < 48u8 || b > 57u8 { break }
+        word = word * 10u64 + (b - 48u8).to_u64()
+    }
+    rt_free_host(text)
+    word
+}
+
+/// How many stacks are mapped now, in use or not.
+@overflow(wrap)
+pub fn fiber_stacks_mapped() -> u64 { rt_atomic_load_u64(fiber_shared(), FG_MAPPED) }
+
+/// Has a fault in a guard page say whose it was.
+@cold
+@overflow(wrap)
+priv fn fiber_fault_install() {
+    let g = fiber_shared()
+    if std.rt.atomic_swap_at<u32>(g + FG_FAULT, 1u32, std.sync.Ordering.SeqCst) != 0u32 { return }
+    if false { let _ = provide { FiberFaultSys } { fiber_fault_entry(0i32, 0u64) } }
+    let new = g + FG_FAULT_NEW
+    fb_set(new, 0u64, provide { FiberStackSys } { FiberStackSys.fault() }.raw())
+    // After the 128-byte mask: SA_SIGINFO | SA_ONSTACK.
+    fb_set(new, 136u64, 0x0800_0004u64)
+    // SIGSEGV. Without the handler only the message is missing.
+    let _ = provide { FiberStackSys } { FiberStackSys.sigaction(11i32, new, g + FG_FAULT_OLD) }
+}
+
+/// The handler of SIGSEGV. For a task that ran past the end of its stack it prints which one and how large the
+/// stack is. Then it puts the earlier handler back, which gets the same fault when the instruction runs again.
+@c_fn("blood_rt_fiber_fault", signal_safe: true)
+@overflow(wrap)
+pub fn fiber_fault_entry(_signal: i32, info: u64) needs { FiberFaultSys } {
+    if info == 0u64 { return }
+    let at = rt_load_u64(info, 16u64)
+    let s = rt_load_u64(rt_tls_addr<RtTls>(), TLS_DET_SCHED)
+    if s != 0u64 && rt_load_u64(s, DET_TLS_TURN_ADDR) == 0u64 {
+        let f = rt_load_u64(s, FS_CUR)
+        let bytes = if f == s + FS_ROOT { 0u64 } else { fiber_class_bytes(std.rt.atomic_load_at<u32>(f + FB_CLASS, std.sync.Ordering.Relaxed).to_u64()) }
+        if bytes != 0u64 && at < f + FIBER_BLOCK - bytes && at >= f + FIBER_BLOCK - bytes - FIBER_GUARD {
+            let _ = FiberFaultSys.say(2i32, "blood: task %llu ran out of stack: ", fiber_id(f))
+            let _ = FiberFaultSys.say(2i32, "it has %llu KiB (std.tasks.on_stack, SetOpts.stack_kib, or BLOOD_FIBER_STACK_KIB for all)\n", bytes / 1024u64)
+        }
+    }
+    let _ = FiberFaultSys.sigaction(11i32, std.rt.atomic_load_at<u64>(rt_root_addr<RtRoot>() + ROOT_FIBER_SHARED, std.sync.Ordering.Relaxed) + FG_FAULT_OLD, 0u64)
+}
+
+// ---- The pool ----------------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+priv fn fiber_pool(class: u64) -> u64 { fiber_shared() + FG_POOLS + class * FG_POOL_BYTES }
+
+/// Moves the stack of `f`, on which nothing runs any more, to the pool.
+@overflow(wrap)
+priv fn fiber_pool_give(s: u64, f: u64) {
+    fiber_pool_put(f)
+    fiber_bump(s, FS_SHARED, 1u64)
+    fiber_keep_in(s, fiber_keep_ns())
+}
+
+@overflow(wrap)
+priv fn fiber_pool_put(f: u64) {
+    let p = fiber_pool(fiber_class_of(f))
+    let now = std.rt.monotonic_ns()
+    std.rt.mutex_lock_raw(p)
+    let ring = fb_get(p, SP_RING)
+    fiber_check(ring != 0u64)
+    let new = fb_get(p, SP_NEW)
+    fiber_check(new - fb_get(p, SP_OLD) < FIBER_RING)
+    let at = ring + (new % FIBER_RING) * 16u64
+    fb_set(at, 0u64, f)
+    fb_set(at, 8u64, now)
+    std.rt.atomic_store_at<u64>(p + SP_NEW, new + 1u64, std.sync.Ordering.Relaxed)
+    std.rt.mutex_unlock_raw(p)
+}
+
+/// Whether the pool of `class` has its ring. Made before the first stack of the class: once the address space is
+/// full, a start is refused, but a task that ends must still find room for its stack.
+@overflow(wrap)
+priv fn fiber_pool_ready(class: u64) -> bool {
+    let p = fiber_pool(class)
+    if rt_atomic_load_u64(p, SP_RING) != 0u64 { return true }
+    std.rt.mutex_lock_raw(p)
+    if fb_get(p, SP_RING) == 0u64 { std.rt.atomic_store_at<u64>(p + SP_RING, fiber_map(FIBER_RING * 16u64), std.sync.Ordering.Release) }
+    std.rt.mutex_unlock_raw(p)
+    rt_atomic_load_u64(p, SP_RING) != 0u64
+}
+
+/// Sets the ends of a pool whose lock the caller holds. An empty one starts over, so that the ring does not
+/// touch all of its pages in time.
+@inline
+@overflow(wrap)
+priv fn fiber_pool_set(p: u64, old: u64, new: u64) {
+    let empty = old == new
+    let warm = if empty { 0u64 } else { std.num.min<u64>(std.num.max<u64>(fb_get(p, SP_WARM), old), new) }
+    fb_set(p, SP_WARM, warm)
+    std.rt.atomic_store_at<u64>(p + SP_OLD, if empty { 0u64 } else { old }, std.sync.Ordering.Relaxed)
+    std.rt.atomic_store_at<u64>(p + SP_NEW, if empty { 0u64 } else { new }, std.sync.Ordering.Relaxed)
+}
+
+/// The stack that came last, `0` for none.
+@overflow(wrap)
+priv fn fiber_pool_take(s: u64, class: u64) -> u64 {
+    let p = fiber_pool(class)
+    if rt_atomic_load_u64(p, SP_NEW) == rt_atomic_load_u64(p, SP_OLD) { return 0u64 }
+    std.rt.mutex_lock_raw(p)
+    let new = fb_get(p, SP_NEW)
+    let f: u64 = 0u64
+    if new != fb_get(p, SP_OLD) {
+        f = fb_get(fb_get(p, SP_RING) + ((new - 1u64) % FIBER_RING) * 16u64, 0u64)
+        fiber_pool_set(p, fb_get(p, SP_OLD), new - 1u64)
+    }
+    std.rt.mutex_unlock_raw(p)
+    if f != 0u64 { fiber_bump(s, FS_UNSHARED, 1u64) }
+    f
+}
+
+/// The stack that came first if it has lain there since `before`: the stack or `0`, and when the next one came
+/// (`0`: there is none).
+@overflow(wrap)
+priv fn fiber_pool_take_old(class: u64, before: u64) -> (u64, u64) {
+    let p = fiber_pool(class)
+    if rt_atomic_load_u64(p, SP_NEW) == rt_atomic_load_u64(p, SP_OLD) { return (0u64, 0u64) }
+    std.rt.mutex_lock_raw(p)
+    let old = fb_get(p, SP_OLD)
+    let f: u64 = 0u64
+    let came: u64 = 0u64
+    if old != fb_get(p, SP_NEW) {
+        let at = fb_get(p, SP_RING) + (old % FIBER_RING) * 16u64
+        came = fb_get(at, 8u64)
+        if came <= before {
+            f = fb_get(at, 0u64)
+            fiber_pool_set(p, old + 1u64, fb_get(p, SP_NEW))
+        }
+    }
+    std.rt.mutex_unlock_raw(p)
+    (f, came)
+}
+
+/// Trims the oldest stack that still has its pages if it came before `before`. Answers whether it did, and when
+/// that stack came (`0`: there is none).
+@overflow(wrap)
+priv fn fiber_pool_cool(class: u64, before: u64) -> (bool, u64) {
+    let p = fiber_pool(class)
+    if rt_atomic_load_u64(p, SP_NEW) == rt_atomic_load_u64(p, SP_OLD) { return (false, 0u64) }
+    std.rt.mutex_lock_raw(p)
+    let warm = fb_get(p, SP_WARM)
+    let some = warm != fb_get(p, SP_NEW)
+    let at = fb_get(p, SP_RING) + (warm % FIBER_RING) * 16u64
+    let came = if some { fb_get(at, 8u64) } else { 0u64 }
+    let old = some && came <= before
+    if old {
+        // Under the lock, so that nobody takes it meanwhile.
+        fiber_stack_trim(fb_get(at, 0u64), fb_get(at, 0u64))
+        fb_set(p, SP_WARM, warm + 1u64)
+    }
+    std.rt.mutex_unlock_raw(p)
+    (old, came)
+}
+
+/// Trims stacks nobody took for a while and unmaps those nobody took for long, up to [[FIBER_KEEP_STEP]] in all.
+/// Answers how long until there is more to do, `0` for never.
+@overflow(wrap)
+priv fn fiber_pool_shrink(s: u64) -> u64 {
+    let unused = fiber_unused_ns()
+    let now = std.rt.monotonic_ns()
+    let before = now.saturating_sub(unused)
+    let warm = now.saturating_sub(fiber_keep_ns())
+    let next: u64 = 0u64
+    let left = FIBER_KEEP_STEP
+    for class in 0u64..FIBER_CLASSES {
+        loop {
+            if left == 0u64 { return FIBER_KEEP_PAUSE_NS }
+            let (f, came) = fiber_pool_take_old(class, before)
+            if f == 0u64 {
+                let wait = if came == 0u64 { 0u64 } else { came - before }
+                if wait != 0u64 && (next == 0u64 || wait < next) { next = wait }
+                break
+            }
+            left -= 1u64
+            // Nothing can start to name it while it is here, so 0 stays 0.
+            if std.rt.atomic_load_at<u32>(f + FB_NAMES, std.sync.Ordering.Acquire) != 0u32 { fiber_pool_put(f); continue }
+            // Its own guard goes with it. The next stack's lies above and stays.
+            let bytes = fiber_class_bytes(fiber_class_of(f)) + FIBER_GUARD
+            if provide { FiberStackSys } { FiberStackSys.munmap(f + FIBER_BLOCK - bytes, bytes) } != 0i32 { fiber_pool_put(f); continue }
+            fiber_bump(s, FS_UNMAPS, 1u64)
+            let _ = std.rt.atomic_fetch_sub_at<u64>(fiber_shared() + FG_MAPPED, 1u64, std.sync.Ordering.Relaxed)
+            let _ = std.rt.atomic_fetch_sub_at<u64>(fiber_shared() + FG_MAPPED_BY + class * 8u64, 1u64, std.sync.Ordering.Relaxed)
+        }
+        loop {
+            if left == 0u64 { return FIBER_KEEP_PAUSE_NS }
+            left -= 1u64
+            let (did, came) = fiber_pool_cool(class, warm)
+            if did { continue }
+            if came != 0u64 && (next == 0u64 || came - warm < next) { next = came - warm }
+            break
+        }
+    }
+    next
+}
+
+// ---- Waiting tasks -----------------------------------------------------------------------------
+
+/// `f` is about to run here for the first time since it was made, gave its pages back or came from another scheduler. It
+/// may still be on that one's list, whose looks give the pages of a task's stack away: this waits for one that has
+/// begun, and there is none after it.
+@cold
+@overflow(wrap)
+priv fn fiber_ran_first(s: u64, f: u64) {
+    fiber_ran_drop(s, f)
+    std.rt.atomic_store_at<u64>(f + FB_RAN_ON, s, std.sync.Ordering.Relaxed)
+    // The thread's own stack is not one of ours, and the deadline task runs at every look.
+    if f == s + FS_ROOT || f == fb_get(s, FS_DUE_TASK) { return }
+    std.rt.mutex_lock_raw(s + FS_RAN_LOCK)
+    let first = fb_get(s, FS_RAN)
+    fb_set(f, FB_LNEXT, first)
+    fb_set(f, FB_LPREV, 0u64)
+    if first != 0u64 { fb_set(first, FB_LPREV, f) }
+    fb_set(s, FS_RAN, f)
+    std.rt.mutex_unlock_raw(s + FS_RAN_LOCK)
+    if first == 0u64 || fb_get(s, FS_KEEPER) == 0u64 { fiber_keep_in(s, fiber_keep_ns()) }
+}
+
+/// Takes `f`, which only the caller may run now, off the list it is on, if any. That need not be the list of `_s`, the
+/// caller's scheduler.
+@overflow(wrap)
+priv fn fiber_ran_drop(_s: u64, f: u64) {
+    let on = rt_atomic_load_u64(f, FB_RAN_ON)
+    if on == 0u64 { return }
+    std.rt.mutex_lock_raw(on + FS_RAN_LOCK)
+    // Unless a look there gave its pages back meanwhile, which takes it off too.
+    if rt_atomic_load_u64(f, FB_RAN_ON) == on { fiber_ran_unlink(on, f) }
+    std.rt.mutex_unlock_raw(on + FS_RAN_LOCK)
+}
+
+/// Takes `f` off the list of `s`, whose lock the caller holds.
+@overflow(wrap)
+priv fn fiber_ran_unlink(s: u64, f: u64) {
+    let next = fb_get(f, FB_LNEXT)
+    let prev = fb_get(f, FB_LPREV)
+    // The deadline task counts as on the list and has no place in it.
+    if prev != 0u64 { fb_set(prev, FB_LNEXT, next) } else if fb_get(s, FS_RAN) == f { fb_set(s, FS_RAN, next) }
+    if next != 0u64 { fb_set(next, FB_LPREV, prev) }
+    if fb_get(s, FS_LOOK) == f { fb_set(s, FS_LOOK, next) }
+    fb_set(f, FB_RAN, 0u64)
+    // Whoever reads this without the lock runs on the stack next: after its pages are gone, not before.
+    std.rt.atomic_store_at<u64>(f + FB_RAN_ON, 0u64, std.sync.Ordering.Release)
+}
+
+/// Looks at up to [[FIBER_KEEP_STEP]] tasks and trims those that have not run since the last look but one.
+/// Answers how long until there is more to do, `0` for never.
+///
+/// Each task under the lock, and its pages are given back under it. A task on the list is parked or ready: it runs on
+/// `s` only, and this runs there now. Another scheduler that takes it waits for the lock before it switches to it.
+@overflow(wrap)
+priv fn fiber_ran_look(s: u64) -> u64 {
+    if rt_atomic_load_u64(s, FS_RAN) == 0u64 { return 0u64 }
+    if fb_get(s, FS_LOOK) == 0u64 {
+        let now = std.rt.monotonic_ns()
+        let due = fb_get(s, FS_LOOK_AT)
+        if now < due { return due - now }
+        fb_set(s, FS_LOOK_AT, now + fiber_keep_ns())
+        fb_set(s, FS_EPOCH, fb_get(s, FS_EPOCH) + 1u64)
+        std.rt.mutex_lock_raw(s + FS_RAN_LOCK)
+        fb_set(s, FS_LOOK, fb_get(s, FS_RAN))
+        std.rt.mutex_unlock_raw(s + FS_RAN_LOCK)
+    }
+    let epoch = fb_get(s, FS_EPOCH)
+    for _ in 0u64..FIBER_KEEP_STEP {
+        std.rt.mutex_lock_raw(s + FS_RAN_LOCK)
+        let f = fb_get(s, FS_LOOK)
+        let idle = f != 0u64 && fb_get(f, FB_RAN) + 2u64 <= epoch
+        if f != 0u64 { fb_set(s, FS_LOOK, fb_get(f, FB_LNEXT)) }
+        if idle {
+            fiber_stack_trim(f, fb_get(f, FB_SP))
+            fiber_ran_unlink(s, f)
+        }
+        std.rt.mutex_unlock_raw(s + FS_RAN_LOCK)
+        if f == 0u64 { break }
+        if idle { fiber_bump(s, FS_TRIMS, 1u64) }
+    }
+    if rt_atomic_load_u64(s, FS_LOOK) != 0u64 { FIBER_KEEP_PAUSE_NS } else if rt_atomic_load_u64(s, FS_RAN) != 0u64 { fiber_keep_ns() } else { 0u64 }
+}
+
+// ---- When --------------------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+priv fn fiber_keep_ns() -> u64 {
+    let ns = rt_atomic_load_u64(fiber_shared(), FG_KEEP_NS)
+    if ns != 0u64 { ns } else { FIBER_KEEP_NS }
+}
+
+@inline
+@overflow(wrap)
+priv fn fiber_unused_ns() -> u64 {
+    let ns = rt_atomic_load_u64(fiber_shared(), FG_UNUSED_NS)
+    if ns != 0u64 { ns } else { FIBER_UNUSED_NS }
+}
+
+/// For tests: how long from one look at the waiting tasks to the next, and before an unused stack is unmapped.
+@overflow(wrap)
+pub fn fiber_stack_times(look_ns: u64, unused_ns: u64) {
+    std.rt.atomic_store_at<u64>(fiber_shared() + FG_KEEP_NS, look_ns, std.sync.Ordering.SeqCst)
+    std.rt.atomic_store_at<u64>(fiber_shared() + FG_UNUSED_NS, unused_ns, std.sync.Ordering.SeqCst)
+}
+
+priv fn fiber_job_parts(job: || -> ()) -> (u64, u64, u64) = @intrinsic("rt_job_parts");
+
+/// Has [[fiber_keep_step]] run on `s` in `ns` at the latest. Not in test mode, whose clock and order are the
+/// test's own.
+@overflow(wrap)
+priv fn fiber_keep_in(s: u64, ns: u64) {
+    if fb_get(s, FS_TEST) != 0u64 { return }
+    let block = fb_get(s, FS_KEEPER)
+    let armed = fb_get(s, FS_KEEPING) != 0u64
+    if armed {
+        // Due already, or the first deadline is being made.
+        if block == 0u64 || fb_get(block, FB_DEADLINE) <= std.rt.monotonic_ns() + ns { return }
+        if !fiber_timer_take(block) { return }
+    }
+    fb_set(s, FS_KEEPING, 1u64)
+    let at = std.rt.monotonic_ns() + ns
+    if block != 0u64 { fiber_timer_add(s, block, at) } else { fiber_keep_start(s, at) }
+}
+
+/// Takes the next step off the timers of `s`, which enters test mode.
+@overflow(wrap)
+priv fn fiber_keep_stop(s: u64) {
+    let block = fb_get(s, FS_KEEPER)
+    if block != 0u64 && fiber_timer_take(block) { fb_set(s, FS_KEEPING, 0u64) }
+}
+
+/// The first [[fiber_keep_in]] of `s`. Nobody asked for this work, and it may come after the last stack is gone: without
+/// one for the deadline task it is left out, and the next new task on `s` tries again ([[fiber_ran_first]]).
+@cold
+@overflow(wrap)
+priv fn fiber_keep_start(s: u64, at: u64) {
+    let (code, env, _) = fiber_job_parts(|| -> () { fiber_keep_step(tls_get(TLS_DET_SCHED)) })
+    // This may start the deadline task, on the stack that comes next: not on the one an ended task still runs on.
+    let list = s + FS_HOT + fiber_class_usual() * 8u64
+    let given = fb_get(list, 0u64)
+    let skip = given != 0u64 && given == fb_get(s, FS_GIVEN)
+    if skip { fb_set(list, 0u64, fb_get(given, FB_QNEXT)) }
+    let on = fb_get(s, FS_DUE_TASK) != 0u64 || fiber_deadlines_room(s)
+    if on { fb_set(s, FS_KEEPER, fiber_deadline_add(at, code, env)) } else { fb_set(s, FS_KEEPING, 0u64) }
+    if skip {
+        fb_set(given, FB_QNEXT, fb_get(list, 0u64))
+        fb_set(list, 0u64, given)
+    }
+}
+
+/// One step of the work on stacks nobody uses, as a job of the deadline task of `s`.
+@overflow(wrap)
+priv fn fiber_keep_step(s: u64) {
+    fb_set(s, FS_KEEPING, 0u64)
+    if fb_get(s, FS_TEST) != 0u64 { return }
+    let back = fiber_back_sort(s)
+    let look = fiber_ran_look(s)
+    let shrink = fiber_pool_shrink(s)
+    if back != 0u64 { fiber_keep_in(s, back) }
+    if look != 0u64 { fiber_keep_in(s, look) }
+    if shrink != 0u64 { fiber_keep_in(s, shrink) }
+}

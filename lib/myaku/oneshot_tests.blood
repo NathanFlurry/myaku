@@ -1,0 +1,610 @@
+/// Every test runs on the task layer the test command picks; see the README.
+namespace myaku.oneshot
+
+/// What a receive ends with when there is no answer.
+priv const CLOSED: u64 = 900
+priv const CANCELLED: u64 = 901
+
+priv fn outcome(move rx: Receiver<u64>) -> u64 needs { std.sys.Poll } {
+    rx.recv() catch { myaku.Closed { .. } => CLOSED, std.tasks.Cancelled { .. } => CANCELLED }
+}
+/// 0 for "may still come".
+priv fn tried(rx: Receiver<u64>) -> u64 {
+    let got = rx.try_recv() catch { myaku.Closed { .. } => return CLOSED }
+    if got is .Some(v) { v } else { 0 }
+}
+/// 1 once the receiver is gone, 2 if the wait was cancelled.
+priv fn closed_or_cancelled(tx: Sender<u64>) -> u64 needs { std.sys.Poll } {
+    tx.wait_closed() catch { std.tasks.Cancelled { .. } => return 2 }
+    1
+}
+/// Long enough for another task to reach its wait. A test that depends on this being enough can pass
+/// without testing the parked case, but it cannot fail because of it.
+priv fn let_others_park() needs { std.tasks.Tasks } { let _ = try std.tasks.sleep(std.time.millis(5)) }
+/// The arm that is ready now, or 99 for none.
+priv fn ready_arm(mut sel: myaku.Select) -> u32 needs { std.sys.Poll } {
+    let hit = sel.wait_until(.Some(0)) catch { std.tasks.Cancelled { .. } => return 98 }
+    if hit is .Some(a) { a.index() } else { 99 }
+}
+
+/// Carries a linear handle into a task: a fork cannot take one from its parent, and a channel can.
+priv fn carry<T: ?Discard + std.Portable>(move v: T) -> std.sync.Channel<T> {
+    let c = std.sync.Channel.new<T>(1)
+    match move c.try_send(move v) {
+        .Ok(_) => (),
+        .Err(std.sync.SendError.Full { item }) => never<T>(move item),
+        .Err(std.sync.SendError.Closed { item }) => never<T>(move item),
+    }
+    c
+}
+priv fn unpack<T: ?Discard + std.Portable>(c: std.sync.Channel<T>) -> T {
+    match move c.try_recv() { .Ok(v) => v, .Err(_) => unpack<T>(c) }
+}
+priv fn carried<T: ?Discard + std.Portable>(move c: std.sync.Channel<T>) { std.sync.Channel.close_drain<T>(move c) { move v => never<T>(move v) } }
+
+/// What a task that is already waiting receives when `answer` is sent, or when `None` abandons.
+priv fn answered_later(answer: Option<u64>) -> u64 needs { std.tasks.Tasks, std.sys.Poll } {
+    let (tx, rx) = new<u64>()
+    let c = carry<Receiver<u64>>(move rx)
+    let got = scope {
+        let t = fork { outcome(unpack<Receiver<u64>>(c)) }
+        let_others_park()
+        if answer is .Some(v) { let _ = tx.send(v) } else { tx.abandon() }
+        t.join_ok()
+    }
+    carried<Receiver<u64>>(move c)
+    got
+}
+
+/// A value that must be used.
+priv linear struct Ticket { n: u64 }
+priv fn Ticket.redeem(move t: Ticket) -> u64 { let Ticket { n } = t; n }
+
+test "send then recv, and recv then send" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = new<u64>()
+        assert tx.send(1) is .Ok(_)
+        assert outcome(move rx) == 1
+        assert answered_later(.Some(2)) == 2
+    }
+}
+
+test "abandon gives the receiver Closed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = new<u64>()
+        tx.abandon()
+        assert outcome(move rx) == CLOSED
+        assert answered_later(.None) == CLOSED
+    }
+}
+
+test "send to a closed receiver hands the value back" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = new<u64>()
+        assert !tx.is_closed()
+        assert rx.close() is .None
+        assert tx.is_closed()
+        assert tx.send(3) is .Err(v) && v == 3
+    }
+}
+
+test "close hands back an answer that had arrived" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = new<u64>()
+        assert tx.send(4) is .Ok(_)
+        assert rx.close() is .Some(v) && v == 4
+
+        let (tx, rx) = new<u64>()
+        tx.abandon()
+        assert rx.close() is .None
+    }
+}
+
+test "try_recv: may still come, then the answer once, then Closed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = new<u64>()
+        assert tried(rx) == 0
+        assert tx.send(5) is .Ok(_)
+        assert tried(rx) == 5
+        assert tried(rx) == CLOSED
+        assert rx.close() is .None
+
+        let (tx, rx) = new<u64>()
+        tx.abandon()
+        assert tried(rx) == CLOSED
+        assert outcome(move rx) == CLOSED
+    }
+}
+
+test "a cancelled recv closes the receiver" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = new<u64>()
+        let c = carry<Receiver<u64>>(move rx)
+        let got = Atomic.new<u64>(0)
+        scope {
+            let t = fork { got.store(outcome(unpack<Receiver<u64>>(c)), std.sync.Ordering.SeqCst) }
+            let_others_park()
+            t.cancel()
+        }
+        assert closed_or_cancelled(tx) == 1
+        carried<Receiver<u64>>(move c)
+        assert got.load(std.sync.Ordering.SeqCst) == CANCELLED
+        assert tx.send(6) is .Err(v) && v == 6
+    }
+}
+
+/// Waits for its own cancellation, then receives. Adds 100 if it was not cancelled.
+priv fn recv_once_cancelled(gate: Sender<u64>, move rx: Receiver<u64>) -> u64 needs { std.sys.Poll } {
+    let ended = closed_or_cancelled(gate)
+    outcome(move rx) + if ended == 2 { 0 } else { 100 }
+}
+
+test "an answer that is there is not lost to a cancelled scope" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (gate, gate_rx) = new<u64>()
+        let (tx, rx) = new<u64>()
+        assert tx.send(7) is .Ok(_)
+        let c = carry<Receiver<u64>>(move rx)
+        let got = Atomic.new<u64>(0)
+        scope {
+            let t = fork { got.store(recv_once_cancelled(gate, unpack<Receiver<u64>>(c)), std.sync.Ordering.SeqCst) }
+            let_others_park()
+            t.cancel()
+        }
+        carried<Receiver<u64>>(move c)
+        assert got.load(std.sync.Ordering.SeqCst) == 7
+        gate.abandon()
+        assert gate_rx.close() is .None
+    }
+}
+
+test "wait_closed returns when the receiver closes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = new<u64>()
+        let (a, b) = scope {
+            // Two waits on one sender: both have to end.
+            let first = fork { closed_or_cancelled(tx) }
+            let second = fork { closed_or_cancelled(tx) }
+            let_others_park()
+            assert rx.close() is .None
+            (first.join_ok(), second.join_ok())
+        }
+        assert a == 1 && b == 1
+        // Already gone: no wait at all.
+        assert closed_or_cancelled(tx) == 1
+        tx.abandon()
+    }
+}
+
+test "a cancelled wait_closed leaves the sender usable" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = new<u64>()
+        let got = Atomic.new<u64>(0)
+        scope {
+            let t = fork { got.store(closed_or_cancelled(tx), std.sync.Ordering.SeqCst) }
+            let_others_park()
+            t.cancel()
+        }
+        assert got.load(std.sync.Ordering.SeqCst) == 2
+        assert tx.send(8) is .Ok(_)
+        assert outcome(move rx) == 8
+    }
+}
+
+test "a value that must be used can be sent" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = new<Ticket>()
+        let back = match move tx.send(Ticket { n: 9 }) { .Ok(_) => 0, .Err(t) => t.redeem() }
+        assert back == 0
+        let n = match move rx.close() { .Some(t) => t.redeem(), .None => 0 }
+        assert n == 9
+
+        // Handed back by a receiver that is gone.
+        let (tx, rx) = new<Ticket>()
+        match move rx.close() { .Some(t) => { let _ = t.redeem() }, .None => () }
+        let back = match move tx.send(Ticket { n: 10 }) { .Ok(_) => 0, .Err(t) => t.redeem() }
+        assert back == 10
+    }
+}
+
+test "an arm fires on the answer and on abandon" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let sel = myaku.Select.new()
+        let (tx, rx) = new<u64>()
+        let (tx2, rx2) = new<u64>()
+        let a = rx.arm(mut sel)
+        let b = sel.signal()
+        rx2.attach(sel, b)
+        assert ready_arm(mut sel) == 99
+        assert tx.send(11) is .Ok(_)
+        assert ready_arm(mut sel) == a.index()
+        assert tried(rx) == 11
+        // Answered lasts, also once the answer was taken.
+        assert ready_arm(mut sel) == a.index()
+        sel.enable(a, false)
+        tx2.abandon()
+        assert ready_arm(mut sel) == b.index()
+        assert tried(rx2) == CLOSED
+        sel.enable(b, false)
+        // Bound after the fact, it fires at once.
+        let late = rx.arm(mut sel)
+        assert ready_arm(mut sel) == late.index()
+        assert ready_arm(mut sel) == late.index()
+        assert rx.close() is .None
+        assert rx2.close() is .None
+        sel.close()
+    }
+}
+
+priv fn send_ticket(move tx: Sender<Ticket>) -> u64 {
+    match move tx.send(Ticket { n: 1 }) { .Ok(_) => 0, .Err(t) => t.redeem() }
+}
+priv fn leave(move rx: Receiver<Ticket>) -> u64 {
+    match move rx.close() { .Some(t) => t.redeem(), .None => 0 }
+}
+
+test "a send that races a close ends on exactly one side" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for _ in 0..2000 {
+            let (tx, rx) = new<Ticket>()
+            let c = carry<Sender<Ticket>>(move tx)
+            let (back, late) = scope {
+                let t = fork { send_ticket(unpack<Sender<Ticket>>(c)) }
+                let late = leave(move rx)
+                (t.join_ok(), late)
+            }
+            carried<Sender<Ticket>>(move c)
+            assert back + late == 1
+        }
+    }
+}
+
+test "a reply handle travels inside an answer" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = new<Sender<u64>>()
+        let (back_tx, back_rx) = new<u64>()
+        match move tx.send(move back_tx) { .Ok(_) => (), .Err(unsent) => unsent.abandon() }
+        match move rx.close() { .Some(reply) => { let _ = reply.send(12) }, .None => () }
+        assert outcome(move back_rx) == 12
+    }
+}
+
+/// Waits for the answer of one receiver in a select that has another arm which never fires.
+priv fn select_answer(move rx: Receiver<u64>) -> u64 needs { std.sys.Poll } {
+    let sel = myaku.Select.new()
+    let _ = sel.signal()
+    let a = rx.arm(mut sel)
+    let hit = sel.wait() catch { std.tasks.Cancelled { .. } => a }
+    let got = if hit == a { tried(rx) } else { 0 }
+    let late = rx.close()
+    sel.close()
+    if late is .Some(v) { v } else { got }
+}
+
+test "an answer wakes a select that is parked" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = new<u64>()
+        let c = carry<Receiver<u64>>(move rx)
+        let got = scope {
+            let t = fork { select_answer(unpack<Receiver<u64>>(c)) }
+            let_others_park()
+            assert tx.send(13) is .Ok(_)
+            t.join_ok()
+        }
+        carried<Receiver<u64>>(move c)
+        assert got == 13
+    }
+}
+
+/// 0 if the receive got the answer, 1 if it did not.
+priv fn missed(move rx: Receiver<Ticket>) -> u64 needs { std.sys.Poll } {
+    let t = rx.recv() catch { myaku.Closed { .. } => return 1, std.tasks.Cancelled { .. } => return 1 }
+    let _ = t.redeem()
+    0
+}
+
+/// Keeps the core busy, so that the time between a cancel and a send differs from round to round.
+priv fn spin(ns: u64) {
+    let end = std.sync.wait_clock_ns() + ns
+    while std.sync.wait_clock_ns() < end { }
+}
+
+test "an answer that races a cancel ends on exactly one side" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for i in 0..1000 {
+            let (tx, rx) = new<Ticket>()
+            let c = carry<Receiver<Ticket>>(move rx)
+            let lost = Atomic.new<u64>(9)
+            let back = scope {
+                let t = fork { lost.store(missed(unpack<Receiver<Ticket>>(c)), std.sync.Ordering.SeqCst) }
+                let _ = try std.tasks.sleep(std.time.nanos(50_000))
+                t.cancel()
+                // With a thread per task the receiver is woken meanwhile, and either side can win. On
+                // one scheduler it runs after the send, so there the answer always has to arrive.
+                spin(i % 50 * 1000)
+                send_ticket(move tx)
+            }
+            carried<Receiver<Ticket>>(move c)
+            // Handed back exactly when the receiver did not get it.
+            assert back == lost.load(std.sync.Ordering.SeqCst)
+        }
+    }
+}
+
+test "waits that were cancelled do not pile up in the sender" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = new<u64>()
+        for _ in 0..50 {
+            scope {
+                let t = fork { let _ = closed_or_cancelled(tx) }
+                let _ = try std.tasks.sleep(std.time.nanos(50_000))
+                t.cancel()
+            }
+        }
+        assert Shared.with_mutex(tx.ends) { mut e => e.tx_wake.len_linear() } <= 1
+        assert rx.close() is .None
+        tx.abandon()
+    }
+}
+
+test "a closed receiver no longer fires the arm it was bound to" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // A loop that keeps one arm and binds it to each new request.
+        let sel = myaku.Select.new()
+        let a = sel.signal()
+        let (tx, rx) = new<u64>()
+        rx.attach(sel, a)
+        assert rx.close() is .None
+        // The sender does not keep the wake-up alive either.
+        assert Shared.with_mutex(tx.ends) { mut e => e.rx_wake.len_linear() } == 0
+        let (tx2, rx2) = new<u64>()
+        rx2.attach(sel, a)
+        // The first request is answered after its receiver gave up.
+        assert tx.send(1) is .Err(_)
+        assert ready_arm(mut sel) == 99
+        assert tx2.send(2) is .Ok(_)
+        assert ready_arm(mut sel) == a.index()
+        assert tried(rx2) == 2
+        assert rx2.close() is .None
+
+        // The answer woke nobody, so its signal is still in the arm and shows once.
+        assert ready_arm(mut sel) == a.index()
+        // The same when the late sender gives up instead.
+        let (tx, rx) = new<u64>()
+        rx.attach(sel, a)
+        assert rx.close() is .None
+        tx.abandon()
+        assert ready_arm(mut sel) == 99
+        sel.close()
+    }
+}
+
+test "a sender's arm fires when the receiver leaves" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let sel = myaku.Select.new()
+        let (tx, rx) = new<u64>()
+        let a = tx.arm(mut sel)
+        assert ready_arm(mut sel) == 99
+        assert rx.close() is .None
+        assert ready_arm(mut sel) == a.index()
+        assert ready_arm(mut sel) == a.index()
+        sel.enable(a, false)
+        // Bound after the fact, it fires at once.
+        let late = sel.signal()
+        tx.attach(sel, late)
+        assert ready_arm(mut sel) == late.index()
+        tx.abandon()
+        assert ready_arm(mut sel) == 99
+        sel.close()
+    }
+}
+
+test "a sender that has answered no longer fires the arm it was bound to" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // A loop that keeps one arm and binds it to each new request.
+        let sel = myaku.Select.new()
+        let a = sel.signal()
+        let (tx, rx) = new<u64>()
+        tx.attach(sel, a)
+        assert tx.send(1) is .Ok(_)
+        // The receiver does not keep the wake-up alive.
+        assert Shared.with_mutex(rx.ends) { mut e => e.tx_wake.len_linear() } == 0
+        let (tx2, rx2) = new<u64>()
+        tx2.attach(sel, a)
+        // The first receiver leaves after its answer: not news about the second request.
+        assert outcome(move rx) == 1
+        assert ready_arm(mut sel) == 99
+        assert rx2.close() is .None
+        assert ready_arm(mut sel) == a.index()
+        tx2.abandon()
+        sel.close()
+    }
+}
+
+/// Works in a select loop until nobody wants the answer. 1 if the arm ended it, 0 if the wait was cancelled.
+priv fn work_until_unwanted(move tx: Sender<u64>) -> u64 needs { std.sys.Poll } {
+    let sel = myaku.Select.new()
+    let _ = sel.signal()
+    let gone = tx.arm(mut sel)
+    let hit: Option<myaku.Arm> = try sel.wait()
+    tx.abandon()
+    sel.close()
+    if hit is .Some(a) && a == gone { 1 } else { 0 }
+}
+
+test "a receiver that leaves wakes a sender's select that is parked" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = new<u64>()
+        let c = carry<Sender<u64>>(move tx)
+        let got = scope {
+            let t = fork { work_until_unwanted(unpack<Sender<u64>>(c)) }
+            let_others_park()
+            assert rx.close() is .None
+            t.join_ok()
+        }
+        carried<Sender<u64>>(move c)
+        assert got == 1
+    }
+}
+
+// --- A wait that races its wake ---
+//
+// A wake-up is lost if it can fall between the check and the registration in `listen`, a window of
+// well under a microsecond. So the two sides are long-lived tasks that line up before every round, and
+// the waking side then waits 0 to 1.5 microseconds, a different time each round. Rejected: a fork per
+// round. A new thread starts so late that the two sides hardly ever meet in the window, and the test
+// passes with the bug in place. A lost wake shows as a hang, which `--timeout` turns into a failure.
+// With cheap tasks on one scheduler the sides take turns, so only a run on several cores proves this.
+
+priv const RACES: u64 = 100_000
+
+/// The round each side has reached.
+priv struct Rounds { waiter: Atomic<u64>, waker: Atomic<u64> }
+priv fn Rounds.new() -> Rounds { Rounds { waiter: Atomic.new<u64>(0), waker: Atomic.new<u64>(0) } }
+
+/// Returns once `other` has reached round `k` too. It spins, so both sides leave within nanoseconds of
+/// each other, and sleeps only when the other side is slow: it may need this core to get there.
+priv fn line_up(own: Atomic<u64>, other: Atomic<u64>, k: u64) needs { std.tasks.Tasks } {
+    own.store(k, std.sync.Ordering.SeqCst)
+    let spins: u64 = 0
+    while other.load(std.sync.Ordering.SeqCst) < k {
+        spins += 1
+        if spins % 5000 == 0 { let _ = try std.tasks.sleep(std.time.nanos(1)) }
+    }
+}
+
+/// Hands one side of a pair to the waking task, which has taken the one before.
+priv fn hand_over<T: ?Discard + std.Portable>(q: std.sync.Channel<T>, move v: T) {
+    match move q.try_send(move v) {
+        .Ok(_) => (),
+        .Err(std.sync.SendError.Full { item }) => never<T>(move item),
+        .Err(std.sync.SendError.Closed { item }) => never<T>(move item),
+    }
+}
+
+/// Answers round `k` with `k`.
+priv fn send_each(q: std.sync.Channel<Sender<u64>>, at: Rounds) needs { std.tasks.Tasks } {
+    let k: u64 = 0
+    loop {
+        let tx = q.recv() catch { std.sync.ChannelClosed { .. } => return }
+        k += 1
+        line_up(at.waker, at.waiter, k)
+        spin(k * 7 % 1500)
+        let _ = tx.send(k)
+    }
+}
+priv fn close_each(q: std.sync.Channel<Receiver<u64>>, at: Rounds) needs { std.tasks.Tasks } {
+    let k: u64 = 0
+    loop {
+        let rx = q.recv() catch { std.sync.ChannelClosed { .. } => return }
+        k += 1
+        line_up(at.waker, at.waiter, k)
+        spin(k * 7 % 1500)
+        let _ = rx.close()
+    }
+}
+
+test "race: a send is never missed by a recv" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let q = std.sync.Channel.new<Sender<u64>>(1)
+        let at = Rounds.new()
+        scope {
+            let t = fork { send_each(q, at) }
+            for k in 1..=RACES {
+                let (tx, rx) = new<u64>()
+                hand_over<Sender<u64>>(q, move tx)
+                line_up(at.waiter, at.waker, k)
+                assert outcome(move rx) == k
+            }
+            q.close()
+            t.join_ok()
+        }
+        carried<Sender<u64>>(move q)
+    }
+}
+
+test "race: a send is never missed by an arm" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let q = std.sync.Channel.new<Sender<u64>>(1)
+        let at = Rounds.new()
+        let sel = myaku.Select.new()
+        let a = sel.signal()
+        scope {
+            let t = fork { send_each(q, at) }
+            for k in 1..=RACES {
+                let (tx, rx) = new<u64>()
+                hand_over<Sender<u64>>(q, move tx)
+                line_up(at.waiter, at.waker, k)
+                rx.attach(sel, a)
+                // An arm that is used again can still hold the signal of the answer before. Then there is none yet.
+                let got: u64 = 0
+                while got == 0 {
+                    let hit = sel.wait() catch { std.tasks.Cancelled { .. } => sel.signal() }
+                    assert hit == a
+                    got = tried(rx)
+                }
+                assert got == k
+                assert rx.close() is .None
+            }
+            q.close()
+            t.join_ok()
+        }
+        sel.close()
+        carried<Sender<u64>>(move q)
+    }
+}
+
+test "race: a close is never missed by wait_closed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let q = std.sync.Channel.new<Receiver<u64>>(1)
+        let at = Rounds.new()
+        scope {
+            let t = fork { close_each(q, at) }
+            for k in 1..=RACES {
+                let (tx, rx) = new<u64>()
+                hand_over<Receiver<u64>>(q, move rx)
+                line_up(at.waiter, at.waker, k)
+                assert closed_or_cancelled(tx) == 1
+                tx.abandon()
+            }
+            q.close()
+            t.join_ok()
+        }
+        carried<Receiver<u64>>(move q)
+    }
+}
+
+/// The answer, 0 if the wait was cut, and whether the deadline lets the block count. A channel carries the receiver
+/// here, because neither a fork nor a block can take one from its parent.
+priv fn oneshot_by(d: myaku.time.Deadline, c: std.sync.Channel<Receiver<u64>>) -> (u64, bool) needs { std.tasks.Tasks, std.sys.Poll } {
+    let v: u64 = 0
+    let got = myaku.time.deadline_work_first(d) { v = oneshot_taken(c) }
+    (v, got is .Some(_))
+}
+priv fn oneshot_taken(c: std.sync.Channel<Receiver<u64>>) -> u64 needs { std.sys.Poll } {
+    match move c.try_recv() {
+        .Ok(rx) => rx.recv() catch { myaku.Closed { .. } => 1, std.tasks.Cancelled { .. } => 0 },
+        .Err(_) => 2,
+    }
+}
+
+test "recv: an answer that comes at about the time of a deadline counts, or the wait was cut" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let wrong: u64 = 0
+        for i in 0..4000u64 {
+            let (tx, rx) = new<u64>()
+            let c = std.sync.Channel.new<Receiver<u64>>(1)
+            hand_over<Receiver<u64>>(c, move rx)
+            let d = myaku.time.Deadline.after(std.time.nanos(100_000))
+            let (v, counted) = scope {
+                let reader = fork { oneshot_by(d, c) }
+                let _ = try std.tasks.sleep(std.time.nanos(80_000 + i % 60 * 1000))
+                let _ = tx.send(9)
+                reader.join_ok()
+            }
+            carried<Receiver<u64>>(move c)
+            if (v, counted) != (9, true) && (v, counted) != (0, false) { wrong += 1 }
+        }
+        assert wrong == 0
+    }
+}

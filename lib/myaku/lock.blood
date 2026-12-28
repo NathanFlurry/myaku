@@ -1,0 +1,471 @@
+/// `Lock` and `RwLock`: locks that may be held across a wait.
+///
+/// For a short section that never waits, std's `Shared<Mutex<T>>` is enough and cheaper.
+///
+/// Built as in Tokio's `src/sync/mutex.rs` and `src/sync/rwlock.rs`, version 1.55.0 (MIT, see NOTICE):
+/// a fair semaphore decides who may enter. A [[Lock]] has one permit. An [[RwLock]] has very many: a
+/// reader takes one and a writer takes all, so a writer in line holds back the readers behind it.
+///
+/// **What a cancel ends.** A cancel is that of the scope the task runs in: of the scope itself, of a
+/// [[Cancel.scope]], or of a deadline or timeout from `myaku.time`. "The other form" is the one to call where
+/// the wait must end.
+///
+/// | Wait | A cancel ends it | The other form |
+/// |---|---|---|
+/// | [[Lock.with_cancel]], [[Lock.acquire]] | at once, with `std.tasks.Cancelled` | |
+/// | [[RwLock.read_cancel]], [[RwLock.write_cancel]] | at once, with `std.tasks.Cancelled` | |
+/// | [[RwLock.acquire_read]], [[RwLock.acquire_write]] | at once, with `std.tasks.Cancelled` | |
+/// | [[Lock.with]] | once the lock is handed over; cleanup needs that | [[Lock.with_cancel]] |
+/// | [[RwLock.read]] | once the lock is handed over; cleanup needs that | [[RwLock.read_cancel]] |
+/// | [[RwLock.write]] | once the lock is handed over; cleanup needs that | [[RwLock.write_cancel]] |
+/// | the block of any of them | as the waits in it do | |
+///
+/// `try_acquire`, `get`, `unlock` and their like never wait. A wait that a cancel ended holds nothing and is
+/// out of the line. A wait that starts in a cancelled scope takes nothing, also if the lock is free.
+///
+/// **A broken lock.** If the holder is lost without unlocking, as a task that ended in a trap is, the value may be
+/// lost with it. Such a lock is marked: everybody in line and everybody who asks later traps, rather than wait for ever.
+/// [[Lock.is_poisoned]] and [[RwLock.is_poisoned]] tell. That happens in a member of a task set opened with `isolate`, where a
+/// trap does not end the process, and for a trap in a section: in the block of [[Lock.with]], [[Lock.get]] and their like.
+/// A [[Held]], [[ReadHeld]] or [[WriteHeld]] that a task has outside of a section when it traps is lost, and its lock stays
+/// taken: a ticket may move to another task, so nothing here can tell whose it was. Use a block where a trap is to be contained.
+///
+/// The value of a [[Lock]] lives in a queue of one. A section takes it out, works on it and puts it back, so nothing
+/// but the permit is held while the section waits, and std's own queue does the handing over.
+/// Rejected: running the section inside std's `Mutex`. The compiler does not let the failures of a
+/// block out through a second block, and a std mutex held across a wait blocks whoever asks for it.
+/// The value of an [[RwLock]] is read in place by all readers at once; a writer, who is alone, takes it out.
+///
+/// ```blood
+/// fn bump(l: myaku.Lock<u64>) -> u64 needs { std.sys.Poll } { l.with { mut v => { v += 1; v } } }
+/// ```
+namespace myaku
+
+/// A fair mutual-exclusion lock around a `T`. Every handle must end in [[Lock.release]].
+///
+/// The value is reached inside a block, or through a [[Held]] ticket. Tokio returns a guard; Blood
+/// does not let a view of the value leave the block that lends it, so there is no guard to return.
+/// It is called `Lock` because std owns the name `Mutex`.
+///
+/// ```blood
+/// fn total() -> u64 needs { std.sys.Poll } {
+///     let l = myaku.Lock.new<u64>(40)
+///     let other = l.share()
+///     let _ = other.with { mut v => { v += 2; v } }
+///     let sum = l.with { mut v => v.clone() }
+///     other.release()
+///     l.release()
+///     sum
+/// }
+/// ```
+pub struct Lock<T> { priv home: Home<T>, priv sem: Semaphore }
+
+/// Proof that a [[Lock]] is held. It can move to another task, and must go back with
+/// [[Lock.unlock]].
+///
+/// ```blood
+/// /// Holds the lock across a sleep, which a block of std's mutex must not do.
+/// fn slow_update(l: myaku.Lock<u64>) needs { std.tasks.Tasks, std.sys.Poll } fails { std.tasks.Cancelled } {
+///     let h = l.acquire()?
+///     let _ = try std.tasks.sleep(std.time.millis(1))
+///     l.get(h) { mut v => { v += 1 } }
+///     l.unlock(move h)
+///     if l.try_acquire() is .Some(again) { l.unlock(move again) }
+/// }
+/// ```
+pub linear struct Held { priv p: Permit }
+
+/// A lock around `v`.
+pub fn Lock.new<T: std.Portable>(move v: T) -> Lock<T> {
+    Lock { home: home_new<T>(move v), sem: Semaphore.new(1) }
+}
+
+/// Another handle to the same lock.
+pub fn Lock.share<T: std.Portable>(l: Lock<T>) -> Lock<T> { Lock { home: home_share<T>(l.home), sem: l.sem.share() } }
+
+/// Gives this handle up. The last one drops the value.
+pub fn Lock.release<T: std.Portable>(move l: Lock<T>) {
+    let Lock { home, sem } = l
+    home_release<T>(move home)
+    sem.release()
+}
+
+/// Runs `f` with the value, alone. Waits in line for the lock and unlocks on every way out of `f`.
+/// The wait for the lock is not ended by a cancel, so the only failures are those of `f`, and cleanup in a
+/// cancelled scope can still take the lock. [[Lock.with_cancel]] is the form whose wait ends. `f` may
+/// wait, and a cancel does end the waits in it. Taking the same lock again inside `f` waits forever.
+pub fn Lock.with<T: std.Portable, R>(l: Lock<T>, f: |mut T| -> R from { f } fails E) -> R needs { std.sys.Poll } fails E {
+    let p = lock_guard(lock_enter(l.sem, 1))
+    defer lock_unguard(move p)
+    let v = home_take<T>(l.home)
+    defer home_put<T>(l.home, move v)
+    f(mut v)?
+}
+
+/// [[Lock.with]] whose wait for the lock ends on a cancel, or on a deadline around the call: it then fails
+/// with `std.tasks.Cancelled`, `f` has not run and the lock is not taken.
+///
+/// ```blood
+/// fn bump_soon(l: myaku.Lock<u64>) -> Option<u64> needs { std.tasks.Tasks, std.sys.Poll } {
+///     let r = myaku.time.timeout(std.time.millis(50)) {
+///         l.with_cancel { mut v => { v += 1; v } } catch { std.tasks.Cancelled { .. } => 0 }
+///     }
+///     if l.is_poisoned() { .None } else { r }
+/// }
+/// ```
+pub fn Lock.with_cancel<T: std.Portable, R>(l: Lock<T>, f: |mut T| -> R from { f } fails E) -> R needs { std.sys.Poll } fails { std.tasks.Cancelled, E } {
+    let p = lock_guard(lock_acquire(l.sem, 1)?)
+    defer lock_unguard(move p)
+    let v = home_take<T>(l.home)
+    defer home_put<T>(l.home, move v)
+    f(mut v)?
+}
+
+/// Takes the lock for longer than a block. A cancel ends the wait.
+pub fn Lock.acquire<T: std.Portable>(l: Lock<T>) -> Held needs { std.sys.Poll } fails { std.tasks.Cancelled } {
+    Held { p: lock_acquire(l.sem, 1)? }
+}
+
+/// Takes the lock if it is free. `None` if not.
+pub fn Lock.try_acquire<T: std.Portable>(l: Lock<T>) -> Option<Held> {
+    if lock_try(l.sem, 1) is .Some(p) { .Some(Held { p }) } else { .None }
+}
+
+/// Whether a holder was lost with the lock. Asking for such a lock traps.
+pub fn Lock.is_poisoned<T: std.Portable>(l: Lock<T>) -> bool { l.sem.is_closed() }
+
+/// Runs `f` with the value of a lock that `h` holds. Traps if `h` belongs to another lock, and if it
+/// is called again inside `f`.
+pub fn Lock.get<T: std.Portable, R>(l: Lock<T>, h: Held, f: |mut T| -> R from { f } fails E) -> R fails E {
+    lock_check(sem_same(l.sem.st, h.p.st))
+    let mark = lock_guard(sem_none(l.sem))
+    defer lock_unguard(move mark)
+    let v = home_take<T>(l.home)
+    defer home_put<T>(l.home, move v)
+    f(mut v)?
+}
+
+/// Unlocks. The longest-waiting task gets the lock. Traps if `h` belongs to another lock.
+pub fn Lock.unlock<T: std.Portable>(l: Lock<T>, move h: Held) {
+    let Held { p } = h
+    lock_leave(l.sem, move p)
+}
+
+/// Many readers or one writer around a `T`, in the order they asked: a waiting writer holds back
+/// readers that come after it, so it is not starved. Every handle must end in [[RwLock.release]].
+///
+/// Several tasks look at the value at the same moment, so it must be `std.Shareable`; a [[Lock]] takes any
+/// `std.Portable` value.
+///
+/// ```blood
+/// fn sum(l: myaku.RwLock<Vec<u64>>) -> u64 needs { std.sys.Poll } {
+///     l.read { v => v.len() }
+/// }
+/// fn filled() -> u64 needs { std.sys.Poll } {
+///     let l = myaku.RwLock.new<Vec<u64>>([])
+///     let other = l.share()
+///     other.write { mut v => { v.push(1) } }
+///     let n = sum(l)
+///     other.release()
+///     l.release()
+///     n
+/// }
+/// ```
+pub struct RwLock<T> {
+    priv spot: Shared<Mutex<RwSpot<T>>>,
+    priv sem: Semaphore,
+}
+
+/// Where the value is. Readers take a hold on it under the short lock and look at it outside. A writer takes
+/// it out, which it can because no reader has a hold while a writer is in: `None` is a writer at work.
+priv struct RwSpot<T> { value: Option<Shared<T>> }
+
+/// Proof that an [[RwLock]] is held for reading. It must go back with [[RwLock.unlock_read]].
+///
+/// ```blood
+/// fn read_for_long(l: myaku.RwLock<u64>) needs { std.sys.Poll } fails { std.tasks.Cancelled } {
+///     let h = l.acquire_read()?
+///     let _ = l.get_read(h) { v => v.clone() }
+///     l.unlock_read(move h)
+///     if l.try_acquire_read() is .Some(again) { l.unlock_read(move again) }
+/// }
+/// ```
+pub linear struct ReadHeld { priv p: Permit }
+
+/// Proof that an [[RwLock]] is held for writing. It must go back with [[RwLock.unlock_write]].
+///
+/// ```blood
+/// fn write_for_long(l: myaku.RwLock<u64>) needs { std.sys.Poll } fails { std.tasks.Cancelled } {
+///     let h = l.acquire_write()?
+///     l.get_write(h) { mut v => { v += 1 } }
+///     // Others may read now, and nobody can have changed the value in between.
+///     let r = l.downgrade(move h)
+///     l.unlock_read(move r)
+///     if l.try_acquire_write() is .Some(again) { l.unlock_write(move again) }
+/// }
+/// ```
+pub linear struct WriteHeld { priv p: Permit }
+
+/// The permits of an [[RwLock]], which is also the most readers it lets in at once. The number is
+/// Tokio's.
+priv const RW_ALL: u64 = 0x1FFF_FFFF
+
+/// A lock around `v`.
+pub fn RwLock.new<T: std.Portable + std.Shareable>(move v: T) -> RwLock<T> {
+    RwLock {
+        spot: Shared.new_mutex<RwSpot<T>>(RwSpot { value: .Some(Shared.new<T>(move v)) }),
+        sem: Semaphore.new(RW_ALL),
+    }
+}
+
+/// Another handle to the same lock.
+pub fn RwLock.share<T: std.Portable + std.Shareable>(l: RwLock<T>) -> RwLock<T> { RwLock { spot: l.spot.share(), sem: l.sem.share() } }
+
+/// Gives this handle up. The last one drops the value.
+pub fn RwLock.release<T: std.Portable + std.Shareable>(move l: RwLock<T>) {
+    let RwLock { spot, sem } = l
+    Shared.release_mutex_with<RwSpot<T>>(move spot) { move s => {
+        let RwSpot { value } = s
+        if move value is .Some(cell) { Shared.release<T>(move cell) }
+    } }
+    sem.release()
+}
+
+/// Runs `f` while no writer is in. Other readers run at the same time, and `f` may wait. Do not take the same
+/// lock again inside `f`, not even to read: a writer that came in between makes both wait forever, as in Tokio.
+/// A cancel does not end the wait for the lock; [[RwLock.read_cancel]] is the form whose wait ends.
+pub fn RwLock.read<T: std.Portable + std.Shareable, R>(l: RwLock<T>, f: |T| -> R from { f } fails E) -> R needs { std.sys.Poll } fails E {
+    let p = lock_guard(lock_enter(l.sem, 1))
+    defer lock_unguard(move p)
+    let cell = rw_look<T>(l)
+    defer Shared.release<T>(move cell)
+    f(cell.view())?
+}
+
+/// [[RwLock.read]] whose wait for the lock ends on a cancel, or on a deadline around the call: it then fails
+/// with `std.tasks.Cancelled` and `f` has not run.
+///
+/// ```blood
+/// fn copy_over(from: myaku.RwLock<u64>, to: myaku.RwLock<u64>) needs { std.sys.Poll } fails { std.tasks.Cancelled } {
+///     if from.is_poisoned() { return }
+///     let seen = from.read_cancel { v => v.clone() }?
+///     to.write_cancel { mut v => { v = seen } }?
+/// }
+/// ```
+pub fn RwLock.read_cancel<T: std.Portable + std.Shareable, R>(l: RwLock<T>, f: |T| -> R from { f } fails E) -> R needs { std.sys.Poll } fails { std.tasks.Cancelled, E } {
+    let p = lock_guard(lock_acquire(l.sem, 1)?)
+    defer lock_unguard(move p)
+    let cell = rw_look<T>(l)
+    defer Shared.release<T>(move cell)
+    f(cell.view())?
+}
+
+/// Runs `f` alone. `f` may wait. A cancel does not end the wait for the lock; [[RwLock.write_cancel]] is the
+/// form whose wait ends.
+pub fn RwLock.write<T: std.Portable + std.Shareable, R>(l: RwLock<T>, f: |mut T| -> R from { f } fails E) -> R needs { std.sys.Poll } fails E {
+    let p = lock_guard(lock_enter(l.sem, RW_ALL))
+    defer lock_unguard(move p)
+    let v = rw_take<T>(l)
+    defer rw_put<T>(l, move v)
+    f(mut v)?
+}
+
+/// [[RwLock.write]] whose wait for the lock ends on a cancel, or on a deadline around the call: it then fails
+/// with `std.tasks.Cancelled` and `f` has not run.
+pub fn RwLock.write_cancel<T: std.Portable + std.Shareable, R>(l: RwLock<T>, f: |mut T| -> R from { f } fails E) -> R needs { std.sys.Poll } fails { std.tasks.Cancelled, E } {
+    let p = lock_guard(lock_acquire(l.sem, RW_ALL)?)
+    defer lock_unguard(move p)
+    let v = rw_take<T>(l)
+    defer rw_put<T>(l, move v)
+    f(mut v)?
+}
+
+/// Whether a holder was lost with the lock. Asking for such a lock traps.
+pub fn RwLock.is_poisoned<T: std.Portable + std.Shareable>(l: RwLock<T>) -> bool { l.sem.is_closed() }
+
+/// Takes a read hold for longer than a block. Other readers can hold the lock too. Do not take a
+/// second one while holding the first: a writer that came in between makes both wait forever.
+pub fn RwLock.acquire_read<T: std.Portable + std.Shareable>(l: RwLock<T>) -> ReadHeld needs { std.sys.Poll } fails { std.tasks.Cancelled } {
+    ReadHeld { p: lock_acquire(l.sem, 1)? }
+}
+
+/// Takes the write hold for longer than a block.
+pub fn RwLock.acquire_write<T: std.Portable + std.Shareable>(l: RwLock<T>) -> WriteHeld needs { std.sys.Poll } fails { std.tasks.Cancelled } {
+    WriteHeld { p: lock_acquire(l.sem, RW_ALL)? }
+}
+
+/// Takes a read hold if no writer is in or in line. `None` if one is.
+pub fn RwLock.try_acquire_read<T: std.Portable + std.Shareable>(l: RwLock<T>) -> Option<ReadHeld> {
+    if lock_try(l.sem, 1) is .Some(p) { .Some(ReadHeld { p }) } else { .None }
+}
+
+/// Takes the write hold if nobody holds the lock. `None` if anybody does.
+pub fn RwLock.try_acquire_write<T: std.Portable + std.Shareable>(l: RwLock<T>) -> Option<WriteHeld> {
+    if lock_try(l.sem, RW_ALL) is .Some(p) { .Some(WriteHeld { p }) } else { .None }
+}
+
+/// Runs `f` with the value of a lock that `h` holds for reading. Other readers
+/// run at the same time, and `f` may wait or call this again. Traps if `h` belongs to another lock.
+pub fn RwLock.get_read<T: std.Portable + std.Shareable, R>(l: RwLock<T>, h: ReadHeld, f: |T| -> R from { f } fails E) -> R needs { std.sys.Poll } fails E {
+    lock_check(sem_same(l.sem.st, h.p.st))
+    let mark = lock_guard(sem_none(l.sem))
+    defer lock_unguard(move mark)
+    let cell = rw_look<T>(l)
+    defer Shared.release<T>(move cell)
+    f(cell.view())?
+}
+
+/// Runs `f` with the value of a lock that `h` holds for writing. Traps if `h` belongs to another lock.
+pub fn RwLock.get_write<T: std.Portable + std.Shareable, R>(l: RwLock<T>, h: WriteHeld, f: |mut T| -> R from { f } fails E) -> R fails E {
+    lock_check(sem_same(l.sem.st, h.p.st))
+    let mark = lock_guard(sem_none(l.sem))
+    defer lock_unguard(move mark)
+    let v = rw_take<T>(l)
+    defer rw_put<T>(l, move v)
+    f(mut v)?
+}
+
+/// Turns the write hold into a read hold. No writer can get in between, and readers in line up to the
+/// next writer come in. Traps if `h` belongs to another lock.
+pub fn RwLock.downgrade<T: std.Portable + std.Shareable>(l: RwLock<T>, move h: WriteHeld) -> ReadHeld {
+    let WriteHeld { p } = h
+    lock_check(sem_same(l.sem.st, p.st))
+    if p.split(RW_ALL - 1) is .Some(rest) { rest.release() }
+    ReadHeld { p }
+}
+
+/// Gives a read hold back. Traps if `h` belongs to another lock.
+pub fn RwLock.unlock_read<T: std.Portable + std.Shareable>(l: RwLock<T>, move h: ReadHeld) {
+    let ReadHeld { p } = h
+    lock_leave(l.sem, move p)
+}
+
+/// Gives the write hold back. Traps if `h` belongs to another lock.
+pub fn RwLock.unlock_write<T: std.Portable + std.Shareable>(l: RwLock<T>, move h: WriteHeld) {
+    let WriteHeld { p } = h
+    lock_leave(l.sem, move p)
+}
+
+/// A hold on the value for a reader. Its permit says that no writer has the value out.
+priv fn rw_look<T: std.Portable + std.Shareable>(l: RwLock<T>) -> Shared<T> {
+    let held = Shared.with_mutex(l.spot) { mut s => if s.value is .Some(cell) { Option<Shared<T>>.Some(cell.share()) } else { Option<Shared<T>>.None } }
+    match move held {
+        .Some(cell) => cell,
+        .None => { lock_check(false); rw_look<T>(l) },
+    }
+}
+
+/// Takes the value out for a writer. As in [[home_take]], it is gone only if a section asks again with the
+/// same ticket. Every reader gives its hold back before its permit, so this hold is the only one.
+priv fn rw_take<T: std.Portable + std.Shareable>(l: RwLock<T>) -> T {
+    let held = Shared.with_mutex(l.spot) { mut s => std.mem.replace(mut s.value, .None) }
+    match move held {
+        .Some(cell) => match Shared.try_unwrap<T>(move cell) {
+            .Ok(v) => v,
+            .Err(back) => { Shared.release<T>(move back); lock_check(false); rw_take<T>(l) },
+        },
+        .None => { lock_check(false); rw_take<T>(l) },
+    }
+}
+
+priv fn rw_put<T: std.Portable + std.Shareable>(l: RwLock<T>, move v: T) {
+    let cell = Shared.new<T>(move v)
+    let none = Shared.with_mutex(l.spot) { mut s => std.mem.replace(mut s.value, .Some(cell.share())) }
+    // Empty, as the writer took it out; what comes out has to go somewhere.
+    if move none is .Some(old) { Shared.release<T>(move old) }
+    Shared.release<T>(move cell)
+}
+
+/// Where the value is while no section has it: a queue of one, and this handle's hold on both ends.
+/// The queue itself is kept as well, because giving it up closes it.
+priv struct Home<T> { q: Shared<std.sync.Channel<T>>, tx: std.sync.Sink<T>, rx: std.sync.Receiver<T> }
+
+priv fn home_new<T: std.Portable>(move v: T) -> Home<T> {
+    let q = std.sync.Channel.new<T>(1)
+    let tx = q.sink()
+    let rx = q.with_receiver { rx => rx.share() }
+    let home = Home { q: Shared.new<std.sync.Channel<T>>(move q), tx, rx }
+    home_put<T>(home, move v)
+    home
+}
+
+priv fn home_share<T: std.Portable>(h: Home<T>) -> Home<T> { Home { q: h.q.share(), tx: h.tx.share(), rx: h.rx.share() } }
+
+priv fn home_release<T: std.Portable>(move h: Home<T>) {
+    let Home { q, tx, rx } = h
+    std.sync.Sink.release<T>(move tx)
+    std.sync.Receiver.release<T>(move rx)
+    Shared.release_with<std.sync.Channel<T>>(move q) { move last => std.sync.Channel.release<T>(move last) }
+}
+
+/// Takes the value. The permit says that it is there; the one way to find it gone is a section that
+/// asks again with the same ticket, which is a mistake in the program and traps.
+priv fn home_take<T: std.Portable>(h: Home<T>) -> T {
+    match h.rx.try_recv() {
+        .Ok(v) => v,
+        .Err(_) => { lock_check(false); home_take<T>(h) },
+    }
+}
+
+priv fn home_put<T: std.Portable>(h: Home<T>, move v: T) { lock_check(h.tx.try_send(move v) is .Ok(_)) }
+
+/// Traps unless a ticket is used as it must be: with the lock it came from, and by one section at a
+/// time. Going on would let two tasks at one value.
+priv fn lock_check(ticket_is_used_right: bool) { assert ticket_is_used_right }
+
+/// Gives `p` back to `s`, and traps if it came from another lock.
+priv fn lock_leave(s: Semaphore, move p: Permit) {
+    let same = sem_same(s.st, p.st)
+    p.release()
+    lock_check(same)
+}
+
+/// Has the lock marked if the calling task traps before [[lock_unguard]]. The guard keeps the permit itself, as the frame
+/// of a task that trapped is gone.
+priv fn lock_guard(move p: Permit) -> std.tasks.TrapHold<Permit> { std.tasks.trap_guard_of<Permit>(lock_lost, move p) }
+priv fn lock_unguard(move g: std.tasks.TrapHold<Permit>) { g.release().release() }
+
+/// Marks the lock that `p` is from, whose holder is lost: whoever is in line wakes up and traps, and so does whoever asks
+/// later. For the end of a task that trapped, where no `defer` runs.
+///
+/// The permits of the lost holder do not come back. Nobody can take any after this, and a permit in the count
+/// would only look like a free lock. A lost reader marks the lock too: its hold on the value is never given back,
+/// so no writer could take the value out again.
+priv fn lock_lost(move p: Permit) {
+    sem_close(p.st)
+    p.forget()
+}
+
+/// Traps if a holder was lost with the lock. A lock closes its semaphore for no other reason.
+priv fn lock_is_poisoned(poisoned: bool) { assert !poisoned }
+
+/// `n` permits if they are free.
+priv fn lock_try(s: Semaphore, n: u64) -> Option<Permit> {
+    s.try_acquire(n) catch { Closed { .. } => { lock_is_poisoned(true); .None } }
+}
+
+/// Waits in line for `n` permits; a cancel ends the wait.
+priv fn lock_acquire(s: Semaphore, n: u64) -> Permit needs { std.sys.Poll } fails { std.tasks.Cancelled } {
+    s.acquire(n) catch { Closed { .. } => { lock_is_poisoned(true); fail std.tasks.Cancelled {} }, std.tasks.Cancelled { .. } => fail std.tasks.Cancelled {} }
+}
+
+/// Waits in line for `n` permits, also in a scope that is cancelled.
+///
+/// The wait runs in a `defer`, because Blood hides a cancel from code in a `defer`. Rejected: failing
+/// with `Cancelled`, which would make every cleanup that needs the lock fail as well.
+priv fn lock_enter(s: Semaphore, n: u64) -> Permit needs { std.sys.Poll } {
+    // Only for the turn it gives a loop that always finds the lock free. In a `defer` for the reason above, and
+    // so that a deadline around the caller does not take this for a wait that noticed the cancel.
+    if true { defer { let _ = try std.tasks.checkpoint() } }
+    if lock_try(s, n) is .Some(p) { return p }
+    let served = false
+    if true { defer { served = lock_wait(s, n) } }
+    lock_is_poisoned(!served)
+    Permit { st: s.st.share(), n }
+}
+
+/// `true` once `n` permits have been handed over, `false` if the holder was lost.
+priv fn lock_wait(s: Semaphore, n: u64) -> bool needs { std.sys.Poll } {
+    sem_wait(s, n) catch { Closed { .. } => return false, std.tasks.Cancelled { .. } => return false }
+    true
+}

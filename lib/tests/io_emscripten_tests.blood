@@ -1,0 +1,9 @@
+/// Translated from tests/io_emscripten.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 5 tests, all dropped.
+///
+/// Dropped:
+/// - stdout_write_completes, stderr_write_completes, stdout_large_multichunk_write_completes,
+///   stdout_interleaved_writes_complete, stdin_read_does_not_hang: compiled only for a JavaScript host, where they check
+///   how standard streams reach that host.
+namespace myaku_tokio_tests

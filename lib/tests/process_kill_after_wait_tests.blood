@@ -1,0 +1,22 @@
+/// Translated from tests/process_kill_after_wait.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 1 test: 1 translated, 0 dropped. `start_kill` is a signal to the child's process id, which is 0 once it was waited for;
+/// `kill` is `abort`. The head of `process_helpers_tests.blood` says what stands for Tokio's calls.
+namespace myaku_tokio_tests
+
+test "process_kill_after_wait: kill_after_wait" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        scope {
+            let c = std.sys.spawn_io(proc_sh("exit 2"), proc_streams(false, false, false))?
+            let pid = c.pid()
+            let _ = try std.sys.Process.kill(pid.to_u64(), std.sys.SIGKILL)
+            // Whichever came first, its own end or the signal.
+            let how = proc_wait(mut c)
+            assert how is .Some(e) && (e == std.sys.Exit.Code { code: 2 } || e == std.sys.Exit.Signal { number: 9 })
+            assert c.pid() == 0
+            assert proc_gone(pid)
+            // Fine after the wait.
+            c.abort()
+        }
+    }
+}

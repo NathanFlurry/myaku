@@ -1,0 +1,36 @@
+/// A wait that has nothing to wait for never parks, so a loop of them has to give the other tasks a turn. On
+/// cheap tasks with one scheduler each of these hung before the waits counted against the task's budget.
+namespace std.sync;
+
+/// Makes the wait number `kind` once, on a flag that is set or a latch that is open.
+priv fn ready_wait_once(kind: u32, flag: WaitFlag, latch: Latch) -> bool {
+    match kind {
+        0u32 => flag.wait_timeout(50_000_000u64),
+        1u32 => flag.wait_cancel(.None),
+        2u32 => { latch.wait(); true },
+        3u32 => latch.wait_timeout(std.time.millis(50)),
+        _ => std.rt.latch_wait_or_cancelled(latch),
+    }
+}
+
+/// Makes that wait in a loop until a task that sleeps first has set a word.
+priv fn ready_wait_loop(kind: u32) needs { std.tasks.Tasks } {
+    let flag = WaitFlag.new()
+    let latch = Latch.new(0u64)
+    let go = Atomic.new<u8>(0u8)
+    flag.notify_all()
+    scope {
+        let waiter = fork { while go.load(.Acquire) == 0u8 { assert ready_wait_once(kind, flag, latch) } }
+        let _ = try std.tasks.sleep(std.time.millis(5))
+        go.store(1u8, .Release)
+        waiter.join_ok()
+    }
+}
+
+test "a loop of waits on a set flag lets the other tasks run" {
+    provide { std.tasks.PoolTasks } { for kind in [0u32, 1u32] { ready_wait_loop(kind) } }
+}
+
+test "a loop of waits on an open latch lets the other tasks run" {
+    provide { std.tasks.PoolTasks } { for kind in [2u32, 3u32, 4u32] { ready_wait_loop(kind) } }
+}

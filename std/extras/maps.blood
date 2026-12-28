@@ -1,0 +1,96 @@
+/// A hash for the maps, the sets and the deque, so a state that holds one can be a key itself, or be
+/// given to a model checker that remembers the states it has seen. Each agrees with the type's `Eq`:
+/// equal values have equal hashes. All of them read every entry and allocate nothing.
+///
+/// Like every `std.Hash` these take no key. Do not use a value that a stranger chose as a key of a
+/// `Map`; `std.SecureMap` is for that.
+namespace std;
+
+/// The third word of [[wy_fold]] for each kind of step: a key with its value, one item, and the count at the end.
+priv const HASH_PAIR: u64 = 0x9e37_79b9_7f4a_7c15;
+priv const HASH_ITEM: u64 = 0xc2b2_ae3d_27d4_eb4f;
+priv const HASH_END: u64 = 0x1656_67b1_9e37_79f9;
+
+/// Two maps are equal in any order of entries, so the entries' hashes are added up.
+impl<K: std.Hash, V: std.Hash> std.Hash for Map<K, V> {
+    fn hash(m: Self) -> u64 {
+        let sum: u64 = 0
+        m.for_each(|k: K, v: V| { sum = sum.wrapping_add(wy_fold(std.Hash.hash(k), std.Hash.hash(v), HASH_PAIR)) })
+        wy_fold(sum, m.len(), HASH_END)
+    }
+}
+
+/// Two sets are equal in any order of items, so the items' hashes are added up.
+impl<T: std.Hash> std.Hash for Set<T> {
+    fn hash(s: Self) -> u64 {
+        let sum: u64 = 0
+        s.for_each(|x: T| { sum = sum.wrapping_add(wy_fold(std.Hash.hash(x), 0, HASH_ITEM)) })
+        wy_fold(sum, s.len(), HASH_END)
+    }
+}
+
+/// The order of insertion counts, as it does for `==` on a `std.OrderedMap`.
+impl<K: std.Hash, V: std.Hash> std.Hash for std.OrderedMap<K, V> {
+    fn hash(m: Self) -> u64 {
+        let h: u64 = 0
+        m.for_each(|k: K, v: V| { h = wy_fold(h, wy_fold(std.Hash.hash(k), std.Hash.hash(v), HASH_PAIR), HASH_ITEM) })
+        wy_fold(h, m.len(), HASH_END)
+    }
+}
+
+/// By the entries in ascending order of keys, so the shape of the tree does not count.
+impl<K: std.Hash, V: std.Hash> std.Hash for std.BTreeMap<K, V> {
+    fn hash(m: Self) -> u64 {
+        let h: u64 = 0
+        m.for_each(|k: K, v: V| { h = wy_fold(h, wy_fold(std.Hash.hash(k), std.Hash.hash(v), HASH_PAIR), HASH_ITEM) })
+        wy_fold(h, m.len(), HASH_END)
+    }
+}
+
+/// By the items in ascending order, so the shape of the tree does not count.
+impl<T: std.Hash> std.Hash for std.BTreeSet<T> {
+    fn hash(s: Self) -> u64 {
+        let h: u64 = 0
+        s.for_each(|x: T| { h = wy_fold(h, std.Hash.hash(x), HASH_ITEM) })
+        wy_fold(h, s.len(), HASH_END)
+    }
+}
+
+/// A deque lends its items as `view T`, which has no traits of its own; passed on as a `T` it has.
+priv fn same_item<T: std.Eq>(a: T, b: T) -> bool { std.Eq.eq(a, b) }
+priv fn hash_item<T: std.Hash>(x: T) -> u64 { std.Hash.hash(x) }
+priv fn show_item<T: std.Show>(x: T, mut s: str) { std.Show.show(x, mut s) }
+
+/// Item by item from the front, as a `Vec` does: how the items lie in the two halves does not count.
+impl<T: std.Eq> std.Eq for std.VecDeque<T> {
+    fn eq(a: Self, b: Self) -> bool {
+        let n: u64 = a.len()
+        if n != b.len() { return false }
+        for i in 0..n {
+            let .Some(x) = a.get(i) else { return false }
+            let .Some(y) = b.get(i) else { return false }
+            if !same_item<T>(x, y) { return false }
+        }
+        true
+    }
+}
+impl<T: std.Hash> std.Hash for std.VecDeque<T> {
+    fn hash(d: Self) -> u64 {
+        let h: u64 = 0
+        for i in 0..d.len() {
+            if d.get(i) is .Some(x) { h = wy_fold(h, hash_item<T>(x), HASH_ITEM) }
+        }
+        wy_fold(h, d.len(), HASH_END)
+    }
+}
+/// The items from the front as a list literal, `[1, 2, 3]`.
+impl<T: std.Show> std.Show for std.VecDeque<T> {
+    fn show(d: Self, mut s: str) {
+        s.push("[")
+        for i in 0..d.len() {
+            if i > 0 { s.push(", ") }
+            if d.get(i) is .Some(x) { show_item<T>(x, mut s) }
+        }
+        s.push("]")
+    }
+}

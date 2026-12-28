@@ -1,0 +1,90 @@
+/// What the io tests share. There are no tests here.
+///
+/// Tokio's tests make a reader or a writer by writing a type that implements `AsyncRead` or `AsyncWrite`. Here both
+/// are blocks. `myaku.testkit.Script` plays a list of steps, as Tokio's `tokio_test::io::Builder` does.
+///
+/// Tokio tries an interrupted call again by itself. A function of `io` does not know the failures of its blocks, so it
+/// hands each one on, keeps what it has, and the caller goes on with another call. The tests with `interrupted` in
+/// their names do that, and check that nothing was lost or done twice.
+namespace myaku_tokio_tests
+
+/// Reads until `buf` holds `n` bytes, and goes on after each failure of the script. How many failures there were, or
+/// `None` if the script ended first.
+priv fn io_exact_through(mut s: myaku.testkit.Script, mut buf: std.bytes.Bytes, n: u64) -> Option<u64> needs { std.tasks.Tasks } {
+    let failures: u64 = 0
+    while buf.len() < n {
+        let done = try { myaku.io.read_exact({ b, max => s.play_read(mut b, max)? }, mut buf, n - buf.len())?; true } catch {
+            myaku.testkit.Broken { .. } => { failures += 1; false },
+            myaku.Closed { .. } => return .None,
+            std.tasks.Cancelled { .. } => return .None,
+        }
+        if done { break }
+    }
+    .Some(failures)
+}
+
+/// One run of a copier from a block that gives `data` once, `piece` bytes a read, into the script, at most `most`
+/// bytes a write. `true` when it came to its end, `false` when the script failed it.
+priv fn io_copy_into(mut c: myaku.io.Copier, mut left: std.bytes.Bytes, mut to: myaku.testkit.Script, most: u64) -> bool needs { std.tasks.Tasks } {
+    let end: Option<u64> = try c.run({ buf, max => {
+        let n = std.num.min(max, left.len())
+        buf.push_bytes(left.view_range(0, n))
+        left.consume(n)
+        n
+    } }, { data => {
+        let n = std.num.min(most, data.len())
+        if n > 0 { to.play_write(data[0..n])? }
+        n
+    } })
+    end is .Some(_)
+}
+/// Runs it until it is done. How many failures there were; 99 if it does not end.
+priv fn io_copy_through(mut c: myaku.io.Copier, data: [u8], mut to: myaku.testkit.Script, most: u64) -> u64 needs { std.tasks.Tasks } {
+    let left = std.bytes.Bytes.new()
+    left.push_bytes(data)
+    for failures in 0u64..99 { if io_copy_into(mut c, mut left, mut to, most) { return failures } }
+    99
+}
+
+/// One read from a pipe into a buffer that may hold something: how many bytes came. 9999: cancelled.
+priv fn io_pipe_read(p: myaku.io.PipeEnd, mut buf: std.bytes.Bytes, max: u64) -> u64 needs { std.sys.Poll } {
+    p.read(mut buf, max) catch { std.tasks.Cancelled { .. } => 9999 }
+}
+/// One write to a pipe that takes what fits: how many bytes went in. 9999: closed or cancelled.
+priv fn io_pipe_write(p: myaku.io.PipeEnd, data: [u8]) -> u64 needs { std.sys.Poll } {
+    p.write_some(data) catch { myaku.Closed { .. } => 9999, std.tasks.Cancelled { .. } => 9999 }
+}
+
+/// What one call for the next line gave.
+@derive(std.Eq, std.Show) priv enum LineGot {
+    Line(str),
+    /// The line is there and is no text.
+    NotText,
+    /// Nothing more to read right now.
+    Failed,
+    End,
+    Other,
+}
+priv fn line_next(mut r: std.io.FdLineReader) -> LineGot needs { std.sys.Fs } {
+    let got = r.next_line() catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => return LineGot.Failed,
+        std.Malformed { .. } => return LineGot.NotText,
+        _ => return LineGot.Other,
+    }
+    match got { .Some(s) => LineGot.Line(s), .None => LineGot.End }
+}
+/// The write end of a pipe, and a line reader on the other end. A read that finds the pipe empty fails and does not
+/// wait: it stands for the io failure in the middle of Tokio's scripts.
+priv fn line_pipe(opts: std.io.Options) -> (std.os.Fd, std.io.FdLineReader) needs { PipeSys, std.sys.Net } {
+    let (w, r) = pipe_ends()
+    net_set_nonblocking(r, true)
+    (move w, std.io.FdLineReader.new(move r, "lines", opts))
+}
+/// A line reader on a stream of `data` that has ended.
+priv fn line_all(data: [u8], opts: std.io.Options) -> std.io.FdLineReader needs { PipeSys, std.os.Libc, std.sys.Net } {
+    let (w, r) = line_pipe(opts)
+    line_put(w, data)
+    std.sys.Net.close_quiet(move w)
+    r
+}
+priv fn line_put(w: std.os.Fd, data: [u8]) needs { std.os.Libc } { assert pipe_try_write(w, data) == .Some(data.len()) }

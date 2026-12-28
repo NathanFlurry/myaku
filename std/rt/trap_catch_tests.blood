@@ -1,0 +1,723 @@
+/// A trap under [[std.rt.trap_catch]] ends the job and not the process, on a thread and on a cheap task's stack.
+/// Each test that needs the compiler's half passes without looking where [[std.rt.trap_catch_works]] is false: there a
+/// trap ends the process, which no test here can outlive.
+namespace std.tasks
+
+@inline(never)
+priv fn trap_by_index(i: u64) -> u64 { let v: Vec<u64> = [1, 2, 3]; v[std.u64.black_box(i)] }
+
+priv fn trap_by_contract(ok: bool) requires ok {}
+
+@inline(never)
+priv fn trap_by_assert(n: u64) { assert std.u64.black_box(n) == n + 1 }
+
+/// Traps in the way `kind` says; 3 and above: not at all.
+@inline(never)
+priv fn trap_as(kind: u64) {
+    if kind == 0 { let _ = trap_by_index(7) }
+    else if kind == 1 { trap_by_contract(std.u64.black_box(1) == 2) }
+    else if kind == 2 { trap_by_assert(4) }
+}
+
+priv fn trap_codes_are_told() {
+    let bounds = std.rt.trap_catch_block(|| -> () { trap_as(0) })
+    let contract = std.rt.trap_catch_block(|| -> () { trap_as(1) })
+    let failed = std.rt.trap_catch_block(|| -> () { trap_as(2) })
+    let fine = std.rt.trap_catch_block(|| -> () { trap_as(3) })
+    assert fine == 0
+    assert bounds == 4
+    assert contract != 0 && contract != bounds
+    assert failed != 0 && failed != bounds
+}
+
+test "trap catch: an index, a contract and an assert come back, on the thread itself" {
+    if !std.rt.trap_catch_works() { return }
+    trap_codes_are_told()
+    assert std.rt.task_tls_read(std.sync.TLS_EXPORT_DEPTH) == 0
+}
+
+test "trap catch: the innermost catch point takes the trap, and the outer one goes on" {
+    if !std.rt.trap_catch_works() { return }
+    let inner: u64 = 0
+    let after: u64 = 0
+    let outer = std.rt.trap_catch_block(|| -> () {
+        inner = std.rt.trap_catch_block(|| -> () { trap_as(0) })
+        after = 1
+        trap_as(2)
+        after = 2
+    })
+    assert inner == 4 && after == 1 && outer != 0 && outer != 4
+}
+
+test "trap catch: 1,000 traps on the stacks of cheap tasks" {
+    if !std.rt.trap_catch_works() { return }
+    let caught = Atomic.new(0u64)
+    provide { PoolTasks } {
+        for round in 0..1_000u64 {
+            scope {
+                let t = fork {
+                    if std.rt.trap_catch_block(|| -> () { trap_as(round % 3) }) != 0 { let _ = caught.fetch_add(1, .SeqCst) }
+                }
+                t.join_ok()
+            }
+        }
+    }
+    assert caught.load(.SeqCst) == 1_000
+}
+
+/// One round: a guarded task waits on a queue nobody fills, and a cancel ends the wait. Answers how long that took.
+priv fn catch_cancel_round(trap_after: bool) -> u64 needs { Tasks } {
+    let q: std.sync.Channel<u64> = std.sync.Channel.new(1)
+    let src = CancelSource.new()
+    let ready = Atomic.new(0u64)
+    let ended = Atomic.new(0u64)
+    let code = Atomic.new(99u64)
+    let began: u64 = 0
+    scope {
+        let t = fork {
+            code.store(std.rt.trap_catch_block(|| -> () {
+                let _ = with_cancel(src, || -> () {
+                    ready.store(1, .SeqCst)
+                    let _ = try q.recv()
+                })
+                ended.store(std.rt.monotonic_ns(), .SeqCst)
+                if trap_after { trap_as(0) }
+            }), .SeqCst)
+        }
+        while ready.load(.SeqCst) == 0 { fiber_yield() }
+        fiber_yield()
+        began = std.rt.monotonic_ns()
+        CancelSource.cancel(src)
+        t.join_ok()
+    }
+    CancelSource.close(move src)
+    std.sync.Channel.release(move q)
+    assert code.load(.SeqCst) == if trap_after { 4 } else { 0 }
+    let at = ended.load(.SeqCst)
+    if at > began { at - began } else { 0 }
+}
+
+test "trap catch: a cancel ends the queue wait of a guarded task, 10,000 times" {
+    let late: u64 = 0
+    let sum: u64 = 0
+    provide { PoolTasks } {
+        for i in 0..10_000u64 {
+            let took = catch_cancel_round(std.rt.trap_catch_works() && i % 100 == 0)
+            sum += took
+            if took > 50_000_000 { late += 1 }
+        }
+    }
+    // The mean tells a wait that the cancel ends from one that only looks now and then whether it was cancelled. A busy
+    // machine may keep a thread from a core for longer than 50 ms, so a few rounds may be late.
+    assert sum / 10_000 < 5_000_000
+    assert late <= 10
+}
+
+test "trap catch: a guarded task moves between schedulers and then traps where it is" {
+    if !std.rt.trap_catch_works() { return }
+    let wrong = Atomic.new(0u64)
+    let held = Atomic.new(0u64)
+    // Moves inside the guarded jobs alone: a mark that held the task on its core for as long as it is guarded would
+    // leave the moves between the jobs as they are.
+    let inside = Atomic.new(0u64)
+    provide { Tasks = FiberTasks } {
+        scope {
+            std.rt.fiber_handoff_test(true, 0, false)
+            defer std.rt.fiber_handoff_test(false, 0, false)
+            let live = Atomic.new(8u64)
+            for i in 0..8u64 {
+                handoff_fork(0, live, || -> () {
+                    let home = words_here()
+                    for r in 0..500u64 {
+                        let got = std.rt.trap_catch_block(|| -> () {
+                            for _ in 0..(r % 5) {
+                                let at = words_here()
+                                words_go()
+                                if words_here() != at { let _ = inside.fetch_add(1, .SeqCst) }
+                                if std.rt.fiber_held() & std.rt.HELD_C != 0 { let _ = held.fetch_add(1, .SeqCst) }
+                            }
+                            trap_as((r + i) % 4)
+                        })
+                        if (got == 0) != ((r + i) % 4 == 3) { let _ = wrong.fetch_add(1, .SeqCst) }
+                        words_go()
+                    }
+                    words_home(home)
+                })
+            }
+            handoff_join(live)
+            words_moved(inside.load(.SeqCst), 1_000)
+        }
+    }
+    assert wrong.load(.SeqCst) == 0
+    assert held.load(.SeqCst) == 0
+}
+
+/// Runs a guarded job that parks until `turn` is `at`, then traps as `kind` says. Answers the code.
+priv fn catch_in_turn(turn: Atomic<u64>, at: u64, kind: u64) -> u64 {
+    std.rt.trap_catch_block(|| -> () {
+        while turn.load(.SeqCst) != at { fiber_yield() }
+        trap_as(kind)
+    })
+}
+
+test "trap catch: two guarded tasks parked side by side trap in either order, 10,000 times" {
+    if !std.rt.trap_catch_works() { return }
+    let wrong = Atomic.new(0u64)
+    provide { Tasks = FiberTasks } {
+        for i in 0..10_000u64 {
+            let turn = Atomic.new(0u64)
+            let first = if i % 2 == 0 { 1u64 } else { 2u64 }
+            scope {
+                let a = fork {
+                    let got = catch_in_turn(turn, first, 0)
+                    if got != 4 { let _ = wrong.fetch_add(1, .SeqCst) }
+                    turn.store(3 - first, .SeqCst)
+                }
+                let b = fork {
+                    let got = catch_in_turn(turn, 3 - first, 2)
+                    if got == 0 || got == 4 { let _ = wrong.fetch_add(1, .SeqCst) }
+                    turn.store(first, .SeqCst)
+                }
+                for _ in 0..3u64 { fiber_yield() }
+                turn.store(1, .SeqCst)
+                a.join_ok()
+                b.join_ok()
+            }
+        }
+    }
+    assert wrong.load(.SeqCst) == 0
+}
+
+test "trap catch: the tasks a trapped job had started are cancelled and joined first" {
+    if !std.rt.trap_catch_works() { return }
+    let started = Atomic.new(0u64)
+    let ended = Atomic.new(0u64)
+    provide { PoolTasks } {
+        for _ in 0..200u64 {
+            started.store(0, .SeqCst)
+            ended.store(0, .SeqCst)
+            scope {
+                let t = fork {
+                    let got = std.rt.trap_catch_block(|| -> () {
+                        scope {
+                            let c = fork {
+                                started.store(1, .SeqCst)
+                                let _ = try sleep(std.time.seconds(60))
+                                ended.store(1, .SeqCst)
+                            }
+                            while started.load(.SeqCst) == 0 { fiber_yield() }
+                            trap_as(0)
+                            c.join_ok()
+                        }
+                    })
+                    assert got == 4
+                    assert ended.load(.SeqCst) == 1
+                }
+                t.join_ok()
+            }
+        }
+    }
+}
+
+test "trap catch: a mutex held by the trapped job is poisoned, and one held outside is not" {
+    if !std.rt.trap_catch_works() { return }
+    let outer = std.sync.Mutex.new<u64>(1)
+    let got: u64 = 0
+    let poisoned = false
+    let last: u64 = 0
+    outer.with(|mut v: u64| -> () {
+        last = std.rt.trap_catch_block(|| -> () {
+            let inner = std.sync.Mutex.new<u64>(1)
+            got = std.rt.trap_catch_block(|| -> () { inner.with(|mut w: u64| -> () { w = 2; trap_as(0) }) })
+            poisoned = inner.is_poisoned()
+            // The value of a poisoned mutex cannot be had: this traps, which is the way out of here.
+            let _ = inner.into_inner()
+        })
+        v = 5
+    })
+    assert got == 4 && poisoned && last != 0 && last != 4
+    assert !outer.is_poisoned()
+    assert outer.into_inner() == 5
+}
+
+test "trap catch: a thread that opened the scope of a trapped job closes it" {
+    if !std.rt.trap_catch_works() { return }
+    let ended = Atomic.new(0u64)
+    provide { Tasks = FiberTasks } {
+        for i in 1..=100u64 {
+            let got = std.rt.trap_catch_block(|| -> () {
+                scope {
+                    let c = fork { let _ = try sleep(std.time.seconds(60)); let _ = ended.fetch_add(1, .SeqCst) }
+                    fiber_yield()
+                    trap_as(0)
+                    c.join_ok()
+                }
+            })
+            assert got == 4
+            assert ended.load(.SeqCst) == i
+            assert std.rt.fiber_scopes_open() == 0
+            scope { let c = fork { 7u64 }; assert c.join_ok() == 7 }
+        }
+    }
+}
+
+test "trap catch: the stack size a trapped job set for its forks ends with it" {
+    if !std.rt.trap_catch_works() { return }
+    provide { Tasks = FiberTasks } {
+        scope {
+            let usual = std.rt.fiber_stack_default()
+            let got: u64 = 0
+            let inside: u64 = 0
+            let after: u64 = 0
+            with_fork_stack(1024) {
+                got = std.rt.trap_catch_block(|| -> () {
+                    with_fork_stack(8192) { inside = std.rt.fiber_stack_default(); fiber_yield(); trap_as(0) }
+                })
+                after = std.rt.fiber_stack_default()
+            }
+            assert got == 4 && inside == 8192
+            assert after == 1024
+            assert std.rt.fiber_stack_default() == usual
+        }
+    }
+}
+
+/// Traps inside a deadline that comes due soon, after a wait that has linked the block's scope to the one around it.
+@inline(never)
+priv fn trap_under_deadline(ns: u64) -> u64 needs { Tasks } {
+    std.rt.trap_catch_block(|| -> () {
+        let _ = with_deadline_cut<u64>(std.sync.wait_clock_ns() + ns) { { let _ = try sleep(std.time.nanos(10_000)) }; trap_as(0); 1u64 }
+    })
+}
+
+/// What deadlines and cancel blocks answer, and whether each says that it cut a wait.
+priv fn catch_block_answers(mut seen: Vec<str>) needs { Tasks } {
+    scope {
+        let now = std.sync.wait_clock_ns()
+        let (a, cut) = with_deadline_cut<u64>(now + 2_000_000) { { let _ = try sleep(std.time.seconds(60)) }; 1u64 }
+        let (b, late) = with_deadline_cut<u64>(now + 1) { 2u64 }
+        let (c, far) = with_deadline_cut<u64>(now + 3_600_000_000_000) { { let _ = try sleep(std.time.nanos(1000)) }; 3u64 }
+        let src = CancelSource.new()
+        let (d, before) = with_cancel_cut<u64>(src) { { let _ = try sleep(std.time.nanos(1000)) }; 4u64 }
+        src.cancel()
+        let (e, told) = with_cancel_cut<u64>(src) { { let _ = try sleep(std.time.seconds(60)) }; 5u64 }
+        CancelSource.close(move src)
+        seen.push("$a $cut, $b $late, $c $far, $d $before, $e $told, ${scope_cancelled()}")
+        // The cancel of the scope around the call is none of the deadline's.
+        Tasks.cancel(scope_token())
+        let (f, around) = with_deadline_cut<u64>(std.sync.wait_clock_ns() + 60_000_000_000) { { let _ = try sleep(std.time.seconds(60)) }; 6u64 }
+        seen.push("$f $around, ${scope_cancelled()}")
+    }
+}
+
+test "trap catch: deadlines and cancel sources in a guarded job answer as they do outside" {
+    let plain: Vec<str> = []
+    let guarded: Vec<str> = []
+    let got: u64 = 0
+    provide { Tasks = FiberTasks } {
+        scope {
+            catch_block_answers(mut plain)
+            got = std.rt.trap_catch_block(|| -> () { catch_block_answers(mut guarded) })
+        }
+    }
+    assert got == 0
+    assert plain == ["1 true, 2 false, 3 false, 4 false, 5 true, false", "6 false, true"]
+    assert guarded == plain
+}
+
+/// As [[trap_under_deadline]], inside a block on a cancel source.
+@inline(never)
+priv fn trap_under_source(src: CancelSource) -> u64 needs { Tasks } {
+    std.rt.trap_catch_block(|| -> () {
+        let _ = with_cancel_cut<u64>(src) { { let _ = try sleep(std.time.nanos(10_000)) }; trap_as(0); 1u64 }
+    })
+}
+
+test "trap catch: a deadline around the trap ends with the job, and cuts no later wait" {
+    if !std.rt.trap_catch_works() { return }
+    let codes: u64 = 0
+    let cut: u64 = 0
+    let moved: u64 = 0
+    provide { Tasks = FiberTasks } {
+        scope {
+            let mine = scope_token().cancel_addr
+            for _ in 0u64..50u64 {
+                if trap_under_deadline(2_000_000) == 4 { codes += 1 }
+                // The unwind does not wait for one that is far off.
+                if trap_under_deadline(3_600_000_000_000) == 4 { codes += 1 }
+                if scope_token().cancel_addr != mine { moved += 1 }
+                // Past the deadline of the job that is gone.
+                if (try sleep(std.time.millis(4))) is .Err(_) { cut += 1 }
+            }
+        }
+    }
+    assert codes == 100
+    assert moved == 0
+    assert cut == 0
+}
+
+test "trap catch: a block on a cancel source ends with the job, and the source is cancelled later without it" {
+    if !std.rt.trap_catch_works() { return }
+    let codes: u64 = 0
+    let cut: u64 = 0
+    provide { Tasks = FiberTasks } {
+        scope {
+            for _ in 0u64..200u64 {
+                let src = CancelSource.new()
+                if trap_under_source(src) == 4 { codes += 1 }
+                src.cancel(); CancelSource.close(move src)
+                if (try sleep(std.time.nanos(50_000))) is .Err(_) { cut += 1 }
+            }
+        }
+    }
+    assert codes == 200
+    assert cut == 0
+}
+
+test "trap catch: a deadline or a cancel that comes while the job traps, 5,000 times each" {
+    if !std.rt.trap_catch_works() { return }
+    let codes: u64 = 0
+    let cut: u64 = 0
+    provide { Tasks = FiberTasks } {
+        scope {
+            for i in 0u64..5_000u64 {
+                if trap_under_deadline(5_000 + i % 40 * 1_000) == 4 { codes += 1 }
+                let src = CancelSource.new()
+                scope {
+                    let c = fork { for _ in 0u64..i % 6 { fiber_yield() }; src.cancel() }
+                    if trap_under_source(src) == 4 { codes += 1 }
+                    c.join_ok()
+                }
+                CancelSource.close(move src)
+                if (try sleep(std.time.nanos(1_000))) is .Err(_) { cut += 1 }
+            }
+        }
+    }
+    assert codes == 10_000
+    assert cut == 0
+}
+
+/// Links a wait node as a sleep does, says on which list, and traps with the node still linked.
+@inline(never)
+priv fn trap_while_linked(src: CancelSource, lists: Atomic<u64>) {
+    let node = std.rt.cancel_wait_futex_node(0)
+    assert std.rt.cancel_wait_register(src.token(), node)
+    if cell_load(node.inner.list, .Relaxed) != 0 { let _ = lists.fetch_add(1, .SeqCst) }
+    trap_as(0)
+    std.rt.cancel_wait_unregister(node)
+}
+
+test "trap catch: a guarded task links on its scheduler's cancel list, and a trap takes the node off" {
+    if !std.rt.trap_catch_works() { return }
+    let lists = Atomic.new(0u64)
+    let caught = Atomic.new(0u64)
+    provide { Tasks = FiberTasks } {
+        for _ in 0..100u64 {
+            let src = CancelSource.new()
+            scope {
+                let t = fork {
+                    let mine = std.rt.task_tls_read(std.rt.TLS_CANCEL_WAIT)
+                    if std.rt.trap_catch_block(|| -> () { trap_while_linked(src, lists) }) == 4 { let _ = caught.fetch_add(1, .SeqCst) }
+                    assert std.rt.task_tls_read(std.rt.TLS_CANCEL_WAIT) == mine
+                }
+                t.join_ok()
+            }
+            assert cancel_lists_empty(cancel_token_hub(src.token()))
+            CancelSource.close(move src)
+        }
+    }
+    assert caught.load(.SeqCst) == 100
+    assert lists.load(.SeqCst) == 100
+}
+
+/// A C function that calls back, and a child process to watch end.
+@target(os = "linux")
+priv extern service CatchC {
+    fn search(key: u64, base: u64, n: u64, size: u64, order: u64) -> u64 = "bsearch";
+    fn child() -> i32 = "fork";
+    fn ended(pid: i32, status: u64, flags: i32) -> i32 = "waitpid";
+    fn leave(code: i32) -> () = "_exit";
+}
+
+@target(os = "linux")
+priv extern service CatchOrder {
+    @c_symbol("catch_test_order") fn entry() -> std.ffi.CFn<u64>;
+}
+
+/// The order that `bsearch` calls: traps if the key is 7, and finds what it was asked about if not.
+@c_fn("catch_test_order")
+pub fn catch_order(key: u64, _item: u64) -> u64 {
+    trap_as(if std.rt.atomic_load_at<u64>(key, .Relaxed) == 7 { 0 } else { 9 })
+    0
+}
+
+/// Calls `bsearch` for `key` under a catch point and then traps outside of C. Answers the code of the trap.
+priv fn catch_through_c(key: u64, order: u64) -> u64 {
+    let word = Atomic.new(key)
+    let at = std.rt.atomic_addr<u64>(word)
+    std.rt.trap_catch_block(|| -> () {
+        let found = provide { CatchC } { CatchC.search(at, at, 1, 8, order) }
+        if found == at { trap_as(0) }
+    })
+}
+
+test "trap catch: a trap in a function that C called back ends the process, and does not jump over the frames of C" {
+    if !std.rt.trap_catch_works() { return }
+    if false { let _ = catch_order(0, 0) }
+    let order = provide { CatchOrder } { CatchOrder.entry() }.raw()
+    // The callback hides the catch point only while it runs: the trap behind the call is caught.
+    assert catch_through_c(1, order) == 4
+    provide { CatchC } {
+        let pid = CatchC.child()
+        if pid == 0 {
+            let _ = catch_through_c(7, order)
+            CatchC.leave(7)
+        }
+        assert pid > 0
+        let status = Atomic.new(0u32)
+        assert CatchC.ended(pid, std.rt.atomic_addr<u32>(status), 0) == pid
+        assert status.load(.SeqCst) == 101 << 8
+    }
+}
+
+test "trap catch: a program of our compiler has a catch point, so the tests above have looked" {
+    if !std.os.linux() || std.os.target_os() == 3u8 || std.tasks.reload_stamp() == 0 { return }
+    assert std.rt.trap_catch_works()
+}
+
+// ---- Forks into a scope that the job did not open ----------------------------------------------
+
+/// One guarded job that forks into the scope around it. Answers the code, whether the task ran, and what the sibling
+/// started outside saw: 1, its wait ended by itself, 2, by a cancel.
+priv fn catch_outer_fork() -> (u64, bool, u64) needs { Tasks } {
+    let code: u64 = 0
+    let ran = Atomic.new(false)
+    let sibling = Atomic.new(0u64)
+    scope {
+        let sib = fork { sibling.store(if (try sleep(std.time.millis(10))) is .Ok(_) { 1 } else { 2 }, .SeqCst) }
+        code = std.rt.trap_catch_block(|| -> () {
+            let mine = Atomic.new(77u64)
+            let own = fork { if mine.load(.SeqCst) != 0 { ran.store(true, .SeqCst) } }
+            fiber_yield()
+            trap_as(0)
+            own.join_ok()
+        })
+        sib.join_ok()
+        assert !scope_cancelled()
+    }
+    (code, ran.load(.SeqCst), sibling.load(.SeqCst))
+}
+
+test "trap catch: a fork into a scope from outside the guarded job is refused, and leaves that scope alone" {
+    if !std.rt.trap_catch_works() { return }
+    let contract = std.rt.trap_catch_block(|| -> () { trap_as(1) })
+    provide { PoolTasks } {
+        for _ in 0..20u64 {
+            let (code, ran, sibling) = catch_outer_fork()
+            assert code == contract
+            assert !ran
+            assert sibling == 1
+        }
+    }
+}
+
+test "trap catch: each guarded job forks into scopes of its own alone, at every depth" {
+    if !std.rt.trap_catch_works() { return }
+    let contract = std.rt.trap_catch_block(|| -> () { trap_as(1) })
+    let ran = Atomic.new(0u64)
+    let deep = Atomic.new(0u64)
+    let child = Atomic.new(9u64)
+    provide { PoolTasks } {
+        let outer = std.rt.trap_catch_block(|| -> () {
+            scope {
+                let fine = fork { 1u64 }
+                // The scope is the outer job's.
+                deep.store(std.rt.trap_catch_block(|| -> () { let t = fork { let _ = ran.fetch_add(1, .SeqCst) }; t.join_ok() }), .SeqCst)
+                // A scope of the inner job's own, in a task of the outer one's.
+                let other = fork {
+                    child.store(std.rt.trap_catch_block(|| -> () { scope { let t = fork { 3u64 }; assert t.join_ok() == 3 } }), .SeqCst)
+                }
+                other.join_ok()
+                assert fine.join_ok() == 1
+                let last = fork { 2u64 }
+                assert last.join_ok() == 2
+            }
+        })
+        assert outer == 0
+    }
+    assert ran.load(.SeqCst) == 0
+    assert deep.load(.SeqCst) == contract
+    assert child.load(.SeqCst) == 0
+}
+
+test "trap catch: helper threads refuse a fork into the scope around a guarded job too" {
+    if !std.rt.trap_catch_works() { return }
+    let contract = std.rt.trap_catch_block(|| -> () { trap_as(1) })
+    let ran = Atomic.new(0u64)
+    provide { Tasks = std.rt.OffPoolTasks } {
+        scope {
+            assert std.rt.trap_catch_block(|| -> () { let t = fork { let _ = ran.fetch_add(1, .SeqCst) }; t.join_ok() }) == contract
+            assert std.rt.trap_catch_block(|| -> () { scope { let t = fork { let _ = ran.fetch_add(10, .SeqCst) }; t.join_ok() } }) == 0
+        }
+    }
+    assert ran.load(.SeqCst) == 10
+}
+
+test "trap catch: a guarded job may cancel the scope around it, and a trap behind that leaves the rest as it is" {
+    if !std.rt.trap_catch_works() { return }
+    let code: u64 = 0
+    let cut = Atomic.new(false)
+    provide { PoolTasks } {
+        scope {
+            code = std.rt.trap_catch_block(|| -> () { let _ = scope_token(); trap_as(0) })
+            assert !scope_cancelled()
+            let t = fork { if (try sleep(std.time.seconds(60))) is .Err(_) { cut.store(true, .SeqCst) } }
+            assert std.rt.trap_catch_block(|| -> () { Tasks.cancel(scope_token()); trap_as(0) }) == 4
+            assert scope_cancelled()
+            t.join_ok()
+        }
+    }
+    assert code == 4
+    assert cut.load(.SeqCst)
+}
+
+// ---- What a block of std puts back in a `defer` ------------------------------------------------
+
+/// Runs `job` guarded and lets it trap, then cancels the scope while the same task waits on a queue nobody fills.
+/// Answers whether the cancel ended that wait. A task that no cancel reaches gets an item after 2 s, so that the test ends.
+priv fn catch_then_cancel(job: || -> ()) -> bool {
+    let q: std.sync.Channel<u64> = std.sync.Channel.new(1)
+    let ready = Atomic.new(false)
+    let got = Atomic.new(0u64)
+    let cut = Atomic.new(false)
+    provide { PoolTasks } {
+        scope {
+            let t = fork {
+                got.store(std.rt.trap_catch_block(|| -> () { job() }), .SeqCst)
+                ready.store(true, .SeqCst)
+                if (try q.recv()) is .Err(_) { cut.store(true, .SeqCst) }
+            }
+            while !ready.load(.SeqCst) { fiber_yield() }
+            for _ in 0..5u64 { fiber_yield() }
+            Tasks.cancel(scope_token())
+            shielded(|| -> () {
+                for _ in 0..2_000u64 { if cut.load(.SeqCst) { break }; { let _ = try sleep(std.time.millis(1)) } }
+                if !cut.load(.SeqCst) { let _ = q.send(1) }
+            })
+            t.join_ok()
+        }
+    }
+    std.sync.Channel.release(move q)
+    assert got.load(.SeqCst) == 4
+    cut.load(.SeqCst)
+}
+
+test "trap catch: a trap inside shielded leaves the task to the cancels of its scope" {
+    if !std.rt.trap_catch_works() { return }
+    assert catch_then_cancel(|| -> () { trap_as(0) })
+    assert catch_then_cancel(|| -> () { shielded(|| -> () { trap_as(0) }) })
+    provide { PoolTasks } {
+        assert catch_then_cancel(|| -> () { shielded(|| -> () { { let _ = try sleep(std.time.nanos(1000)) }; trap_as(0) }) })
+    }
+}
+
+/// As [[catch_then_cancel]] for a trap inside `shielded`, but the task polls: a [[checkpoint]] reads the cancel word, and a
+/// wait goes through the hub, so each of the two needs a look of its own.
+priv fn catch_then_poll() -> bool {
+    let ready = Atomic.new(false)
+    let told = Atomic.new(false)
+    let cut = Atomic.new(false)
+    provide { PoolTasks } {
+        scope {
+            let t = fork {
+                let _ = std.rt.trap_catch_block(|| -> () { shielded(|| -> () { trap_as(0) }) })
+                ready.store(true, .SeqCst)
+                while !told.load(.SeqCst) { fiber_yield() }
+                if (try checkpoint()) is .Err(_) { cut.store(true, .SeqCst) }
+            }
+            while !ready.load(.SeqCst) { fiber_yield() }
+            Tasks.cancel(scope_token())
+            told.store(true, .SeqCst)
+            t.join_ok()
+        }
+    }
+    cut.load(.SeqCst)
+}
+
+test "trap catch: a poll sees the cancel after a trap inside shielded" {
+    if !std.rt.trap_catch_works() { return }
+    assert catch_then_poll()
+}
+
+/// Checkpoints until the task forked beside them has run, `1_000_000` at most.
+priv fn catch_ticks(locked: bool) -> u64 needs { Tasks } {
+    let ran = Atomic.new(false)
+    let ticks: u64 = 0
+    let got = std.rt.trap_catch_block(|| -> () {
+        let m = std.sync.Mutex.new<u64>(1)
+        if locked { m.with(|mut w: u64| -> () { w = 2; trap_as(0) }) } else { trap_as(0) }
+        let _ = m.into_inner()
+    })
+    assert got == 4
+    scope {
+        let t = fork { ran.store(true, .SeqCst) }
+        while !ran.load(.SeqCst) && ticks < 1_000_000 { let _ = try checkpoint(); ticks += 1 }
+        t.join_ok()
+    }
+    ticks
+}
+
+test "trap catch: a task that trapped under a mutex still gives way" {
+    if !std.rt.trap_catch_works() { return }
+    provide { Tasks = FiberTasks } {
+        scope {
+            assert catch_ticks(false) < 1_000_000
+            assert catch_ticks(true) < 1_000_000
+            // A lock held around the guarded job still counts.
+            let out = std.sync.Mutex.new<u64>(1)
+            out.with(|mut w: u64| -> () {
+                assert std.rt.trap_catch_block(|| -> () { trap_as(0) }) == 4
+                assert std.rt.fiber_locks_now() == 1
+                w = 2
+            })
+            assert std.rt.fiber_locks_now() == 0
+            assert out.into_inner() == 2
+        }
+    }
+}
+
+test "trap catch: a trap inside pinned does not keep the task, and one inside a pinned block does not free it" {
+    if !std.rt.trap_catch_works() { return }
+    provide { Tasks = FiberTasks } {
+        scope {
+            let t = fork {
+                assert std.rt.trap_catch_block(|| -> () { pinned(|| -> () { fiber_yield(); trap_as(0) }) }) == 4
+                assert std.rt.fiber_held() & std.rt.HELD_PIN == 0
+                pinned(|| -> () {
+                    assert std.rt.trap_catch_block(|| -> () { pinned(|| -> () { trap_as(0) }) }) == 4
+                    assert std.rt.fiber_held() & std.rt.HELD_PIN != 0
+                })
+                assert std.rt.fiber_held() & std.rt.HELD_PIN == 0
+            }
+            t.join_ok()
+        }
+    }
+}
+
+test "trap catch: a trap inside with_local puts the value back, and a value set by local_set stays" {
+    if !std.rt.trap_catch_works() { return }
+    let key = LocalKey.new()
+    let other = LocalKey.new()
+    provide { PoolTasks } {
+        scope {
+            let t = fork {
+                local_set(key, 1)
+                assert std.rt.trap_catch_block(|| -> () { with_local(key, 2, || -> () { trap_as(0) }) }) == 4
+                assert local_get(key) == 1
+                assert std.rt.trap_catch_block(|| -> () { local_set(other, 5) }) == 0
+                assert local_get(other) == 5
+            }
+            t.join_ok()
+        }
+    }
+}

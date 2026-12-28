@@ -1,0 +1,78 @@
+/// Work that does not wait: a call that blocks its thread, and a long loop.
+namespace guide10
+
+/// Holds its thread for `ms`, as a C call does. It never waits, so the runtime cannot switch to another task.
+fn decode_image(ms: u64) -> str {
+    let until = std.sync.wait_clock_ns() + ms * 1_000_000
+    while std.sync.wait_clock_ns() < until {}
+    "decoded"
+}
+
+/// Counts up every 5 ms until it is cancelled.
+fn tick(ticks: std.sync.Atomic<u64>) needs { std.tasks.Tasks } {
+    loop {
+        std.tasks.sleep(std.time.millis(5)) catch { std.tasks.Cancelled { .. } => return }
+        let _ = ticks.fetch_add(1, std.sync.Ordering.SeqCst)
+    }
+}
+
+/// Decodes on a helper thread. This task waits meanwhile, and the ticker beside it goes on, also on one core.
+fn decode_beside_a_ticker(stop: myaku.Cancel) -> str needs { std.tasks.Tasks } {
+    let ticks = std.sync.Atomic.new<u64>(0)
+    scope {
+        let ticker = fork { let _ = stop.scope() { tick(ticks) } }
+        let image = std.tasks.blocking() { decode_image(200) }
+        let ticked = ticks.load(std.sync.Ordering.SeqCst) > 0
+        stop.cancel()
+        ticker.join_ok()
+        "$image, ticked meanwhile: $ticked"
+    }
+}
+
+/// A loop that never waits. `checkpoint` gives other tasks a turn, and is where a cancel or a deadline ends the loop.
+fn add_up(n: u64) -> u64 fails { std.tasks.Cancelled } {
+    let sum: u64 = 0
+    for i in 0..n {
+        std.tasks.checkpoint()?
+        sum += i % 10
+    }
+    sum
+}
+
+fn add_up_within(n: u64, limit: std.time.Duration) -> str {
+    let got = myaku.time.timeout(limit) { try add_up(n) }
+    match got { .Some(.Ok(sum)) => "the sum is $sum", _ => "too many numbers" }
+}
+
+/// The call has begun, so the deadline does not end it. Its answer counts.
+fn decode_too_long() -> str needs { std.tasks.Tasks } {
+    let got = myaku.time.timeout(std.time.millis(10)) { std.tasks.blocking() { decode_image(50) } }
+    match got { .Some(image) => "late, but ${image}", .None => "cut" }
+}
+
+/// Asks for the call in a scope that is cancelled already, so it is never made. `blocking` would make it.
+fn decode_after_a_stop() -> str needs { std.tasks.Tasks } {
+    let stop = myaku.Cancel.new()
+    defer myaku.Cancel.release(move stop)
+    let answer = "not asked"
+    let _ = stop.scope() {
+        stop.cancel()
+        answer = match try std.tasks.blocking_cancel() { decode_image(50) } { .Ok(image) => image.clone(), .Err(_) => "not begun" }
+    }
+    answer
+}
+
+fn say(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$line\n") }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.FiberTasks } {
+        let stop = myaku.Cancel.new()
+        say(decode_beside_a_ticker(stop))
+        stop.release()
+        say(add_up_within(1000, std.time.seconds(60)))
+        say(add_up_within(std.u64.MAX, std.time.millis(20)))
+        say(decode_too_long())
+        say(decode_after_a_stop())
+        0
+    }
+}

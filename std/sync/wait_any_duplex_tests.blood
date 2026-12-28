@@ -1,0 +1,81 @@
+/// Tests of two tasks that wait on one socket, one to read it and one to write it, each in a [[wait_any]]
+/// with an inbox of its own, as the two halves of a WebSocket do.
+namespace std.sync;
+
+/// Waits on `raw` for `interest` and on an inbox nobody fires; answers what won, the polls it took and how
+/// many milliseconds.
+priv fn wt_half(raw: i32, interest: std.sys.Interest, dl_ns: u64) -> (u64, u64, u64) needs { std.sys.Poll } {
+    provide { WtPollCount } { provide { WtCountedPoll } {
+        let fd = std.os.from_raw(raw)
+        let s = IoSlot.new()
+        let io = try { s.io(fd.borrow(), interest)? } catch { std.sys.IoError { .. } => WaitSource.none() }
+        let ib = s.inbox()
+        let t0 = wait_clock_ns()
+        let before = WtPolls.count()
+        let w = wt_wait(mut s, [ib, io], .Some(t0 + dl_ns))
+        let (polls, ms) = (WtPolls.count() - before, (wait_clock_ns() - t0) / 1_000_000)
+        let removed = wt_remove(mut s, io)
+        let ok = wt_close(move s) && removed
+        let _ = std.os.into_raw(move fd)
+        (if ok { w } else { WT_IOERR }, polls, ms)
+    } }
+}
+
+/// A socket pair whose first end is empty and has no room: neither half of it is ready.
+priv fn wt_full_pair() -> (std.os.Fd, std.os.Fd) needs { std.sys.Net, std.sys.Unix } fails { std.sys.IoError } {
+    let (a, b) = std.sys.Unix.pair()?
+    let page = std.bytes.Bytes.new()
+    page.resize(4096, 7u8)
+    let _ = try std.sys.Net.set_nonblocking(a, true)
+    while (std.sys.Net.send_from(a, page, 0) catch { std.sys.IoError { .. } => 0 }) != 0 {}
+    (a, b)
+}
+
+test "a task that reads a socket and one that writes it both sleep in their wait_any" {
+    if !std.os.linux() || chan_fibers_on() { return }
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (a, b) = wt_full_pair()?
+        let raw = a.borrow().raw_fd()
+        let (r, w) = scope {
+            let r = fork { wt_half(raw, std.sys.Interest.of(.Readable), 200_000_000) }
+            let w = fork { wt_half(raw, std.sys.Interest.of(.Writable), 200_000_000) }
+            (r.join_ok(), w.join_ok())
+        }
+        assert r.0 == WT_NONE && w.0 == WT_NONE
+        assert r.2 >= 200 && w.2 >= 200
+        // A thread re-checks its futex sources every millisecond.
+        if std.rt.fiber_gate() { assert r.1 <= 4 && w.1 <= 4 }
+        std.sys.Net.close_quiet(move a)
+        std.sys.Net.close_quiet(move b)
+    }
+}
+
+test "a task that reads a socket and one that writes it each wake for their own" {
+    if !std.os.linux() || chan_fibers_on() { return }
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (a, b) = wt_full_pair()?
+        let raw = a.borrow().raw_fd()
+        let (r, w) = scope {
+            let r = fork { wt_half(raw, std.sys.Interest.of(.Readable), 5_000_000_000) }
+            let w = fork { wt_half(raw, std.sys.Interest.of(.Writable), 5_000_000_000) }
+            let _ = try std.tasks.sleep(std.time.millis(50))
+            let sent = try std.sys.Net.send(b, b"x")
+            let r = r.join_ok()
+            let _ = try std.tasks.sleep(std.time.millis(50))
+            // Room for the writer.
+            let into = std.bytes.Bytes.new()
+            let _ = try std.sys.Net.set_nonblocking(b, true)
+            while (std.sys.Net.recv_upto(b, mut into, 65_536) catch { std.sys.IoError { .. } => 0 }) != 0 {}
+            let _ = sent.is_ok()
+            (r, w.join_ok())
+        }
+        assert r.0 == 1 && w.0 == 1
+        assert r.2 >= 40 && r.2 < 1_000
+        assert w.2 >= 90 && w.2 < 1_000
+        // One that another scheduler takes asks once more there. Without sleep it would ask thousands of times.
+        let most: u64 = if std.rt.fiber_steals() { 20 } else { 6 }
+        if std.rt.fiber_gate() { assert r.1 <= most && w.1 <= most }
+        std.sys.Net.close_quiet(move a)
+        std.sys.Net.close_quiet(move b)
+    }
+}

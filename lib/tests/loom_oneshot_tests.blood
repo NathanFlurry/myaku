@@ -1,0 +1,243 @@
+/// Translated from src/sync/tests/loom_oneshot.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 8 tests: 8 translated. A test runs once for each of 1,000 seeds, and the seed picks which task goes next.
+/// **That explores the order of tasks on one scheduler, not the order of memory between cores**, which loom
+/// does explore. The last test runs the same rounds on real cores, in the orders that chance gives. See
+/// loom_notify_tests.blood, which also has the helpers.
+///
+/// A future that is polled once is a select's arm that is looked at without waiting. `send`, `recv` and
+/// `close` use their side up, so a test hands a side to the task that ends it. What the source drops is closed.
+///
+/// Changed because `close` uses the receiver up:
+/// - try_recv_close: `close` returns what a `try_recv` after it would find.
+/// - recv_closed: a wait after `close` cannot be written. The same race is a wait that is cancelled while the
+///   sender sends: that wait closes the receiver.
+namespace myaku_tokio_tests
+
+/// `tx.send(v)` in a task. Says whether the value was taken over.
+priv fn loom_oneshot_send(hand: std.sync.Channel<myaku.oneshot.Sender<u64>>, v: u64) -> bool {
+    loom_turn()
+    loom_take<myaku.oneshot.Sender<u64>>(hand).send(v) is .Ok(_)
+}
+/// `drop(rx)` in a task. Returns a value that had arrived.
+priv fn loom_oneshot_drop_rx(hand: std.sync.Channel<myaku.oneshot.Receiver<u64>>) -> Option<u64> {
+    loom_turn()
+    loom_take<myaku.oneshot.Receiver<u64>>(hand).close()
+}
+/// `rx.poll()`: the value if it is there.
+priv fn loom_oneshot_poll(rx: myaku.oneshot.Receiver<u64>) -> Option<u64> needs { std.sys.Poll } {
+    let sel = myaku.Select.new()
+    let a = rx.arm(mut sel)
+    loom_turn()
+    let hit = sel.wait_until(.Some(0)) catch { std.tasks.Cancelled { .. } => .None }
+    let got = if hit is .Some(h) && h == a { sync_oneshot_now(rx) } else { SyncOneshotNow.Empty }
+    sel.close()
+    match got {
+        SyncOneshotNow.Value(v) => .Some(v),
+        SyncOneshotNow.Empty => .None,
+        SyncOneshotNow.Closed => { loom_check(false); .None },
+    }
+}
+/// `tx.closed().poll().is_ready()`.
+priv fn loom_oneshot_poll_closed(tx: myaku.oneshot.Sender<u64>) -> bool needs { std.sys.Poll } {
+    let sel = myaku.Select.new()
+    let _ = tx.arm(mut sel)
+    loom_turn()
+    let hit = sel.wait_until(.Some(0)) catch { std.tasks.Cancelled { .. } => .None }
+    sel.close()
+    hit is .Some(_)
+}
+
+// loom_oneshot.rs: smoke
+priv fn loom_oneshot_smoke_round() needs { std.tasks.Tasks, std.sys.Poll } {
+    let (tx, rx) = myaku.oneshot.new<u64>()
+    let hand = loom_hand<myaku.oneshot.Sender<u64>>(move tx)
+    scope {
+        let t = fork { loom_oneshot_send(hand, 1) }
+        loom_turn()
+        loom_check(sync_oneshot_wait(move rx) == SyncOneshotNow.Value(1))
+        loom_check(t.join_ok())
+    }
+    loom_empty<myaku.oneshot.Sender<u64>>(move hand)
+}
+test "loom_oneshot: smoke" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { loom_model() { => loom_oneshot_smoke_round() } }
+}
+
+// loom_oneshot.rs: changing_rx_task
+priv fn loom_oneshot_changing_rx_task_round() needs { std.tasks.Tasks, std.sys.Poll } {
+    let (tx, rx) = myaku.oneshot.new<u64>()
+    let hand = loom_hand<myaku.oneshot.Sender<u64>>(move tx)
+    scope {
+        let t = fork { loom_oneshot_send(hand, 1) }
+        let first = scope { let p = fork { loom_oneshot_poll(rx) }; p.join_ok() }
+        if first is .Some(v) {
+            loom_check(v == 1)
+            loom_check(rx.close() is .None)
+        } else {
+            // The previous task looked and left. Use a new one.
+            loom_check(sync_oneshot_wait(move rx) == SyncOneshotNow.Value(1))
+        }
+        loom_check(t.join_ok())
+    }
+    loom_empty<myaku.oneshot.Sender<u64>>(move hand)
+}
+test "loom_oneshot: changing_rx_task" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { loom_model() { => loom_oneshot_changing_rx_task_round() } }
+}
+
+// loom_oneshot.rs: try_recv_close. The value is with exactly one side.
+priv fn loom_oneshot_try_recv_close_round() needs { std.tasks.Tasks } {
+    let (tx, rx) = myaku.oneshot.new<u64>()
+    let hand = loom_hand<myaku.oneshot.Sender<u64>>(move tx)
+    scope {
+        let t = fork { loom_oneshot_send(hand, 1) }
+        loom_turn()
+        let late = rx.close()
+        loom_check(t.join_ok() == (late == .Some(1)))
+    }
+    loom_empty<myaku.oneshot.Sender<u64>>(move hand)
+}
+test "loom_oneshot: try_recv_close" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { loom_model() { => loom_oneshot_try_recv_close_round() } }
+}
+
+/// A wait that `cut` can end. `.None` if it did and no value came.
+priv fn loom_oneshot_recv_until(hand: std.sync.Channel<myaku.oneshot.Receiver<u64>>, cut: myaku.Cancel, got: Atomic<u64>) needs { std.tasks.Tasks, std.sys.Poll } {
+    loom_turn()
+    // The value goes out by `got`: a scope that was cancelled answers `None` whatever its block returned.
+    let ran = cut.scope() {
+        let r = loom_take<myaku.oneshot.Receiver<u64>>(hand).recv() catch { myaku.Closed { .. } => 0, std.tasks.Cancelled { .. } => 0 }
+        got.store(r, std.sync.Ordering.SeqCst)
+        true
+    }
+    if ran is .None && hand.len() == 1 {
+        // The cancel came first, so the wait never began.
+        if loom_oneshot_drop_rx(hand) is .Some(v) { got.store(v, std.sync.Ordering.SeqCst) }
+    }
+}
+
+// loom_oneshot.rs: recv_closed. The value is with exactly one side, also if the wait is cut.
+priv fn loom_oneshot_recv_closed_round() needs { std.tasks.Tasks, std.sys.Poll } {
+    let (tx, rx) = myaku.oneshot.new<u64>()
+    let to_send = loom_hand<myaku.oneshot.Sender<u64>>(move tx)
+    let to_wait = loom_hand<myaku.oneshot.Receiver<u64>>(move rx)
+    let cut = myaku.Cancel.new()
+    let got = Atomic.new<u64>(0)
+    scope {
+        let t = fork { loom_oneshot_send(to_send, 1) }
+        let w = fork { loom_oneshot_recv_until(to_wait, cut, got) }
+        loom_turn()
+        cut.cancel()
+        w.join_ok()
+        loom_check(t.join_ok() == (got.load(std.sync.Ordering.SeqCst) == 1))
+    }
+    cut.release()
+    loom_empty<myaku.oneshot.Sender<u64>>(move to_send)
+    loom_empty<myaku.oneshot.Receiver<u64>>(move to_wait)
+}
+test "loom_oneshot: recv_closed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { loom_model() { => loom_oneshot_recv_closed_round() } }
+}
+
+// loom_oneshot.rs: changing_tx_task
+priv fn loom_oneshot_changing_tx_task_round() needs { std.tasks.Tasks, std.sys.Poll } {
+    let (tx, rx) = myaku.oneshot.new<u64>()
+    let hand = loom_hand<myaku.oneshot.Receiver<u64>>(move rx)
+    scope {
+        let t = fork { loom_oneshot_drop_rx(hand) }
+        let gone = scope { let p = fork { loom_oneshot_poll_closed(tx) }; p.join_ok() }
+        if !gone {
+            // The previous task looked and left. Use a new one.
+            let r = try tx.wait_closed()
+            loom_check(r is .Ok(_))
+        }
+        loom_check(tx.is_closed())
+        loom_check(t.join_ok() is .None)
+    }
+    tx.abandon()
+    loom_empty<myaku.oneshot.Receiver<u64>>(move hand)
+}
+test "loom_oneshot: changing_tx_task" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { loom_model() { => loom_oneshot_changing_tx_task_round() } }
+}
+
+/// A message that must be used, so that none can vanish unseen.
+priv linear struct LoomOneshotMsg { n: u64 }
+priv fn LoomOneshotMsg.use(move m: LoomOneshotMsg) -> u64 {
+    let LoomOneshotMsg { n } = m
+    n
+}
+/// Sends a message. Returns 1 if it came back.
+priv fn loom_oneshot_send_msg(hand: std.sync.Channel<myaku.oneshot.Sender<LoomOneshotMsg>>) -> u64 {
+    loom_turn()
+    match move loom_take<myaku.oneshot.Sender<LoomOneshotMsg>>(hand).send(LoomOneshotMsg { n: 1 }) {
+        .Ok(_) => 0,
+        .Err(back) => back.use(),
+    }
+}
+
+// loom_oneshot.rs: checking_tx_send_ok_not_drop. The source sees in which task the message is dropped. Nothing
+// is dropped here: the message comes out of `send` or out of `close`, and it must be exactly one of them.
+priv fn loom_oneshot_checking_tx_send_ok_not_drop_round() needs { std.tasks.Tasks } {
+    let (tx, rx) = myaku.oneshot.new<LoomOneshotMsg>()
+    let hand = loom_hand<myaku.oneshot.Sender<LoomOneshotMsg>>(move tx)
+    scope {
+        let t = fork { loom_oneshot_send_msg(hand) }
+        loom_turn()
+        let here = match move rx.close() { .Some(m) => m.use(), .None => 0 }
+        loom_check(here + t.join_ok() == 1)
+    }
+    loom_empty<myaku.oneshot.Sender<LoomOneshotMsg>>(move hand)
+}
+test "loom_oneshot: checking_tx_send_ok_not_drop" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { loom_model() { => loom_oneshot_checking_tx_send_ok_not_drop_round() } }
+}
+
+// loom_oneshot.rs: drop_rx_after_poll
+priv fn loom_oneshot_drop_rx_after_poll_round() needs { std.tasks.Tasks, std.sys.Poll } {
+    let (tx, rx) = myaku.oneshot.new<u64>()
+    loom_check(loom_oneshot_poll(rx) is .None)
+    let hand = loom_hand<myaku.oneshot.Receiver<u64>>(move rx)
+    scope {
+        let t = fork { loom_oneshot_drop_rx(hand) }
+        loom_turn()
+        let sent = tx.send(1) is .Ok(_)
+        loom_check((t.join_ok() is .Some(_)) == sent)
+    }
+    loom_empty<myaku.oneshot.Receiver<u64>>(move hand)
+}
+test "loom_oneshot: drop_rx_after_poll" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { loom_model() { => loom_oneshot_drop_rx_after_poll_round() } }
+}
+
+// loom_oneshot.rs: send_after_poll_closed
+priv fn loom_oneshot_send_after_poll_closed_round() needs { std.tasks.Tasks, std.sys.Poll } {
+    let (tx, rx) = myaku.oneshot.new<u64>()
+    loom_check(!loom_oneshot_poll_closed(tx))
+    let hand = loom_hand<myaku.oneshot.Receiver<u64>>(move rx)
+    scope {
+        let t = fork { loom_oneshot_drop_rx(hand) }
+        loom_turn()
+        let sent = tx.send(1) is .Ok(_)
+        loom_check((t.join_ok() is .Some(_)) == sent)
+    }
+    loom_empty<myaku.oneshot.Receiver<u64>>(move hand)
+}
+test "loom_oneshot: send_after_poll_closed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { loom_model() { => loom_oneshot_send_after_poll_closed_round() } }
+}
+
+// The same rounds without a seed: on several cores if the run has them, in whatever order they get.
+test "loom_oneshot: without a seed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        loom_free() { => loom_oneshot_smoke_round() }
+        loom_free() { => loom_oneshot_changing_rx_task_round() }
+        loom_free() { => loom_oneshot_try_recv_close_round() }
+        loom_free() { => loom_oneshot_recv_closed_round() }
+        loom_free() { => loom_oneshot_changing_tx_task_round() }
+        loom_free() { => loom_oneshot_checking_tx_send_ok_not_drop_round() }
+        loom_free() { => loom_oneshot_drop_rx_after_poll_round() }
+        loom_free() { => loom_oneshot_send_after_poll_closed_round() }
+    }
+}

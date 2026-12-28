@@ -1,0 +1,1068 @@
+/// A wait that finds what it wants at once still gives turns. If it did not, a task that loops over one
+/// would keep its core: no other task there would run, and no deadline would end the loop.
+///
+/// The first tests put a loop under a deadline. They can fail only on cheap tasks with one scheduler
+/// (`BLOOD_FIBER_WORKERS=1`); everywhere else the timer of the deadline runs beside the loop. After them comes one table
+/// of every public wait and a list of every other public function, both held against the sources, so a public function
+/// that is in neither fails. The loops of the table choose one scheduler themselves.
+namespace myaku
+
+/// Calls `ready` under a deadline of 5 ms until it answers `false` or 2 s are over. Whether the deadline
+/// ended the loop. The 2 s are there so that a failure is an assert and not a hang.
+@inline
+priv fn turns_end(ready: || -> bool from { ready }) -> bool needs { std.tasks.Tasks, std.sys.Poll } {
+    let end = std.sync.wait_clock_ns() + 2_000_000_000
+    let cut = false
+    let _ = myaku.time.timeout(std.time.millis(5)) {
+        while !cut && std.sync.wait_clock_ns() < end { cut = !ready() }
+    }
+    cut
+}
+priv fn turns_alive() -> bool { !std.tasks.scope_cancelled() }
+
+test "turns: a receive from a queue that always has an item" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let q = std.sync.Channel.new<u64>(1)
+        let rx = q.with_receiver { r => r.share() }
+        let ended = turns_end() {
+            let _ = q.try_send(0)
+            (myaku.queue.recv<u64>(rx) catch { _ => return false }) == 0
+        }
+        std.sync.Receiver.release(move rx)
+        std.sync.Channel.release(move q)
+        assert ended
+    }
+}
+
+test "turns: a place in a bounded queue that always has one" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = myaku.queue.bounded<u64>(1)
+        let ended = turns_end() {
+            let slot = tx.reserve() catch { _ => return false }
+            slot.release()
+            true
+        }
+        tx.close()
+        let _ = rx.close()
+        assert ended
+    }
+}
+
+test "turns: a permit that is always free" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let s = Semaphore.new(1)
+        let ended = turns_end() {
+            let p = s.acquire(1) catch { _ => return false }
+            p.release()
+            true
+        }
+        s.release()
+        assert ended
+    }
+}
+
+test "turns: a lock that is always free, whose waits do not end on a cancel" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let l = Lock.new<u64>(0)
+        let ended = turns_end() { l.with { mut v => { v += 1 } }; turns_alive() }
+        l.release()
+        assert ended
+        let rw = RwLock.new<u64>(0)
+        let read = turns_end() { let _ = rw.read { v => v.clone() }; turns_alive() }
+        let written = turns_end() { rw.write { mut v => { v += 1 } }; turns_alive() }
+        rw.release()
+        assert read && written
+    }
+}
+
+test "turns: a body and a pipe that are read as fast as they are filled" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (w, r) = myaku.body.new(1)
+        let body = turns_end() {
+            let sent = w.write([1]) catch { _ => return false }
+            let got = r.next() catch { _ => return false }
+            sent is .Ok(_) && got is .Some(_)
+        }
+        w.end(myaku.body.End.Finished)
+        r.leave()
+        assert body
+        let (a, b) = myaku.io.pipe(4)
+        let buf = std.bytes.Bytes.new()
+        let pipe = turns_end() {
+            a.write(b"x") catch { _ => return false }
+            buf.clear()
+            (b.read(mut buf, 4) catch { _ => return false }) == 1
+        }
+        a.close()
+        b.close()
+        assert pipe
+    }
+}
+
+test "turns: a lock taken after the deadline passed does not count as a wait that was cut" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let l = Lock.new<u64>(0)
+        let d = myaku.time.Deadline.after(std.time.millis(5))
+        let got = myaku.time.deadline_work_first(d) {
+            // Long enough for the timer to cancel the scope, wherever it runs.
+            while std.sync.wait_clock_ns() < d.ns() + 5_000_000 { std.tasks.fiber_yield() }
+            l.with { mut v => { v += 1; v.clone() } }
+        }
+        l.release()
+        assert got == .Some(1)
+    }
+}
+
+/// How often each wait that is ready is called beside another task.
+priv const TURNS_CALLS: u64 = 1_000_000
+/// The same for waits whose every call starts a task and waits for it, or makes system calls.
+priv const TURNS_FEWER: u64 = 20_000
+/// The most of them that may come between two turns of the other task. The slowest wait here takes less than a
+/// microsecond when it is ready, so this is less than 10 ms. A count, because a time depends on what else the machine does.
+priv const TURNS_MOST: u64 = 10_000
+/// How often each is called in a cancelled scope.
+priv const TURNS_CUT: u64 = 1000
+
+/// What a wait does in a scope that is cancelled before it starts. All of them give turns.
+@derive(Copy, std.Eq) priv enum TurnsKind {
+    /// It says that it was cancelled, and what it would have returned is still there.
+    Ends,
+    /// It goes on, as its documentation says.
+    GoesOn,
+    /// It is no wait: it works at once, or it only runs the caller's block, whose waits do the waiting.
+    NoWait,
+    /// It runs the other tasks of a test until none can. The table's loop beside it would never let it end, so it has
+    /// a test of its own.
+    Settles,
+}
+priv struct TurnsRow { name: str, kind: TurnsKind }
+/// What is asked of a case: a call of the wait, or whether what it waits for is still there.
+@derive(Copy, std.Eq) priv enum TurnsAsk { Call, Kept }
+@derive(Copy, std.Eq) priv enum TurnsGot { Ready, Cut, Wrong }
+@derive(Copy) priv struct TurnsSeen { cut: u64, kept: bool, calls: u64, ready: u64, most: u64 }
+
+priv fn turns_rows() -> Vec<TurnsRow> {
+    let rows: Vec<TurnsRow> = []
+    for n in ["myaku.Cancel.wait", "myaku.Counter.wait_zero", "myaku.Deferred.wait", "myaku.Gate.pass", "myaku.Loader.get", "myaku.Lock.acquire", "myaku.Lock.with_cancel",
+        "myaku.Notify.wait", "myaku.Once.get_or_init", "myaku.RwLock.acquire_read", "myaku.RwLock.acquire_write", "myaku.RwLock.read_cancel", "myaku.RwLock.write_cancel",
+        "myaku.Select.wait", "myaku.Select.wait_fair", "myaku.Select.wait_random", "myaku.Select.wait_until", "myaku.Semaphore.acquire", "myaku.Waiter.wait",
+        "myaku.body.Reader.next", "myaku.body.Writer.reader_left", "myaku.body.Writer.write", "myaku.body.Writer.write_or_back",
+        "myaku.broadcast.Receiver.recv", "myaku.broadcast.Sender.wait_closed", "myaku.io.PipeEnd.read", "myaku.io.PipeEnd.write", "myaku.io.PipeEnd.write_some",
+        "myaku.io.TwoWay.copy_pipes", "myaku.io.TwoWay.copy_sockets", "myaku.oneshot.Sender.wait_closed",
+        "myaku.queue.Rx.recv", "myaku.queue.Tx.closed", "myaku.queue.Tx.reserve", "myaku.queue.Tx.reserve_many", "myaku.queue.Tx.send", "myaku.queue.Tx.send_or_back", "myaku.queue.recv",
+        "myaku.stream.map_ordered", "myaku.stream.map_unordered", "myaku.stream.merge", "myaku.stream.merge_or_back", "myaku.stream.recv_batch",
+        "myaku.task.Keyed.next", "myaku.task.Keyed.wait_idle", "myaku.testkit.Script.play_read", "myaku.testkit.Script.play_write",
+        "myaku.time.Interval.tick", "myaku.time.retry", "myaku.time.sleep_until",
+        "myaku.watch.Receiver.changed", "myaku.watch.Receiver.wait_for", "myaku.watch.Sender.wait_closed"] { rows.push(TurnsRow { name: n.clone(), kind: .Ends }) }
+    // The locks and what ends a task go on so that cleanup works, a set gives every result, an answer that was sent is not
+    // lost, and a block that is too late or not wanted any more is told so by the call.
+    for n in ["myaku.Cancel.scope", "myaku.Cancel.scope_cut", "myaku.Cancel.scope_strict", "myaku.Lock.with", "myaku.RwLock.read", "myaku.RwLock.write", "myaku.oneshot.Receiver.recv",
+        "myaku.task.Keyed.shutdown", "myaku.task.Work.finish", "myaku.task.WorkSet.shutdown", "myaku.task.all", "myaku.time.deadline", "myaku.time.timeout"] {
+        rows.push(TurnsRow { name: n.clone(), kind: .GoesOn })
+    }
+    for n in ["myaku.Loader.run", "myaku.Notify.detach", "myaku.RwLock.get_read", "myaku.Select.close", "myaku.Select.io", "myaku.Select.remove", "myaku.Select.set_interest",
+        "myaku.Select.set_socket", "myaku.task.Keyed.run", "myaku.task.WorkSet.run", "myaku.testkit.paused", "myaku.testkit.test_mode",
+        "myaku.time.deadline_strict", "myaku.time.deadline_work_first"] { rows.push(TurnsRow { name: n.clone(), kind: .NoWait }) }
+    for n in ["myaku.testkit.advance", "myaku.testkit.run_until_idle"] { rows.push(TurnsRow { name: n.clone(), kind: .Settles }) }
+    rows
+}
+/// Every other public function, by what stands before its name. A signature does not always show a wait, as some of
+/// std's need no effect (`Latch.wait`, `fiber_yield`). So whoever adds a public function decides here: a wait gets a row
+/// above, and a function goes in this list only if it never parks the task that calls it.
+priv fn turns_quiet() -> Vec<str> {
+    let out: Vec<str> = []
+    // These call a reader or a writer of the caller's, and only that can wait.
+    for of in [
+        "myaku.io: copy read_exact", "myaku.io.Copier: run", "myaku.io.FrameReader: read_frame",
+        "myaku.io.FrameWriter: flush write_frame", "myaku.io.TwoWay: run",
+        // These answer at once.
+        "myaku.Arm: index",
+        "myaku.Cancel: new child share release cancel is_cancelled source attach arm",
+        "myaku.Counter: new share release add sub get attach arm",
+        "myaku.Deferred: new share release complete is_done attach arm",
+        "myaku.Gate: new share release open shut is_open attach arm",
+        "myaku.Loader: share release",
+        "myaku.Lock: new share release try_acquire is_poisoned get unlock",
+        "myaku.Notify: new share release notify_one notify_all waiter attach arm",
+        "myaku.Once: new share release get set",
+        "myaku.Permit: count release forget merge split",
+        "myaku.RecvArm: arm",
+        "myaku.RwLock: new share release is_poisoned try_acquire_read try_acquire_write get_write downgrade unlock_read unlock_write",
+        "myaku.Select: new timer set_timer clear_timer timer_at signal signal_of wake_of state state_by add_state recv take drop_recv ready_fd enable unhandled",
+        "myaku.Semaphore: new share release available try_acquire add close is_closed forget attach arm",
+        "myaku.Waiter: close",
+        "myaku.body: new",
+        "myaku.body.Reader: try_next end attach arm leave",
+        "myaku.body.Writer: try_write is_reader_gone attach arm end",
+        "myaku.broadcast: new",
+        "myaku.broadcast.Receiver: try_recv len senders resubscribe close attach arm",
+        "myaku.broadcast.Sender: send subscribe receivers len share close attach_closed arm_closed",
+        "myaku.io: pipe",
+        "myaku.io.Copier: new copied held is_done",
+        "myaku.io.FrameFormat: longest",
+        "myaku.io.FrameReader: new take_frame feed set_max_len unread into_unread",
+        "myaku.io.FrameWriter: new push_frame held set_max_len",
+        "myaku.io.PipeEnd: try_read try_write finish close attach_readable arm_readable attach_writable arm_writable",
+        "myaku.io.TwoWay: new copied is_done",
+        "myaku.oneshot: new",
+        "myaku.oneshot.Receiver: try_recv close attach arm",
+        "myaku.oneshot.Sender: send abandon is_closed attach arm",
+        "myaku.queue: weak bounded unbounded",
+        "myaku.queue.Rx: try_recv attach arm close_sending len is_empty is_closed sender_count weak_count close",
+        "myaku.queue.Slot: send release",
+        "myaku.queue.Slots: next len release",
+        "myaku.queue.Tx: try_reserve try_reserve_many try_send capacity max_capacity sender_count weak_count downgrade is_closed attach arm share close",
+        "myaku.queue.WeakSink: upgrade clear release",
+        "myaku.queue.WeakTx: upgrade share sender_count weak_count release",
+        "myaku.task: work",
+        "myaku.task.Keyed: start cancel contains len attach arm share release",
+        "myaku.task.Work: arm id take",
+        "myaku.task.WorkSet: share release",
+        "myaku.testkit: parked sweep",
+        "myaku.testkit.Script: new read write wait fail is_done",
+        "myaku.time: interval_at",
+        "myaku.time.Backoff: delay",
+        "myaku.time.Deadline: after at_ns ns passed left",
+        "myaku.time.Interval: every due_ns fired reset reset_immediately reset_after reset_at period missed_rule set_missed_rule",
+        "myaku.watch: new",
+        "myaku.watch.Receiver: get take with has_changed mark_changed mark_unchanged share close close_with attach arm",
+        "myaku.watch.Sender: send replace modify get subscribe receivers share close close_with attach_closed arm_closed",
+    ] {
+        let parts = of.split(": ")
+        for name in parts[1].split(" ") { out.push("${parts[0]}.$name") }
+    }
+    out
+}
+
+/// The most calls that `made` counts between two turns of the task that runs this.
+priv fn turns_beside(made: Atomic<u64>, calls: u64) -> u64 {
+    let most: u64 = 0
+    let seen: u64 = 0
+    loop {
+        let now = made.load(std.sync.Ordering.SeqCst)
+        most = std.num.max(most, now - seen)
+        seen = now
+        if now >= calls { return most }
+        std.tasks.fiber_yield()
+    }
+}
+/// Calls a wait in a cancelled scope, asks whether anything was taken, and then calls it beside another task. On
+/// threads that task has a thread of its own, so there a few calls do.
+@inline
+priv fn turns_look(calls: u64, call: |TurnsAsk| -> TurnsGot from { call }) -> TurnsSeen needs { std.tasks.Tasks, std.sys.Poll } {
+    let seen = TurnsSeen { cut: 0, kept: false, calls: if myaku.testkit.test_mode() { calls } else { 100 }, ready: 0, most: 0 }
+    // One loop with one call in it: the compiler lets an inline function call its block in one place only.
+    for step in 0u64..3 {
+        let ask = if step == 1 { TurnsAsk.Kept } else { TurnsAsk.Call }
+        let n = if step == 0 { TURNS_CUT } else if step == 1 { 1 } else { seen.calls }
+        let made = Atomic.new<u64>(0)
+        let cut: u64 = 0
+        let ready: u64 = 0
+        let most = scope {
+            let own = std.tasks.scope_token()
+            if step == 0 { own.cancel() }
+            let t = fork { turns_beside(made, n) }
+            for _ in 0..n {
+                match call(ask) { .Ready => { ready += 1 }, .Cut => { cut += 1 }, .Wrong => {} }
+                let _ = made.fetch_add(1, std.sync.Ordering.SeqCst)
+            }
+            t.join_ok()
+        }
+        let _ = Atomic.into_inner<u64>(move made)
+        if step == 0 { seen.cut = cut } else if step == 1 { seen.kept = ready == 1 } else { seen.ready = ready; seen.most = most }
+    }
+    seen
+}
+priv fn turns_ok(yes: bool) -> TurnsGot { if yes { .Ready } else { .Wrong } }
+
+priv fn turns_flags(name: str) -> TurnsSeen needs { std.tasks.Tasks, std.sys.Poll } {
+    let c = Cancel.new()
+    c.cancel()
+    let g = Gate.new(true)
+    let n = Counter.new()
+    let seen = turns_look(TURNS_CALLS) { ask =>
+        if ask == .Kept { return .Ready }
+        if name == "myaku.Cancel.wait" { c.wait() catch { _ => return .Cut } }
+        else if name == "myaku.Gate.pass" { g.pass() catch { _ => return .Cut } }
+        else { n.wait_zero() catch { _ => return .Cut } }
+        .Ready
+    }
+    n.release()
+    g.release()
+    c.release()
+    seen
+}
+priv fn turns_scopes(name: str) -> TurnsSeen needs { std.tasks.Tasks, std.sys.Poll } {
+    let c = Cancel.new()
+    c.cancel()
+    let past = myaku.time.Deadline.at_ns(0)
+    let seen = turns_look(TURNS_CALLS) { ask =>
+        if ask == .Kept { return .Ready }
+        if name == "myaku.Cancel.scope" { turns_ok(c.scope() { 1u64 } is .None) }
+        else if name == "myaku.Cancel.scope_strict" { turns_ok(c.scope_strict() { 1u64 } is .None) }
+        else if name == "myaku.Cancel.scope_cut" { turns_ok(c.scope_cut() { 1u64 } is Scoped.Unstarted) }
+        else if name == "myaku.time.deadline" { turns_ok(myaku.time.deadline(past) { 1u64 } is .None) }
+        else { turns_ok(myaku.time.timeout(std.time.nanos(0)) { 1u64 } is .None) }
+    }
+    c.release()
+    seen
+}
+priv fn turns_deferred() -> TurnsSeen needs { std.tasks.Tasks, std.sys.Poll } {
+    let d = Deferred.new<u64>()
+    let _ = d.complete(7)
+    let seen = turns_look(TURNS_CALLS) { ask =>
+        if ask == .Kept { return turns_ok(d.is_done()) }
+        turns_ok((d.wait() catch { _ => return .Cut }) == 7)
+    }
+    d.release()
+    seen
+}
+/// Before the loop the cell is empty: a call in a cancelled scope must not run `init`.
+priv fn turns_once() -> TurnsSeen needs { std.tasks.Tasks, std.sys.Poll } {
+    let o = Once.new<u64>()
+    let seen = turns_look(TURNS_CALLS) { ask =>
+        if ask == .Kept { return turns_ok(o.get() is .None) }
+        let got = o.get_or_init<u64, u64>({ => .Ok(7) }) catch { _ => return .Cut }
+        turns_ok(got is .Ok(7))
+    }
+    o.release()
+    seen
+}
+/// A call in a cancelled scope must not start a load.
+priv fn turns_loader() -> TurnsSeen needs { std.tasks.Tasks, std.sys.Poll } {
+    let loads = Atomic.new<u64>(0)
+    let seen = Loader.run<u64, u64, u64, TurnsSeen>({ move k: u64 => { let _ = loads.fetch_add(1, std.sync.Ordering.SeqCst); .Ok(k) } }) { l => turns_loads(l, loads) }
+    let _ = Atomic.into_inner<u64>(move loads)
+    seen
+}
+priv fn turns_loads(l: Loader<u64, u64, u64>, loads: Atomic<u64>) -> TurnsSeen needs { std.tasks.Tasks, std.sys.Poll } {
+    turns_look(TURNS_FEWER) { ask =>
+        if ask == .Kept { return turns_ok(loads.load(std.sync.Ordering.SeqCst) == 0) }
+        let got = l.get(7) catch { _ => return .Cut }
+        turns_ok(got is .Ok(7))
+    }
+}
+priv fn turns_locks(name: str) -> TurnsSeen needs { std.tasks.Tasks, std.sys.Poll } {
+    let l = Lock.new<u64>(0)
+    let seen = turns_look(TURNS_CALLS) { ask =>
+        if ask == .Kept {
+            let .Some(h) = l.try_acquire() else { return .Wrong }
+            // Only the form that goes on may have changed the value.
+            let touched = l.get(h) { mut v => v } > 0
+            l.unlock(move h)
+            return turns_ok(touched == (name == "myaku.Lock.with"))
+        }
+        if name == "myaku.Lock.with" { l.with() { mut v => { v += 1 } } }
+        else if name == "myaku.Lock.with_cancel" { l.with_cancel() { mut v => { v += 1 } } catch { _ => return .Cut } }
+        else { let h = l.acquire() catch { _ => return .Cut }; l.unlock(move h) }
+        .Ready
+    }
+    l.release()
+    seen
+}
+priv fn turns_rwlocks(name: str) -> TurnsSeen needs { std.tasks.Tasks, std.sys.Poll } {
+    let l = RwLock.new<u64>(0)
+    let seen = turns_look(TURNS_CALLS) { ask =>
+        if ask == .Kept {
+            let .Some(h) = l.try_acquire_write() else { return .Wrong }
+            let touched = l.get_write(h) { mut v => v } > 0
+            l.unlock_write(move h)
+            return turns_ok(touched == (name == "myaku.RwLock.write"))
+        }
+        if name == "myaku.RwLock.write" { l.write() { mut v => { v += 1 } } }
+        else if name == "myaku.RwLock.read" { let _ = l.read() { v => v.clone() } }
+        else if name == "myaku.RwLock.write_cancel" { l.write_cancel() { mut v => { v += 1 } } catch { _ => return .Cut } }
+        else if name == "myaku.RwLock.read_cancel" { let _ = l.read_cancel() { v => v.clone() } catch { _ => return .Cut } }
+        else if name == "myaku.RwLock.acquire_write" { let h = l.acquire_write() catch { _ => return .Cut }; l.unlock_write(move h) }
+        else { let h = l.acquire_read() catch { _ => return .Cut }; l.unlock_read(move h) }
+        .Ready
+    }
+    l.release()
+    seen
+}
+priv fn turns_semaphore() -> TurnsSeen needs { std.tasks.Tasks, std.sys.Poll } {
+    let s = Semaphore.new(1)
+    let seen = turns_look(TURNS_CALLS) { ask =>
+        if ask == .Kept { return turns_ok(s.forget(0) == 0 && turns_free(s)) }
+        let p = s.acquire(1) catch { _ => return .Cut }
+        p.release()
+        .Ready
+    }
+    s.release()
+    seen
+}
+priv fn turns_free(s: Semaphore) -> bool {
+    match (s.try_acquire(1) catch { _ => .None }) { .Some(p) => { p.release(); true }, .None => false }
+}
+/// A wake that a call in a cancelled scope left behind lets the next wait through.
+priv fn turns_notify() -> TurnsSeen needs { std.tasks.Tasks, std.sys.Poll } {
+    let n = Notify.new()
+    let seen = turns_look(TURNS_CALLS) { ask =>
+        if ask == .Kept { return turns_ok(myaku.time.timeout(std.time.seconds(5)) { n.wait() catch { _ => return false }; true } == .Some(true)) }
+        n.notify_one()
+        n.wait() catch { _ => return .Cut }
+        .Ready
+    }
+    n.release()
+    seen
+}
+priv fn turns_waiter() -> TurnsSeen needs { std.tasks.Tasks, std.sys.Poll } {
+    let n = Notify.new()
+    let w = n.waiter()
+    let seen = turns_look(TURNS_CALLS) { ask =>
+        if ask == .Kept { return turns_ok(myaku.time.timeout(std.time.seconds(5)) { w.wait() catch { _ => return false }; true } == .Some(true)) }
+        n.notify_all()
+        w.wait() catch { _ => return .Cut }
+        .Ready
+    }
+    w.close()
+    n.release()
+    seen
+}
+priv fn turns_select(name: str) -> TurnsSeen needs { std.tasks.Tasks, std.sys.Poll } {
+    let q = std.sync.Channel.new<u64>(1)
+    let _ = q.try_send(7)
+    let rx = q.with_receiver { r => r.share() }
+    let sel = Select.new()
+    let from = sel.recv<u64>(rx)
+    let seed: u64 = 1
+    let seen = turns_look(TURNS_CALLS) { ask =>
+        if ask == .Kept { return turns_ok(q.len() == 1) }
+        let hit = if name == "myaku.Select.wait" { sel.wait() catch { _ => return .Cut } }
+            else if name == "myaku.Select.wait_fair" { sel.wait_fair() catch { _ => return .Cut } }
+            else if name == "myaku.Select.wait_random" { sel.wait_random(mut seed) catch { _ => return .Cut } }
+            else { (sel.wait_until(.Some(0)) catch { _ => return .Cut }) ?? return .Wrong }
+        if hit != from.arm() { return .Wrong }
+        let item = sel.take<u64>(from).ok() ?? 0
+        let _ = q.try_send(item)
+        turns_ok(item == 7)
+    }
+    let _ = sel.drop_recv<u64>(move from)
+    sel.close()
+    std.sync.Receiver.release(move rx)
+    std.sync.Channel.release(move q)
+    seen
+}
+priv fn turns_body(name: str) -> TurnsSeen needs { std.tasks.Tasks, std.sys.Poll } {
+    let (w, r) = myaku.body.new(1)
+    let reads = name == "myaku.body.Reader.next"
+    if reads { let _ = w.try_write([7]) }
+    let seen = turns_look(TURNS_CALLS) { ask =>
+        if ask == .Kept { return if reads { let had = r.try_next() is .Some(_); let _ = w.try_write([7]); turns_ok(had) } else { turns_ok(r.try_next() is .None) } }
+        if reads { let got = r.next() catch { _ => return .Cut }; let _ = w.try_write([7]); return turns_ok(got == .Some([7])) }
+        if name == "myaku.body.Writer.write" { let sent = w.write([7]) catch { _ => return .Cut }; let _ = r.try_next(); return turns_ok(sent is .Ok(_)) }
+        match w.write_or_back([7]) {
+            .Ok(_) => { let _ = r.try_next(); .Ready },
+            .Err(myaku.queue.Unsent.Cancelled { item }) => if item == [7] { .Cut } else { .Wrong },
+            .Err(_) => .Wrong,
+        }
+    }
+    w.end(myaku.body.End.Finished)
+    r.leave()
+    seen
+}
+priv fn turns_reader_left() -> TurnsSeen needs { std.tasks.Tasks, std.sys.Poll } {
+    let (w, r) = myaku.body.new(1)
+    r.leave()
+    let seen = turns_look(TURNS_CALLS) { ask =>
+        if ask == .Kept { return .Ready }
+        w.reader_left() catch { _ => return .Cut }
+        .Ready
+    }
+    w.end(myaku.body.End.Finished)
+    seen
+}
+priv fn turns_broadcast() -> TurnsSeen needs { std.tasks.Tasks, std.sys.Poll } {
+    let tx = myaku.broadcast.new<u64>(4)
+    let rx = tx.subscribe()
+    let _ = try tx.send(7)
+    let seen = turns_look(TURNS_CALLS) { ask =>
+        if ask == .Kept { return turns_ok(rx.len() == 1) }
+        let got = rx.recv() catch { std.tasks.Cancelled { .. } => return .Cut, _ => return .Wrong }
+        let _ = try tx.send(7)
+        turns_ok(got == 7)
+    }
+    rx.close()
+    tx.close()
+    seen
+}
+/// Senders that wait for the end of a receiver that is gone already.
+priv fn turns_closed(name: str) -> TurnsSeen needs { std.tasks.Tasks, std.sys.Poll } {
+    let b = myaku.broadcast.new<u64>(1)
+    let (o, or) = myaku.oneshot.new<u64>()
+    let _ = or.close()
+    let (q, qr) = myaku.queue.bounded<u64>(1)
+    let _ = qr.close()
+    let (w, wr) = myaku.watch.new<u64>(0)
+    wr.close()
+    let seen = turns_look(TURNS_CALLS) { ask =>
+        if ask == .Kept { return .Ready }
+        if name == "myaku.broadcast.Sender.wait_closed" { b.wait_closed() catch { _ => return .Cut } }
+        else if name == "myaku.oneshot.Sender.wait_closed" { o.wait_closed() catch { _ => return .Cut } }
+        else if name == "myaku.queue.Tx.closed" { q.closed() catch { _ => return .Cut } }
+        else { w.wait_closed() catch { _ => return .Cut } }
+        .Ready
+    }
+    w.close()
+    q.close()
+    o.abandon()
+    b.close()
+    seen
+}
+/// An answer that was sent is returned in a cancelled scope too: the call takes the receiver, so nobody else could get it.
+priv fn turns_answer() -> TurnsSeen needs { std.tasks.Tasks, std.sys.Poll } {
+    turns_look(TURNS_CALLS) { ask =>
+        if ask == .Kept { return .Ready }
+        let (tx, rx) = myaku.oneshot.new<u64>()
+        let _ = tx.send(7)
+        turns_ok((rx.recv() catch { std.tasks.Cancelled { .. } => return .Cut, _ => return .Wrong }) == 7)
+    }
+}
+priv fn turns_pipe(name: str) -> TurnsSeen needs { std.tasks.Tasks, std.sys.Poll } {
+    let (a, b) = myaku.io.pipe(4)
+    let reads = name == "myaku.io.PipeEnd.read"
+    if reads { let _ = try a.try_write(b"x") }
+    let buf = std.bytes.Bytes.new()
+    let seen = turns_look(TURNS_CALLS) { ask =>
+        buf.clear()
+        if ask == .Kept {
+            let there = b.try_read(mut buf, 4) ?? 0
+            if reads { let _ = try a.try_write(b"x") }
+            return turns_ok((there == 1) == reads)
+        }
+        if reads {
+            let n = b.read(mut buf, 4) catch { _ => return .Cut }
+            let _ = try a.try_write(b"x")
+            return turns_ok(n == 1)
+        }
+        if name == "myaku.io.PipeEnd.write" { a.write(b"x") catch { std.tasks.Cancelled { .. } => return .Cut, _ => return .Wrong } }
+        else { let _ = a.write_some(b"x") catch { std.tasks.Cancelled { .. } => return .Cut, _ => return .Wrong } }
+        turns_ok(b.try_read(mut buf, 4) == .Some(1))
+    }
+    a.close()
+    b.close()
+    seen
+}
+/// The first copy finds both streams at their end, and every later one finds itself done.
+priv fn turns_copy_pipes() -> TurnsSeen needs { std.tasks.Tasks, std.sys.Poll } {
+    let (a, a_far) = myaku.io.pipe(4)
+    let (b, b_far) = myaku.io.pipe(4)
+    let _ = try a_far.try_write(b"x")
+    a_far.finish()
+    b_far.finish()
+    let w = myaku.io.TwoWay.new()
+    let buf = std.bytes.Bytes.new()
+    let seen = turns_look(TURNS_CALLS) { ask =>
+        if ask == .Kept { return turns_ok(w.copied() == (0, 0) && b_far.try_read(mut buf, 4) is .None) }
+        let n = w.copy_pipes(a, b) catch { std.tasks.Cancelled { .. } => return .Cut, _ => return .Wrong }
+        turns_ok(n == (1, 0))
+    }
+    a.close()
+    b.close()
+    a_far.close()
+    b_far.close()
+    seen
+}
+priv fn turns_copy_sockets() -> TurnsSeen needs { std.tasks.Tasks, std.sys.Poll, std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+    let (a, a_far) = std.sys.Unix.pair_nonblocking()?
+    let seen = try turns_copy_between(a, a_far)
+    std.sys.Net.close_quiet(move a)
+    std.sys.Net.close_quiet(move a_far)
+    match seen { .Ok(s) => s, .Err(e) => fail e }
+}
+priv fn turns_copy_between(a: std.os.Fd, a_far: std.os.Fd) -> TurnsSeen needs { std.tasks.Tasks, std.sys.Poll, std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.send(a_far, b"x")?
+    std.sys.Net.shutdown_write(a_far)?
+    let (b, b_far) = std.sys.Unix.pair_nonblocking()?
+    let _ = try std.sys.Net.shutdown_write(b_far)
+    let w = myaku.io.TwoWay.new()
+    let seen = turns_look(TURNS_FEWER) { ask =>
+        if ask == .Kept { return turns_ok(w.copied() == (0, 0)) }
+        let n = w.copy_sockets(a, b) catch { std.tasks.Cancelled { .. } => return .Cut, _ => return .Wrong }
+        turns_ok(n == (1, 0))
+    }
+    std.sys.Net.close_quiet(move b)
+    std.sys.Net.close_quiet(move b_far)
+    seen
+}
+priv fn turns_queue(name: str) -> TurnsSeen needs { std.tasks.Tasks, std.sys.Poll } {
+    let (tx, rx) = myaku.queue.bounded<u64>(2)
+    let reads = name == "myaku.queue.Rx.recv"
+    if reads { let _ = tx.try_send(7) }
+    let seen = turns_look(TURNS_CALLS) { ask =>
+        if ask == .Kept { return turns_ok(tx.capacity() == if reads { 1 } else { 2 }) }
+        if reads {
+            let v = rx.recv() catch { std.tasks.Cancelled { .. } => return .Cut, _ => return .Wrong }
+            let _ = tx.try_send(v)
+            return turns_ok(v == 7)
+        }
+        if name == "myaku.queue.Tx.reserve" { let s = tx.reserve() catch { std.tasks.Cancelled { .. } => return .Cut, _ => return .Wrong }; s.release(); return .Ready }
+        if name == "myaku.queue.Tx.reserve_many" {
+            let s = tx.reserve_many(2) catch { std.tasks.Cancelled { .. } => return .Cut, _ => return .Wrong }
+            s.release()
+            return .Ready
+        }
+        if name == "myaku.queue.Tx.send" {
+            let _ = tx.send(7) catch { _ => return .Cut }
+        } else {
+            match tx.send_or_back(7) { .Ok(_) => (), .Err(myaku.queue.Unsent.Cancelled { item }) => return if item == 7 { .Cut } else { .Wrong }, .Err(_) => return .Wrong }
+        }
+        turns_ok((rx.try_recv() catch { _ => .None }) == .Some(7))
+    }
+    tx.close()
+    let _ = rx.close()
+    seen
+}
+priv fn turns_channel(name: str) -> TurnsSeen needs { std.tasks.Tasks, std.sys.Poll } {
+    let q = std.sync.Channel.new<u64>(1)
+    let _ = q.try_send(7)
+    let rx = q.with_receiver { r => r.share() }
+    let batch: Vec<u64> = []
+    let seen = turns_look(TURNS_CALLS) { ask =>
+        if ask == .Kept { return turns_ok(q.len() == 1 && batch.is_empty()) }
+        let v = if name == "myaku.queue.recv" { myaku.queue.recv<u64>(rx) catch { std.tasks.Cancelled { .. } => return .Cut, _ => return .Wrong } } else {
+            let n = myaku.stream.recv_batch<u64>(rx, mut batch, 4) catch { std.tasks.Cancelled { .. } => return .Cut, _ => return .Wrong }
+            let v = if n == 1 { batch[0] } else { 0 }
+            batch.clear()
+            v
+        }
+        let _ = q.try_send(v)
+        turns_ok(v == 7)
+    }
+    std.sync.Receiver.release(move rx)
+    std.sync.Channel.release(move q)
+    seen
+}
+/// Each call carries one item from a queue that is then at its end. In a cancelled scope the item stays where it is.
+priv fn turns_stream(name: str) -> TurnsSeen needs { std.tasks.Tasks, std.sys.Poll } {
+    let kept = true
+    let seen = turns_look(TURNS_FEWER) { ask =>
+        if ask == .Kept { return turns_ok(kept) }
+        let q = std.sync.Channel.new<u64>(1)
+        let _ = q.try_send(7)
+        let rx = q.with_receiver { r => r.share() }
+        let other = std.sync.Channel.new<u64>(1)
+        let rx2 = other.with_receiver { r => r.share() }
+        q.close()
+        other.close()
+        let out = std.sync.Channel.new<u64>(1)
+        let to = out.sink()
+        let cut = false
+        if name == "myaku.stream.map_ordered" { myaku.stream.map_ordered<u64, u64>(rx, to, 1) { v => v } }
+        else if name == "myaku.stream.map_unordered" { myaku.stream.map_unordered<u64, u64>(rx, to, 1) { v => v } }
+        else if name == "myaku.stream.merge" { myaku.stream.merge<u64>(rx, rx2, to) catch { _ => { cut = true } } }
+        else { let _ = myaku.stream.merge_or_back<u64>(rx, rx2, to) }
+        let got = out.try_recv().ok()
+        let left = q.len()
+        std.sync.Sink.release(move to)
+        std.sync.Channel.release(move out)
+        std.sync.Receiver.release(move rx)
+        std.sync.Receiver.release(move rx2)
+        std.sync.Channel.release(move q)
+        std.sync.Channel.release(move other)
+        if got == .Some(7) && left == 0 && !cut { return .Ready }
+        if left != 1 || got is .Some(_) { kept = false }
+        // Of these only `merge` has a failure to say it with.
+        if name != "myaku.stream.merge" || cut { .Cut } else { .Wrong }
+    }
+    seen
+}
+/// The set has one end to take, and none once the loop runs: `next` then fails at once.
+priv fn turns_keyed(name: str) -> TurnsSeen needs { std.tasks.Tasks, std.sys.Poll } {
+    myaku.task.Keyed.run<u64, u64, u64, TurnsSeen>(myaku.task.SetOpts {}, { move n: u64 => n }) { set => turns_ends(set, name) }
+}
+priv fn turns_ends(set: myaku.task.Keyed<u64, u64, u64>, name: str) -> TurnsSeen needs { std.tasks.Tasks, std.sys.Poll } {
+    let next = name == "myaku.task.Keyed.next"
+    if next { let _ = set.start(7, 7) }
+    set.wait_idle() catch { _ => () }
+    if name == "myaku.task.Keyed.shutdown" { let _ = set.shutdown(std.time.seconds(5)) }
+    turns_look(TURNS_CALLS) { ask =>
+        if ask == .Kept {
+            if !next { return .Ready }
+            let (k, _) = set.next() catch { _ => return .Wrong }
+            return turns_ok(k == 7)
+        }
+        if next { let _ = set.next() catch { std.tasks.Cancelled { .. } => return .Cut, myaku.Closed { .. } => return .Ready, _ => return .Wrong }; return .Wrong }
+        if name == "myaku.task.Keyed.wait_idle" { set.wait_idle() catch { _ => return .Cut } } else { let _ = set.shutdown(std.time.seconds(5)) }
+        .Ready
+    }
+}
+priv fn turns_work(name: str) -> TurnsSeen needs { std.tasks.Tasks, std.sys.Poll } {
+    myaku.task.WorkSet.run<u64, u64, TurnsSeen>(myaku.task.SetOpts {}, { move n: u64 => n }) { set => turns_works(set, name) }
+}
+priv fn turns_works(set: myaku.task.WorkSet<u64, u64>, name: str) -> TurnsSeen needs { std.tasks.Tasks, std.sys.Poll } {
+    let sel = Select.new()
+    let ends = name == "myaku.task.Work.finish"
+    let ready = Vec.new_linear<myaku.task.Work<u64>>()
+    if ends { for _ in 0..TURNS_FEWER + TURNS_CUT {
+        match move myaku.task.work<u64, u64>(set, 7, mut sel) {
+            .Ok(w) => {
+                let _ = sel.wait() catch { _ => w.arm() }
+                let _ = sel.remove(w.arm())
+                ready.push_linear(move w)
+            },
+            .Err(_) => (),
+        }
+    } }
+    let seen = turns_look(if ends { TURNS_FEWER } else { TURNS_CALLS }) { ask =>
+        if ask == .Kept { return .Ready }
+        if !ends { return turns_ok(set.shutdown(std.time.seconds(5)).is_empty()) }
+        let w = ready.pop_linear() catch { _ => return .Wrong }
+        turns_ok(w.finish() is .Finished(7))
+    }
+    ready.drain_with { move w => { let _ = w.finish() } }
+    sel.close()
+    seen
+}
+priv fn turns_all() -> TurnsSeen needs { std.tasks.Tasks, std.sys.Poll } {
+    turns_look(TURNS_CALLS) { ask =>
+        if ask == .Kept { return .Ready }
+        turns_ok(myaku.task.all<u64, u64>([]) { n => n }.is_empty())
+    }
+}
+priv fn turns_script(name: str) -> TurnsSeen needs { std.tasks.Tasks, std.sys.Poll } {
+    let s = myaku.testkit.Script.new()
+    let buf = std.bytes.Bytes.new()
+    let reads = name == "myaku.testkit.Script.play_read"
+    let seen = turns_look(TURNS_CALLS) { ask =>
+        if ask == .Kept { return turns_ok(!s.is_done()) }
+        if s.is_done() {
+            s = myaku.testkit.Script.new()
+            if reads { s.read(b"x") } else { s.write(b"x") }
+        }
+        buf.clear()
+        if reads { turns_ok((s.play_read(mut buf, 4) catch { std.tasks.Cancelled { .. } => return .Cut, _ => return .Wrong }) == 1) }
+        else { s.play_write(b"x") catch { std.tasks.Cancelled { .. } => return .Cut, _ => return .Wrong }; .Ready }
+    }
+    seen
+}
+priv fn turns_time(name: str) -> TurnsSeen needs { std.tasks.Tasks, std.sys.Poll } {
+    let past = myaku.time.Deadline.at_ns(0)
+    let every = myaku.time.interval_at(past, std.time.nanos(1), myaku.time.Missed.Burst)
+    let tries: u64 = 0
+    let quick = myaku.time.Backoff { base: std.time.nanos(0), cap: std.time.nanos(0), tries: 3, jitter_seed: 0 }
+    turns_look(TURNS_CALLS) { ask =>
+        if ask == .Kept { return turns_ok(every.due_ns() == 0 && tries == 0) }
+        if name == "myaku.time.sleep_until" { myaku.time.sleep_until(past) catch { _ => return .Cut } }
+        else if name == "myaku.time.Interval.tick" { let _ = every.tick() catch { _ => return .Cut } }
+        else { let _ = myaku.time.retry<u64, u64>(quick) { n => { tries += 1; .Ok(n) } } catch { _ => return .Cut } }
+        .Ready
+    }
+}
+priv fn turns_watch(name: str) -> TurnsSeen needs { std.tasks.Tasks, std.sys.Poll } {
+    let (tx, rx) = myaku.watch.new<u64>(0)
+    let _ = try tx.send(7)
+    let seen = turns_look(TURNS_CALLS) { ask =>
+        if ask == .Kept { return turns_ok(rx.has_changed() catch { _ => false }) }
+        if name == "myaku.watch.Receiver.changed" { rx.changed() catch { std.tasks.Cancelled { .. } => return .Cut, _ => return .Wrong } }
+        else { let _ = rx.wait_for({ v => v == 7 }) catch { std.tasks.Cancelled { .. } => return .Cut, _ => return .Wrong } }
+        let _ = try tx.send(7)
+        .Ready
+    }
+    rx.close()
+    tx.close()
+    seen
+}
+
+priv fn turns_run(name: str) -> TurnsSeen needs { std.tasks.Tasks, std.sys.Poll, std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+    if name == "myaku.Cancel.wait" || name == "myaku.Gate.pass" || name == "myaku.Counter.wait_zero" { turns_flags(name) }
+    else if name.starts_with("myaku.Cancel.scope") || name == "myaku.time.deadline" || name == "myaku.time.timeout" { turns_scopes(name) }
+    else if name == "myaku.Deferred.wait" { turns_deferred() }
+    else if name == "myaku.Once.get_or_init" { turns_once() }
+    else if name == "myaku.Loader.get" { turns_loader() }
+    else if name.starts_with("myaku.Lock.") { turns_locks(name) }
+    else if name.starts_with("myaku.RwLock.") { turns_rwlocks(name) }
+    else if name == "myaku.Semaphore.acquire" { turns_semaphore() }
+    else if name == "myaku.Notify.wait" { turns_notify() }
+    else if name == "myaku.Waiter.wait" { turns_waiter() }
+    else if name.starts_with("myaku.Select.") { turns_select(name) }
+    else if name == "myaku.body.Writer.reader_left" { turns_reader_left() }
+    else if name.starts_with("myaku.body.") { turns_body(name) }
+    else if name.ends_with(".Sender.wait_closed") || name == "myaku.queue.Tx.closed" { turns_closed(name) }
+    else if name == "myaku.broadcast.Receiver.recv" { turns_broadcast() }
+    else if name == "myaku.oneshot.Receiver.recv" { turns_answer() }
+    else if name.starts_with("myaku.io.PipeEnd.") { turns_pipe(name) }
+    else if name == "myaku.io.TwoWay.copy_pipes" { turns_copy_pipes() }
+    else if name == "myaku.io.TwoWay.copy_sockets" { turns_copy_sockets()? }
+    else if name == "myaku.queue.recv" || name == "myaku.stream.recv_batch" { turns_channel(name) }
+    else if name.starts_with("myaku.queue.") { turns_queue(name) }
+    else if name.starts_with("myaku.stream.") { turns_stream(name) }
+    else if name.starts_with("myaku.task.Keyed.") { turns_keyed(name) }
+    else if name == "myaku.task.all" { turns_all() }
+    else if name.starts_with("myaku.task.") { turns_work(name) }
+    else if name.starts_with("myaku.testkit.") { turns_script(name) }
+    else if name.starts_with("myaku.time.") { turns_time(name) }
+    else if name.starts_with("myaku.watch.") { turns_watch(name) }
+    else { TurnsSeen { cut: 0, kept: false, calls: 0, ready: 0, most: 0 } }
+}
+
+/// What is wrong with a row, or `None`.
+priv fn turns_fault(row: TurnsRow, s: TurnsSeen) -> Option<str> {
+    let cut = if row.kind == .Ends { TURNS_CUT } else { 0 }
+    if s.cut == cut && s.kept && s.calls > 0 && s.ready == s.calls && s.most <= TURNS_MOST { return .None }
+    .Some("${row.name}: ${s.cut} of $TURNS_CUT cut, kept ${s.kept}, ${s.ready} of ${s.calls} ready, ${s.most} without a turn")
+}
+/// Runs every eighth row from `part` on, and returns how many are wrong. In parts, so that a slow machine does not run
+/// out of the time for one test.
+priv fn turns_faults(part: u64) -> u64 needs { std.tasks.Tasks, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Stdio } fails { std.sys.IoError } {
+    // Before the first task: a set opened by a case would come too early for it.
+    let _ = myaku.testkit.test_mode()
+    let bad: u64 = 0
+    let at: u64 = 0
+    for row in turns_rows() {
+        at += 1
+        if row.kind == .NoWait || row.kind == .Settles || at % 8 != part { continue }
+        // Printed one by one, because a failed assert shows only the start of a long text.
+        if turns_fault(row, turns_run(row.name)?) is .Some(what) { std.sys.Stdio.eprintln(what); bad += 1 }
+    }
+    bad
+}
+
+/// A public function as the sources have it, and whether its text shows a wait.
+priv struct TurnsFn { name: str, waits: bool }
+/// Every public function of the package. A folder is reported as one, so that nothing in it is missed in silence.
+priv fn turns_exported() -> Vec<TurnsFn> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out: Vec<TurnsFn> = []
+    for f in std.sys.Fs.list("myaku")? {
+        if f.name.starts_with(".") || f.name.ends_with("_tests.blood") { continue }
+        if !f.name.ends_with(".blood") { out.push(TurnsFn { name: "the unread ${f.name}", waits: true }); continue }
+        let space = ""
+        // From the name of a public function up to the next function: its signature and its body.
+        let name = ""
+        let text = ""
+        for line in std.sys.Fs.read_text("myaku/${f.name}")?.lines() {
+            let code = line.split("//")[0]
+            if code.starts_with("namespace ") { space = code.split(" ")[1].trim() }
+            if !turns_is_fn(code) { text.push(code); text.push(" "); continue }
+            if !name.is_empty() { out.push(TurnsFn { name: name.clone(), waits: turns_shows(text) }) }
+            let own = code.split("fn ")[1].split("(")[0]
+            name = if code.contains("pub ") { "$space.${own.split("<")[0]}" } else { "" }
+            // Without the name, which may be that of a wait.
+            text = code.replace("fn $own(", "(")
+        }
+        if !name.is_empty() { out.push(TurnsFn { name: name.clone(), waits: turns_shows(text) }) }
+    }
+    out
+}
+/// Whether a function starts on this line, public or not, also behind an attribute or indented.
+priv fn turns_is_fn(code: str) -> bool {
+    let head = code.split("(")[0].trim()
+    if head.starts_with("@") { return code.contains("pub fn ") || code.contains("priv fn ") }
+    head.starts_with("pub ") && head.contains(" fn ") || head.starts_with("priv fn ") || head.starts_with("fn ")
+}
+/// Uses the task layer or the poller, can be cancelled, runs a block of the caller's in place, which is how a deadline
+/// looks, or calls a wait of std that needs no effect.
+priv fn turns_shows(text: str) -> bool {
+    for sign in ["std.sys.Poll", "std.tasks.Tasks", "std.tasks.Cancelled", "f: || -> ", ".wait(", ".acquire(", ".fiber_yield(", ".run_until_idle(", ".clock_advance("] {
+        if text.contains(sign) { return true }
+    }
+    false
+}
+
+test "turns: every public function has a row in the table or is listed as no wait" {
+    provide { std.sys.Host } {
+        let rows: Vec<str> = []
+        for r in turns_rows() { rows.push(r.name.clone()) }
+        let quiet = turns_quiet()
+        let there: Vec<str> = []
+        let lost: Vec<str> = []
+        for f in turns_exported()? {
+            there.push(f.name.clone())
+            if rows.contains(f.name) { if !f.waits { lost.push("no wait for ${f.name}") } }
+            else if f.waits { lost.push("no row for ${f.name}") }
+            else if !quiet.contains(f.name) { lost.push("neither a row nor listed: ${f.name}") }
+        }
+        for n in rows {
+            if !there.contains(n) { lost.push("no function for $n") }
+            if quiet.contains(n) { lost.push("a row and listed: $n") }
+        }
+        for n in quiet { if !there.contains(n) { lost.push("no function for $n") } }
+        assert std.text.join(lost, ", ") == ""
+        assert there.len() == rows.len() + quiet.len()
+    }
+}
+
+test "turns: a ready wait takes nothing in a cancelled scope and lets others run in a loop, part 1 of 8" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert turns_faults(0)? == 0 }
+}
+test "turns: a ready wait takes nothing in a cancelled scope and lets others run in a loop, part 2 of 8" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert turns_faults(1)? == 0 }
+}
+test "turns: a ready wait takes nothing in a cancelled scope and lets others run in a loop, part 3 of 8" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert turns_faults(2)? == 0 }
+}
+test "turns: a ready wait takes nothing in a cancelled scope and lets others run in a loop, part 4 of 8" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert turns_faults(3)? == 0 }
+}
+test "turns: a ready wait takes nothing in a cancelled scope and lets others run in a loop, part 5 of 8" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert turns_faults(4)? == 0 }
+}
+test "turns: a ready wait takes nothing in a cancelled scope and lets others run in a loop, part 6 of 8" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert turns_faults(5)? == 0 }
+}
+test "turns: a ready wait takes nothing in a cancelled scope and lets others run in a loop, part 7 of 8" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert turns_faults(6)? == 0 }
+}
+test "turns: a ready wait takes nothing in a cancelled scope and lets others run in a loop, part 8 of 8" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert turns_faults(7)? == 0 }
+}
+
+/// The most items that came out between two turns of the task that runs this.
+priv fn turns_beside_items(out: std.sync.Receiver<u64>, items: u64) -> u64 {
+    let most: u64 = 0
+    let seen: u64 = 0
+    loop {
+        let now = out.len()
+        most = std.num.max(most, now - seen)
+        seen = now
+        if now >= items { return most }
+        std.tasks.fiber_yield()
+    }
+}
+priv fn turns_carry(how: u64, from: std.sync.Receiver<u64>, none: std.sync.Receiver<u64>, to: std.sync.Sink<u64>) needs { std.tasks.Tasks, std.sys.Poll } {
+    if how == 0 { myaku.stream.map_ordered<u64, u64>(from, to, 1) { v => v } }
+    else if how == 1 { myaku.stream.map_unordered<u64, u64>(from, to, 1) { v => v } }
+    else { let _ = try myaku.stream.merge<u64>(from, none, to) }
+}
+
+test "turns: a stream whose items are all there lets others run within one call" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if !myaku.testkit.test_mode() { return }
+        let items: u64 = 200_000
+        for how in 0u64..3 {
+            let q = std.sync.Channel.unbounded<u64>()
+            for i in 0..items { let _ = q.try_send(i) }
+            q.close()
+            let none = std.sync.Channel.new<u64>(1)
+            none.close()
+            let out = std.sync.Channel.unbounded<u64>()
+            let rx = q.with_receiver { r => r.share() }
+            let rx2 = none.with_receiver { r => r.share() }
+            let seen = out.with_receiver { r => r.share() }
+            let to = out.sink()
+            let most = scope {
+                let t = fork { turns_beside_items(seen, items) }
+                turns_carry(how, rx, rx2, to)
+                t.join_ok()
+            }
+            std.sync.Sink.release(move to)
+            std.sync.Receiver.release(move seen)
+            std.sync.Receiver.release(move rx2)
+            std.sync.Receiver.release(move rx)
+            std.sync.Channel.release(move out)
+            std.sync.Channel.release(move none)
+            std.sync.Channel.release(move q)
+            assert most <= TURNS_MOST
+        }
+    }
+}
+
+/// Calls that need not look at what they wait for: 0 items of a batch, 0 bytes, more places than there are, and the
+/// ends of a set that keeps none.
+priv fn turns_idle(what: u64, set: myaku.task.Keyed<u64, u64, u64>) -> TurnsSeen needs { std.tasks.Tasks, std.sys.Poll } {
+    let q = std.sync.Channel.new<u64>(1)
+    let rx = q.with_receiver { r => r.share() }
+    let (tx, places) = myaku.queue.bounded<u64>(1)
+    let (a, b) = myaku.io.pipe(1)
+    let s = myaku.testkit.Script.new()
+    let buf = std.bytes.Bytes.new()
+    let batch: Vec<u64> = []
+    let seen = turns_look(TURNS_CALLS) { ask =>
+        if ask == .Kept { return .Ready }
+        if what == 0 { return turns_ok((myaku.stream.recv_batch<u64>(rx, mut batch, 0) catch { std.tasks.Cancelled { .. } => return .Cut, _ => 1 }) == 0) }
+        if what == 1 { return turns_ok((a.read(mut buf, 0) catch { _ => return .Cut }) == 0) }
+        if what == 2 { return turns_ok((s.play_read(mut buf, 0) catch { std.tasks.Cancelled { .. } => return .Cut, _ => 1 }) == 0) }
+        if what == 3 {
+            let two = tx.reserve_many(2) catch { std.tasks.Cancelled { .. } => return .Cut, _ => return .Ready }
+            two.release()
+            return .Wrong
+        }
+        let _ = set.next() catch { std.tasks.Cancelled { .. } => return .Cut, myaku.task.NoResults { .. } => return .Ready, _ => return .Wrong }
+        .Wrong
+    }
+    a.close()
+    b.close()
+    tx.close()
+    let _ = places.close()
+    std.sync.Receiver.release(move rx)
+    std.sync.Channel.release(move q)
+    seen
+}
+priv fn turns_idles(set: myaku.task.Keyed<u64, u64, u64>) -> u64 needs { std.tasks.Tasks, std.sys.Poll } {
+    let bad: u64 = 0
+    for what in 0u64..5 { if turns_fault(TurnsRow { name: "idle", kind: .Ends }, turns_idle(what, set)) is .Some(_) { bad = bad * 10 + what + 1 } }
+    bad
+}
+
+test "turns: a call with nothing to wait for is a turn and a cancel point too" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let _ = myaku.testkit.test_mode()
+        assert myaku.task.Keyed.run<u64, u64, u64, u64>(myaku.task.SetOpts { keep_results: false }, { move n: u64 => n }) { set => turns_idles(set) } == 0
+    }
+}
+
+priv fn turns_answered() -> u64 needs { std.sys.Poll } {
+    let (tx, rx) = myaku.oneshot.new<u64>()
+    let _ = tx.send(7)
+    rx.recv() catch { _ => 0 }
+}
+test "turns: a call that goes on in a cancelled scope does not count as a wait that was cut" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // What a deadline asks when it decides whether the value of its block counts.
+        let cut = scope {
+            let own = std.tasks.scope_token()
+            own.cancel()
+            let there = turns_answered() == 7 && myaku.task.all<u64, u64>([]) { n => n }.is_empty()
+            !there || std.tasks.scope_cut()
+        }
+        assert !cut
+    }
+}
+
+/// What a read or a write of a script answers whose next step is a failure, a step of the other kind, or none.
+priv fn turns_script_step(what: u64, reads: bool) -> bool needs { std.tasks.Tasks } {
+    let s = myaku.testkit.Script.new()
+    if what == 0 { s.fail() } else if what == 1 { if reads { s.write(b"x") } else { s.read(b"x") } }
+    let buf = std.bytes.Bytes.new()
+    let cut = scope {
+        let own = std.tasks.scope_token()
+        own.cancel()
+        turns_script_play(mut s, mut buf, reads) == .Cut
+    }
+    // The step is still there for a caller that is not cancelled: only the read at the end of a script is right.
+    cut && turns_script_play(mut s, mut buf, reads) == (if what == 2 && reads { TurnsGot.Ready } else { TurnsGot.Wrong })
+}
+priv fn turns_script_play(mut s: myaku.testkit.Script, mut buf: std.bytes.Bytes, reads: bool) -> TurnsGot needs { std.tasks.Tasks } {
+    if reads { let _ = s.play_read(mut buf, 4) catch { std.tasks.Cancelled { .. } => return .Cut, _ => return .Wrong } }
+    else { s.play_write(b"x") catch { std.tasks.Cancelled { .. } => return .Cut, _ => return .Wrong } }
+    .Ready
+}
+test "turns: a script plays no failure in a cancelled scope" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for what in 0u64..3 {
+            assert turns_script_step(what, true)
+            assert turns_script_step(what, false)
+        }
+    }
+}
+
+test "turns: what settles a test runs every task that can run, in a cancelled scope too" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if !myaku.testkit.test_mode() { return }
+        let ran = Atomic.new<u64>(0)
+        let missed = scope {
+            let own = std.tasks.scope_token()
+            own.cancel()
+            let missed: u64 = 0
+            for i in 0..TURNS_CUT {
+                let t = fork { let _ = ran.fetch_add(1, std.sync.Ordering.SeqCst) }
+                if i % 2 == 0 { myaku.testkit.run_until_idle() } else { myaku.testkit.advance(std.time.nanos(1)) }
+                if ran.load(std.sync.Ordering.SeqCst) != i + 1 { missed += 1 }
+                t.join_ok()
+            }
+            missed
+        }
+        let _ = Atomic.into_inner<u64>(move ran)
+        assert missed == 0
+    }
+}

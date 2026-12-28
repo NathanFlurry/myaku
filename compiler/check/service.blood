@@ -117,6 +117,19 @@ priv fn bundle_walk_host(env: Env, path: blood.SlotPath, depth: u32, at: blood.S
     bundle_walk_into(env, path, depth, at, .Host, mut walk)?.0
 }
 
+/// What a `provide` item that names neither a layer, a bundle nor a service is told.
+pub fn provide_item_text(name: str) -> str {
+    if name == "" { blood.PROVIDE_FIX } else { "`$name` is not a layer: ${blood.PROVIDE_FIX}" }
+}
+
+/// What a `provide` item that names a service of the program, not a layer, is told: the service has
+/// no body of its own, so a layer that serves it is what must be named.
+priv fn provide_service_text(service: str) -> str {
+    if service == "" { return "this names a service, and `provide` takes the layer that serves it: write `provide { MyService = MyLayer } { ... }`" }
+    let std_layer = if service == "std.Log" { ", for example `provide { std.Log.Null }`" } else { "" }
+    "`$service` is a service, and `provide` takes the layer that serves it: write `provide { $service = MyLayer } { ... }`, or name the layer alone$std_layer"
+}
+
 /// Walk `path` in one bundle DAG. `Providers` flattens providers into `walk.out` in deterministic
 /// first-seen pre-order and rejects a non-foreign service or a layer with a self type or params;
 /// `Host` stops at `std.sys.Host` (`true`) and treats every other non-bundle as a leaf.
@@ -148,7 +161,7 @@ priv fn bundle_walk_into(env: Env, path: blood.SlotPath, depth: u32, at: blood.S
         let sig = nominal_sig_view(env, path, at)?
         match sig.node {
             blood.SigNode.Service { foreign } => {
-                if !foreign { fail missing(at, blood.Construct.Provide) }
+                if !foreign { fail reject(at, blood.Code.ServiceWiring, [blood.DiagArg.Word { text: provide_service_text(provide_row_name(env, path)) }]) }
                 walk.out.push(path.clone())
                 if row_opt is Option.Some(row) { walk.seen.insert(row, 0u32) }
                 return (false, 0u32)
@@ -162,7 +175,7 @@ priv fn bundle_walk_into(env: Env, path: blood.SlotPath, depth: u32, at: blood.S
                 return (false, 0u32)
             }
             blood.SigNode.Bundle => ()
-            _ => fail missing(at, blood.Construct.Provide)
+            _ => fail reject(at, blood.Code.ServiceWiring, [blood.DiagArg.Word { text: provide_item_text(provide_row_name(env, path)) }])
         }
     }
     let Option.Some(row) = row_opt else { fail missing(at, blood.Construct.Malformed) }

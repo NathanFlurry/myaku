@@ -1,0 +1,580 @@
+/// Every test runs on the task layer the test command picks; see the README. Some scenarios follow
+/// `src/sync/tests/semaphore_batch.rs` of tokio 1.55.0 (MIT, see NOTICE).
+namespace myaku
+
+/// How many wait in line, counted along the links in both directions. 999 if the two disagree.
+priv fn sem_line(s: Semaphore) -> u64 {
+    Shared.with_mutex(s.st) { mut l => {
+        let ahead: u64 = 0
+        let at = l.head
+        while at != SEM_NONE { ahead += 1; at = l.nodes[at].next }
+        let back: u64 = 0
+        at = l.tail
+        while at != SEM_NONE { back += 1; at = l.nodes[at].prev }
+        if ahead == back { ahead } else { 999 }
+    } }
+}
+priv fn sem_places(s: Semaphore) -> u64 { Shared.with_mutex(s.st) { mut l => l.nodes.len() } }
+priv fn sem_watching(s: Semaphore) -> u64 { Shared.with_mutex(s.st) { mut l => l.watches.len() } }
+
+/// Waits until `n` tasks are in line. `false` after 10 seconds.
+priv fn in_line(s: Semaphore, n: u64) -> bool needs { std.tasks.Tasks } {
+    for _ in 0..10_000 {
+        if sem_line(s) == n { return true }
+        let _ = try std.tasks.sleep(std.time.millis(1))
+    }
+    false
+}
+
+/// Takes `n` permits and gives them back. 1: got them. 2: closed. 3: cancelled.
+priv fn sem_visit(s: Semaphore, n: u64) -> u64 needs { std.sys.Poll } {
+    let p = s.acquire(n) catch { Closed { .. } => return 2, std.tasks.Cancelled { .. } => return 3 }
+    let held = p.count()
+    p.release()
+    if held == n { 1 } else { 0 }
+}
+
+/// [[sem_visit]] that writes `id` down while it holds the permits.
+priv fn sem_visit_noted(s: Semaphore, n: u64, id: u64, log: std.sync.Channel<u64>) -> u64 needs { std.sys.Poll } {
+    let p = s.acquire(n) catch { Closed { .. } => return 2, std.tasks.Cancelled { .. } => return 3 }
+    let _ = log.try_send(id)
+    p.release()
+    1
+}
+
+/// Tries for `n` permits for `ms`. `true` if the wait was cut short.
+priv fn sem_gives_up(s: Semaphore, n: u64, ms: i64) -> bool needs { std.tasks.Tasks, std.sys.Poll } {
+    let r = try { with_timeout(std.time.millis(ms)) { sem_visit(s, n) } }
+    match r { .Ok(v) => v == 3, .Err(_) => true }
+}
+
+/// Takes `n` permits that must be free. A refusal comes back as a permit for none, so that a test can
+/// check it without a path on which the semaphore is left open.
+priv fn sem_now(s: Semaphore, n: u64) -> Permit {
+    let got = s.try_acquire(n) catch { Closed { .. } => return Permit { st: s.st.share(), n: 0 } }
+    if move got is .Some(p) { p } else { Permit { st: s.st.share(), n: 0 } }
+}
+
+/// What `try_acquire` says, without keeping the permits: 1 taken, 0 refused, 2 closed.
+priv fn sem_try(s: Semaphore, n: u64) -> u64 {
+    let got = s.try_acquire(n) catch { Closed { .. } => return 2 }
+    if move got is .Some(p) { p.release(); 1 } else { 0 }
+}
+
+/// Takes `n` permits, counts itself in `got`, and gives nothing back: the permits are used up.
+priv fn sem_use_up(s: Semaphore, n: u64, got: Atomic<u64>) needs { std.sys.Poll } {
+    let p = s.acquire(n) catch { Closed { .. } => return, std.tasks.Cancelled { .. } => return }
+    let _ = got.fetch_add(1, std.sync.Ordering.SeqCst)
+    p.forget()
+}
+
+/// Takes a permit from a queue and gives it back to its semaphore. How many it held.
+priv fn sem_receive(rx: std.sync.Receiver<Permit>) -> u64 {
+    let p = rx.recv() ?? return 0
+    let n = p.count()
+    p.release()
+    n
+}
+
+priv fn sem_hand_over(q: std.sync.Channel<Permit>, move p: Permit) {
+    match q.send(move p) {
+        .Ok(_) => (),
+        .Err(e) => match move e { .Full { item } => item.release(), .Closed { item } => item.release() },
+    }
+}
+
+/// Waits until `got` reads `n`. `false` after 10 seconds.
+priv fn sem_reads(got: Atomic<u64>, n: u64) -> bool needs { std.tasks.Tasks } {
+    for _ in 0..10_000 {
+        if got.load(std.sync.Ordering.SeqCst) == n { return true }
+        let _ = try std.tasks.sleep(std.time.millis(1))
+    }
+    false
+}
+
+/// Takes 1 to 5 permits 30 times, every third time with a deadline that often cuts the wait short.
+priv fn sem_worker(s: Semaphore, id: u64, held: Atomic<u64>, over: Atomic<u64>, cut: Atomic<u64>) needs { std.tasks.Tasks, std.sys.Poll } {
+    for round in 0..30 {
+        let n = (id + round) % 5 + 1
+        if (id + round) % 3 == 0 {
+            if sem_gives_up(s, n, 1) { let _ = cut.fetch_add(1, std.sync.Ordering.SeqCst) }
+        } else {
+            let p = s.acquire(n) catch { Closed { .. } => return, std.tasks.Cancelled { .. } => return }
+            let now = held.fetch_add(n, std.sync.Ordering.SeqCst) + n
+            if now > 5 { let _ = over.fetch_add(1, std.sync.Ordering.SeqCst) }
+            if round % 4 == 0 { let _ = try std.tasks.sleep(std.time.millis(1)) }
+            let _ = held.fetch_sub(n, std.sync.Ordering.SeqCst)
+            p.release()
+        }
+    }
+}
+
+test "semaphore: try_acquire takes free permits and refuses the rest" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let s = Semaphore.new(5)
+        assert s.available() == 5
+        let one = sem_now(s, 1)
+        assert one.count() == 1 && s.available() == 4
+        assert sem_try(s, 5) == 0
+        let four = sem_now(s, 4)
+        assert four.count() == 4 && s.available() == 0
+        assert sem_try(s, 1) == 0
+        // Nothing asked for is always there.
+        assert sem_try(s, 0) == 1
+        one.release()
+        assert s.available() == 1
+        four.release()
+        assert s.available() == 5
+        assert sem_visit(s, 5) == 1
+        s.release()
+    }
+}
+
+test "semaphore: waiters are served first come, first served" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let s = Semaphore.new(1)
+        let log = std.sync.Channel.new<u64>(8)
+        let held = sem_now(s, 1)
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<u64, std.tasks.NoError>>()
+            for id in 0..8 {
+                let t = fork { sem_visit_noted(s, 1, id, log) }
+                tasks.push_linear(move t)
+                // The next one starts once this one stands in line, so the order is known.
+                assert in_line(s, id + 1)
+            }
+            // Free permits never appear while someone waits, so nobody can cut in.
+            assert sem_try(s, 1) == 0
+            held.release()
+            for t in move tasks { assert t.join_ok() == 1 }
+        }
+        for id in 0..8 { assert log.try_recv() is .Ok(v) && v == id }
+        assert s.available() == 1
+        std.sync.Channel.release(move log)
+        s.release()
+    }
+}
+
+test "semaphore: a large request at the head is not starved by small ones" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let s = Semaphore.new(4)
+        let log = std.sync.Channel.new<u64>(4)
+        let a = sem_now(s, 1)
+        let b = sem_now(s, 2)
+        scope {
+            let big = fork { sem_visit_noted(s, 4, 40, log) }
+            assert in_line(s, 1)
+            // The one permit that was free is the big request's first part.
+            assert s.available() == 0 && sem_try(s, 1) == 0
+            let small = fork { sem_visit_noted(s, 1, 10, log) }
+            assert in_line(s, 2)
+            // Enough for the small one, but it is not its turn.
+            b.release()
+            assert sem_line(s) == 2 && s.available() == 0
+            a.release()
+            assert big.join_ok() == 1
+            assert small.join_ok() == 1
+        }
+        assert log.try_recv() is .Ok(v) && v == 40
+        assert log.try_recv() is .Ok(w) && w == 10
+        assert s.available() == 4
+        std.sync.Channel.release(move log)
+        s.release()
+    }
+}
+
+test "semaphore: a cancelled waiter gives back what it was handed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let s = Semaphore.new(10)
+        let held = sem_now(s, 4)
+        assert sem_gives_up(s, 8, 20)
+        assert sem_line(s) == 0 && s.available() == 6
+        assert sem_try(s, 6) == 1
+        held.release()
+        assert s.available() == 10
+        s.release()
+    }
+}
+
+test "semaphore: the part of a cancelled waiter goes to the next in line" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let s = Semaphore.new(3)
+        let held = sem_now(s, 1)
+        scope {
+            let first = fork { sem_gives_up(s, 3, 60) }
+            assert in_line(s, 1)
+            let second = fork { sem_visit(s, 2) }
+            assert in_line(s, 2)
+            // `held` stays out, so the second one can only be served from what the first gives back.
+            assert first.join_ok()
+            assert second.join_ok() == 1
+        }
+        assert s.available() == 2
+        held.release()
+        s.release()
+    }
+}
+
+test "semaphore: a waiter that gives up in the middle leaves the line whole" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let s = Semaphore.new(1)
+        let log = std.sync.Channel.new<u64>(4)
+        let held = sem_now(s, 1)
+        scope {
+            let a = fork { sem_visit_noted(s, 1, 1, log) }
+            assert in_line(s, 1)
+            let b = fork { sem_gives_up(s, 1, 60) }
+            assert in_line(s, 2)
+            let c = fork { sem_visit_noted(s, 1, 3, log) }
+            assert in_line(s, 3)
+            assert b.join_ok()
+            assert sem_line(s) == 2
+            held.release()
+            assert a.join_ok() == 1
+            assert c.join_ok() == 1
+        }
+        assert log.try_recv() is .Ok(v) && v == 1
+        assert log.try_recv() is .Ok(w) && w == 3
+        assert s.available() == 1
+        std.sync.Channel.release(move log)
+        s.release()
+    }
+}
+
+test "semaphore: a wait in a scope that is already cancelled takes nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let s = Semaphore.new(3)
+        let seen = Atomic.new<u64>(0)
+        let _ = try {
+            with_timeout(std.time.millis(10)) {
+                let _ = try std.tasks.sleep(std.time.millis(5_000))
+                seen.store(sem_visit(s, 1), std.sync.Ordering.SeqCst)
+            }
+        }
+        assert seen.load(std.sync.Ordering.SeqCst) == 3
+        assert s.available() == 3
+        s.release()
+    }
+}
+
+test "semaphore: close fails everyone in line and everyone later with Closed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let s = Semaphore.new(3)
+        let held = sem_now(s, 1)
+        scope {
+            let a = fork { sem_visit(s, 3) }
+            assert in_line(s, 1)
+            let b = fork { sem_visit(s, 1) }
+            assert in_line(s, 2)
+            assert s.available() == 0
+            s.close()
+            assert a.join_ok() == 2
+            assert b.join_ok() == 2
+        }
+        // The two permits the head had been handed are back, and a permit taken before still returns.
+        assert s.available() == 2
+        assert sem_try(s, 1) == 2 && sem_try(s, 0) == 2
+        assert sem_visit(s, 1) == 2
+        s.close()
+        held.release()
+        s.add(1)
+        assert s.available() == 4
+        assert sem_visit(s, 1) == 2
+        s.release()
+    }
+}
+
+test "semaphore: close wins over permits that were handed over but not picked up" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let s = Semaphore.new(0)
+        let sel = Select.new()
+        let arm = sel.signal()
+        // The steps of a waiter one by one, so that the close falls between the hand-over and the wake.
+        if sel.signal_of(arm) is .Some(sig) {
+            let t = Shared.with_mutex(s.st) { mut l => sem_join(mut l, 2, sig.share()) }
+            s.add(2)
+            assert Shared.with_mutex(s.st) { mut l => sem_turn(l, t) } is SemTurn.Served
+            s.close()
+            assert Shared.with_mutex(s.st) { mut l => sem_pick_up(mut l, t, 2) } is SemTurn.Closed
+            std.sync.InboxSignal.release(move sig)
+        }
+        assert s.available() == 2
+        sel.close()
+        s.release()
+    }
+}
+
+test "semaphore: a waiter cancelled between the hand-over and the wake gives everything back once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let s = Semaphore.new(0)
+        let sel = Select.new()
+        let arm = sel.signal()
+        if sel.signal_of(arm) is .Some(sig) {
+            let first = Shared.with_mutex(s.st) { mut l => sem_join(mut l, 2, sig.share()) }
+            let second = Shared.with_mutex(s.st) { mut l => sem_join(mut l, 1, sig.share()) }
+            s.add(2)
+            assert sem_line(s) == 1
+            // One of the first one's two permits serves the second, the other is free.
+            sem_leave(s, first, 2)
+            assert Shared.with_mutex(s.st) { mut l => sem_turn(l, second) } is SemTurn.Served
+            assert s.available() == 1
+            // With a close in between as well.
+            s.close()
+            sem_leave(s, second, 1)
+            assert s.available() == 2
+            std.sync.InboxSignal.release(move sig)
+        }
+        sel.close()
+        s.release()
+    }
+}
+
+test "semaphore: add wakes as many waiters as it can serve" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let s = Semaphore.new(0)
+        let got = Atomic.new<u64>(0)
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for i in 0..5 {
+                let t = fork { sem_use_up(s, 2, got) }
+                tasks.push_linear(move t)
+                assert in_line(s, i + 1)
+            }
+            // Two are served; the fifth permit is the third one's first part.
+            s.add(5)
+            assert sem_line(s) == 3 && s.available() == 0
+            assert sem_reads(got, 2)
+            s.add(1)
+            assert sem_line(s) == 2
+            assert sem_reads(got, 3)
+            s.add(7)
+            for t in move tasks { t.join_ok() }
+        }
+        assert got.load(std.sync.Ordering.SeqCst) == 5
+        assert s.available() == 3
+        s.release()
+    }
+}
+
+test "semaphore: permits move to another task and return from there" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let s = Semaphore.new(3)
+        let other = s.share()
+        let hand = std.sync.Channel.new<Permit>(1)
+        scope {
+            let t = fork { hand.with_receiver { rx => sem_receive(rx) } }
+            sem_hand_over(hand, sem_now(s, 2))
+            assert t.join_ok() == 2
+        }
+        assert other.available() == 3
+        s.release()
+        other.release()
+        std.sync.Channel.into_vec(move hand).drain_with { move p => p.release() }
+    }
+}
+
+test "semaphore: forgotten permits are gone, from a permit and from the free count" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let s = Semaphore.new(10)
+        sem_now(s, 2).forget()
+        assert s.available() == 8
+        assert s.forget(3) == 3 && s.available() == 5
+        let held = sem_now(s, 1)
+        // Only what is free can be taken away.
+        assert s.forget(9) == 4 && s.available() == 0
+        assert s.forget(1) == 0
+        held.release()
+        assert s.available() == 1 && !s.is_closed()
+        s.close()
+        assert s.is_closed() && s.forget(5) == 1 && s.available() == 0
+        s.release()
+    }
+}
+
+test "semaphore: permits split and merge without changing the total" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let s = Semaphore.new(5)
+        let a = sem_now(s, 3)
+        let b = a.split(1) ?? sem_now(s, 0)
+        assert a.count() == 2 && b.count() == 1 && s.available() == 2
+        let refused = if a.split(3) is .Some(p) { p.release(); false } else { true }
+        assert refused && a.count() == 2
+        b.merge(sem_now(s, 2))
+        assert b.count() == 3 && s.available() == 0
+        a.release()
+        assert s.available() == 2
+        b.release()
+        assert s.available() == 5
+        s.release()
+    }
+}
+
+test "semaphore: only permits of one semaphore count as such" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let s = Semaphore.new(1)
+        let handle = s.share()
+        let t = Semaphore.new(1)
+        assert sem_same(s.st, handle.st)
+        assert !sem_same(s.st, t.st) && !sem_same(t.st, s.st)
+        handle.release()
+        t.release()
+        s.release()
+    }
+}
+
+test "semaphore: a permit outlives every handle" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let s = Semaphore.new(2)
+        let p = sem_now(s, 2)
+        s.release()
+        assert p.count() == 2
+        p.release()
+    }
+}
+
+test "semaphore: an arm fires when permits come back" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let s = Semaphore.new(2)
+        let held = sem_now(s, 2)
+        let sel = Select.new()
+        let one = s.arm(1, mut sel)
+        let two = s.arm(2, mut sel)
+        assert poll_arm(mut sel) == 99
+        s.add(1)
+        // One permit is enough for the first arm only.
+        assert next_arm(mut sel) == one.index()
+        // The permit is still there, so the arm is ready again.
+        assert poll_arm(mut sel) == one.index()
+        sel.enable(one, false)
+        assert poll_arm(mut sel) == 99
+        scope {
+            let t = fork {
+                let _ = try std.tasks.sleep(std.time.millis(5))
+                s.add(1)
+            }
+            assert next_arm(mut sel) == two.index()
+            t.join_ok()
+            sel.enable(one, true)
+            assert next_arm(mut sel) == one.index()
+        }
+        sel.close()
+        held.release()
+        s.release()
+    }
+}
+
+test "semaphore: an arm that takes one permit per turn gets them all" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let s = Semaphore.new(0)
+        let sel = Select.new()
+        let _ = s.arm(1, mut sel)
+        s.add(5)
+        let taken: u64 = 0
+        while poll_arm(mut sel) == 0 {
+            let p = sem_now(s, 1)
+            taken += p.count()
+            p.forget()
+        }
+        assert taken == 5 && s.available() == 0
+        sel.close()
+        s.release()
+    }
+}
+
+test "semaphore: an arm fires at once if permits are free, and on a close" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let s = Semaphore.new(1)
+        let sel = Select.new()
+        let a = sel.signal()
+        s.attach(1, sel, a)
+        assert next_arm(mut sel) == a.index()
+        let b = s.arm(9, mut sel)
+        assert poll_arm(mut sel) == a.index()
+        sel.enable(a, false)
+        assert poll_arm(mut sel) == 99
+        s.close()
+        sel.enable(a, true)
+        assert next_arm(mut sel) == a.index()
+        sel.enable(a, false)
+        assert next_arm(mut sel) == b.index()
+        sel.enable(b, false)
+        let c = s.arm(9, mut sel)
+        assert next_arm(mut sel) == c.index()
+        sel.close()
+        s.release()
+    }
+}
+
+test "semaphore: a waiter in line goes before an arm" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let s = Semaphore.new(0)
+        let got = Atomic.new<u64>(0)
+        let sel = Select.new()
+        let _ = s.arm(1, mut sel)
+        scope {
+            let t = fork { sem_use_up(s, 2, got) }
+            assert in_line(s, 1)
+            s.add(2)
+            t.join_ok()
+        }
+        assert got.load(std.sync.Ordering.SeqCst) == 1
+        assert poll_arm(mut sel) == 99
+        sel.close()
+        s.release()
+    }
+}
+
+test "semaphore: arms of closed selects and places of past waiters do not pile up" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let s = Semaphore.new(0)
+        for _ in 0..1000 {
+            let sel = Select.new()
+            let _ = s.arm(1, mut sel)
+            sel.close()
+        }
+        assert sem_watching(s) <= 16
+        for _ in 0..20 { assert sem_gives_up(s, 1, 1) }
+        assert sem_places(s) <= 1 && sem_line(s) == 0
+        s.release()
+    }
+}
+
+test "semaphore: under load no permit is lost, made up or held by too many" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let s = Semaphore.new(5)
+        let held = Atomic.new<u64>(0)
+        let over = Atomic.new<u64>(0)
+        let cut = Atomic.new<u64>(0)
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for id in 0..64 {
+                let t = fork { sem_worker(s, id, held, over, cut) }
+                tasks.push_linear(move t)
+            }
+            for t in move tasks { t.join_ok() }
+        }
+        assert over.load(std.sync.Ordering.SeqCst) == 0
+        assert held.load(std.sync.Ordering.SeqCst) == 0
+        // Without waits that were cut short this test would prove nothing about them.
+        assert cut.load(std.sync.Ordering.SeqCst) > 0
+        assert sem_line(s) == 0 && s.available() == 5
+        s.release()
+    }
+}
+
+test "semaphore: a permit in a trap guard comes back when its task traps" {
+    if !std.tasks.isolates() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let s = Semaphore.new(2)
+        // Six members for two permits: had one been lost, the last members would wait for ever.
+        let trapped = lock_isolated(6, { k => {
+            let p = s.acquire(1) catch { Closed { .. } => return, std.tasks.Cancelled { .. } => return }
+            let kept = std.tasks.trap_guard_of<Permit>(Permit.release, move p)
+            defer Permit.release(kept.release())
+            if k != 5 { let _ = lock_bad(7) }
+        } })
+        assert trapped == 5
+        assert s.available() == 2 && !s.is_closed()
+        s.release()
+    }
+}

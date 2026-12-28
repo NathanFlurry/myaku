@@ -1,0 +1,296 @@
+/// What a thread that opened scopes leaves behind when it ends, and that others may go on looking at its scheduler.
+namespace std.rt
+
+priv fn ended_fds() -> u64 needs { std.sys.Fs } { (std.sys.Fs.list("/proc/self/fd") catch { _ => return 0 }).len() }
+
+/// What the schedulers have mapped ahead for stacks and not cut yet, in KiB.
+@overflow(wrap)
+priv fn ended_uncut() -> u64 {
+    loop (s: u64 = fiber_sched_head(), n: u64 = 0) {
+        if s == 0 { break n / 1024 }
+        for class in 0..FIBER_CLASSES { n += fb_get(s, FS_UNCUT + class * 16 + 8) - fb_get(s, FS_UNCUT + class * 16) }
+        continue(fb_get(s, FS_NEXT), n)
+    }
+}
+
+/// The address space of the process in KiB, without the stacks of cheap tasks, and how many of those are mapped. Apart,
+/// as the workers keep more or fewer unused stacks from one moment to the next, up to a sixth of the whole.
+@overflow(wrap)
+priv fn ended_mapped() -> (u64, u64) needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("/proc/self/status") catch { _ => return (0, 0) }
+    for line in text.lines() {
+        if line.starts_with("VmSize:") {
+            let stacks = 0u64
+            let g = fiber_shared()
+            for class in 0..FIBER_CLASSES { stacks += rt_atomic_load_u64(g, FG_MAPPED_BY + class * 8) * (fiber_class_bytes(class) + FIBER_GUARD) }
+            return ((std.num.parse_u64(line.split(":")[1].split("kB")[0].trim()) ?? 0) - stacks / 1024 - ended_uncut(), fiber_stacks_mapped())
+        }
+    }
+    (0, 0)
+}
+
+priv fn ended_add(n: std.sync.Atomic<u64>, by: u64) { let _ = n.fetch_add(by, std.sync.Ordering.SeqCst) }
+
+priv fn ended_join(move ts: Vec<std.tasks.Task<(), std.tasks.NoError>>) needs { std.tasks.Tasks } { ts.drain_with { move t => t.join_ok() } }
+
+/// One end of a pair of sockets, which it closes: `rounds` bytes there and back.
+priv fn ended_side(raw: i32, first: bool, rounds: u64, heard: std.sync.Atomic<u64>) needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let out = std.bytes.Bytes.new()
+    out.push_str("x")
+    let b = std.bytes.Bytes.new()
+    for _ in 0..rounds {
+        if first { std.sys.Net.send(fd, out) catch { _ => () } }
+        b.clear()
+        ended_add(heard, std.sys.Net.recv_upto(fd, mut b, 1) catch { _ => 0 })
+        if !first { std.sys.Net.send(fd, out) catch { _ => () } }
+    }
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Two tasks that talk over a pair of sockets, in a scope of this thread's own.
+priv fn ended_talk(rounds: u64, heard: std.sync.Atomic<u64>) fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let (a, b) = std.sys.Unix.pair()?
+        let (ra, rb) = (std.os.into_raw(move a), std.os.into_raw(move b))
+        provide { std.tasks.Tasks = std.tasks.FiberTasks } {
+            scope {
+                let x = fork { ended_side(ra, true, rounds, heard) }
+                let y = fork { ended_side(rb, false, rounds, heard) }
+                x.join_ok()
+                y.join_ok()
+            }
+        }
+    }
+}
+
+/// A thread of its own, as C makes them, whose job needs nothing of the caller's stack: `ENDED_TALK` or `ENDED_CHURN`.
+@target(os = "linux")
+priv shareable extern service EndedSys {
+    fn mallopt(what: i32, value: i32) -> i32 = "mallopt";
+    @c_symbol("blood_rt_ended_test_thread") fn entry() -> std.ffi.CFn<u64>;
+}
+
+priv const ENDED_TALK: u64 = 1;
+priv const ENDED_CHURN: u64 = 2;
+
+/// `at`: the job, the count of what was done, and the count of the threads that are done.
+@c_fn("blood_rt_ended_test_thread")
+pub fn ended_entry(at: u64) -> u64 {
+    if at == 0 { return 0 }
+    provide { ThreadSys } {
+        ThreadSys.thread_init()
+        // Nobody joins it, and its own stack is to go with it.
+        let _ = ThreadSys.detach(thread_ptr(ThreadSys.self_id()))
+    }
+    let done = std.sync.Atomic.new(0u64)
+    if rt_load_u64(at, 0) == ENDED_TALK { ended_talk(5, done) catch { _ => () } } else {
+        provide { std.tasks.Tasks = std.tasks.FiberTasks } { ended_churn(5, done) }
+    }
+    let _ = std.rt.atomic_fetch_add_at<u64>(at + 8, small_get(done), std.sync.Ordering.SeqCst)
+    let _ = std.rt.atomic_fetch_add_at<u64>(at + 16, 1, std.sync.Ordering.SeqCst)
+    0
+}
+
+/// `n` threads at once that each do `job` and end; answers what they did in all.
+priv fn ended_threads(n: u64, job: u64) -> u64 {
+    let at = rt_alloc_host(24)
+    rt_store_u64(at, 0, job)
+    rt_store_u64(at, 8, 0)
+    rt_store_u64(at, 16, 0)
+    let attr_a = rt_alloc(THREAD_ATTR_BYTES)
+    let attr = thread_ptr(attr_a)
+    assert at != 0 && attr_a != 0 && provide { ThreadAttrSys } { ThreadAttrSys.init(attr) } == 0
+    // Small, as the C library keeps the stacks of threads that ended, up to 40 MiB: here at most 20, 2.5 MiB.
+    assert provide { ThreadAttrSys } { ThreadAttrSys.stack(attr, 131_072) } == 0
+    for _ in 0..n { assert pool_posix_create_and_commit(attr_a, provide { EndedSys } { EndedSys.entry() }.raw(), at, 0, 0, 0) }
+    provide { ThreadAttrSys } { ThreadAttrSys.destroy(attr) }
+    rt_free(attr_a)
+    while std.rt.atomic_load_at<u64>(at + 16, std.sync.Ordering.SeqCst) != n { small_nap(1) }
+    let done = rt_load_u64(at, 8)
+    rt_free_host(at)
+    done
+}
+
+test "1,000 threads that open a scope, use a socket and end leave no descriptor and no memory behind" {
+    if !fiber_supported() { return }
+    provide { std.sys.Host, std.os.Libc } {
+        // M_ARENA_MAX: glibc reserves 64 MiB for a new arena whenever two threads allocate at one moment, which would hide
+        // what this counts.
+        let _ = provide { EndedSys } { EndedSys.mallopt(-8, 2) }
+        // The workers, the set and the C library's own store of thread stacks are there after these.
+        for _ in 0..5u64 { assert ended_threads(20, ENDED_TALK) == 200 }
+        small_nap(200)
+        let fds = ended_fds()
+        let (mapped, stacks) = ended_mapped()
+        let scheds = ended_schedulers()
+        for _ in 0..50u64 { assert ended_threads(20, ENDED_TALK) == 200 }
+        // A thread is still ending when its job is done, so this waits up to 10 s. Each thread had two tasks: less than a stack for every
+        // fourth thread means that they gave theirs back, whatever the workers keep.
+        let (fds_after, mapped_after, stacks_after) = loop (tries: u64 = 0) {
+            let f = ended_fds()
+            let (m, k) = ended_mapped()
+            if tries == 1_000 || (f <= fds + 2 && m <= mapped + mapped / 20 && k < stacks + 250) { break (f, m, k) }
+            small_nap(10)
+            continue(tries + 1)
+        }
+        let scheds_after = ended_schedulers()
+        // How much, for the report of a failure.
+        let _ = try std.os.eprint("threads that ended: descriptors ${fds} then ${fds_after}, KiB mapped ${mapped} then ${mapped_after}, stacks ${stacks} then ${stacks_after}, schedulers ${scheds} then ${scheds_after}\n")
+        assert fds != 0 && fds_after <= fds + 2
+        assert mapped != 0 && mapped_after <= mapped + mapped / 20
+        assert stacks_after < stacks + 250
+        // As many as threads ran at once, and those of one round may still be ending when the next begins.
+        assert scheds_after <= scheds + 60
+    }
+}
+
+priv fn ended_schedulers() -> u64 {
+    loop (s: u64 = fiber_sched_head(), n: u64 = 0) {
+        if s == 0 { break n }
+        continue(fb_get(s, FS_NEXT), n + 1)
+    }
+}
+
+/// `rounds` scopes of four tasks that sleep a little or give way.
+priv fn ended_churn(rounds: u64, done: std.sync.Atomic<u64>) needs { std.tasks.Tasks } {
+    for _ in 0..rounds {
+        scope {
+            let ts: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+            for i in 0..4u64 {
+                ts.push_linear(fork {
+                    if i == 0 { small_sleep(20_000) } else { fiber_yield_now() }
+                    ended_add(done, 1)
+                })
+            }
+            ended_join(move ts)
+        }
+    }
+}
+
+test "a thread that opens its first scope takes over the scheduler of one that ended" {
+    if !fiber_supported() { return }
+    let at = std.sync.Atomic.new(0u64)
+    let done = std.sync.Atomic.new(0u64)
+    let seen: Vec<u64> = []
+    let before = ended_schedulers()
+    for _ in 0..30u64 {
+        small_beside(|| -> () {
+            provide { std.tasks.Tasks = std.tasks.FiberTasks } { ended_churn(1, done) }
+            at.store(fiber_sched_addr(), std.sync.Ordering.SeqCst)
+        }, || -> () {})
+        let s = small_get(at)
+        assert s != 0
+        // Stripped once its thread has ended, or in use by the next one.
+        for _ in 0..1_000 { if rt_atomic_load_u64(s, FS_IDLE_TASK) == 0 { break }; small_nap(5) }
+        assert rt_atomic_load_u64(s, FS_IDLE_TASK) == 0
+        if !seen.contains(s) { seen.push(s) }
+    }
+    assert small_get(done) == 120
+    assert seen.len() < 30
+    assert ended_schedulers() < before + 30
+}
+
+test "a thread that ends leaves no task on the list of its scheduler, though it woke another thread's task many times" {
+    if !fiber_supported() { return }
+    let gates: Vec<std.sync.Latch> = [std.sync.Latch.new(1) for _ in 0..200u64]
+    let here = std.sync.Atomic.new(0u64)
+    let seen = std.sync.Atomic.new(0u64)
+    let done = std.sync.Atomic.new(0u64)
+    let there = std.sync.Atomic.new(0u64)
+    let over = std.sync.Atomic.new(0u64)
+    provide { std.tasks.Tasks = std.tasks.FiberTasks } {
+        scope {
+            let t = fork {
+                for i in 0..gates.len() {
+                    gates[i].wait()
+                    if fiber_sched_here() == small_get(here) { ended_add(there, 1) }
+                    seen.store(i + 1, std.sync.Ordering.SeqCst)
+                }
+            }
+            small_beside(|| -> () {
+                provide { std.tasks.Tasks = std.tasks.FiberTasks } {
+                    scope {
+                        here.store(fiber_sched_here(), std.sync.Ordering.SeqCst)
+                        // Under it: tasks of its own that wait, one of them until the last wake.
+                        let own = fork { while small_get(seen) < gates.len() - 1 { small_sleep(100_000) } }
+                        for i in 0..gates.len() - 1 {
+                            // A woken task mostly runs next where it was woken.
+                            gates[i].count_down()
+                            while small_get(seen) <= i { small_sleep(20_000) }
+                        }
+                        ended_churn(5, done)
+                        own.join_ok()
+                    }
+                }
+                over.store(1, std.sync.Ordering.SeqCst)
+            }, || -> () { while small_get(over) == 0 { small_sleep(1_000_000) } })
+            let s = small_get(here)
+            // Stripped once its thread has ended.
+            for _ in 0..1_000 { if rt_atomic_load_u64(s, FS_IDLE_TASK) == 0 { break }; small_nap(5) }
+            let (left, _) = small_ran_list(s)
+            gates[gates.len() - 1].count_down()
+            t.join_ok()
+            assert rt_atomic_load_u64(s, FS_IDLE_TASK) == 0
+            // So the next thread may count the looks at waiting tasks from 1 again ([[fiber_spare_take]]).
+            assert left == 0
+            assert small_get(there) == 0
+        }
+    }
+    assert small_get(done) == 20
+}
+
+test "a thread is done with its own scope while the tasks of another thread's go on" {
+    if !fiber_supported() { return }
+    let go = std.sync.Atomic.new(0u64)
+    let took = std.sync.Atomic.new(0u64)
+    provide { std.tasks.Tasks = std.tasks.FiberTasks } {
+        scope {
+            let ts: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+            for i in 0..200u64 {
+                ts.push_linear(fork { while small_get(go) == 0 { if i % 2 == 0 { small_sleep(1_000_000) } else { fiber_yield_now() } } })
+            }
+            small_beside(|| -> () {
+                let from = small_now()
+                let done = std.sync.Atomic.new(0u64)
+                provide { std.tasks.Tasks = std.tasks.FiberTasks } { ended_churn(20, done) }
+                took.store(small_ms_since(from) + 1, std.sync.Ordering.SeqCst)
+            }, || -> () { for _ in 0..20_000 { if small_get(took) != 0 { break }; small_sleep(1_000_000) } })
+            go.store(1, std.sync.Ordering.SeqCst)
+            ended_join(move ts)
+        }
+    }
+    assert small_get(took) != 0 && small_get(took) < 5_000
+}
+
+test "threads come and go beside schedulers that search, sort stacks and walk the list of schedulers" {
+    if !fiber_supported() { return }
+    let done = std.sync.Atomic.new(0u64)
+    let over = std.sync.Atomic.new(0u64)
+    // The work on unused stacks comes due every 0.2 ms, so many threads end just as another one finds theirs due.
+    fiber_stack_times(200_000, 400_000)
+    small_beside(|| -> () {
+        while small_get(over) == 0 {
+            let _ = fiber_timers_left()
+            let _ = fiber_count(FS_HERE)
+            loop (s: u64 = fiber_stats_first()) {
+                if s == 0 { break }
+                let _ = fiber_stats_read(s)
+                continue(fiber_stats_next(s))
+            }
+        }
+    }, || -> () {
+        provide { std.tasks.Tasks = std.tasks.FiberTasks } {
+            scope {
+                let ts: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+                for _ in 0..8u64 { ts.push_linear(fork { ended_churn(300, done) }) }
+                for _ in 0..30u64 { ended_add(done, ended_threads(10, ENDED_CHURN)) }
+                ended_join(move ts)
+            }
+        }
+        over.store(1, std.sync.Ordering.SeqCst)
+    })
+    fiber_stack_times(0, 0)
+    provide { std.os.Libc } { let _ = try std.os.eprint("threads that ended had to wait ${fiber_ends_waited()} times\n") }
+    assert small_get(done) == 8 * 300 * 4 + 300 * 5 * 4
+}

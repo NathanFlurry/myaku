@@ -1,0 +1,100 @@
+/// Holds the rows of the table against the sources of the library, and prints the rows and the refusals.
+namespace myaku_tokio_tests.matrix
+
+priv fn list_rows() -> Vec<str> {
+    let rows = queue_rows()
+    for more in [state_rows(), lock_rows(), flow_rows(), block_rows(), select_rows(), task_rows(), stream_rows(), socket_rows()] { for n in more { rows.push(n.clone()) } }
+    rows
+}
+/// Public functions that look like waits by their text and are none.
+priv fn list_no_waits() -> Vec<str> {
+    let out: Vec<str> = []
+    // They run a block of the caller's in place or in tasks, and what waits is the block.
+    for n in ["myaku.Loader.run", "myaku.task.Keyed.run", "myaku.task.WorkSet.run", "myaku.testkit.paused", "myaku.RwLock.get_read"] { out.push(n.clone()) }
+    // Other forms of `time.deadline`, which has a row. They differ in when a value of the block counts.
+    for n in ["myaku.time.deadline_strict", "myaku.time.deadline_work_first"] { out.push(n.clone()) }
+    // They change a select or a line of waiters, and answer at once.
+    for n in ["myaku.Notify.detach", "myaku.Select.close", "myaku.Select.io", "myaku.Select.remove", "myaku.Select.set_interest", "myaku.Select.set_socket"] { out.push(n.clone()) }
+    // They run the other tasks of a test until none can, whatever the scope around the test says.
+    for n in ["myaku.testkit.advance", "myaku.testkit.run_until_idle", "myaku.testkit.test_mode"] { out.push(n.clone()) }
+    out
+}
+
+/// Uses the task layer or the poller, can be cancelled, runs a block of the caller's in place, or calls a wait of std
+/// that needs no effect.
+priv fn list_shows_wait(text: str) -> bool {
+    for sign in ["std.sys.Poll", "std.tasks.Tasks", "std.tasks.Cancelled", "f: || -> ", ".wait(", ".acquire(", ".fiber_yield(", ".run_until_idle(", ".clock_advance("] { if text.contains(sign) { return true } }
+    false
+}
+/// The public functions of one source whose signature or body shows a wait.
+priv fn list_waits_of(source: str, mut out: Vec<str>) {
+    let space = ""
+    let name = ""
+    let text = ""
+    for line in source.lines() {
+        let code = line.split("//")[0]
+        if code.starts_with("namespace ") { space = code.split(" ")[1].trim() }
+        let head = code.split("(")[0].trim()
+        let starts = if head.starts_with("@") { code.contains("pub fn ") || code.contains("priv fn ") } else { head.starts_with("pub ") && head.contains(" fn ") || head.starts_with("pub fn ") || head.starts_with("priv fn ") || head.starts_with("fn ") }
+        if !starts { text.push(code); text.push(" "); continue }
+        if !name.is_empty() && list_shows_wait(text) { out.push(name.clone()) }
+        let own = code.split("fn ")[1].split("(")[0]
+        name = if code.contains("pub ") { "$space.${own.split("<")[0]}" } else { "" }
+        // Without the name, which may be that of a wait.
+        text = code.replace("fn $own(", "(")
+    }
+    if !name.is_empty() && list_shows_wait(text) { out.push(name.clone()) }
+}
+
+test "matrix: every public wait of the library has a row" {
+    provide { std.sys.Host } {
+        let rows = list_rows()
+        let none = list_no_waits()
+        let there: Vec<str> = []
+        for f in std.sys.Fs.list("myaku")? {
+            if f.name.ends_with(".blood") && !f.name.ends_with("_tests.blood") { list_waits_of(std.sys.Fs.read_text("myaku/${f.name}")?, mut there) }
+        }
+        let wrong: u64 = 0
+        for n in there { if rows.contains(n) == none.contains(n) { std.sys.Stdio.eprintln("no row for $n, or two"); wrong += 1 } }
+        for n in rows { if !there.contains(n) { std.sys.Stdio.eprintln("a row, but no wait: $n"); wrong += 1 } }
+        for n in none { if !there.contains(n) { std.sys.Stdio.eprintln("listed, but not there: $n"); wrong += 1 } }
+        for n in rows {
+            std.sys.Stdio.eprintln("row $n")
+            for rule in 1u64..=5 { if refused(n, rule) is .Some(why) { std.sys.Stdio.eprintln("refused $n $rule $why") } }
+        }
+        assert wrong == 0
+        assert there.len() == rows.len() + none.len()
+    }
+}
+
+/// Never inlined: compiled code may keep what it knows about its thread, and a task may be on another one by then.
+@inline(never)
+priv fn list_thread() -> u64 { std.perf.thread_id() }
+/// Sleeps 200 times and counts how often it went on at another scheduler.
+priv fn list_moves(moved: std.sync.Atomic<u64>) needs { std.tasks.Tasks } {
+    let last = list_thread()
+    for _ in 0u64..200 {
+        let _ = try std.tasks.sleep(std.time.nanos(20_000))
+        let now = list_thread()
+        if now != last { let _ = moved.fetch_add(1, std.sync.Ordering.SeqCst) }
+        last = now
+    }
+}
+// Without it, a run that asks for moves and gets none would pass too. It does get none while schedulers take tasks from
+// each other: the one that wakes a task then takes it back at once.
+test "matrix: tasks change their scheduler in the runs that ask for it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let asked = std.sys.Env.var("MYAKU_MATRIX") == .Some("cores") && std.sys.Env.var("BLOOD_FIBER_MIGRATE") == .Some("1")
+        let several = std.sys.Env.var("BLOOD_FIBER_WORKERS") != .Some("1")
+        let moved = std.sync.Atomic.new<u64>(0)
+        scope {
+            let a = fork { list_moves(moved) }
+            let b = fork { list_moves(moved) }
+            a.join_ok()
+            b.join_ok()
+        }
+        let n = std.sync.Atomic.into_inner<u64>(move moved)
+        std.sys.Stdio.eprintln("moves $n of 400 waits")
+        assert !asked || !several || n >= 200
+    }
+}

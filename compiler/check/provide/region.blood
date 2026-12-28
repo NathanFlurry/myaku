@@ -14,7 +14,7 @@ priv fn region_fields(env: Env, mut s: State, fields: Vec<blood.SigField>, sig: 
 priv fn region_nominal(env: Env, mut s: State, t: blood.TyId, slot: blood.SlotPath, at: blood.Site, trail: Vec<blood.TyId>) -> bool fails { blood.Unsupported } {
     let repeat: bool = for seen in trail { if same(env, s.b.g.types, seen, t, at)? { break true } } else { false }
     if repeat { true } else {
-        if trail.len() >= 64 { fail missing(at, blood.Construct.Region) }
+        if trail.len() >= 64 { fail over_type_limit(env, at, blood.BudgetLimit.TypeWalk, slot)? }
         let next = trail.clone()
         next.push(t)
         let sub = nominal_subst(env, s, t, at)?
@@ -24,7 +24,7 @@ priv fn region_nominal(env: Env, mut s: State, t: blood.TyId, slot: blood.SlotPa
 
 priv fn region_nominal_sig(env: Env, mut s: State, sig: blood.Sig, slot: blood.SlotPath, sub: Subst, at: blood.Site, next: Vec<blood.TyId>) -> bool fails { blood.Unsupported } {
     if env.sigs.shells.len() != 0 && slot.slots.len() != 0 && env.sigs.shell(row_of(env, slot, at)?) is .Some(facts) {
-        if next.len() + facts.height().to_u64() > 64 { fail missing(at, blood.Construct.Region) }
+        if next.len() + facts.height().to_u64() > 64 { fail over_type_limit(env, at, blood.BudgetLimit.TypeWalk, slot)? }
         return !facts.has(blood.SHELL_HAS_REGION_SLICE) && !facts.has(blood.SHELL_HOLDS_REF | blood.SHELL_LINEAR)
     }
     match sig.node {

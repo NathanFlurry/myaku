@@ -1,0 +1,62 @@
+/// Translated from tests/fs_uring_read.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 4 tests: 4 translated, 0 dropped. A runtime that is shut down
+/// is a scope that is cancelled while its tasks call; it has to end soon. The head of `fs_helpers_tests.blood` says what
+/// stands for Tokio's calls.
+namespace myaku_tokio_tests
+
+test "fs_uring_read: shutdown_runtime_while_performing_io_uring_ops" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = files_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("f")?
+        scope {
+            files_put(path, Vec.filled<u8>(1023, 20u8))?
+            let t0 = std.sys.Clock.now()
+            assert files_cut(.Read, path, 100) >= 100
+            assert std.sys.Clock.now() - t0 < 5_000_000_000
+        }
+    }
+}
+
+test "fs_uring_read: read_many_files" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = files_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("f")?
+        scope {
+            files_make(dir.path(), 512)?
+            assert files_many(.Read, dir.path()) == 10_000
+        }
+    }
+}
+
+test "fs_uring_read: read_small_large_files" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = files_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("f")?
+        scope {
+            for n in [5000u64, 20] {
+                let data = files_pattern(n)
+                files_put(path, data)?
+                assert files_hold(path, data)
+            }
+        }
+    }
+}
+
+test "fs_uring_read: cancel_op_future" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = files_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("f")?
+        scope {
+            files_put(path, Vec.filled<u8>(1023, 20u8))?
+            let t0 = std.sys.Clock.now()
+            assert files_cut(.Read, path, 1) >= 1
+            assert std.sys.Clock.now() - t0 < 5_000_000_000
+            assert files_do(.Read, path)
+        }
+    }
+}

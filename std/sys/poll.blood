@@ -291,6 +291,8 @@ priv const WAKE_OFF_CLOSE_WAIT: u64 = 40u64;
 priv const WAKE_OFF_FLAGS: u64 = 44u64;
 priv const WAKE_OFF_WIN_READ: u64 = 48u64;
 priv const WAKE_OFF_WIN_WRITE: u64 = 56u64;
+/// The task a `WAKE_KIND_TASK` cell wakes (Windows' word otherwise). (fork:fiber)
+priv const WAKE_OFF_TASK: u64 = WAKE_OFF_WIN_READ;
 
 priv const WAKE_FLAG_CANCEL: u32 = 1u32;
 priv const WAKE_FLAG_INTERNAL: u32 = 2u32;
@@ -307,6 +309,8 @@ priv const WAKE_KIND_MOCK: u32 = 0u32;
 priv const WAKE_KIND_EVENTFD: u32 = 1u32;
 priv const WAKE_KIND_KQUEUE: u32 = 2u32;
 priv const WAKE_KIND_WINSOCK: u32 = 3u32;
+/// A queue without a kernel queue: `std/sys/poll/task_queue.blood`. (fork:fiber)
+priv const WAKE_KIND_TASK: u32 = 4u32;
 
 /// `Kevent64.ident` for the internal Darwin `EVFILT_USER` wake knote (`EVFILT_USER` has its own
 /// ident namespace separate from `EVFILT_READ` / `EVFILT_WRITE` descriptors).
@@ -559,6 +563,7 @@ pub fn std.sys.Poller.waker(mut p: std.sys.Poller, token: std.sys.Token) -> std.
     if p.fd == std.sys.CLOSED_QUEUE {
         fail std.sys.io(std.sys.IoKind.Invalid, "closed poller")
     };
+    if p.fd == TASK_QUEUE { task_queue_promote(mut p)? }; // fork:fiber
     if p.wake_cell != 0u64 {
         if wake_cell_internal(p.wake_cell) {
             wake_adopt(mut p, token)
@@ -583,7 +588,7 @@ pub fn std.sys.Poller.was_interrupted(p: std.sys.Poller) -> bool {
 /// [[std.sys.Poll.Test]] / [[std.sys.test_poller]] handles and for any queue after
 /// [[std.sys.Poll.close]].
 pub fn std.sys.Poller.is_system(p: std.sys.Poller) -> bool {
-    p.fd >= 0
+    p.fd >= 0 || p.fd == TASK_QUEUE // fork:fiber
 }
 
 /// Opens `p`'s wake channel under `token` and stores its cell in `p.wake_cell`, answering the cell
@@ -591,6 +596,8 @@ pub fn std.sys.Poller.is_system(p: std.sys.Poller) -> bool {
 priv fn wake_attach(mut p: std.sys.Poller, token: std.sys.Token) -> u64 fails { std.sys.IoError } {
     let cell: u64 = if p.fd == std.sys.MOCK_QUEUE {
         wake_cell_new(WAKE_KIND_MOCK, -1, token.raw)
+    } else if p.fd == TASK_QUEUE { // fork:fiber
+        wake_cell_new(WAKE_KIND_TASK, -1, token.raw)
     } else if std.os.linux() {
         let efd: i32 = linux_open_eventfd(p.fd, p.shape, std.sys.WAKE_CHANNEL_TOKEN)?;
         wake_cell_new(WAKE_KIND_EVENTFD, efd, token.raw)
@@ -663,6 +670,8 @@ priv fn wake_trigger(cell: u64, kind: u32) {
         if std.os.target() is .Windows {
             win_waker_trigger(wake_cell_win_write_sock(cell));
         }
+    } else if kind == WAKE_KIND_TASK { // fork:fiber
+        std.rt.fiber_poll_wake(std.rt.atomic_load_at<u64>(cell + WAKE_OFF_TASK, std.sync.Ordering.Acquire));
     };
 }
 
@@ -723,19 +732,24 @@ pub layer std.sys.Poll.Live: std.sys.Poll {
     fn open() -> std.sys.Poller fails { std.sys.IoError } {
         if std.os.target() is .Windows {
             win_poll_open()?
+        } else if task_queue_here() { // fork:fiber
+            poller_of(TASK_QUEUE)
         } else {
             poller_of(poll_open_raw()?)
         }
     }
     fn register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        if p.fd == TASK_QUEUE && task_queue_register(mut p, fd, token, interest)? { return }; // fork:fiber
         if p.fd < 0 { fail std.sys.io(std.sys.IoKind.Invalid, "test poller") };
         system_register(mut p, fd, token, interest)?
     }
     fn modify(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        if p.fd == TASK_QUEUE && task_queue_modify(mut p, fd, token, interest)? { return }; // fork:fiber
         if p.fd < 0 { fail std.sys.io(std.sys.IoKind.Invalid, "test poller") };
         system_modify(mut p, fd, token, interest)?
     }
     fn deregister(mut p: std.sys.Poller, fd: i32) fails { std.sys.IoError } {
+        if p.fd == TASK_QUEUE { return task_queue_deregister(mut p, fd)? }; // fork:fiber
         if p.fd < 0 { fail std.sys.io(std.sys.IoKind.Invalid, "test poller") };
         system_deregister(mut p, fd)?
     }
@@ -744,7 +758,8 @@ pub layer std.sys.Poll.Live: std.sys.Poll {
     /// already cancelled it blocks at most 20 ms: see [[system_wait_cancellable]].
     fn wait(mut p: std.sys.Poller, mut out: std.Vec<std.sys.PollEvent>, timeout_ns: std.Option<u64>) -> u64 fails { std.sys.IoError } {
         out.clear();
-        if p.fd < 0 { fail std.sys.io(std.sys.IoKind.Invalid, "test poller") };
+        if p.fd == TASK_QUEUE && !task_queue_here() { task_queue_promote(mut p)? }; // fork:fiber
+        if p.fd < 0 && p.fd != TASK_QUEUE { fail std.sys.io(std.sys.IoKind.Invalid, "test poller") };
         let blocks: bool = match timeout_ns {
             std.Option.Some { value: ns } => ns != 0u64,
             std.Option.None {} => true,
@@ -753,7 +768,10 @@ pub layer std.sys.Poll.Live: std.sys.Poll {
             if blocks {
                 let tok = std.rt.enter_blocking(.Syscall);
                 defer std.rt.exit_blocking(tok);
-                system_wait_rescued(mut p, mut out, timeout_ns)?
+                let n = system_wait_rescued(mut p, mut out, timeout_ns)?;
+                // fork:fiber A wait that ends empty in a cancelled scope told its caller of the cancel.
+                if n == 0u64 && std.rt.cancel_scope_state() == std.rt.CANCEL_SCOPE_CANCELLED { std.rt.cancel_notice() };
+                n
             } else {
                 system_wait(mut p, mut out, timeout_ns)?
             }
@@ -762,6 +780,14 @@ pub layer std.sys.Poll.Live: std.sys.Poll {
     fn close(mut p: std.sys.Poller) fails { std.sys.IoError } {
         if p.fd == std.sys.MOCK_QUEUE {
             fail std.sys.io(std.sys.IoKind.Invalid, "test poller")
+        };
+        if p.fd == TASK_QUEUE { // fork:fiber
+            let own: u64 = p.wake_cell;
+            p.fd = std.sys.CLOSED_QUEUE;
+            p.wake_cell = 0u64;
+            p.interrupted = false;
+            p.regs.clear();
+            wake_close_and_release(own);
         };
         if p.fd >= 0 {
             let raw: i32 = p.fd;

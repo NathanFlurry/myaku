@@ -1,0 +1,9 @@
+/// Translated from tests/uds_datagram.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 13 tests, all dropped. What they check of waiting on a datagram socket is in `udp_tests.blood`.
+///
+/// Dropped:
+/// - echo, echo_from, try_send_recv_never_block, split, send_to_recv_from_poll, send_recv_poll, try_send_to_recv_from,
+///   try_recv_buf_from, recv_buf_from, try_recv_buf_never_block, recv_buf, poll_ready, pair_starts_writable: std has no
+///   Unix datagram socket.
+namespace myaku_tokio_tests

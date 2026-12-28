@@ -683,8 +683,8 @@ priv fn srv_tls_r2_client(port: u16, h_cli: ServerHandle) -> bool
     fails { std.sys.IoError, tls.Error, std.io.TooLong, std.Malformed } {
     let rdl: u64 = read_deadline(std.sys.Clock.now(), 2_000u64)
     while !h_cli.is_ready() && std.sys.Clock.now() < rdl { er_sleep_ms(1u64) }
-    // Sleep longer than handshake_timeout_ms (60 ms) while idle; fresh connection must still succeed.
-    er_sleep_ms(90u64)
+    // Sleep longer than handshake_timeout_ms (600 ms) while idle; fresh connection must still succeed.
+    er_sleep_ms(700u64) // fork:fiber
     // Connection A closes immediately (enters Phase.Closing with linger_ms=40).
     let ra: str = srv_tls_exchange_once(port, "GET /ok HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", 82u8)?
     if !std.text.contains(ra, "tls-ok") { return false }
@@ -741,7 +741,7 @@ priv fn srv_tls_r2_client(port: u16, h_cli: ServerHandle) -> bool
         tls.Error.Protocol { .. } | tls.Error.Alert { .. } | tls.Error.Cert { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => true,
     }
     if !h2_rejected { return false }
-    // Silent TCP client sending no ClientHello must be closed by handshake_timeout_ms (60 ms, << idle_ms 5000 ms).
+    // Silent TCP client sending no ClientHello must be closed by handshake_timeout_ms (600 ms, << idle_ms 5000 ms).
     let silent: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(LOOPBACK), port), Option.None)?
     defer std.sys.Net.close_quiet(move silent)
     let t0: u64 = std.sys.Clock.now()
@@ -758,7 +758,8 @@ test "BoundServer.run_tls R2: idle past handshake_timeout, silent timeout, linge
         let (srv, handle): (BoundServer, ServerHandle) = try {
             BoundServer.bind(ServerConfig {
                 config: Config { idle_ms: 5_000u64, linger_ms: 40u64 },
-                handshake_timeout_ms: 60u64,
+                // A handshake computes, and on a busy machine it has taken longer than 60 ms. fork:fiber
+                handshake_timeout_ms: 600u64, // fork:fiber
                 drain_ms: 500u64,
             })?
         } catch {

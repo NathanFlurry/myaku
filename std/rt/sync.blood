@@ -66,6 +66,8 @@ priv shareable extern service PoolHookCall { @indirect fn call(fp: u64, op: u64,
 
 priv const POOL_HOOK_ENTER: u64 = 1u64;
 priv const POOL_HOOK_EXIT: u64 = 2u64;
+priv const POOL_HOOK_FORK: u64 = 3u64; // fork:fiber
+priv const POOL_HOOK_INLINE: u64 = 4u64; // fork:fiber
 
 /// Address of `@c_fn("blood_rt_pool_hook")`, stored strictly by [[pool_page]] before the `AcqRel`
 /// CAS publishing `ROOT_POOL_PAGE` (and by synthetic-page unit tests in `std/rt/sync_tests.blood`).
@@ -478,6 +480,7 @@ pub const TLS_POLL_CANCEL_WAKE: u64 = 232u64;
 /// Untagged (`0`) ids belong to deterministic/VM-fiber or custom `Tasks` layers.
 pub const TASK_ID_SCHED_POOL: u64 = 0x4000_0000_0000_0000u64;
 pub const TASK_ID_SCHED_BLOCKING: u64 = 0x8000_0000_0000_0000u64;
+pub const TASK_ID_SCHED_FIBER: u64 = 0xC000_0000_0000_0000u64; // fork:fiber
 pub const TASK_ID_SCHED_MASK: u64 = 0xC000_0000_0000_0000u64;
 pub const TASK_ID_ADDR_MASK: u64 = 0x3FFF_FFFF_FFFF_FFFFu64;
 pub const RUN_FRAME_PREV: u64 = 0u64;
@@ -823,7 +826,13 @@ priv fn cpu_bits(mask: u64) -> u64 {
 priv fn popcount(x: u64) -> u64 = @intrinsic("popcount");
 
 /// The calling thread's id: non-zero and unique while it runs (the VM: the running fiber's).
-priv fn pool_tid() -> u64 = @intrinsic("current_tid");
+// fork:fiber
+/// Who the caller is as the owner of a pool lock, as [[mutex_lock_at]] writes it: a stackful task's own number, else the
+/// thread. For the owner of a pool slot, which is a thread, see [[pool_thread_tid]].
+@inline
+priv fn pool_tid() -> u64 { lock_owner_id() }
+/// The thread. A stackful task may be on another one after a wait, so ask again then.
+priv fn pool_thread_tid() -> u64 = @intrinsic("current_tid");
 
 /// The pool's page, mapped on first use: the thread whose compare-and-set installs its mapping
 /// wins and a loser hands its own back. Zero when the host refuses one.
@@ -1174,6 +1183,7 @@ pub fn rt_try_run_masked(code: u64, at: u64, add_mask: u64, prev_mask: u64) {
     // Direct intrinsics avoid counted helper calls around `JobSys.run`; bits 34..37 never touch `TLS_FLAG_EXT_512`.
     rt_store_u64(tls, TLS_FLAGS, rt_load_u64(tls, TLS_FLAGS) | add_mask);
     provide { JobSys } { JobSys.run(code, at) };
+    tls = rt_tls_addr<RtTls>(); // fork:fiber the job may have moved this task
     let cur_flags: u64 = rt_load_u64(tls, TLS_FLAGS);
     rt_store_u64(tls, TLS_FLAGS, (cur_flags & (TLS_FLAG_UNWIND_LOCKS_MASK ^ 0xFFFF_FFFF_FFFF_FFFFu64)) | prev_mask)
 }
@@ -1262,7 +1272,7 @@ priv fn tid_foreign_tag(tid: u64) -> u32 {
 priv fn current_root_tag(page: u64) -> u32 {
     let cur: u64 = tls_get(TLS_POOL_ROOT_TAG);
     if cur != 0u64 { return cur.to_u32() }
-    let me_tid: u64 = pool_tid();
+    let me_tid: u64 = pool_thread_tid(); // fork:fiber
     if (tls_get(TLS_FLAGS) & BLK_WORKER_BIT) != 0u64 { return tid_foreign_tag(me_tid) }
     let s0_tid: u64 = if page != 0u64 { std.rt.atomic_load_at<u64>(page + POOL_TIDS_OFF, std.sync.Ordering.Acquire) } else { 0u64 };
     if s0_tid != 0u64 && me_tid == s0_tid { JOB_ROOT_SLOT0_TAG } else { tid_foreign_tag(me_tid) }
@@ -2638,7 +2648,7 @@ pub fn pool_rescue_wake(page: u64) {
 /// requested, so a backoff that blocks a spawn never turns into a pass-wakes-pass loop.
 @overflow(wrap)
 priv fn pool_rescue_wake_from_peer(page: u64) {
-    if page == 0 || std.rt.atomic_load_at<u64>(page + POOL_RESCUE_TID_OFF, std.sync.Ordering.SeqCst) == pool_tid() { return () }
+    if page == 0 || std.rt.atomic_load_at<u64>(page + POOL_RESCUE_TID_OFF, std.sync.Ordering.SeqCst) == pool_thread_tid() { return () } // fork:fiber
     if std.rt.atomic_load_at<u32>(page + POOL_RESCUE_NEEDED_OFF, std.sync.Ordering.SeqCst) != 0 { return () }
     pool_rescue_wake(page)
 }
@@ -2755,6 +2765,7 @@ pub fn pool_rescue_start_commit(page: u64, now_ns: u64) -> bool {
     let at: u64 = if parts.2 == 0u64 { 0u64 } else { parts.1 };
     provide { JobSys } { JobSys.run(parts.0, at) };
     let _ = std.u64.black_box(parts.1);
+    tls = rt_tls_addr<RtTls>(); // fork:fiber the job may have moved this task
     if rt_load_u64(tls, TLS_JOB_TRAP_CODE) != 0u64 { rt_store_u64(tls, TLS_JOB_TRAP_CODE, 0u64) };
     rt_store_u64(tls, TLS_PENDING_BOX, prev_pb);
     rt_store_u64(tls, TLS_PENDING_DROP, prev_pd);
@@ -2784,7 +2795,7 @@ pub fn pool_rescue_start_commit(page: u64, now_ns: u64) -> bool {
             || std.rt.atomic_load_at<u32>(page + BLK_WAITERS_OFF, std.sync.Ordering.SeqCst) != 0)
     {
         let _ = std.rt.atomic_fetch_add_at<u32>(page + BLK_DONE_WAKE_OFF, 1u32, std.sync.Ordering.SeqCst);
-        std.rt.wake_all_u32_raw(page + BLK_DONE_WAKE_OFF)
+        std.rt.wake_all_u32(page + BLK_DONE_WAKE_OFF) // fork:fiber
     }
     if std.rt.atomic_load_at<u64>(page + POOL_REPLACE_PENDING_OFF, std.sync.Ordering.SeqCst) != 0 {
         let r: u64 = std.rt.atomic_load_at<u64>(page + POOL_SPAWN_RETRY_NS_OFF, std.sync.Ordering.SeqCst);
@@ -3393,7 +3404,7 @@ priv fn pool_rescue_main(page: u64) -> u64 {
     provide { ThreadSys } { ThreadSys.thread_init() };
     // Never enlisted as slot 0 or counted as a carrier: it only wakes, spawns, and ticks Clotmon.
     tls_set(TLS_FLAGS, tls_get(TLS_FLAGS) | POOL_WORKER_BIT);
-    std.rt.atomic_store_at<u64>(page + POOL_RESCUE_TID_OFF, pool_tid(), std.sync.Ordering.SeqCst);
+    std.rt.atomic_store_at<u64>(page + POOL_RESCUE_TID_OFF, pool_thread_tid(), std.sync.Ordering.SeqCst); // fork:fiber
     let _ = std.rt.atomic_cas_at<u64>(page + POOL_RESCUE_STATE_OFF, 1, 2, std.sync.Ordering.SeqCst, std.sync.Ordering.Relaxed);
     if rt_try_run(rt_job_parts_fn(|| -> () { pool_rescue_loop(page) })) != 0 {
         unwind_recover_self_locks(page, pool_tid());
@@ -3505,8 +3516,14 @@ priv fn pool_retry_slice_ns_on(page: u64) -> u64 {
 /// blocks or maps a page.
 @overflow(wrap)
 pub fn pool_host_wait_slice_ns() -> u64 {
+    // fork:fiber Non-zero sends a blocking socket call through its readiness wait, which parks the task.
+    if det_sched_slot() != 0u64 { return FIBER_WAIT_SLICE_NS }
     pool_wait_slice_ns_on(rt_atomic_load_u64(root_at(ROOT_POOL_PAGE), 0))
 }
+
+// fork:fiber
+/// The wait slice inside a fiber scope: long, since nothing there needs a rescue.
+priv const FIBER_WAIT_SLICE_NS: u64 = 1_000_000_000u64;
 
 /// [[pool_host_wait_slice_ns]] on `page`: the slice of every wait that must not outlive a rescue
 /// pass nobody will make (a contended `Mutex`, a scope join, a host wait). Never blocks.
@@ -3986,10 +4003,10 @@ pub fn pool_publish_slot_on(page: u64, slot: u64) {
         ch + CH_DEQUES_OFF + (slot & 63u64) * DQ_BYTES
     }) + DQ_WAKE;
     let _ = std.rt.atomic_fetch_add_at<u32>(wake_a, 1u32, std.sync.Ordering.SeqCst);
-    std.rt.wake_one_u32_raw(wake_a);
+    std.rt.wake_one_u32(wake_a); // fork:fiber
     if std.rt.atomic_load_at<u32>(page + INJ_EXT_WAITERS_OFF, std.sync.Ordering.SeqCst) != 0u32 {
         let _ = std.rt.atomic_fetch_add_at<u32>(page + INJ_WAIT_WAKE_OFF, 1u32, std.sync.Ordering.SeqCst);
-        std.rt.wake_all_u32_raw(page + INJ_WAIT_WAKE_OFF)
+        std.rt.wake_all_u32(page + INJ_WAIT_WAKE_OFF) // fork:fiber
     }
 }
 
@@ -4473,7 +4490,7 @@ priv fn pool_start() -> u64 {
     let cap: u64 = if idle { pool_cap_for_budget(budget) } else { 0 }
     if idle {
         let none: (u64, u64, u64) = (0u64, 0u64, 0u64);
-        let started: u64 = pool_start_commit_with(page, cpus, quota_cpus, budget, cap, pool_tid(), none, 0u64);
+        let started: u64 = pool_start_commit_with(page, cpus, quota_cpus, budget, cap, none, 0u64); // fork:fiber
         if started != 0u64 { return started }
     }
     loop (spins: u64 = 0) {
@@ -4583,7 +4600,7 @@ priv fn pool_start_init_body(page: u64, cpus: u64, quota_cpus: u64, budget: u64,
 @cold
 @overflow(wrap)
 pub fn pool_start_commit_with(
-    page: u64, cpus: u64, quota_cpus: u64, budget: u64, cap: u64, self_tid: u64, init_hook: (u64, u64, u64), out_a: u64,
+    page: u64, cpus: u64, quota_cpus: u64, budget: u64, cap: u64, init_hook: (u64, u64, u64), out_a: u64, // fork:fiber
 ) -> u64 {
     // Direct intrinsics and `JobSys.run` keep zero counted helper calls between claiming
     // `POOL_STARTING` and settling `POOL_STATE_OFF` once registered in `unit_name_is_step_uncounted`.
@@ -4616,6 +4633,7 @@ pub fn pool_start_commit_with(
         provide { JobSys } { JobSys.run(parts.0, at) };
         let _ = std.u64.black_box(parts.1)
     };
+    tls = rt_tls_addr<RtTls>(); // fork:fiber the job may have moved this task
     let raw_trap: u64 = rt_load_u64(tls, TLS_JOB_TRAP_CODE);
     if raw_trap != 0u64 { rt_store_u64(tls, TLS_JOB_TRAP_CODE, 0u64) };
     let trap: u8 = (raw_trap & 0x7Fu64).to_u8();
@@ -4645,7 +4663,7 @@ pub fn pool_start_commit_with(
         return 1u64
     }
     let remember: bool = slot0_ok && (rt_load_u64(tls, TLS_FLAGS) & (POOL_WORKER_BIT | BLK_WORKER_BIT)) == 0u64;
-    if remember { std.rt.atomic_store_at<u64>(page + POOL_TIDS_OFF, self_tid, std.sync.Ordering.Relaxed) }
+    if remember { std.rt.atomic_store_at<u64>(page + POOL_TIDS_OFF, pool_thread_tid(), std.sync.Ordering.Relaxed) } // fork:fiber
     std.rt.atomic_store_at<u32>(page + POOL_STATE_OFF, next_state, std.sync.Ordering.Release);
     std.rt.wake_all_u32_raw(page + POOL_STATE_OFF);
     if remember { let _ = pool_slot_remember(page, 0u64) }
@@ -4855,7 +4873,7 @@ priv fn pool_worker_init_step(slot: u64, ctx_a: u64) {
     provide { ThreadSys } { ThreadSys.thread_init() };
     tls_set(TLS_FLAGS, tls_get(TLS_FLAGS) | POOL_WORKER_BIT);
     let page: u64 = pool_at(0u64);
-    let me: u64 = pool_tid();
+    let me: u64 = pool_thread_tid(); // fork:fiber
     rt_store_u64(ctx_a, WCTX_PAGE, page);
     rt_store_u64(ctx_a, WCTX_ME, me);
     if slot == 0u64 || slot >= POOL_MAX_SLOTS || !pool_slot_chunk_ready(page, slot) {
@@ -5868,7 +5886,7 @@ priv fn pool_carrier_retire_on(page: u64, slot: u64, me: u64) -> bool {
 @overflow(trap)
 priv fn pool_slot_on(page: u64) -> u64 {
     if (tls_get(TLS_FLAGS) & BLK_WORKER_BIT) != 0u64 { return POOL_MAX_SLOTS }
-    let me: u64 = pool_tid();
+    let me: u64 = pool_thread_tid(); // fork:fiber
     let active: u64 = pool_active_slots(page);
     let hint: u64 = tls_get(TLS_POOL_SLOT_HINT);
     if hint != 0u64 && tls_get(TLS_POOL_SLOT_PAGE) == page {
@@ -6163,7 +6181,59 @@ priv fn pool_fork_with(live: u64, code: u64, env: u64, pay: u64, hooks: ForkHook
 @overflow(trap)
 pub fn pool_fork(live: u64, code: u64, env: u64, pay: u64) -> bool {
     let none: (u64, u64, u64) = (0u64, 0u64, 0u64);
+    let locals = locals_read(); // fork:fiber
+    if locals_any(locals) { return pool_fork_locals(live, code, env, pay, locals) } // fork:fiber
     pool_fork_with(live, code, env, pay, ForkHooks { prepare: none, alloc: none, ring: none, out_a: 0u64 })
+}
+
+// fork:fiber
+/// [[pool_fork]] for a job that starts with the values `locals`. A deque slot has no room for them, so the
+/// job's packet moves to a block of its own behind them, and a job that captures the block takes its place.
+/// That one captures the first word of the old packet first: a join finds its task by it ([[job_slot_has_cell]]).
+@cold
+@overflow(wrap)
+priv fn pool_fork_locals(live: u64, code: u64, env: u64, pay: u64, locals: Locals) -> bool {
+    let at = locals_packet(code, env, pay, locals);
+    if at == 0u64 { return false }
+    let cell = if pay < 8u64 { 0u64 } else { pool_freeze_word_at(env) };
+    let (outer, outer_env, outer_pay) = rt_job_parts_fn(|| -> () { pool_locals_job(cell, at) });
+    let none: (u64, u64, u64) = (0u64, 0u64, 0u64);
+    let took = pool_fork_with(live, outer, outer_env, outer_pay, ForkHooks { prepare: none, alloc: none, ring: none, out_a: 0u64 });
+    if !took { rt_free(at) }
+    took
+}
+
+/// Bytes before the packet in the block of [[locals_packet]]: the code, its packet's size, the values.
+priv const LOCALS_PACKET: u64 = 576u64;
+
+/// A block with a copy of the job `code(env)` and the values it starts with. The job that runs it frees it;
+/// whoever could not hand that job out does so with [[rt_free]]. `0` when memory runs out.
+@overflow(wrap)
+pub fn locals_packet(code: u64, env: u64, pay: u64, locals: Locals) -> u64 {
+    let at = rt_alloc(LOCALS_PACKET + pay);
+    if at == 0u64 { return 0u64 }
+    rt_store_u64(at, 0u64, code)
+    rt_store_u64(at, 8u64, pay)
+    for k in 0u64..LOCAL_WORDS { rt_store_u64(at, 16u64 + k * 8u64, locals.v[k]) }
+    if pay != 0u64 { rt_memcpy(at + LOCALS_PACKET, 0u64, env, 0u64, pay) }
+    at
+}
+
+/// Runs the job of the [[locals_packet]] at `at` with its values, then puts back those of the thread: a helper
+/// thread of [[blocking_fork]], or the producer's own when no helper takes the job.
+pub fn blocking_locals_job(at: u64) {
+    let before = locals_read();
+    pool_locals_job(0u64, at)
+    locals_write(before)
+}
+
+@overflow(wrap)
+priv fn pool_locals_job(_cell: u64, at: u64) {
+    locals_write(locals_load(at + 16u64))
+    let pay = rt_load_u64(at, 8u64)
+    // A trap in the job is caught here and leaves its code for the job around it.
+    provide { JobSys } { JobSys.run(rt_load_u64(at, 0u64), if pay == 0u64 { 0u64 } else { at + LOCALS_PACKET }) }
+    rt_free(at)
 }
 
 /// Bumps and wakes only `slot`'s `DQ_WAKE` futex word without checking `INJ_EXT_WAITERS_OFF`.
@@ -6217,10 +6287,12 @@ priv fn live_trap_code(live: u64) -> u8 {
 priv fn live_done_trap(live: u64, trap_code: u8) -> u64 {
     let code: u64 = (trap_code & 0x7Fu8).to_u64();
     if code == 0u64 {
-        return std.rt.atomic_fetch_add_at<u64>(live, LIVE_DONE, std.sync.Ordering.SeqCst)
+        let prev: u64 = std.rt.atomic_fetch_add_at<u64>(live, LIVE_DONE, std.sync.Ordering.SeqCst);
+        live_wake_task(live); // fork:fiber
+        return prev
     }
     let trap_bits: u64 = code << LIVE_TRAP_SHIFT;
-    loop {
+    let prev: u64 = loop { // fork:fiber
         let v: u64 = std.rt.atomic_load_at<u64>(live, std.sync.Ordering.SeqCst);
         let dec: u64 = if (v & LIVE_COUNT) != 0u64 { v + LIVE_DONE } else { v };
         let next: u64 = if (dec & LIVE_TRAP_MASK) == 0u64 { dec | trap_bits } else { dec };
@@ -6228,7 +6300,23 @@ priv fn live_done_trap(live: u64, trap_code: u8) -> u64 {
             live, v, next, std.sync.Ordering.SeqCst, std.sync.Ordering.Relaxed,
         );
         if won { break v }
-    }
+    };
+    live_wake_task(live); // fork:fiber
+    prev // fork:fiber
+}
+
+/// Wakes the task that waits on the live word at `live` itself. // fork:fiber
+///
+/// The owner of a scope of cheap tasks sleeps on that word, at its scope's end and for a slot, and not on a slot of
+/// the pool. A layer that sends one of its children to threads leaves it to this wake alone. Call it after the count
+/// was taken: only the address is used, as the scope may be gone by then. Without cheap tasks it costs two loads.
+@inline
+@overflow(wrap)
+priv fn live_wake_task(live: u64) {
+    if std.perf.steps() != 0u64 { return () }
+    let here: u64 = fiber_sched_here();
+    let s: u64 = if here != 0u64 { here } else { fiber_sched_head() };
+    if s != 0u64 { let _ = det_sched_dispatch(FIBER_OP_WAKE_REMOTE, s, live, 1u64, 0u64) }
 }
 
 /// Publishes `(live, cell, cap)` into slot deque `d` under the monotonic `DQ_WAIT_SEQ` seqlock
@@ -6304,12 +6392,14 @@ priv fn pool_done_wake(page: u64, prev: u64) {
 @overflow(wrap)
 priv fn pool_done_at_cell(page: u64, live: u64, job_cell: u64) {
     let prev: u64 = std.rt.atomic_fetch_add_at<u64>(live, LIVE_DONE, std.sync.Ordering.SeqCst);
+    live_wake_task(live); // fork:fiber
     if page != 0 { pool_done_wake_filtered(page, prev, live, job_cell) }
 }
 
 @overflow(wrap)
 priv fn pool_done_at(page: u64, live: u64) {
     let prev: u64 = std.rt.atomic_fetch_add_at<u64>(live, LIVE_DONE, std.sync.Ordering.SeqCst);
+    live_wake_task(live); // fork:fiber
     if page != 0 { pool_done_wake_filtered(page, prev, 0, 0) }
 }
 
@@ -7094,6 +7184,7 @@ pub fn scope_meta_finish(live: u64) {
 @overflow(trap)
 pub fn pool_done(live: u64) {
     let prev: u64 = std.rt.atomic_fetch_add_at<u64>(live, LIVE_DONE, std.sync.Ordering.SeqCst);
+    live_wake_task(live); // fork:fiber
     let page: u64 = if std.os.target_os() == 3u8 { 0u64 } else { std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_PAGE), std.sync.Ordering.SeqCst) };
     if page != 0u64 { pool_done_wake(page, prev) }
 }
@@ -7982,6 +8073,8 @@ priv fn pool_run_on_exec(
     tls_set(TLS_PENDING_DROP, 0u64);
     let (prev_mask, prev_cont) = interrupt_save_clear();
     let _ = job_id_enter(forked_inline);
+    let prev_locals = locals_read(); // fork:fiber
+    locals_write(LOCALS_NONE); // fork:fiber
     if job.tag != 0u32 { tls_set(TLS_POOL_ROOT_TAG, job.tag.to_u64()) }
     let prof_job: bool = rt_prof_job_enter();
     if ctx != 0u64 && prof_job { rt_store_u64(ctx, WCTX_PROF, 1u64) }
@@ -8007,6 +8100,7 @@ priv fn pool_run_on_exec(
     tls_set(TLS_CANCEL_HUB, prev_cancel_hub);
     interrupt_restore(prev_mask, prev_cont);
     job_id_restore(prev_job_id);
+    locals_write(prev_locals); // fork:fiber
     if san {
         let tt: u8 = rt_try_run(rt_job_parts_fn(|| -> () { worker_teardown(true) }));
         if tt != 0u8 && trap == 0u8 {
@@ -8083,6 +8177,7 @@ pub fn pool_run_inline(live: u64, code: u64, env: u64, pay: u64) {
     tls_set(TLS_PENDING_DROP, 0u64);
     let (prev_mask, prev_cont) = interrupt_save_clear();
     let _ = job_id_enter(true);
+    let prev_locals = locals_read(); // fork:fiber
     let prof_job: bool = rt_prof_job_enter();
     provide { JobSys } { JobSys.run(code, at) };
     let trap: u8 = tls_take_job_trap();
@@ -8092,6 +8187,7 @@ pub fn pool_run_inline(live: u64, code: u64, env: u64, pay: u64) {
     tls_set(TLS_CANCEL_HUB, prev_cancel_hub);
     interrupt_restore(prev_mask, prev_cont);
     job_id_restore(prev_job_id);
+    locals_write(prev_locals); // fork:fiber
     tls_set(TLS_POOL_ROOT_TAG, prev_tag);
     tls_set(TLS_POOL_RUN_HEAD, prev_frame);
     let _ = std.u64.black_box(frame_a);
@@ -8385,6 +8481,7 @@ priv fn enter_blocking_impl(page: u64, kind: BlockKind) -> BlockToken {
 /// never map a pool page; emitted bare (no `setjmp` or export frame) by `compiler/llvm/unit/export.blood`.
 @c_fn("blood_rt_pool_hook") @overflow(wrap)
 pub fn pool_hook_entry(op: u64, page: u64, a: u64, b: u64, c: u64) -> u64 {
+    if op == POOL_HOOK_FORK || op == POOL_HOOK_INLINE { return pool_far_run(op, a) } // fork:fiber
     if page == 0u64 { return 0u64 }
     if op == POOL_HOOK_ENTER {
         if b == 0u64 { return 0u64 }
@@ -8401,6 +8498,41 @@ pub fn pool_hook_entry(op: u64, page: u64, a: u64, b: u64, c: u64) -> u64 {
         exit_blocking_impl(page, BlockToken { page_id: a, slot: b, gen: c });
     }
     0u64
+}
+
+// fork:fiber
+/// [[pool_fork]] through the page's hook. A direct call would put the calls that start a thread in the call tree
+/// of whoever forks, and the compiler would then ask a package for `.Ffi` to provide any layer that does. `false`
+/// too while the process has no pool page, which the first fork of a `std.tasks.PoolTasks` scope maps.
+pub fn pool_fork_far(live: u64, code: u64, env: u64, pay: u64) -> bool { pool_far(POOL_HOOK_FORK, live, code, env, pay) }
+
+/// [[pool_run_inline]] through the page's hook, as [[pool_fork_far]]. Traps without a pool page.
+pub fn pool_inline_far(live: u64, code: u64, env: u64, pay: u64) {
+    if !pool_far(POOL_HOOK_INLINE, live, code, env, pay) { rt_trap(TRAP_REQUIRES_VIOLATION, 0u64) }
+}
+
+@overflow(wrap)
+priv fn pool_far(op: u64, live: u64, code: u64, env: u64, pay: u64) -> bool {
+    let page = rt_atomic_load_u64(root_at(ROOT_POOL_PAGE), 0u64);
+    if page == 0u64 { return false }
+    let job = JobEnv { cell: live, w1: code, w2: env, w3: pay, w4: 0u64 };
+    let at = job_env_addr(job);
+    // The line of the page that holds the hook's address reads as the slot the dispatch expects.
+    let took = det_sched_dispatch(op, page + POOL_HOOK_OFF, at, 0u64, 0u64) != 0u64;
+    let _ = std.u64.black_box(at);
+    took
+}
+
+/// The two operations of [[pool_far]] behind the hook, on the job whose words are at `job`.
+@overflow(wrap)
+priv fn pool_far_run(op: u64, job: u64) -> u64 {
+    if job == 0u64 { return 0u64 }
+    let live = rt_load_u64(job, 0u64);
+    let code = rt_load_u64(job, 8u64);
+    let env = rt_load_u64(job, 16u64);
+    let pay = rt_load_u64(job, 24u64);
+    if op == POOL_HOOK_INLINE { pool_run_inline(live, code, env, pay); 1u64 }
+    else if pool_fork(live, code, env, pay) { 1u64 } else { 0u64 }
 }
 
 /// Takes back the runnable token [[enter_blocking]] gave, without waiting for one: a carrier sheds
@@ -8492,6 +8624,15 @@ priv fn park_point_inner_floor(start: u64, last_now: u64) -> u64 {
 @overflow(trap)
 pub fn park_point(addr: u64, expect: u32, timeout_ns: std.Option<u64>) {
     if timeout_ns is .Some(0u64) { return () }
+    // fork:fiber Inside a fiber scope the task waits, not the thread: there is no pool token to hand off.
+    let fibers = det_sched_slot()
+    if fibers != 0u64 {
+        match timeout_ns {
+            .None => { let _ = det_sched_dispatch(DET_OP_PARK, fibers, addr, expect.to_u64(), 0u64) },
+            .Some(ns) => { let _ = det_sched_dispatch(DET_OP_PARK_TIMEOUT, fibers, addr, expect.to_u64(), ns) },
+        }
+        return ()
+    }
     // A finite wait's monotonic deadline starts before the handoff, so a slow handoff counts
     // against it. An untimed wait reads no clock.
     let start: u64 = if timeout_ns is .Some { std.rt.monotonic_ns() } else { 0 }
@@ -8571,6 +8712,9 @@ pub fn task_native_join(task_id: u64, cell: u64) {
         pool_wait(live, cell, 1u64);
     } else if tag == TASK_ID_SCHED_BLOCKING {
         blocking_wait(live, cell, 1u64);
+    } else if tag == TASK_ID_SCHED_FIBER { // fork:fiber
+        if det_sched_dispatch(FIBER_OP_JOIN, det_sched_slot(), live, 0u64, 0u64) == 0u64 { rt_trap(TRAP_REQUIRES_VIOLATION, 0u64) }
+        return ()
     } else {
         rt_trap(TRAP_REQUIRES_VIOLATION, 0u64);
         return ()
@@ -8648,7 +8792,7 @@ pub fn pool_block_hint() {
 @overflow(wrap)
 priv fn pool_slot_peek(page: u64) -> u64 {
     if (tls_get(TLS_FLAGS) & BLK_WORKER_BIT) != 0u64 { return POOL_MAX_SLOTS }
-    let me: u64 = pool_tid();
+    let me: u64 = pool_thread_tid(); // fork:fiber
     let raw_active: u64 = pool_active_slots(page);
     let active: u64 = if raw_active > POOL_MAX_SLOTS { POOL_MAX_SLOTS } else { raw_active };
     let hint: u64 = tls_get(TLS_POOL_SLOT_HINT);
@@ -8834,6 +8978,8 @@ pub const SCOPE_BLOCKING_BIT: u64 = 1u64;
 /// An owned cancellation hub, not a live counter. Linked even for serial work so
 /// the export's saved scope head is also the exact token restoration boundary.
 pub const SCOPE_HUB_BIT: u64 = 2
+/// A scope of cheap tasks: its count goes down without the pool's page, and its end wakes who parks on the count. // fork:fiber
+pub const SCOPE_FIBER_BIT: u64 = 4
 /// [[pool_scope_unlink]] at a scope's exit, once its children are done, when a fork linked it.
 @overflow(wrap)
 priv fn scope_unlink_finish_hub_meta_at(page: u64, node: u64) {
@@ -9301,6 +9447,16 @@ priv fn unwind_pool_quiesced(
     unwind_pool_quiesced_with(page, width, my_slot, live, blk_scope, my_tid, self_blk, none)
 }
 
+// fork:fiber
+/// The slot below `width` that the thread the caller is on now owns, else `POOL_MAX_SLOTS`.
+@overflow(wrap)
+priv fn unwind_own_slot(page: u64, width: u64) -> u64 {
+    let thread: u64 = pool_thread_tid();
+    for slot: u64 in 0u64..width {
+        if std.rt.atomic_load_at<u64>(page_tid_at(page, slot), std.sync.Ordering.Acquire) == thread { break slot }
+    } else { POOL_MAX_SLOTS }
+}
+
 /// Waits for every child counted on `live` to finish (or for all other spawned pool and blocking
 /// workers to quiesce across two `SeqCst` scans once no wakeable worker can steal remaining work,
 /// preventing self-deadlock on an inline child that trapped). Each live thread's tid appears in
@@ -9335,9 +9491,7 @@ priv fn scope_unwind_wait(page: u64, live: u64, blk_scope: bool) {
         let me: u64 = if is_blk {
             POOL_MAX_SLOTS
         } else {
-            for slot in 0u64..width {
-                if std.rt.atomic_load_at<u64>(page_tid_at(page, slot), std.sync.Ordering.Acquire) == my_tid { break slot }
-            } else { POOL_MAX_SLOTS }
+            unwind_own_slot(page, width) // fork:fiber
         };
         let has_me: bool = me < POOL_MAX_SLOTS;
         let my_dq: u64 = if has_me { page_deque_at(page, me) } else { 0u64 };
@@ -9443,6 +9597,16 @@ priv fn unwind_tls_box_drop(c: u64, drop_code: u64) {
     tls_set(TLS_PENDING_BOX, prev_pb);
     tls_set(TLS_PENDING_DROP, prev_pd);
     let _ = std.u64.black_box(at)
+}
+
+/// Waits until the tasks of a cancelled scope have ended, as `fiber_scope_exit` does. // fork:fiber
+@overflow(wrap)
+priv fn fiber_unwind_wait(live: u64) {
+    loop {
+        let held = std.rt.atomic_load_at<u64>(live, std.sync.Ordering.SeqCst)
+        if (held & LIVE_COUNT) == 0u64 { break }
+        park_u32(live, held.to_u32())
+    }
 }
 
 @overflow(wrap)
@@ -9577,7 +9741,7 @@ priv fn scope_unwind_with(stop: u64, page: u64) {
         let live_raw: u64 = rt_load_u64(cur, 16u64);
         if (live_raw & SCOPE_HUB_BIT) != 0u64 {
             recover_cancel_hub(live_raw ^ SCOPE_HUB_BIT)
-        } else if !(std.os.target() is .Wasm) && page != 0u64 {
+        } else if (live_raw & SCOPE_FIBER_BIT) == 0u64 && !(std.os.target() is .Wasm) && page != 0u64 { // fork:fiber
             let live: u64 = live_raw & 0xFFFF_FFFF_FFFF_FFF8u64;
             if live != 0u64 && (std.rt.atomic_load_at<u64>(live, std.sync.Ordering.Acquire) & LIVE_META_BIT) != 0u64 {
                 scope_meta_cancel_boxes(page, live)
@@ -9600,7 +9764,11 @@ priv fn scope_unwind_with(stop: u64, page: u64) {
             scope_chain_abort()
         }
         if !(std.os.target() is .Wasm) { unwind_runs_at(node, page) }
-        if !(std.os.target() is .Wasm) && page != 0u64 {
+        let fiber_live: u64 = rt_load_u64(node, 16u64); // fork:fiber
+        if (fiber_live & SCOPE_FIBER_BIT) != 0u64 { // fork:fiber
+            fiber_unwind_wait(fiber_live ^ SCOPE_FIBER_BIT);
+            unwind_tls_mark_quiesced(rt_load_u64(node, 8u64), target_depth)
+        } else if !(std.os.target() is .Wasm) && page != 0u64 {
             let live_raw: u64 = rt_load_u64(node, 16u64);
             let live: u64 = live_raw & 0xFFFF_FFFF_FFFF_FFF8u64;
             let blk_scope: bool = (live_raw & SCOPE_BLOCKING_BIT) != 0u64;
@@ -9622,7 +9790,7 @@ priv fn scope_unwind_with(stop: u64, page: u64) {
     scope_meta_release_ref(pinned_owner);
     if std.os.target_os() != 3u8 && page != 0u64 && (tls_get(TLS_FLAGS) & BLK_WORKER_BIT) == 0u64 {
         let s0_tid: u64 = std.rt.atomic_load_at<u64>(page + POOL_TIDS_OFF, std.sync.Ordering.Acquire);
-        if s0_tid != 0u64 && s0_tid == pool_tid() && !slot0_has_run_frame_on(page) {
+        if s0_tid != 0u64 && s0_tid == pool_thread_tid() && !slot0_has_run_frame_on(page) { // fork:fiber
             unwind_p_release_wake(page, 0);
             blk_gen_invalidate(page + POOL_DEQUES_OFF);
             std.rt.atomic_store_at<u64>(page + POOL_SLOT0_ACTIVE_OFF, 0u64, std.sync.Ordering.SeqCst);

@@ -132,10 +132,10 @@ priv shareable extern service WinHostSys {
     fn system_time_to_tz_specific_local_time_ex(tz_info: Option<std.rt.WinPtr>, utc: WinSystemTime, mut local: WinSystemTime) -> i32 = "SystemTimeToTzSpecificLocalTimeEx";
 }
 
-/// Process-global Win32 environment read (`GetEnvironmentVariableW`). Intentionally NOT
-/// `shareable`, matching `EnvRawSys` / `std.sys.EnvSys` thread-safety semantics.
+/// Process-global Win32 environment read (`GetEnvironmentVariableW`). `shareable`, matching
+/// `EnvRawSys` / `std.sys.EnvSys`: it only reads. (fork:fiber)
 @target(os: "windows")
-priv extern service WinEnvRawSys {
+priv shareable extern service WinEnvRawSys { // fork:fiber
     fn get_environment_variable_w(name_ptr: Option<std.rt.WinPtr>, buf_ptr: Option<std.rt.WinPtr>, size: u32) -> u32 = "GetEnvironmentVariableW";
 }
 

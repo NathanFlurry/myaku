@@ -1,0 +1,1250 @@
+/// Translated from tests/sync_mpsc.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 107 tests: 82 translated, 7 dropped, 18 that poll a future by hand and are left to
+/// polled_mpsc_tests.blood. Tokio's `mpsc` is two things here. The plain queue is `std.sync.Channel`: its
+/// owner is the receiver, and a `Sink` is a sender. A test about a reserved place uses
+/// `myaku.queue.bounded`. Dropping a sender is `release` or `close`, whichever it has.
+///
+/// - `recv_many` is a wait for one item, then `try_recv` up to the limit. The source also checks that the
+///   buffer keeps its capacity; a `Vec` does not tell its capacity.
+/// - The receiver's `close` is `Rx.close_sending`. `Rx.close` stands for the drop of the receiver.
+/// - `blocking_send` and `blocking_recv` are `send` and `recv`: a wait parks the task, whatever task it is.
+/// - `send_timeout` is a send in a `with_timeout`.
+///
+/// Dropped:
+/// - dropping_rx_drops_sender_wakers_outside_lock, release_waker_on_rx_drop, permit_send_panicking_rx_waker: a
+///   waker that holds a place, one whose owners are counted, and one that panics. A wake here is a signal from
+///   the standard library: it runs no code of the caller, and its owners cannot be counted.
+/// - drop_all_elements_during_panic: an item whose destructor panics while the queue is dropped. There are no
+///   destructors, so what is left in a queue goes away without running any code of the caller.
+/// - blocking_recv_async, blocking_send_async: a blocking call inside the runtime must panic. There is no
+///   blocking call to misuse.
+/// - recv_timeout_panic: a timed send outside of the runtime must panic. The compiler refuses it.
+///
+/// Left to polled_mpsc_tests.blood: reserve_disarm, start_send_past_cap, send_recv_buffer_limited,
+/// recv_close_gets_none_reserved, drop_permit_releases_permit, drop_permit_iterator_releases_permits,
+/// permit_available_not_acquired_close, ready_close_cancel_bounded, and the ten whose names end in
+/// _wakes_closed_receiver.
+namespace myaku_tokio_tests
+
+/// `rx.recv().await`: `None` once the queue is closed and empty.
+priv fn sync_mpsc_next<T: std.Portable>(q: std.sync.Channel<T>) -> Option<T> { (try q.recv()).ok() }
+/// `rx.recv_many(&mut into, limit).await`.
+priv fn sync_mpsc_recv_many<T: std.Portable>(q: std.sync.Channel<T>, mut into: Vec<T>, limit: u64) -> u64 {
+    if limit == 0 { return 0 }
+    into.push(q.recv() catch { std.sync.ChannelClosed { .. } => return 0 })
+    let n: u64 = 1
+    while n < limit {
+        if q.try_recv() is .Ok(v) { into.push(v) } else { break }
+        n += 1
+    }
+    n
+}
+/// What `try_recv` says of a queue.
+@derive(Copy, Eq) priv enum SyncMpscNow { Value(u64), Empty, Closed }
+priv fn sync_mpsc_now(q: std.sync.Channel<u64>) -> SyncMpscNow {
+    match q.try_recv() {
+        .Ok(v) => SyncMpscNow.Value(v),
+        .Err(std.sync.TryRecvError.Empty) => SyncMpscNow.Empty,
+        .Err(std.sync.TryRecvError.Closed) => SyncMpscNow.Closed,
+    }
+}
+priv fn sync_mpsc_fill(tx: std.sync.Sink<u64>, n: u64) { for i in 0..n { assert tx.send(i) is .Ok(_) } }
+
+/// A task can borrow what is outside of it but not take it, so a sender that a task is to own comes by
+/// queue. This is the queue with the sender in it.
+priv fn sync_mpsc_handed<T: std.Portable>(move tx: std.sync.Sink<T>) -> std.sync.Channel<std.sync.Sink<T>> {
+    let handed = std.sync.Channel.new<std.sync.Sink<T>>(1)
+    match move handed.try_send(move tx) {
+        .Ok(_) => (),
+        .Err(std.sync.SendError.Full { item }) => std.sync.Sink.release<T>(move item),
+        .Err(std.sync.SendError.Closed { item }) => std.sync.Sink.release<T>(move item),
+    }
+    handed
+}
+priv fn sync_mpsc_handed_end<T: std.Portable>(move handed: std.sync.Channel<std.sync.Sink<T>>) {
+    std.sync.Channel.close_drain(move handed) { move tx => std.sync.Sink.release<T>(move tx) }
+}
+/// The body of a task that owns the sender: sends the items and drops it.
+priv fn sync_mpsc_send_all<T: std.Portable + std.Clone>(handed: std.sync.Channel<std.sync.Sink<T>>, items: Vec<T>) {
+    if (try handed.recv()) is .Ok(tx) {
+        let all = true
+        for v in items { if tx.send(v.clone()) is .Err(_) { all = false } }
+        std.sync.Sink.release<T>(move tx)
+        assert all
+    }
+}
+
+/// `rx.recv().await` on a queue with places.
+priv fn sync_mpsc_place_next(rx: myaku.queue.Rx<u64>) -> Option<u64> needs { std.sys.Poll } {
+    let v: Option<u64> = try rx.recv()
+    v
+}
+/// How a call for a place ended. A place it got is filled with `v`.
+@derive(Copy, Eq) priv enum SyncMpscPlace { Sent, Full, Closed, Cancelled }
+priv fn sync_mpsc_reserve_send(tx: myaku.queue.Tx<u64>, v: u64) -> SyncMpscPlace needs { std.sys.Poll } {
+    let slot = tx.reserve() catch { myaku.Closed { .. } => return SyncMpscPlace.Closed, std.tasks.Cancelled { .. } => return SyncMpscPlace.Cancelled }
+    if slot.send(v) is .Ok(_) { SyncMpscPlace.Sent } else { SyncMpscPlace.Closed }
+}
+priv fn sync_mpsc_try_reserve_send(tx: myaku.queue.Tx<u64>, v: u64) -> SyncMpscPlace {
+    let got = tx.try_reserve() catch { myaku.Closed { .. } => return SyncMpscPlace.Closed }
+    match move got {
+        .Some(slot) => if slot.send(v) is .Ok(_) { SyncMpscPlace.Sent } else { SyncMpscPlace.Closed },
+        .None => SyncMpscPlace.Full,
+    }
+}
+/// `try_reserve`, for a queue that has the room.
+priv fn sync_mpsc_place(tx: myaku.queue.Tx<u64>) -> myaku.queue.Slots<u64> { sync_mpsc_places(tx, 1) }
+/// `try_reserve_many(n).unwrap()`.
+priv fn sync_mpsc_places(tx: myaku.queue.Tx<u64>, n: u64) -> myaku.queue.Slots<u64> {
+    let got = tx.try_reserve_many(n) catch { myaku.Closed { .. } => .None }
+    match move got { .Some(places) => places, .None => { sync_mpsc_must(false); sync_mpsc_places(tx, n) } }
+}
+/// An assert for a function that returns a value that must be used: a trap has no way out on which it is missing.
+priv fn sync_mpsc_must(ok: bool) requires ok {}
+/// How a call for several places ended. What it got is given back.
+priv fn sync_mpsc_reserve_many(tx: myaku.queue.Tx<u64>, n: u64) -> SyncMpscPlace needs { std.sys.Poll } {
+    let places = tx.reserve_many(n) catch { myaku.Closed { .. } => return SyncMpscPlace.Closed, std.tasks.Cancelled { .. } => return SyncMpscPlace.Cancelled }
+    let all = places.len() == n
+    places.release()
+    if all { SyncMpscPlace.Sent } else { SyncMpscPlace.Full }
+}
+priv fn sync_mpsc_try_reserve_many(tx: myaku.queue.Tx<u64>, n: u64) -> SyncMpscPlace {
+    let got = tx.try_reserve_many(n) catch { myaku.Closed { .. } => return SyncMpscPlace.Closed }
+    match move got {
+        .Some(places) => { let all = places.len() == n; places.release(); if all { SyncMpscPlace.Sent } else { SyncMpscPlace.Full } },
+        .None => SyncMpscPlace.Full,
+    }
+}
+/// Sends 3 through every place and reads it back at once. Whether that worked and `n` places came.
+priv fn sync_mpsc_use_places(rx: myaku.queue.Rx<u64>, move places: myaku.queue.Slots<u64>, n: u64) -> bool needs { std.sys.Poll } {
+    let used: u64 = 0
+    while move places.next() is .Some(slot) { if slot.send(3) is .Ok(_) && sync_mpsc_place_next(rx) == .Some(3) { used += 1 } }
+    places.release()
+    used == n && (try rx.try_recv()) is .Ok(.None)
+}
+/// `send_timeout`.
+@derive(Copy, Eq) priv enum SyncMpscTimed { Sent, TimedOut, Closed }
+priv fn sync_mpsc_send_timeout(tx: myaku.queue.Tx<u64>, v: u64, ms: i64) -> SyncMpscTimed needs { std.tasks.Tasks, std.sys.Poll } {
+    let r = try { with_timeout(std.time.millis(ms)) { sync_mpsc_reserve_send(tx, v) } }
+    match r {
+        .Ok(SyncMpscPlace.Sent) => SyncMpscTimed.Sent,
+        .Ok(SyncMpscPlace.Closed) => SyncMpscTimed.Closed,
+        _ => SyncMpscTimed.TimedOut,
+    }
+}
+
+/// A value that has nothing but its fields, and that must be used.
+priv linear struct SyncMpscNoImpls { n: u64 }
+priv fn sync_mpsc_no_impls_end(move v: SyncMpscNoImpls) -> u64 { let SyncMpscNoImpls { n } = v; n }
+/// Sends one through a clone of the sender and returns what arrives.
+priv fn sync_mpsc_no_impls_trip(q: std.sync.Channel<SyncMpscNoImpls>, tx: std.sync.Sink<SyncMpscNoImpls>) -> u64 {
+    let mine = tx.share()
+    match move mine.try_send(SyncMpscNoImpls { n: 5 }) {
+        .Ok(_) => (),
+        .Err(std.sync.SendError.Full { item }) => { let _ = sync_mpsc_no_impls_end(move item) },
+        .Err(std.sync.SendError.Closed { item }) => { let _ = sync_mpsc_no_impls_end(move item) },
+    }
+    std.sync.Sink.release(move mine)
+    match move q.try_recv() { .Ok(v) => sync_mpsc_no_impls_end(move v), .Err(_) => 0 }
+}
+
+/// A shared message, sent. `false` if the queue handed it back.
+priv fn sync_mpsc_send_shared(tx: std.sync.Sink<Shared<u64>>, msg: Shared<u64>) -> bool {
+    match move tx.try_send(msg.share()) {
+        .Ok(_) => true,
+        .Err(std.sync.SendError.Full { item }) => { Shared.release<u64>(move item); false },
+        .Err(std.sync.SendError.Closed { item }) => { Shared.release<u64>(move item); false },
+    }
+}
+
+// sync_mpsc.rs: send_recv_with_buffer
+test "sync_mpsc: send_recv_with_buffer" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = myaku.queue.bounded<u64>(16)
+        assert sync_mpsc_reserve_send(tx, 1) == SyncMpscPlace.Sent
+        assert sync_mpsc_try_reserve_send(tx, 2) == SyncMpscPlace.Sent
+        tx.close()
+        assert sync_mpsc_place_next(rx) == .Some(1)
+        assert sync_mpsc_place_next(rx) == .Some(2)
+        assert sync_mpsc_place_next(rx) is .None
+        assert rx.close().is_empty()
+    }
+}
+
+// sync_mpsc.rs: send_recv_stream_with_buffer. The receiver is the stream, and
+// `myaku.queue.recv` is its `next`.
+test "sync_mpsc: send_recv_stream_with_buffer" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let q = std.sync.Channel.new<u64>(16)
+        let rx = q.with_receiver { r => r.share() }
+        let handed = sync_mpsc_handed<u64>(q.sink())
+        scope {
+            let t = fork { sync_mpsc_send_all<u64>(handed, [1, 2]) }
+            let a: Option<u64> = try myaku.queue.recv<u64>(rx)
+            let b: Option<u64> = try myaku.queue.recv<u64>(rx)
+            let c: Option<u64> = try myaku.queue.recv<u64>(rx)
+            assert a == .Some(1)
+            assert b == .Some(2)
+            assert c is .None
+            t.join_ok()
+        }
+        sync_mpsc_handed_end<u64>(move handed)
+        std.sync.Receiver.release(move rx)
+        std.sync.Channel.release(move q)
+    }
+}
+
+// sync_mpsc.rs: async_send_recv_with_buffer
+test "sync_mpsc: async_send_recv_with_buffer" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let q = std.sync.Channel.new<u64>(16)
+        let handed = sync_mpsc_handed<u64>(q.sink())
+        scope {
+            let t = fork { sync_mpsc_send_all<u64>(handed, [1, 2]) }
+            assert sync_mpsc_next<u64>(q) == .Some(1)
+            assert sync_mpsc_next<u64>(q) == .Some(2)
+            assert sync_mpsc_next<u64>(q) is .None
+            t.join_ok()
+        }
+        sync_mpsc_handed_end<u64>(move handed)
+        std.sync.Channel.release(move q)
+    }
+}
+
+// sync_mpsc.rs: async_send_recv_many_with_buffer
+test "sync_mpsc: async_send_recv_many_with_buffer" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let q = std.sync.Channel.new<u64>(2)
+        let handed = sync_mpsc_handed<u64>(q.sink())
+        let buffer: Vec<u64> = []
+        assert sync_mpsc_recv_many<u64>(q, mut buffer, 0) == 0
+        scope {
+            let t = fork { sync_mpsc_send_all<u64>(handed, [1, 2, 7, 0]) }
+            let count: u64 = 0
+            while count < 4 {
+                count += sync_mpsc_recv_many<u64>(q, mut buffer, 3)
+                assert buffer.len() == count
+            }
+            assert buffer == [1, 2, 7, 0]
+            assert sync_mpsc_recv_many<u64>(q, mut buffer, 3) == 0
+            t.join_ok()
+        }
+        sync_mpsc_handed_end<u64>(move handed)
+        std.sync.Channel.release(move q)
+    }
+}
+
+/// A capacity the compiler does not know. It refuses a call with a plain 0.
+priv fn sync_mpsc_capacity(n: u64) -> u64 { n }
+
+// sync_mpsc.rs: buffer_gteq_one. A `std.sync.Channel` of capacity 0 is the unbounded one.
+test "sync_mpsc: buffer_gteq_one" {
+    provide { std.sys.Host, std.os.Libc, std.test.TrapChild } {
+        std.r#test.expect_trap_msg("requires_violation") {
+            let (tx, rx) = myaku.queue.bounded<u64>(sync_mpsc_capacity(0))
+            tx.close()
+            let _ = rx.close()
+        }
+    }
+}
+
+// sync_mpsc.rs: send_recv_unbounded
+test "sync_mpsc: send_recv_unbounded" {
+    let q = std.sync.Channel.unbounded<u64>()
+    let tx = q.sink()
+    assert tx.try_send(1) is .Ok(_)
+    assert tx.try_send(2) is .Ok(_)
+    assert sync_mpsc_next<u64>(q) == .Some(1)
+    assert sync_mpsc_next<u64>(q) == .Some(2)
+    std.sync.Sink.release(move tx)
+    assert sync_mpsc_next<u64>(q) is .None
+    std.sync.Channel.release(move q)
+}
+
+// sync_mpsc.rs: send_recv_many_unbounded
+test "sync_mpsc: send_recv_many_unbounded" {
+    let q = std.sync.Channel.unbounded<u64>()
+    let tx = q.sink()
+    let buffer: Vec<u64> = []
+    assert sync_mpsc_recv_many<u64>(q, mut buffer, 0) == 0
+    assert buffer.is_empty()
+    for v in [7u64, 13, 100, 1002] { assert tx.try_send(v) is .Ok(_) }
+    assert sync_mpsc_recv_many<u64>(q, mut buffer, 0) == 0
+    assert buffer.is_empty()
+    let count: u64 = 0
+    while count < 4 { count += sync_mpsc_recv_many<u64>(q, mut buffer, 1) }
+    assert count == 4
+    assert buffer == [7, 13, 100, 1002]
+    buffer.clear()
+    for v in [5u64, 6, 7, 2] { assert tx.try_send(v) is .Ok(_) }
+    assert sync_mpsc_recv_many<u64>(q, mut buffer, 32) == 4
+    assert buffer == [5, 6, 7, 2]
+    std.sync.Sink.release(move tx)
+    assert sync_mpsc_recv_many<u64>(q, mut buffer, 4) == 0
+    assert sync_mpsc_next<u64>(q) is .None
+    std.sync.Channel.release(move q)
+}
+
+// sync_mpsc.rs: send_recv_many_bounded_capacity
+test "sync_mpsc: send_recv_many_bounded_capacity" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let q = std.sync.Channel.new<str>(100)
+        let tx = q.sink()
+        let expected: Vec<str> = []
+        for i in 0u64..9 { expected.push("$i") }
+        for s in expected { assert tx.send(s.clone()) is .Ok(_) }
+        assert tx.send("one more") is .Ok(_)
+        let buffer: Vec<str> = []
+        // All but the last.
+        assert sync_mpsc_recv_many<str>(q, mut buffer, 9) == 9
+        assert buffer == expected
+        assert sync_mpsc_recv_many<str>(q, mut buffer, 9) == 1
+        expected.push("one more")
+        assert buffer == expected
+        let handed = sync_mpsc_handed<str>(move tx)
+        scope {
+            let t = fork { sync_mpsc_send_all<str>(handed, ["final"]) }
+            // The sender is with the task, so this waits for its item and does not return 0.
+            assert sync_mpsc_recv_many<str>(q, mut buffer, 9) == 1
+            expected.push("final")
+            assert buffer == expected
+            assert sync_mpsc_recv_many<str>(q, mut buffer, 9) == 0
+            assert buffer == expected
+            t.join_ok()
+        }
+        sync_mpsc_handed_end<str>(move handed)
+        std.sync.Channel.release(move q)
+    }
+}
+
+// sync_mpsc.rs: send_recv_many_unbounded_capacity
+test "sync_mpsc: send_recv_many_unbounded_capacity" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let q = std.sync.Channel.unbounded<str>()
+        let tx = q.sink()
+        let expected: Vec<str> = []
+        for i in 0u64..9 { expected.push("$i") }
+        for s in expected { assert tx.send(s.clone()) is .Ok(_) }
+        assert tx.send("one more") is .Ok(_)
+        let buffer: Vec<str> = []
+        // All but the last.
+        assert sync_mpsc_recv_many<str>(q, mut buffer, 9) == 9
+        assert buffer == expected
+        assert sync_mpsc_recv_many<str>(q, mut buffer, 9) == 1
+        expected.push("one more")
+        assert buffer == expected
+        let handed = sync_mpsc_handed<str>(move tx)
+        scope {
+            let t = fork { sync_mpsc_send_all<str>(handed, ["final"]) }
+            // The sender is with the task, so this waits for its item and does not return 0.
+            assert sync_mpsc_recv_many<str>(q, mut buffer, 9) == 1
+            expected.push("final")
+            assert buffer == expected
+            assert sync_mpsc_recv_many<str>(q, mut buffer, 9) == 0
+            assert buffer == expected
+            t.join_ok()
+        }
+        sync_mpsc_handed_end<str>(move handed)
+        std.sync.Channel.release(move q)
+    }
+}
+
+// sync_mpsc.rs: recv_many_with_non_empty_buffer_bounded_rx_closed_and_idle
+test "sync_mpsc: recv_many_with_non_empty_buffer_bounded_rx_closed_and_idle" {
+    let q = std.sync.Channel.new<u64>(1)
+    let tx = q.sink()
+    let buffer: Vec<u64> = [1]
+    q.close()
+    assert sync_mpsc_recv_many<u64>(q, mut buffer, 1) == 0
+    assert buffer == [1]
+    std.sync.Sink.release(move tx)
+    std.sync.Channel.release(move q)
+}
+
+// sync_mpsc.rs: recv_many_with_non_empty_buffer_unbounded_rx_closed_and_idle
+test "sync_mpsc: recv_many_with_non_empty_buffer_unbounded_rx_closed_and_idle" {
+    let q = std.sync.Channel.unbounded<u64>()
+    let tx = q.sink()
+    let buffer: Vec<u64> = [1]
+    q.close()
+    assert sync_mpsc_recv_many<u64>(q, mut buffer, 1) == 0
+    assert buffer == [1]
+    std.sync.Sink.release(move tx)
+    std.sync.Channel.release(move q)
+}
+
+// sync_mpsc.rs: async_send_recv_unbounded
+test "sync_mpsc: async_send_recv_unbounded" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let q = std.sync.Channel.unbounded<u64>()
+        let handed = sync_mpsc_handed<u64>(q.sink())
+        scope {
+            let t = fork { sync_mpsc_send_all<u64>(handed, [1, 2]) }
+            assert sync_mpsc_next<u64>(q) == .Some(1)
+            assert sync_mpsc_next<u64>(q) == .Some(2)
+            assert sync_mpsc_next<u64>(q) is .None
+            t.join_ok()
+        }
+        sync_mpsc_handed_end<u64>(move handed)
+        std.sync.Channel.release(move q)
+    }
+}
+
+// sync_mpsc.rs: send_recv_stream_unbounded. The receiver is the stream, and
+// `myaku.queue.recv` is its `next`.
+test "sync_mpsc: send_recv_stream_unbounded" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let q = std.sync.Channel.unbounded<u64>()
+        let rx = q.with_receiver { r => r.share() }
+        let handed = sync_mpsc_handed<u64>(q.sink())
+        scope {
+            let t = fork { sync_mpsc_send_all<u64>(handed, [1, 2]) }
+            let a: Option<u64> = try myaku.queue.recv<u64>(rx)
+            let b: Option<u64> = try myaku.queue.recv<u64>(rx)
+            let c: Option<u64> = try myaku.queue.recv<u64>(rx)
+            assert a == .Some(1)
+            assert b == .Some(2)
+            assert c is .None
+            t.join_ok()
+        }
+        sync_mpsc_handed_end<u64>(move handed)
+        std.sync.Receiver.release(move rx)
+        std.sync.Channel.release(move q)
+    }
+}
+
+// sync_mpsc.rs: no_t_bounds_buffer. Handles can be printed there. Here the
+// point is that they can be cloned.
+test "sync_mpsc: no_t_bounds_buffer" {
+    let q = std.sync.Channel.new<SyncMpscNoImpls>(100)
+    let tx = q.sink()
+    assert sync_mpsc_no_impls_trip(q, tx) == 5
+    std.sync.Sink.release(move tx)
+    std.sync.Channel.close_drain(move q) { move v => { let _ = sync_mpsc_no_impls_end(move v) } }
+}
+
+// sync_mpsc.rs: no_t_bounds_unbounded. Handles can be printed there. Here the
+// point is that they can be cloned.
+test "sync_mpsc: no_t_bounds_unbounded" {
+    let q = std.sync.Channel.unbounded<SyncMpscNoImpls>()
+    let tx = q.sink()
+    assert sync_mpsc_no_impls_trip(q, tx) == 5
+    std.sync.Sink.release(move tx)
+    std.sync.Channel.close_drain(move q) { move v => { let _ = sync_mpsc_no_impls_end(move v) } }
+}
+
+// sync_mpsc.rs: recv_close_gets_none_idle
+test "sync_mpsc: recv_close_gets_none_idle" {
+    let q = std.sync.Channel.new<u64>(10)
+    let tx = q.sink()
+    q.close()
+    assert sync_mpsc_next<u64>(q) is .None
+    assert tx.send(1) is .Err(std.sync.SendError.Closed { .. })
+    std.sync.Sink.release(move tx)
+    std.sync.Channel.release(move q)
+}
+
+// sync_mpsc.rs: tx_close_gets_none
+test "sync_mpsc: tx_close_gets_none" {
+    let q = std.sync.Channel.new<u64>(10)
+    std.sync.Sink.release(q.sink())
+    assert sync_mpsc_next<u64>(q) is .None
+    std.sync.Channel.release(move q)
+}
+
+// sync_mpsc.rs: try_send_fail
+test "sync_mpsc: try_send_fail" {
+    let q = std.sync.Channel.new<str>(1)
+    let tx = q.sink()
+    assert tx.try_send("hello") is .Ok(_)
+    assert tx.try_send("fail") is .Err(std.sync.SendError.Full { .. })
+    assert sync_mpsc_next<str>(q) is .Some(v) && v == "hello"
+    assert tx.try_send("goodbye") is .Ok(_)
+    std.sync.Sink.release(move tx)
+    assert sync_mpsc_next<str>(q) is .Some(v) && v == "goodbye"
+    assert sync_mpsc_next<str>(q) is .None
+    std.sync.Channel.release(move q)
+}
+
+// sync_mpsc.rs: try_send_fail_with_try_recv
+test "sync_mpsc: try_send_fail_with_try_recv" {
+    let q = std.sync.Channel.new<str>(1)
+    let tx = q.sink()
+    assert tx.try_send("hello") is .Ok(_)
+    assert tx.try_send("fail") is .Err(std.sync.SendError.Full { .. })
+    assert q.try_recv() is .Ok(v) && v == "hello"
+    assert tx.try_send("goodbye") is .Ok(_)
+    std.sync.Sink.release(move tx)
+    assert q.try_recv() is .Ok(v) && v == "goodbye"
+    assert q.try_recv() is .Err(std.sync.TryRecvError.Closed)
+    std.sync.Channel.release(move q)
+}
+
+// sync_mpsc.rs: try_reserve_fails
+test "sync_mpsc: try_reserve_fails" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = myaku.queue.bounded<u64>(1)
+        let held = sync_mpsc_place(tx)
+        assert held.len() == 1
+        assert sync_mpsc_try_reserve_send(tx, 9) == SyncMpscPlace.Full
+        if move held.next() is .Some(slot) { assert slot.send(3) is .Ok(_) }
+        held.release()
+        assert sync_mpsc_place_next(rx) == .Some(3)
+        // A place that is given back can be taken again.
+        sync_mpsc_place(tx).release()
+        let again = sync_mpsc_place(tx)
+        assert again.len() == 1
+        again.release()
+        tx.close()
+        assert rx.close().is_empty()
+    }
+}
+
+// sync_mpsc.rs: reserve_many_and_send
+test "sync_mpsc: reserve_many_and_send" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = myaku.queue.bounded<u64>(100)
+        for i in 0..100 {
+            let got = tx.reserve_many(i) catch { _ => { assert false; continue } }
+            assert sync_mpsc_use_places(rx, move got, i)
+        }
+        tx.close()
+        assert rx.close().is_empty()
+    }
+}
+
+// sync_mpsc.rs: try_reserve_many_and_send
+test "sync_mpsc: try_reserve_many_and_send" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = myaku.queue.bounded<u64>(100)
+        for i in 0..100 {
+            assert sync_mpsc_use_places(rx, sync_mpsc_places(tx, i), i)
+        }
+        tx.close()
+        assert rx.close().is_empty()
+    }
+}
+
+// sync_mpsc.rs: reserve_many_on_closed_channel
+test "sync_mpsc: reserve_many_on_closed_channel" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = myaku.queue.bounded<u64>(100)
+        let _ = rx.close()
+        assert sync_mpsc_reserve_many(tx, 10) == SyncMpscPlace.Closed
+        tx.close()
+    }
+}
+
+// sync_mpsc.rs: try_reserve_many_on_closed_channel
+test "sync_mpsc: try_reserve_many_on_closed_channel" {
+    let (tx, rx) = myaku.queue.bounded<u64>(100)
+    let _ = rx.close()
+    assert sync_mpsc_try_reserve_many(tx, 10) == SyncMpscPlace.Closed
+    tx.close()
+}
+
+// sync_mpsc.rs: try_reserve_many_full
+test "sync_mpsc: try_reserve_many_full" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // A test that starts no task runs in the compiler's VM, whose memory limit is too small for this many queues.
+        scope { let t = fork { true }; assert t.join_ok() }
+        // Take all n places and use k of them.
+        for n in 1..100 {
+            for k in 0..n {
+                let (tx, rx) = myaku.queue.bounded<u64>(n)
+                let held = sync_mpsc_places(tx, n)
+                assert held.len() == n
+                assert tx.capacity() == 0
+                for _ in 0..k { if move held.next() is .Some(slot) { assert slot.send(0) is .Ok(_) } }
+                held.release()
+                // The places that were not used are free again, and no more than those.
+                assert tx.capacity() == n - k
+                for _ in 0..k { assert sync_mpsc_place_next(rx) == .Some(0) }
+                assert tx.capacity() == n
+                tx.close()
+                assert rx.close().is_empty()
+            }
+        }
+    }
+}
+
+// sync_mpsc.rs: reserve_many_above_cap
+test "sync_mpsc: reserve_many_above_cap" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = myaku.queue.bounded<u64>(1)
+        for n in [2u64, std.u64.MAX / 8 + 1, std.u64.MAX] { assert sync_mpsc_reserve_many(tx, n) == SyncMpscPlace.Closed }
+        tx.close()
+        assert rx.close().is_empty()
+    }
+}
+
+// sync_mpsc.rs: try_reserve_many_zero
+test "sync_mpsc: try_reserve_many_zero" {
+    let (tx, rx) = myaku.queue.bounded<u64>(1)
+    assert sync_mpsc_try_reserve_many(tx, 0) == SyncMpscPlace.Sent
+    // Also when the queue is full.
+    assert tx.try_send(1) is .Ok(_)
+    assert sync_mpsc_try_reserve_many(tx, 0) == SyncMpscPlace.Sent
+    let _ = rx.close()
+    assert sync_mpsc_try_reserve_many(tx, 0) == SyncMpscPlace.Closed
+    tx.close()
+}
+
+// sync_mpsc.rs: reserve_many_zero
+test "sync_mpsc: reserve_many_zero" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = myaku.queue.bounded<u64>(1)
+        assert sync_mpsc_reserve_many(tx, 0) == SyncMpscPlace.Sent
+        // Also when the queue is full.
+        assert (tx.send(1) ?? .Err(1)) is .Ok(_)
+        assert sync_mpsc_reserve_many(tx, 0) == SyncMpscPlace.Sent
+        let _ = rx.close()
+        assert sync_mpsc_reserve_many(tx, 0) == SyncMpscPlace.Closed
+        tx.close()
+    }
+}
+
+// sync_mpsc.rs: try_reserve_many_edge_cases
+test "sync_mpsc: try_reserve_many_edge_cases" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = myaku.queue.bounded<u64>(1)
+        assert sync_mpsc_try_reserve_many(tx, 0) == SyncMpscPlace.Sent
+        for n in [std.u64.MAX / 8 + 1, std.u64.MAX] { assert sync_mpsc_try_reserve_many(tx, n) == SyncMpscPlace.Full }
+        let _ = rx.close()
+        assert sync_mpsc_reserve_many(tx, 0) == SyncMpscPlace.Closed
+        tx.close()
+    }
+}
+
+// sync_mpsc.rs: try_recv_after_receiver_close_with_permit
+test "sync_mpsc: try_recv_after_receiver_close_with_permit" {
+    let (tx, rx) = myaku.queue.bounded<u64>(5)
+    let permit = sync_mpsc_place(tx)
+    assert (try rx.try_recv()) is .Ok(.None)
+    rx.close_sending()
+    assert (try rx.try_recv()) is .Ok(.None)
+    permit.release()
+    assert (try rx.try_recv()) is .Err(_)
+    tx.close()
+    assert rx.close().is_empty()
+}
+
+// sync_mpsc.rs: dropping_rx_closes_channel. `close` hands over what nobody read, so the
+// test releases it.
+test "sync_mpsc: dropping_rx_closes_channel" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = myaku.queue.bounded<Shared<u64>>(100)
+        let msg = Shared.new<u64>(7)
+        let got = tx.try_reserve() catch { myaku.Closed { .. } => .None }
+        match move got {
+            .Some(slot) => match move slot.send(msg.share()) { .Ok(_) => (), .Err(back) => Shared.release<u64>(move back) },
+            .None => (),
+        }
+        assert Shared.strong_count<u64>(msg) == 2
+        for left in move rx.close() { Shared.release<u64>(move left) }
+        let again: Option<myaku.queue.Slot<Shared<u64>>> = try tx.reserve()
+        let closed = match move again { .Some(slot) => { slot.release(); false }, .None => true }
+        assert closed
+        assert Shared.strong_count<u64>(msg) == 1
+        Shared.release<u64>(move msg)
+        tx.close()
+    }
+}
+
+// sync_mpsc.rs: dropping_rx_closes_channel_for_try
+test "sync_mpsc: dropping_rx_closes_channel_for_try" {
+    let q = std.sync.Channel.new<Shared<u64>>(100)
+    let tx = q.sink()
+    let msg = Shared.new<u64>(7)
+    assert sync_mpsc_send_shared(tx, msg)
+    assert Shared.strong_count<u64>(msg) == 2
+    std.sync.Channel.close_drain(move q) { move left => Shared.release<u64>(move left) }
+    assert !sync_mpsc_send_shared(tx, msg)
+    assert Shared.strong_count<u64>(msg) == 1
+    Shared.release<u64>(move msg)
+    std.sync.Sink.release(move tx)
+    let (places, rx) = myaku.queue.bounded<u64>(100)
+    let _ = rx.close()
+    assert sync_mpsc_try_reserve_send(places, 1) == SyncMpscPlace.Closed
+    places.close()
+}
+
+// sync_mpsc.rs: unconsumed_messages_are_dropped
+test "sync_mpsc: unconsumed_messages_are_dropped" {
+    let msg = Shared.new<u64>(7)
+    let q = std.sync.Channel.new<Shared<u64>>(100)
+    let tx = q.sink()
+    assert sync_mpsc_send_shared(tx, msg)
+    assert Shared.strong_count<u64>(msg) == 2
+    std.sync.Sink.release(move tx)
+    let left: u64 = 0
+    for m in move std.sync.Channel.into_vec(move q) { left += 1; Shared.release<u64>(move m) }
+    assert left == 1
+    assert Shared.strong_count<u64>(msg) == 1
+    Shared.release<u64>(move msg)
+}
+
+// sync_mpsc.rs: blocking_recv
+test "sync_mpsc: blocking_recv" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let q = std.sync.Channel.new<u64>(1)
+        scope {
+            let t = fork { sync_mpsc_next<u64>(q) }
+            assert q.send(10) is .Ok(_)
+            assert t.join_ok() == .Some(10)
+        }
+        std.sync.Channel.release(move q)
+    }
+}
+
+// sync_mpsc.rs: blocking_send
+test "sync_mpsc: blocking_send" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let q = std.sync.Channel.new<u64>(1)
+        scope {
+            let t = fork { q.send(10) is .Ok(_) }
+            assert sync_mpsc_next<u64>(q) == .Some(10)
+            assert t.join_ok()
+        }
+        std.sync.Channel.release(move q)
+    }
+}
+
+// sync_mpsc.rs: try_recv_bounded. The source sends one text again and again. Numbers show the order
+// as well.
+test "sync_mpsc: try_recv_bounded" {
+    let q = std.sync.Channel.new<u64>(5)
+    let tx = q.sink()
+    for i in 0u64..5 { assert tx.try_send(i) is .Ok(_) }
+    assert tx.try_send(5) is .Err(_)
+    for i in 0u64..5 { assert sync_mpsc_now(q) == SyncMpscNow.Value(i) }
+    assert sync_mpsc_now(q) == SyncMpscNow.Empty
+
+    for i in 0u64..4 { assert tx.try_send(i) is .Ok(_) }
+    assert sync_mpsc_now(q) == SyncMpscNow.Value(0)
+    assert tx.try_send(4) is .Ok(_)
+    assert tx.try_send(5) is .Ok(_)
+    assert tx.try_send(6) is .Err(_)
+    for i in 1u64..6 { assert sync_mpsc_now(q) == SyncMpscNow.Value(i) }
+    assert sync_mpsc_now(q) == SyncMpscNow.Empty
+
+    for i in 0u64..3 { assert tx.try_send(i) is .Ok(_) }
+    std.sync.Sink.release(move tx)
+    for i in 0u64..3 { assert sync_mpsc_now(q) == SyncMpscNow.Value(i) }
+    assert sync_mpsc_now(q) == SyncMpscNow.Closed
+    std.sync.Channel.release(move q)
+}
+
+// sync_mpsc.rs: try_recv_unbounded
+test "sync_mpsc: try_recv_unbounded" {
+    for num in 0u64..100 {
+        let q = std.sync.Channel.unbounded<u64>()
+        let tx = q.sink()
+        for i in 0..num { assert tx.try_send(i) is .Ok(_) }
+        for i in 0..num { assert sync_mpsc_now(q) == SyncMpscNow.Value(i) }
+        assert sync_mpsc_now(q) == SyncMpscNow.Empty
+        std.sync.Sink.release(move tx)
+        assert sync_mpsc_now(q) == SyncMpscNow.Closed
+        std.sync.Channel.release(move q)
+    }
+}
+
+// sync_mpsc.rs: try_recv_after_receiver_close
+test "sync_mpsc: try_recv_after_receiver_close" {
+    let q = std.sync.Channel.new<u64>(5)
+    let tx = q.sink()
+    assert sync_mpsc_now(q) == SyncMpscNow.Empty
+    q.close()
+    assert sync_mpsc_now(q) == SyncMpscNow.Closed
+    std.sync.Sink.release(move tx)
+    std.sync.Channel.release(move q)
+}
+
+// sync_mpsc.rs: try_recv_close_while_empty_bounded
+test "sync_mpsc: try_recv_close_while_empty_bounded" {
+    let q = std.sync.Channel.new<u64>(5)
+    let tx = q.sink()
+    assert sync_mpsc_now(q) == SyncMpscNow.Empty
+    std.sync.Sink.release(move tx)
+    assert sync_mpsc_now(q) == SyncMpscNow.Closed
+    std.sync.Channel.release(move q)
+}
+
+// sync_mpsc.rs: try_recv_close_while_empty_unbounded
+test "sync_mpsc: try_recv_close_while_empty_unbounded" {
+    let q = std.sync.Channel.unbounded<u64>()
+    let tx = q.sink()
+    assert sync_mpsc_now(q) == SyncMpscNow.Empty
+    std.sync.Sink.release(move tx)
+    assert sync_mpsc_now(q) == SyncMpscNow.Closed
+    std.sync.Channel.release(move q)
+}
+
+// sync_mpsc.rs: recv_timeout. It is about `send_timeout`, whatever its name. The one wait that times out is
+// short, because the clock is real.
+test "sync_mpsc: recv_timeout" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = myaku.queue.bounded<u64>(5)
+        for v in [10u64, 20, 30, 40, 50] { assert sync_mpsc_send_timeout(tx, v, 1000) == SyncMpscTimed.Sent }
+        assert sync_mpsc_send_timeout(tx, 60, 20) == SyncMpscTimed.TimedOut
+        // The send that gave up left nothing behind.
+        assert rx.close() == [10, 20, 30, 40, 50]
+        assert sync_mpsc_send_timeout(tx, 70, 1000) == SyncMpscTimed.Closed
+        tx.close()
+    }
+}
+
+// sync_mpsc.rs: test_tx_capacity. There is no `max_capacity`; the caller chose it.
+test "sync_mpsc: test_tx_capacity" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = myaku.queue.bounded<u64>(10)
+        assert tx.capacity() == 10
+        let held = sync_mpsc_place(tx)
+        assert held.len() == 1
+        assert tx.capacity() == 9
+        assert sync_mpsc_reserve_send(tx, 1) == SyncMpscPlace.Sent
+        assert tx.capacity() == 8
+        held.release()
+        assert tx.capacity() == 9
+        tx.close()
+        assert rx.close().len() == 1
+    }
+}
+
+// sync_mpsc.rs: test_rx_is_closed_when_calling_close_with_sender
+test "sync_mpsc: test_rx_is_closed_when_calling_close_with_sender" {
+    let q = std.sync.Channel.new<u64>(10)
+    let tx = q.sink()
+    q.close()
+    assert q.is_closed()
+    std.sync.Sink.release(move tx)
+    std.sync.Channel.release(move q)
+}
+
+// sync_mpsc.rs: test_rx_is_closed_when_dropping_all_senders
+test "sync_mpsc: test_rx_is_closed_when_dropping_all_senders" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let q = std.sync.Channel.new<u64>(10)
+        let tx = q.sink()
+        let handed = sync_mpsc_handed<u64>(tx.share())
+        scope {
+            let t = fork { sync_mpsc_send_all<u64>(handed, []) }
+            std.sync.Sink.release(move tx)
+            t.join_ok()
+        }
+        assert q.is_closed()
+        sync_mpsc_handed_end<u64>(move handed)
+        std.sync.Channel.release(move q)
+    }
+}
+
+// sync_mpsc.rs: test_rx_is_not_closed_when_there_are_senders
+test "sync_mpsc: test_rx_is_not_closed_when_there_are_senders" {
+    let q = std.sync.Channel.new<u64>(10)
+    let tx = q.sink()
+    assert !q.is_closed()
+    std.sync.Sink.release(move tx)
+    std.sync.Channel.release(move q)
+}
+
+// sync_mpsc.rs: test_rx_is_not_closed_when_there_are_senders_and_buffer_filled
+test "sync_mpsc: test_rx_is_not_closed_when_there_are_senders_and_buffer_filled" {
+    let q = std.sync.Channel.new<u64>(10)
+    let tx = q.sink()
+    sync_mpsc_fill(tx, 10)
+    assert !q.is_closed()
+    std.sync.Sink.release(move tx)
+    std.sync.Channel.release(move q)
+}
+
+// sync_mpsc.rs: test_rx_is_closed_when_there_are_no_senders_and_there_are_messages
+test "sync_mpsc: test_rx_is_closed_when_there_are_no_senders_and_there_are_messages" {
+    let q = std.sync.Channel.new<u64>(10)
+    let tx = q.sink()
+    sync_mpsc_fill(tx, 10)
+    std.sync.Sink.release(move tx)
+    assert q.is_closed()
+    std.sync.Channel.release(move q)
+}
+
+// sync_mpsc.rs: test_rx_is_closed_when_there_are_messages_and_close_is_called
+test "sync_mpsc: test_rx_is_closed_when_there_are_messages_and_close_is_called" {
+    let q = std.sync.Channel.new<u64>(10)
+    let tx = q.sink()
+    sync_mpsc_fill(tx, 10)
+    q.close()
+    assert q.is_closed()
+    std.sync.Sink.release(move tx)
+    std.sync.Channel.release(move q)
+}
+
+// sync_mpsc.rs: test_rx_is_not_closed_when_there_are_permits_but_not_senders
+test "sync_mpsc: test_rx_is_not_closed_when_there_are_permits_but_not_senders" {
+    let (tx, rx) = myaku.queue.bounded<u64>(10)
+    let held = sync_mpsc_place(tx)
+    assert held.len() == 1
+    tx.close()
+    assert (try rx.try_recv()) is .Ok(.None)
+    held.release()
+    assert (try rx.try_recv()) is .Err(_)
+    assert rx.close().is_empty()
+}
+
+// sync_mpsc.rs: test_rx_is_empty_when_no_messages_were_sent
+test "sync_mpsc: test_rx_is_empty_when_no_messages_were_sent" {
+    let q = std.sync.Channel.new<u64>(10)
+    let tx = q.sink()
+    assert q.len() == 0
+    std.sync.Sink.release(move tx)
+    std.sync.Channel.release(move q)
+}
+
+// sync_mpsc.rs: test_rx_is_not_empty_when_there_are_messages_in_the_buffer
+test "sync_mpsc: test_rx_is_not_empty_when_there_are_messages_in_the_buffer" {
+    let q = std.sync.Channel.new<u64>(10)
+    let tx = q.sink()
+    sync_mpsc_fill(tx, 1)
+    assert q.len() != 0
+    std.sync.Sink.release(move tx)
+    std.sync.Channel.release(move q)
+}
+
+// sync_mpsc.rs: test_rx_is_not_empty_when_the_buffer_is_full
+test "sync_mpsc: test_rx_is_not_empty_when_the_buffer_is_full" {
+    let q = std.sync.Channel.new<u64>(10)
+    let tx = q.sink()
+    sync_mpsc_fill(tx, 10)
+    assert q.len() != 0
+    std.sync.Sink.release(move tx)
+    std.sync.Channel.release(move q)
+}
+
+// sync_mpsc.rs: test_rx_is_not_empty_when_all_but_one_messages_are_consumed
+test "sync_mpsc: test_rx_is_not_empty_when_all_but_one_messages_are_consumed" {
+    let q = std.sync.Channel.new<u64>(10)
+    let tx = q.sink()
+    sync_mpsc_fill(tx, 10)
+    for _ in 0..9 { assert sync_mpsc_next<u64>(q) is .Some(_) }
+    assert q.len() != 0
+    std.sync.Sink.release(move tx)
+    std.sync.Channel.release(move q)
+}
+
+// sync_mpsc.rs: test_rx_is_empty_when_all_messages_are_consumed
+test "sync_mpsc: test_rx_is_empty_when_all_messages_are_consumed" {
+    let q = std.sync.Channel.new<u64>(10)
+    let tx = q.sink()
+    sync_mpsc_fill(tx, 10)
+    while q.try_recv() is .Ok(_) { }
+    assert q.len() == 0
+    std.sync.Sink.release(move tx)
+    std.sync.Channel.release(move q)
+}
+
+// sync_mpsc.rs: test_rx_is_empty_all_senders_are_dropped_and_messages_consumed
+test "sync_mpsc: test_rx_is_empty_all_senders_are_dropped_and_messages_consumed" {
+    let q = std.sync.Channel.new<u64>(10)
+    let tx = q.sink()
+    sync_mpsc_fill(tx, 10)
+    std.sync.Sink.release(move tx)
+    for _ in 0..10 { assert sync_mpsc_next<u64>(q) is .Some(_) }
+    assert q.len() == 0
+    std.sync.Channel.release(move q)
+}
+
+// sync_mpsc.rs: test_rx_len_on_empty_channel
+test "sync_mpsc: test_rx_len_on_empty_channel" {
+    let q = std.sync.Channel.new<u64>(100)
+    let tx = q.sink()
+    assert q.len() == 0
+    std.sync.Sink.release(move tx)
+    std.sync.Channel.release(move q)
+}
+
+// sync_mpsc.rs: test_rx_len_on_empty_channel_without_senders
+test "sync_mpsc: test_rx_len_on_empty_channel_without_senders" {
+    let q = std.sync.Channel.new<u64>(100)
+    let tx = q.sink()
+    std.sync.Sink.release(move tx)
+    assert q.len() == 0
+    std.sync.Channel.release(move q)
+}
+
+// sync_mpsc.rs: test_rx_len_on_filled_channel
+test "sync_mpsc: test_rx_len_on_filled_channel" {
+    let q = std.sync.Channel.new<u64>(100)
+    let tx = q.sink()
+    sync_mpsc_fill(tx, 100)
+    assert q.len() == 100
+    std.sync.Sink.release(move tx)
+    std.sync.Channel.release(move q)
+}
+
+// sync_mpsc.rs: test_rx_len_on_filled_channel_without_senders
+test "sync_mpsc: test_rx_len_on_filled_channel_without_senders" {
+    let q = std.sync.Channel.new<u64>(100)
+    let tx = q.sink()
+    sync_mpsc_fill(tx, 100)
+    std.sync.Sink.release(move tx)
+    assert q.len() == 100
+    std.sync.Channel.release(move q)
+}
+
+// sync_mpsc.rs: test_rx_len_when_consuming_all_messages
+test "sync_mpsc: test_rx_len_when_consuming_all_messages" {
+    let q = std.sync.Channel.new<u64>(100)
+    let tx = q.sink()
+    for i in 0u64..100 {
+        assert tx.send(i) is .Ok(_)
+        assert q.len() == i + 1
+    }
+    std.sync.Sink.release(move tx)
+    for i in 0u64..100 {
+        assert sync_mpsc_next<u64>(q) == .Some(i)
+        assert q.len() == 99 - i
+    }
+    std.sync.Channel.release(move q)
+}
+
+// sync_mpsc.rs: test_rx_len_when_close_is_called
+test "sync_mpsc: test_rx_len_when_close_is_called" {
+    let q = std.sync.Channel.new<u64>(100)
+    let tx = q.sink()
+    sync_mpsc_fill(tx, 1)
+    q.close()
+    assert q.len() == 1
+    std.sync.Sink.release(move tx)
+    std.sync.Channel.release(move q)
+}
+
+// sync_mpsc.rs: test_rx_len_when_close_is_called_before_dropping_sender
+test "sync_mpsc: test_rx_len_when_close_is_called_before_dropping_sender" {
+    let q = std.sync.Channel.new<u64>(100)
+    let tx = q.sink()
+    sync_mpsc_fill(tx, 1)
+    q.close()
+    std.sync.Sink.release(move tx)
+    assert q.len() == 1
+    std.sync.Channel.release(move q)
+}
+
+// sync_mpsc.rs: test_rx_len_when_close_is_called_after_dropping_sender
+test "sync_mpsc: test_rx_len_when_close_is_called_after_dropping_sender" {
+    let q = std.sync.Channel.new<u64>(100)
+    let tx = q.sink()
+    sync_mpsc_fill(tx, 1)
+    std.sync.Sink.release(move tx)
+    q.close()
+    assert q.len() == 1
+    std.sync.Channel.release(move q)
+}
+
+// sync_mpsc.rs: test_rx_unbounded_is_closed_when_calling_close_with_sender
+test "sync_mpsc: test_rx_unbounded_is_closed_when_calling_close_with_sender" {
+    let q = std.sync.Channel.unbounded<u64>()
+    let tx = q.sink()
+    q.close()
+    assert q.is_closed()
+    std.sync.Sink.release(move tx)
+    std.sync.Channel.release(move q)
+}
+
+// sync_mpsc.rs: test_rx_unbounded_is_closed_when_dropping_all_senders
+test "sync_mpsc: test_rx_unbounded_is_closed_when_dropping_all_senders" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let q = std.sync.Channel.unbounded<u64>()
+        let tx = q.sink()
+        let handed = sync_mpsc_handed<u64>(tx.share())
+        scope {
+            let t = fork { sync_mpsc_send_all<u64>(handed, []) }
+            std.sync.Sink.release(move tx)
+            t.join_ok()
+        }
+        assert q.is_closed()
+        sync_mpsc_handed_end<u64>(move handed)
+        std.sync.Channel.release(move q)
+    }
+}
+
+// sync_mpsc.rs: test_rx_unbounded_is_not_closed_when_there_are_senders
+test "sync_mpsc: test_rx_unbounded_is_not_closed_when_there_are_senders" {
+    let q = std.sync.Channel.unbounded<u64>()
+    let tx = q.sink()
+    assert !q.is_closed()
+    std.sync.Sink.release(move tx)
+    std.sync.Channel.release(move q)
+}
+
+// sync_mpsc.rs: test_rx_unbounded_is_closed_when_there_are_no_senders_and_there_are_messages
+test "sync_mpsc: test_rx_unbounded_is_closed_when_there_are_no_senders_and_there_are_messages" {
+    let q = std.sync.Channel.unbounded<u64>()
+    let tx = q.sink()
+    sync_mpsc_fill(tx, 10)
+    std.sync.Sink.release(move tx)
+    assert q.is_closed()
+    std.sync.Channel.release(move q)
+}
+
+// sync_mpsc.rs: test_rx_unbounded_is_closed_when_there_are_messages_and_close_is_called
+test "sync_mpsc: test_rx_unbounded_is_closed_when_there_are_messages_and_close_is_called" {
+    let q = std.sync.Channel.unbounded<u64>()
+    let tx = q.sink()
+    sync_mpsc_fill(tx, 10)
+    q.close()
+    assert q.is_closed()
+    std.sync.Sink.release(move tx)
+    std.sync.Channel.release(move q)
+}
+
+// sync_mpsc.rs: test_rx_unbounded_is_empty_when_no_messages_were_sent
+test "sync_mpsc: test_rx_unbounded_is_empty_when_no_messages_were_sent" {
+    let q = std.sync.Channel.unbounded<u64>()
+    let tx = q.sink()
+    assert q.len() == 0
+    std.sync.Sink.release(move tx)
+    std.sync.Channel.release(move q)
+}
+
+// sync_mpsc.rs: test_rx_unbounded_is_not_empty_when_there_are_messages_in_the_buffer
+test "sync_mpsc: test_rx_unbounded_is_not_empty_when_there_are_messages_in_the_buffer" {
+    let q = std.sync.Channel.unbounded<u64>()
+    let tx = q.sink()
+    sync_mpsc_fill(tx, 1)
+    assert q.len() != 0
+    std.sync.Sink.release(move tx)
+    std.sync.Channel.release(move q)
+}
+
+// sync_mpsc.rs: test_rx_unbounded_is_not_empty_when_all_but_one_messages_are_consumed
+test "sync_mpsc: test_rx_unbounded_is_not_empty_when_all_but_one_messages_are_consumed" {
+    let q = std.sync.Channel.unbounded<u64>()
+    let tx = q.sink()
+    sync_mpsc_fill(tx, 10)
+    for _ in 0..9 { assert sync_mpsc_next<u64>(q) is .Some(_) }
+    assert q.len() != 0
+    std.sync.Sink.release(move tx)
+    std.sync.Channel.release(move q)
+}
+
+// sync_mpsc.rs: test_rx_unbounded_is_empty_when_all_messages_are_consumed
+test "sync_mpsc: test_rx_unbounded_is_empty_when_all_messages_are_consumed" {
+    let q = std.sync.Channel.unbounded<u64>()
+    let tx = q.sink()
+    sync_mpsc_fill(tx, 10)
+    while q.try_recv() is .Ok(_) { }
+    assert q.len() == 0
+    std.sync.Sink.release(move tx)
+    std.sync.Channel.release(move q)
+}
+
+// sync_mpsc.rs: test_rx_unbounded_is_empty_all_senders_are_dropped_and_messages_consumed
+test "sync_mpsc: test_rx_unbounded_is_empty_all_senders_are_dropped_and_messages_consumed" {
+    let q = std.sync.Channel.unbounded<u64>()
+    let tx = q.sink()
+    sync_mpsc_fill(tx, 10)
+    std.sync.Sink.release(move tx)
+    for _ in 0..10 { assert sync_mpsc_next<u64>(q) is .Some(_) }
+    assert q.len() == 0
+    std.sync.Channel.release(move q)
+}
+
+// sync_mpsc.rs: test_rx_unbounded_len_on_empty_channel
+test "sync_mpsc: test_rx_unbounded_len_on_empty_channel" {
+    let q = std.sync.Channel.unbounded<u64>()
+    let tx = q.sink()
+    assert q.len() == 0
+    std.sync.Sink.release(move tx)
+    std.sync.Channel.release(move q)
+}
+
+// sync_mpsc.rs: test_rx_unbounded_len_on_empty_channel_without_senders
+test "sync_mpsc: test_rx_unbounded_len_on_empty_channel_without_senders" {
+    let q = std.sync.Channel.unbounded<u64>()
+    let tx = q.sink()
+    std.sync.Sink.release(move tx)
+    assert q.len() == 0
+    std.sync.Channel.release(move q)
+}
+
+// sync_mpsc.rs: test_rx_unbounded_len_with_multiple_messages
+test "sync_mpsc: test_rx_unbounded_len_with_multiple_messages" {
+    let q = std.sync.Channel.unbounded<u64>()
+    let tx = q.sink()
+    sync_mpsc_fill(tx, 100)
+    assert q.len() == 100
+    std.sync.Sink.release(move tx)
+    std.sync.Channel.release(move q)
+}
+
+// sync_mpsc.rs: test_rx_unbounded_len_with_multiple_messages_and_dropped_senders
+test "sync_mpsc: test_rx_unbounded_len_with_multiple_messages_and_dropped_senders" {
+    let q = std.sync.Channel.unbounded<u64>()
+    let tx = q.sink()
+    sync_mpsc_fill(tx, 100)
+    std.sync.Sink.release(move tx)
+    assert q.len() == 100
+    std.sync.Channel.release(move q)
+}
+
+// sync_mpsc.rs: test_rx_unbounded_len_when_consuming_all_messages
+test "sync_mpsc: test_rx_unbounded_len_when_consuming_all_messages" {
+    let q = std.sync.Channel.unbounded<u64>()
+    let tx = q.sink()
+    for i in 0u64..100 {
+        assert tx.send(i) is .Ok(_)
+        assert q.len() == i + 1
+    }
+    std.sync.Sink.release(move tx)
+    for i in 0u64..100 {
+        assert sync_mpsc_next<u64>(q) == .Some(i)
+        assert q.len() == 99 - i
+    }
+    std.sync.Channel.release(move q)
+}
+
+// sync_mpsc.rs: test_rx_unbounded_len_when_close_is_called
+test "sync_mpsc: test_rx_unbounded_len_when_close_is_called" {
+    let q = std.sync.Channel.unbounded<u64>()
+    let tx = q.sink()
+    sync_mpsc_fill(tx, 1)
+    q.close()
+    assert q.len() == 1
+    std.sync.Sink.release(move tx)
+    std.sync.Channel.release(move q)
+}
+
+// sync_mpsc.rs: test_rx_unbounded_len_when_close_is_called_before_dropping_sender
+test "sync_mpsc: test_rx_unbounded_len_when_close_is_called_before_dropping_sender" {
+    let q = std.sync.Channel.unbounded<u64>()
+    let tx = q.sink()
+    sync_mpsc_fill(tx, 1)
+    q.close()
+    std.sync.Sink.release(move tx)
+    assert q.len() == 1
+    std.sync.Channel.release(move q)
+}
+
+// sync_mpsc.rs: test_rx_unbounded_len_when_close_is_called_after_dropping_sender
+test "sync_mpsc: test_rx_unbounded_len_when_close_is_called_after_dropping_sender" {
+    let q = std.sync.Channel.unbounded<u64>()
+    let tx = q.sink()
+    sync_mpsc_fill(tx, 1)
+    std.sync.Sink.release(move tx)
+    q.close()
+    assert q.len() == 1
+    std.sync.Channel.release(move q)
+}
+
+// sync_mpsc.rs: test_is_empty_32_msgs
+test "sync_mpsc: test_is_empty_32_msgs" {
+    let q = std.sync.Channel.new<u64>(33)
+    let tx = q.sink()
+    for v in 1u64..257 {
+        assert tx.send(v) is .Ok(_)
+        assert sync_mpsc_next<u64>(q) == .Some(v)
+        assert q.len() == 0
+    }
+    std.sync.Sink.release(move tx)
+    std.sync.Channel.release(move q)
+}

@@ -1,0 +1,8 @@
+/// Translated from tests/io_join.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 2 tests, both dropped.
+///
+/// Dropped:
+/// - is_send_and_sync, method_delegation: one stream made of a reader and a writer needs reader and writer traits, and a
+///   trait method cannot name the services a stream needs. Functions here take the two as two blocks.
+namespace myaku_tokio_tests

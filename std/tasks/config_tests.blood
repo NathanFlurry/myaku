@@ -1,0 +1,103 @@
+/// [[layer]], [[schedulers]], [[configure]], and the two numbers a [[Tasks]] layer answers.
+namespace std.tasks
+
+/// How many different tasks ran the items of one `par_map` over `n` items.
+priv fn config_workers_of(n: u64) -> u64 needs { Tasks } {
+    let items: Vec<u64> = [i for i in 0..n]
+    let ids = par_map(items) { _ => job_id() }
+    let seen: Set<u64> = Set.new()
+    for id in ids { let _ = seen.insert(id) }
+    seen.len()
+}
+
+test "FiberTasks answers the scheduler count as its width and no limit for tasks that wait" {
+    if std.os.target_os() == 3u8 || !std.rt.fiber_supported() { return }
+    provide { Tasks = FiberTasks } {
+        let n = schedulers()
+        assert n >= 1
+        assert Tasks.width() == n && std.rt.fiber_workers() == n
+        assert Tasks.carrier_limit() > 1_000_000
+        assert layer() == TaskLayer.Fibers
+        // Inside a scope and a task the answers are the same.
+        let inside = scope { let t = fork { (Tasks.width(), layer()) }; t.join_ok() }
+        assert inside == (n, TaskLayer.Fibers)
+    }
+}
+
+test "the number in BLOOD_FIBER_WORKERS is the number of schedulers" {
+    if std.os.target_os() == 3u8 || !std.rt.fiber_supported() { return }
+    let given = provide { std.sys.Host } { std.sys.Env.var("BLOOD_FIBER_WORKERS") ?? "" }
+    let want = std.num.parse_u64(given) catch { _ => 0 }
+    if want >= 1 && want <= 256 { provide { Tasks = FiberTasks } { assert schedulers() == want } }
+}
+
+test "par_map over 1,000 items runs one worker for each scheduler" {
+    if std.os.target_os() == 3u8 || !std.rt.fiber_supported() { return }
+    provide { Tasks = FiberTasks } {
+        // It cuts into 64 at most.
+        assert config_workers_of(1_000) == std.num.min<u64>(schedulers(), 64)
+    }
+}
+
+test "threads keep their own limits and say that they are threads" {
+    if std.os.target_os() == 3u8 || std.rt.fiber_gate() { return }
+    provide { PoolTasks } {
+        assert layer() == TaskLayer.Threads && schedulers() == 0
+        assert Tasks.carrier_limit() == provide { std.os.Libc } { std.rt.pool_carrier_limit() }
+        assert Tasks.width() == provide { std.os.Libc } { std.rt.pool_width() }
+    }
+    provide { Tasks = std.rt.OffPoolTasks } { assert layer() == TaskLayer.Threads }
+    provide { Tasks.Deterministic } { assert layer() == TaskLayer.Threads }
+}
+
+test "in test mode the width is the same on every machine, and one scheduler runs the tasks" {
+    if std.os.target_os() == 3u8 || !std.rt.fiber_supported() { return }
+    fiber_seed(7)
+    provide { Tasks = FiberTasks } {
+        assert scope { (Tasks.width(), schedulers()) } == (8, 1)
+    }
+}
+
+test "configure is refused once the schedulers run, and changes nothing" {
+    if std.os.target_os() == 3u8 || !std.rt.fiber_supported() { return }
+    provide { Tasks = FiberTasks } {
+        let n = schedulers()
+        let refused = try { configure(RuntimeConfig { schedulers: n + 1 })?; false } catch { AlreadyStarted { .. } => true }
+        assert refused && schedulers() == n
+    }
+}
+
+test "the kernel is asked for the machine once, however many tasks are forked" {
+    if std.os.target_os() == 3u8 || !std.rt.fiber_supported() { return }
+    // The question above was answered, so from here on nobody may ask.
+    let before = std.rt.fiber_supported_asked()
+    assert before >= 1
+    provide { Tasks = FiberTasks } {
+        let sum = scope {
+            loop (i: u64 = 0, sum: u64 = 0) {
+                if i == 1_000 { break sum }
+                let t = fork { i }
+                continue(i + 1, sum + t.join_ok())
+            }
+        }
+        assert sum == 499_500
+        assert layer() == TaskLayer.Fibers && Tasks.width() >= 1
+    }
+    assert std.rt.fiber_supported_asked() == before
+}
+
+test "configure sets how many schedulers start, over what the environment says" {
+    if std.os.target_os() == 3u8 || !std.rt.fiber_supported() { return }
+    configure(RuntimeConfig { schedulers: 7 })?
+    configure(RuntimeConfig { schedulers: 3 })?
+    provide { Tasks = FiberTasks } { assert schedulers() == 3 && Tasks.width() == 3 && config_workers_of(1_000) == 3 }
+}
+
+test "PoolTasks moved to cheap tasks answers what FiberTasks does" {
+    if !std.rt.fiber_gate() { return }
+    provide { PoolTasks } {
+        assert layer() == TaskLayer.Fibers
+        assert Tasks.width() == schedulers() && Tasks.carrier_limit() > 1_000_000
+        assert config_workers_of(1_000) == std.num.min<u64>(schedulers(), 64)
+    }
+}

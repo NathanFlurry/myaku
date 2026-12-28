@@ -1,0 +1,229 @@
+/// Watchers and threads: a signal reaches its watcher whatever thread the kernel picks, and closing one leaves
+/// nothing behind, on both task layers. `BLOOD_TASKS` picks the layer.
+namespace std.sys.linux_catch_tests
+
+priv fn mask_word() -> u64 {
+    let none = std.sys.SigSet { words: [0; 16] }
+    let now = std.sys.SigSet { words: [0; 16] }
+    let _ = provide { std.sys.ProcSys } { std.sys.ProcSys.sigmask(std.sys.SIG_BLOCK, mut none, mut now) }
+    now.words[0]
+}
+
+priv fn handler_of(num: i32) -> u64 {
+    if !std.os.linux() { return 0u64 }
+    let act = std.os.LinuxSigaction { handler: 0u64, mask: [0u64; 16], flags: 0i32, pad: 0i32, restorer: 0u64 }
+    let _ = provide { std.sys.ProcSys } { try { std.sys.ProcSys.linux_sigaction(num, .None, mut act)? } catch { _ => -1i32 } }
+    act.handler
+}
+
+priv fn raise(sig: std.sys.Signal) needs { std.sys.Process } {
+    let _ = try std.sys.Process.kill(std.sys.Process.pid().to_u64(), std.sys.Signal.number(sig))
+}
+
+/// Whether one SIGUSR1 reaches `w` and only one.
+priv fn hears(w: std.sys.SignalWatcher) -> bool needs { std.sys.Process, std.sys.Signals } {
+    raise(.Usr1)
+    let one = std.sys.Signals.wait(w, .Some(3_000_000_000u64)) catch { _ => .None }
+    let two = std.sys.Signals.wait(w, .Some(0u64)) catch { _ => .None }
+    one is .Some(std.sys.Signal.Usr1) && two is .None
+}
+
+/// Opens, uses and closes a watcher in one task.
+priv fn round_trip() -> bool needs { std.sys.Process, std.sys.Signals } {
+    let w = std.sys.Signals.open([std.sys.Signal.Usr1]) catch { _ => return false }
+    let ok = hears(w)
+    w.close() catch { _ => return false }
+    ok
+}
+
+// A signal that misses its watcher ends the test's process.
+test "a watcher opened by a task hears a signal that any thread may take" {
+    if !std.os.linux() { return }
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let heard = 0u64
+        for _ in 0u64..50u64 {
+            // This thread, which stays out of the task, has the signal unblocked.
+            let ok = scope { let t = fork { round_trip() }; std.sys.Clock.sleep(std.time.nanos(200_000)); t.join_ok() }
+            if ok { heard += 1u64 }
+        }
+        assert heard == 50u64
+        assert handler_of(std.os.SIGUSR1) == 0u64
+    }
+}
+
+test "a watcher opened after the workers started hears a signal" {
+    if !std.os.linux() { return }
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope { let t = fork { 1u64 }; let _ = t.join_ok() }
+        let heard = 0u64
+        for _ in 0u64..50u64 { if round_trip() { heard += 1u64 } }
+        assert heard == 50u64
+    }
+}
+
+/// `rounds` watchers, each opened by one task and closed by the one it gave it to: after how many a handler or a
+/// blocked signal was left, and how many heard nothing.
+priv fn passed_on(rounds: u64) -> (u64, u64) needs { std.tasks.Tasks, std.sys.Process, std.sys.Signals } {
+    let (left, deaf) = (0u64, 0u64)
+    for _ in 0u64..rounds {
+        let had = mask_word()
+        scope {
+            let o = fork { std.sys.Signals.open([std.sys.Signal.Usr1])? }
+            let w = o.join() catch { _ => return (999u64, 999u64) }
+            if !hears(w) { deaf += 1u64 }
+            w.close() catch { _ => () }
+        }
+        if handler_of(std.os.SIGUSR1) != 0u64 || (mask_word() | had) != had { left += 1u64 }
+    }
+    (left, deaf)
+}
+
+test "a watcher opened by one task and closed by another changes no mask and leaves the default action" {
+    if !std.os.linux() || !std.rt.fiber_gate() { return }
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (left, deaf) = scope {
+            let t = fork { passed_on(100u64) }
+            t.join_ok()
+        }
+        assert left == 0u64
+        assert deaf == 0u64
+    }
+}
+
+/// `two` hears a signal while a second watcher of it is open.
+priv fn hears_beside(two: std.sys.SignalWatcher) -> bool needs { std.sys.Process, std.sys.Signals } {
+    let one = std.sys.Signals.open([std.sys.Signal.Usr1]) catch { _ => return false }
+    let ok = hears(two)
+    one.close() catch { _ => () }
+    ok
+}
+
+priv fn two_of_one() -> bool needs { std.sys.Process, std.sys.Signals } {
+    let two = std.sys.Signals.open([std.sys.Signal.Usr1, std.sys.Signal.Usr2]) catch { _ => return false }
+    let beside = hears_beside(two)
+    let alone = hears(two)
+    let caught = handler_of(std.os.SIGUSR1) != 0u64 && handler_of(std.os.SIGUSR2) != 0u64
+    two.close() catch { _ => () }
+    beside && alone && caught
+}
+
+test "two watchers of a signal share it, and the second still hears after the first closed" {
+    if !std.os.linux() { return }
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let ok = scope {
+            let t = fork { two_of_one() }
+            t.join_ok()
+        }
+        assert ok
+        assert handler_of(std.os.SIGUSR1) == 0u64 && handler_of(std.os.SIGUSR2) == 0u64
+    }
+}
+
+/// Whether a child that sends itself SIGUSR1 while the calling task watches it died of it, whether it went on, and
+/// whether the watcher still hears after the spawn.
+priv fn child_beside_watcher() -> (bool, bool, bool) needs { std.sys.Process, std.sys.Signals } {
+    let w = std.sys.Signals.open([std.sys.Signal.Usr1]) catch { _ => return (false, false, false) }
+    let end = try {
+        let s = std.sys.Process.run_status(std.sys.signals_tests.child_raising(.Usr1, false))?.status
+        (std.sys.signals_tests.died_of(s, .Usr1), s is .Code { code: 0 })
+    } catch { std.sys.IoError { .. } => (false, false) }
+    let after = hears(w)
+    w.close() catch { _ => () }
+    (end.0, end.1, after)
+}
+
+test "a child of a task that watches a signal dies of it, or ignores it if the program did before" {
+    if !std.os.linux() { return }
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        // The sleeps give the task to another thread than this one, which a join would run it on.
+        let (died, _, heard) = scope { let t = fork { child_beside_watcher() }; std.sys.Clock.sleep(std.time.millis(5)); t.join_ok() }
+        let _ = provide { std.sys.ProcSys } { std.sys.ProcSys.signal(std.os.SIGUSR1, std.os.SIG_IGN) }
+        let (_, lived, heard_ignored) = scope { let t = fork { child_beside_watcher() }; std.sys.Clock.sleep(std.time.millis(5)); t.join_ok() }
+        let still = handler_of(std.os.SIGUSR1) == std.os.SIG_IGN
+        let _ = provide { std.sys.ProcSys } { std.sys.ProcSys.signal(std.os.SIGUSR1, std.os.SIG_DFL) }
+        assert died
+        assert lived
+        assert still
+        assert heard
+        assert heard_ignored
+    }
+}
+
+/// A thread opens a watcher of its own outside every scope, then three inside one, before or after it closes its own.
+/// Answers whether all of them heard, and what handler and block SIGUSR1 was left with.
+priv fn own_then_scope(keep: bool) -> (bool, u64, bool) needs { std.sys.Process, std.sys.Signals } {
+    let had = mask_word() & usr1_bit()
+    let one = std.sys.Signals.open([std.sys.Signal.Usr1]) catch { _ => return (false, 1u64, true) }
+    let ok = if keep {
+        let three = three_in_scope()
+        // Its own count must have outlived the three.
+        let heard = three && handler_of(std.os.SIGUSR1) != 0u64 && hears(one)
+        one.close() catch { _ => () }
+        heard
+    } else {
+        // The thread keeps the id it got.
+        one.close() catch { _ => () }
+        three_in_scope()
+    }
+    (ok, handler_of(std.os.SIGUSR1), mask_word() & usr1_bit() != had)
+}
+
+priv fn three_in_scope() -> bool needs { std.sys.Process, std.sys.Signals } {
+    provide { std.tasks.Tasks = std.tasks.FiberTasks } {
+        scope { let n = 0u64; for _ in 0u64..3u64 { if round_trip() { n += 1u64 } }; n == 3u64 }
+    }
+}
+
+priv fn usr1_bit() -> u64 { 1u64 << (std.os.SIGUSR1 - 1i32).to_u64() }
+
+test "watchers opened inside a scope leave the default action on a thread that had one of its own" {
+    if !std.rt.fiber_supported() { return }
+    provide { std.sys.Host } {
+        let (heard, handler, blocked) = own_then_scope(false)
+        assert heard
+        assert handler == 0u64
+        assert !blocked
+    }
+}
+
+test "watchers opened inside a scope leave the count of the thread's own open watcher alone" {
+    if !std.rt.fiber_supported() { return }
+    provide { std.sys.Host } {
+        let (heard, handler, blocked) = own_then_scope(true)
+        assert heard
+        assert handler == 0u64
+        assert !blocked
+    }
+}
+
+/// How many threads of this process block SIGUSR1 and not SIGUSR2. The runtime's watch thread blocks every signal.
+priv fn usr1_blockers() -> u64 needs { std.sys.Fs } {
+    let n = 0u64
+    for t in std.sys.Fs.list("/proc/self/task") catch { _ => return 999u64 } {
+        let text = std.sys.Fs.read_text("/proc/self/task/${t.name}/status") catch { _ => "" }
+        for line in text.lines() {
+            // SIGUSR1 is bit 9 and SIGUSR2 bit 11 of 16 hexadecimal digits: the third from the right, 2 and 8 in it.
+            if line.starts_with("SigBlk:") && "2367".contains(line[line.len() - 3..line.len() - 2]) { n += 1u64 }
+        }
+    }
+    n
+}
+
+test "workers that start while a thread's own watcher is open do not keep its signal blocked" {
+    if !std.rt.fiber_supported() { return }
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.FiberTasks } {
+        let before = usr1_blockers()
+        let w = std.sys.Signals.open([std.sys.Signal.Usr1])?
+        let opened = usr1_blockers()
+        scope { let t = fork { 1u64 }; let _ = t.join_ok() }
+        let started = usr1_blockers()
+        let heard = hears(w)
+        w.close()?
+        assert before == 0u64
+        // This thread alone.
+        assert opened == 1u64
+        assert started == 1u64
+        assert heard
+        assert usr1_blockers() == 0u64
+    }
+}

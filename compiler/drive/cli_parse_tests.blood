@@ -1347,6 +1347,7 @@ priv fn sample_argv_for_flag(verb: str, flag: str) -> Vec<str> {
     }
     if verb == "cache" {
         if flag == "--max-gb" { return ["cache", "prune", "--max-gb", "1"] }
+        if flag == "--store" { return ["cache", "prune", "--store", "--max-gb", "1"] }
         return ["cache", "prune", flag.clone()]
     }
     if verb == "daemon" { return ["daemon", "serve", flag.clone()] }
@@ -3262,4 +3263,12 @@ test "cli_parse: perf_flag_takes_value matches GLOBAL_FLAGS and VERB_SPECS" {
         let spec = VERB_SPECS[si]
         assert !blood.diag.perf_flag_takes_value(spec.verb, "--nonexistent")
     }
+}
+
+test "cli_parse: --require-run is a test flag that asks for an execution" {
+    assert pa(["test", "--require-run", "app.t"])?.cmd is Command.Test { req: TestRequest { require_run: true, .. } }
+    assert pa(["test", "app.t"])?.cmd is Command.Test { req: TestRequest { require_run: false, .. } }
+    assert (try pa(["test", "--require-run", "--list"])) is Result.Err { .. }
+    assert (try pa(["test", "--require-run", "--last"])) is Result.Err { .. }
+    assert (try pa(["check", "--require-run"])) is Result.Err { .. }
 }

@@ -1,0 +1,96 @@
+/// `blood check` of a small package, from its files to the printed text: the refusals that need more
+/// than the checker knows, because the cause lies in another file or behind an unknown name.
+namespace blood.drive;
+
+/// Checks a package of `files` with an empty store. What was printed, and the exit code.
+priv fn cme_check(files: [(str, str)], fmt: blood.diag.RenderFormat) -> (str, u8) needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { std.os.Errno, std.sys.IoError, blood.emit.EmitFault, blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
+    let dir = std.os.temp_dir(sse_tmp(), "cause-messages")?
+    defer { std.os.remove_all(dir) ?? () }
+    b2b_put("$dir/repo", "package.blood", DX_APP_PKG)
+    for (path, text) in files { b2b_put("$dir/repo", path, text) }
+    let out = dx_k2_run("$dir/db", "$dir/repo", fmt, .Check { names: [] }, dx_id()?)?
+    (out.text, out.code)
+}
+
+priv const CME_OWNER: str = "namespace pm;\npub struct T { n: u64 }\npriv fn T.secret(t: T) -> u64 { t.n }\npub fn T.open(t: T) -> u64 { t.secret() }\npriv struct H { n: u64 }\npub fn H.get(h: H) -> u64 { h.n }\npub struct Box { h: H }\n"
+
+test "a call of a private method from another file says it is private, and one that does not exist does not" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let quiet = lc_quiet()
+        defer { lc_restore(quiet) }
+        let (method, code) = cme_check([("src/a.blood", CME_OWNER), ("src/b.blood", "namespace pm;\npub fn from_b(t: T) -> u64 { t.secret() }\n")], .Tty)?
+        assert code == 1u8
+        assert method.contains("`pm.T.secret` is private to src/a.blood; mark it `pub` to call it from another file")
+        let (owner, _) = cme_check([("src/a.blood", CME_OWNER), ("src/b.blood", "namespace pm;\npub fn from_b(b: Box) -> u64 { b.h.get() }\n")], .Tty)?
+        assert owner.contains("`pm.H` is private to src/a.blood, and so are its methods")
+        let (gone, gone_code) = cme_check([("src/a.blood", CME_OWNER), ("src/b.blood", "namespace pm;\npub fn from_b(t: T) -> u64 { t.gone() }\n")], .Tty)?
+        assert gone_code == 1u8 && gone.contains("gone") && !gone.contains("is private to")
+    }
+}
+
+priv const CME_UNKNOWN: str = "namespace pc;\npub fn one() -> u64 { 1 }\npub fn bad() -> u64 { nosuchname(1) }\npub fn worse() -> u64 { \"text\" }\npub fn worst(b: bool) -> str { b }\n"
+
+test "one unknown name does not hide the other errors of its file" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let quiet = lc_quiet()
+        defer { lc_restore(quiet) }
+        let (text, code) = cme_check([("src/a.blood", CME_UNKNOWN)], .Tty)?
+        assert code == 1u8
+        assert text.contains("nosuchname") && text.contains("pc.worse") && text.contains("pc.worst")
+        assert !text.contains("pc.one")
+        // The function that was left out is reported once, for its unknown name only.
+        assert std.text.split(text, "rejected unbound_name").len() == 2u64
+    }
+}
+
+/// Every use of a function whose body was left out: a call, a call that returns a borrow, a const,
+/// a cycle, and a call of one that returns nothing. `mixed` has an error of its own.
+priv const CME_USED: str = """
+namespace pu;
+pub fn bad() -> u64 { nosuchname(1) }
+pub fn caller() -> u64 { bad() }
+pub const N: u64 = bad()
+pub fn lend(a: str) -> view str { let _ = nosuchname(1); a }
+pub fn borrower(a: str) -> u64 { let v = lend(a); v.len }
+pub fn even(n: u64) -> bool { if n == 0 { nosuchname(1) } else { odd(n - 1) } }
+pub fn odd(n: u64) -> bool { if n == 0 { false } else { even(n - 1) } }
+priv fn helper() -> u64 { 1 }
+pub fn unit() { nosuchname(helper()) }
+pub fn after() { unit() }
+"""
+
+test "a function left out for its unknown name gives no second error where it is used" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let quiet = lc_quiet()
+        defer { lc_restore(quiet) }
+        let (text, code) = cme_check([("src/a.blood", CME_USED)], .Tty)?
+        assert code == 1u8
+        // One line for each unknown name and nothing else.
+        assert std.text.split(text, "rejected unbound_name").len() == 5u64
+        assert std.text.split(text, "rejected ").len() == 5u64
+        assert !text.contains("blocked")
+        let (more, _) = cme_check([("src/a.blood", "${CME_USED}pub fn mixed() -> str { bad() }\n")], .Tty)?
+        assert more.contains("pu.mixed")
+        assert std.text.split(more, "rejected ").len() == 6u64
+    }
+}
+
+test "the extra check of a refused file leaves nothing in the store" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let quiet = lc_quiet()
+        defer { lc_restore(quiet) }
+        let dir = std.os.temp_dir(sse_tmp(), "cause-messages-store")?
+        defer { std.os.remove_all(dir) ?? () }
+        let (root, db) = ("$dir/repo", "$dir/db")
+        b2b_put(root, "package.blood", DX_APP_PKG)
+        b2b_put(root, "src/a.blood", "namespace pc;\npub fn one() -> u64 { 1 }\n")
+        assert dx_k2_run(db, root, .Tty, .Check { names: [] }, dx_id()?)?.code == 0u8
+        let head = b2b_head(db)
+        assert head != "absent"
+        b2b_put(root, "src/a.blood", CME_UNKNOWN)
+        assert dx_k2_run(db, root, .Tty, .Check { names: [] }, dx_id()?)?.text.contains("pc.worst")
+        assert b2b_head(db) == head
+        b2b_put(root, "src/a.blood", "namespace pc;\npub fn one() -> u64 { 1 }\npub fn bad() -> u64 { one() }\n")
+        assert dx_k2_run(db, root, .Tty, .Check { names: [] }, dx_id()?)?.code == 0u8
+    }
+}

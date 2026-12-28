@@ -613,17 +613,24 @@ test "framed exports save/clear/restore TLS_CONT_STATE across modes and targets"
             assert w.contains("done:") && w.contains("cs_rs_done_n:")
             assert !w.contains("guard_arm")
         }
+        // The arena's base is read at an address taken behind the body, in every mode.
+        let body_at = w.find("call fastcc i64 @impl_cont(")?
+        let base_at = w.find("%base_now = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_base)\n  %base_out = load ptr, ptr %base_now, align 8\n")?
+        assert body_at < base_at && !w[body_at..w.len].contains("ptr %base_ptr") && !w[body_at..w.len].contains("ptr %uw_hp")
         if mode is RtMode.HostExport {
             let arena_at = w.find("@__blood_arena_restore")?
-            let done_at = w.find("done:\n  store ptr %uw_in, ptr %uw_hp, align 8\n")?
+            // The body may be a task that went on on another thread: the list's head is found again behind it.
+            let done_at = w.find("done:\n  %uw_hq = call ptr @llvm.threadlocal.address.p0(ptr @__blood_ctx_restore_head)\n  store ptr %uw_in, ptr %uw_hq, align 8\n")?
             let leave_at = w.find("@__blood_export_leave")?
             assert arena_at < done_at && done_at < leave_at
         }
         // The wrapper's own trap-site declarations: Program reads only the TLS cell; HostExport
         // and Shared also link the context-restore and export-jump TLS globals.
         if mode is RtMode.Program {
-            assert sites.len() == 1u64 && sites[0].key == "@__blood_rt_tls"
-            assert sites[0].text == "@__blood_rt_tls = external dso_local thread_local(initialexec) global [512 x i8], align 16\n"
+            // And, on x86-64 Linux, the word that hides the catch point of a task. // fork:fiber
+            assert sites.len() == 2u64 && uw_site_text(sites, "@__blood_export_jmp").contains("external") // fork:fiber
+            assert w.contains("store ptr null, ptr %cb_jp_ptr, align 8") && w.contains("store ptr %cb_jp_back_ret, ptr %cb_jp_tp_ret, align 8") // fork:fiber
+            assert uw_site_text(sites, "@__blood_rt_tls") == "@__blood_rt_tls = external dso_local thread_local(initialexec) global [512 x i8], align 16\n"
         } else if mode is RtMode.HostExport {
             assert sites.len() == 3u64
             assert uw_site_text(sites, "@__blood_rt_tls") == "@__blood_rt_tls = external dso_local thread_local(initialexec) global [512 x i8], align 16\n"
@@ -682,7 +689,7 @@ test "FrameOnly exports skip arena tracking unless Shared, unwind restores cont-
     assert fo_prog.contains("%cs_save = alloca i64, align 8") && fo_prog.contains("done:")
     assert !fo_prog.contains("@__blood_arena_base") && !fo_prog.contains("@__blood_arena_wm")
     assert !fo_prog.contains("arena_exit") && !fo_prog.contains("@__blood_arena_restore")
-    assert fo_prog_sites.len() == 1u64
+    assert fo_prog_sites.len() == 2u64 // fork:fiber the word that hides the catch point of a task
     assert uw_site_text(fo_prog_sites, "@__blood_rt_tls") == "@__blood_rt_tls = external dso_local thread_local(initialexec) global [512 x i8], align 16\n"
 
     // Shared forces arena tracking even for FrameOnly: no skip sentinel, real TLS loads/restore.

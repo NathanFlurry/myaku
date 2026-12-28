@@ -544,7 +544,7 @@ pub fn foreign_name(name: str) -> str {
         "False" => return "`False` is `false`"
         "void" | "Void" | "unit" => return "a function that returns nothing leaves the return type out"
         "print" | "println" | "printf" | "puts" | "echo" | "console.log" | "fmt.Println" | "fmt.Printf" | "std.print" | "std.println" =>
-            return "print with `std.sys.Stdio.write_out(\"hi\\n\")?`, or `std.sys.Stdio.eprintln(\"hi\")` for stderr"
+            return "print with `std.sys.Stdio.write_out(\"hi\\n\")?`, or `std.sys.Stdio.eprintln(\"hi\")` for stderr (forked compiler)"
         "console" => return "if you meant `console.log`, print with `std.sys.Stdio.write_out(\"hi\\n\")?`, or `std.sys.Stdio.eprintln(\"hi\")` for stderr"
         "fmt" => return "if you meant `fmt.Println`, print with `std.sys.Stdio.write_out(\"hi\\n\")?`, or `std.sys.Stdio.eprintln(\"hi\")` for stderr"
         "HashMap" | "Dictionary" | "dict" | "map" => return "`$name` is `Map<K, V>`: `let m: Map<str, u64> = Map.new()`"

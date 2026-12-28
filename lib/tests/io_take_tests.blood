@@ -1,0 +1,41 @@
+/// Translated from tests/io_take.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 3 tests: 2 translated, 1 dropped. A reader is always told how many bytes it may give, so a limit is that number. There
+/// is no reader that carries one.
+///
+/// issue_4435: the read goes into a buffer that holds something already.
+///
+/// Dropped:
+/// - bad_reader_fails: a reader that puts another buffer in place of the one it got. That is about `ReadBuf`, which a
+///   reader trait fills, and a trait method cannot name the services a stream needs.
+namespace myaku_tokio_tests
+
+test "io_take: take" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (a, b) = myaku.io.pipe(64)
+        assert mem_put(a, b"hello world") == 1
+        let buf = std.bytes.Bytes.new()
+        assert io_pipe_read(b, mut buf, 4) == 4
+        assert buf.view_of() == b"hell"
+        // The rest stays in the stream.
+        assert mem_exact(b, 7) == "o world"
+        a.close()
+        b.close()
+    }
+}
+
+test "io_take: issue_4435" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (a, b) = myaku.io.pipe(64)
+        assert mem_put(a, b"hello world") == 1
+        let buf = std.bytes.Bytes.new()
+        buf.push_str("AB")
+        assert io_pipe_read(b, mut buf, 4) == 4
+        assert buf.view_of() == b"ABhell"
+        let more: Option<()> = try myaku.io.read_exact({ x, max => b.read(mut x, max)? }, mut buf, 3)
+        assert more is .Some(_)
+        assert buf.view_of() == b"ABhello w"
+        a.close()
+        b.close()
+    }
+}

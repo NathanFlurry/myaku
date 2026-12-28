@@ -1,0 +1,428 @@
+/// Translated from tests/sync_semaphore.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 35 tests: 26 translated, 9 dropped. A permit goes back with `release()` where the source drops it.
+/// `acquire` and `blocking_acquire` are one call here: a wait parks the task, whatever task it is.
+/// `MAX_PERMITS` is `u64.MAX`, because a semaphore counts in a `u64` and keeps no bits for itself.
+///
+/// Dropped:
+/// - close_drops_wakers_outside_lock: a waker that gives a permit back when it is dropped. A wake here
+///   is a signal from the standard library, and it runs no code of the caller.
+/// - permit_semaphore: a permit does not say which semaphore it came from.
+/// - panic_when_exceeds_maxpermits: no `u64` is above the limit.
+/// - acquire_many_exceeds_maxpermits, acquire_many_top_bit_exceeds_maxpermits: the same, and the source
+///   builds them for 32-bit targets only.
+/// - blocking_acquire_in_async_context, blocking_acquire_many_in_async_context,
+///   blocking_acquire_owned_in_async_context, blocking_acquire_many_owned_in_async_context: a blocking
+///   call inside the runtime must panic. There is no blocking call to misuse.
+namespace myaku_tokio_tests
+
+/// `try_acquire_many(n).unwrap()`.
+priv fn sync_semaphore_take(s: myaku.Semaphore, n: u64) -> myaku.Permit {
+    let got = s.try_acquire(n) catch { myaku.Closed { .. } => .None }
+    match move got {
+        .Some(p) => p,
+        // The assert ends the process. The call after it only gives this arm its type.
+        .None => { assert false; sync_semaphore_take(s, n) },
+    }
+}
+/// `split(n).unwrap()`.
+priv fn sync_semaphore_split(mut p: myaku.Permit, n: u64) -> myaku.Permit {
+    match p.split(n) {
+        .Some(part) => part,
+        .None => { assert false; sync_semaphore_split(mut p, n) },
+    }
+}
+/// `try_acquire().is_err()`.
+priv fn sync_semaphore_refuses(s: myaku.Semaphore, n: u64) -> bool {
+    let got = s.try_acquire(n) catch { myaku.Closed { .. } => .None }
+    match move got { .Some(p) => { p.release(); false }, .None => true }
+}
+/// How a wait for `n` permits ends. Permits it got go back at once.
+@derive(Copy, Eq) priv enum SyncSemaphoreEnd { Held(u64), Closed, Cancelled }
+priv fn sync_semaphore_visit(s: myaku.Semaphore, n: u64) -> SyncSemaphoreEnd needs { std.sys.Poll } {
+    let p = s.acquire(n) catch {
+        myaku.Closed { .. } => return SyncSemaphoreEnd.Closed,
+        std.tasks.Cancelled { .. } => return SyncSemaphoreEnd.Cancelled,
+    }
+    let held = p.count()
+    p.release()
+    SyncSemaphoreEnd.Held(held)
+}
+/// `acquire_many(n).await.unwrap()`.
+priv fn sync_semaphore_acquire(s: myaku.Semaphore, n: u64) -> myaku.Permit needs { std.sys.Poll } {
+    s.acquire(n) catch {
+        myaku.Closed { .. } => { assert false; sync_semaphore_take(s, n) },
+        std.tasks.Cancelled { .. } => { assert false; sync_semaphore_take(s, n) },
+    }
+}
+/// Long enough for other tasks to run until they wait. A test that goes on too early checks less, but it
+/// cannot fail for it.
+priv fn sync_semaphore_settle() needs { std.tasks.Tasks } { let _ = try std.tasks.sleep(std.time.millis(5)) }
+
+// sync_semaphore.rs: no_permits
+test "sync_semaphore: no_permits" {
+    let s = myaku.Semaphore.new(0)
+    assert s.available() == 0
+    s.release()
+}
+
+// sync_semaphore.rs: try_acquire
+test "sync_semaphore: try_acquire" {
+    let s = myaku.Semaphore.new(1)
+    let p1 = sync_semaphore_take(s, 1)
+    assert sync_semaphore_refuses(s, 1)
+    p1.release()
+    let p3 = sync_semaphore_take(s, 1)
+    p3.release()
+    s.release()
+}
+
+// sync_semaphore.rs: acquire
+test "sync_semaphore: acquire" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let s = myaku.Semaphore.new(1)
+        let p1 = sync_semaphore_take(s, 1)
+        scope {
+            let j = fork { sync_semaphore_visit(s, 1) }
+            p1.release()
+            assert j.join_ok() == SyncSemaphoreEnd.Held(1)
+        }
+        s.release()
+    }
+}
+
+// sync_semaphore.rs: add_permits
+test "sync_semaphore: add_permits" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let s = myaku.Semaphore.new(0)
+        scope {
+            let j = fork { sync_semaphore_visit(s, 1) }
+            s.add(1)
+            assert j.join_ok() == SyncSemaphoreEnd.Held(1)
+        }
+        s.release()
+    }
+}
+
+// sync_semaphore.rs: add_permits_open
+test "sync_semaphore: add_permits_open" {
+    for size in 0..4 {
+        for more in 0..4 {
+            let s = myaku.Semaphore.new(size)
+            s.add(more)
+            assert s.available() == size + more
+            assert !s.is_closed()
+            s.release()
+        }
+    }
+}
+
+// sync_semaphore.rs: add_permits_closed
+test "sync_semaphore: add_permits_closed" {
+    for size in 0..4 {
+        for more in 0..4 {
+            let s = myaku.Semaphore.new(size)
+            s.close()
+            s.add(more)
+            assert s.available() == size + more
+            assert s.is_closed()
+            s.release()
+        }
+    }
+}
+
+// sync_semaphore.rs: close_wakes_waiters_outside_lock. There the waker itself adds a permit. Here the
+// woken task does, while the task that closes may still be inside `close`.
+test "sync_semaphore: close_wakes_waiters_outside_lock" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let s = myaku.Semaphore.new(0)
+        scope {
+            let j = fork {
+                let end = sync_semaphore_visit(s, 1)
+                s.add(1)
+                end
+            }
+            sync_semaphore_settle()
+            s.close()
+            assert j.join_ok() == SyncSemaphoreEnd.Closed
+        }
+        assert s.available() == 1
+        s.release()
+    }
+}
+
+// sync_semaphore.rs: close_wakes_all_waiters. The source counts calls of its waker. Here every task must
+// come back from its wait, and with the right answer.
+test "sync_semaphore: close_wakes_all_waiters" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let s = myaku.Semaphore.new(0)
+        let closed: u64 = 0
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<SyncSemaphoreEnd, std.tasks.NoError>>()
+            for _ in 0..100 {
+                let t = fork { sync_semaphore_visit(s, 1) }
+                tasks.push_linear(move t)
+            }
+            sync_semaphore_settle()
+            s.close()
+            for t in move tasks { if t.join_ok() == SyncSemaphoreEnd.Closed { closed += 1 } }
+        }
+        assert closed == 100
+        s.release()
+    }
+}
+
+// sync_semaphore.rs: forget
+test "sync_semaphore: forget" {
+    let s = myaku.Semaphore.new(1)
+    let p = sync_semaphore_take(s, 1)
+    assert s.available() == 0
+    p.forget()
+    assert s.available() == 0
+    assert sync_semaphore_refuses(s, 1)
+    s.release()
+}
+
+// sync_semaphore.rs: forget_open
+test "sync_semaphore: forget_open" {
+    for size in 0..4 {
+        for sub in 0..4 {
+            let s = myaku.Semaphore.new(size)
+            let gone = s.forget(sub)
+            let left = if size > sub { size - sub } else { 0 }
+            assert s.available() == left
+            assert gone == size - left
+            assert !s.is_closed()
+            s.release()
+        }
+    }
+}
+
+// sync_semaphore.rs: forget_closed
+test "sync_semaphore: forget_closed" {
+    for size in 0..4 {
+        for sub in 0..4 {
+            let s = myaku.Semaphore.new(size)
+            s.close()
+            let gone = s.forget(sub)
+            let left = if size > sub { size - sub } else { 0 }
+            assert s.available() == left
+            assert gone == size - left
+            assert s.is_closed()
+            s.release()
+        }
+    }
+}
+
+// sync_semaphore.rs: merge
+test "sync_semaphore: merge" {
+    let s = myaku.Semaphore.new(3)
+    let p1 = sync_semaphore_take(s, 1)
+    assert s.available() == 2
+    let p2 = sync_semaphore_take(s, 2)
+    assert s.available() == 0
+    p1.merge(move p2)
+    assert s.available() == 0
+    p1.release()
+    assert s.available() == 3
+    s.release()
+}
+
+// sync_semaphore.rs: merge_unrelated_permits is in traps_tests.blood.
+
+// sync_semaphore.rs: split
+test "sync_semaphore: split" {
+    let s = myaku.Semaphore.new(5)
+    let p1 = sync_semaphore_take(s, 3)
+    assert s.available() == 2
+    assert p1.count() == 3
+    let p2 = sync_semaphore_split(mut p1, 1)
+    assert s.available() == 2
+    assert p1.count() == 2
+    assert p2.count() == 1
+    let p3 = sync_semaphore_split(mut p1, 0)
+    assert p3.count() == 0
+    p1.release()
+    assert s.available() == 4
+    let p4 = sync_semaphore_split(mut p2, 1)
+    assert p2.count() == 0
+    assert p4.count() == 1
+    let refused = match p2.split(1) { .Some(p) => { p.release(); false }, .None => true }
+    assert refused
+    p2.release()
+    assert s.available() == 4
+    p3.release()
+    assert s.available() == 4
+    p4.release()
+    assert s.available() == 5
+    s.release()
+}
+
+// sync_semaphore.rs: stress_test
+test "sync_semaphore: stress_test" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let s = myaku.Semaphore.new(5)
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<SyncSemaphoreEnd, std.tasks.NoError>>()
+            for _ in 0..1000 {
+                let t = fork { sync_semaphore_visit(s, 1) }
+                tasks.push_linear(move t)
+            }
+            for t in move tasks { assert t.join_ok() == SyncSemaphoreEnd.Held(1) }
+        }
+        // Exactly 5 permits are free now.
+        let p1 = sync_semaphore_take(s, 1)
+        let p2 = sync_semaphore_take(s, 1)
+        let p3 = sync_semaphore_take(s, 1)
+        let p4 = sync_semaphore_take(s, 1)
+        let p5 = sync_semaphore_take(s, 1)
+        assert sync_semaphore_refuses(s, 1)
+        p1.release()
+        p2.release()
+        p3.release()
+        p4.release()
+        p5.release()
+        s.release()
+    }
+}
+
+// sync_semaphore.rs: add_max_amount_permits
+test "sync_semaphore: add_max_amount_permits" {
+    let s = myaku.Semaphore.new(0)
+    s.add(std.u64.MAX)
+    assert s.available() == std.u64.MAX
+    s.release()
+}
+
+// sync_semaphore.rs: add_more_than_max_amount_permits1
+test "sync_semaphore: add_more_than_max_amount_permits1" {
+    provide { std.sys.Host, std.os.Libc, std.test.TrapChild } {
+        std.r#test.expect_trap_msg("integer_overflow in myaku:") {
+            let s = myaku.Semaphore.new(1)
+            s.add(std.u64.MAX)
+            s.release()
+        }
+    }
+}
+
+// sync_semaphore.rs: add_more_than_max_amount_permits2
+test "sync_semaphore: add_more_than_max_amount_permits2" {
+    provide { std.sys.Host, std.os.Libc, std.test.TrapChild } {
+        std.r#test.expect_trap_msg("integer_overflow in myaku:") {
+            let s = myaku.Semaphore.new(std.u64.MAX - 1)
+            s.add(1)
+            s.add(1)
+            s.release()
+        }
+    }
+}
+
+// sync_semaphore.rs: no_panic_at_maxpermits
+test "sync_semaphore: no_panic_at_maxpermits" {
+    let full = myaku.Semaphore.new(std.u64.MAX)
+    assert full.available() == std.u64.MAX
+    full.release()
+    let s = myaku.Semaphore.new(std.u64.MAX - 1)
+    s.add(1)
+    assert s.available() == std.u64.MAX
+    s.release()
+}
+
+// sync_semaphore.rs: blocking_acquire
+test "sync_semaphore: blocking_acquire" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let s = myaku.Semaphore.new(1)
+        let p = sync_semaphore_acquire(s, 1)
+        assert s.available() == 0
+        p.release()
+        assert s.available() == 1
+        s.release()
+    }
+}
+
+// sync_semaphore.rs: blocking_acquire_waits_for_permit. The source waits on a thread of its own, here it is
+// a task.
+test "sync_semaphore: blocking_acquire_waits_for_permit" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let s = myaku.Semaphore.new(0)
+        scope {
+            let j = fork { sync_semaphore_visit(s, 1) }
+            sync_semaphore_settle()
+            s.add(1)
+            assert j.join_ok() == SyncSemaphoreEnd.Held(1)
+        }
+        s.release()
+    }
+}
+
+// sync_semaphore.rs: blocking_acquire_many
+test "sync_semaphore: blocking_acquire_many" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let s = myaku.Semaphore.new(5)
+        let p = sync_semaphore_acquire(s, 3)
+        assert s.available() == 2
+        p.release()
+        assert s.available() == 5
+        s.release()
+    }
+}
+
+// sync_semaphore.rs: blocking_acquire_owned. Owned means that the permit does not need the handle it was
+// taken with.
+test "sync_semaphore: blocking_acquire_owned" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let s = myaku.Semaphore.new(1)
+        let other = s.share()
+        let p = sync_semaphore_acquire(other, 1)
+        other.release()
+        assert s.available() == 0
+        p.release()
+        assert s.available() == 1
+        s.release()
+    }
+}
+
+// sync_semaphore.rs: blocking_acquire_many_owned
+test "sync_semaphore: blocking_acquire_many_owned" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let s = myaku.Semaphore.new(5)
+        let other = s.share()
+        let p = sync_semaphore_acquire(other, 3)
+        other.release()
+        assert s.available() == 2
+        p.release()
+        assert s.available() == 5
+        s.release()
+    }
+}
+
+// sync_semaphore.rs: blocking_acquire_closed
+test "sync_semaphore: blocking_acquire_closed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let s = myaku.Semaphore.new(1)
+        s.close()
+        assert sync_semaphore_visit(s, 1) == SyncSemaphoreEnd.Closed
+        assert sync_semaphore_visit(s, 2) == SyncSemaphoreEnd.Closed
+        let other = s.share()
+        assert sync_semaphore_visit(other, 1) == SyncSemaphoreEnd.Closed
+        assert sync_semaphore_visit(other, 2) == SyncSemaphoreEnd.Closed
+        other.release()
+        s.release()
+    }
+}
+
+// sync_semaphore.rs: merge_many_permits. More permits than 32 bits can count.
+test "sync_semaphore: merge_many_permits" {
+    let s = myaku.Semaphore.new(6_000_000_000)
+    let a = sync_semaphore_take(s, 3_000_000_000)
+    let b = sync_semaphore_take(s, 3_000_000_000)
+    assert a.count() == 3_000_000_000
+    assert b.count() == 3_000_000_000
+    assert s.available() == 0
+    a.merge(move b)
+    assert a.count() == 6_000_000_000
+    assert s.available() == 0
+    a.release()
+    assert s.available() == 6_000_000_000
+    s.release()
+}

@@ -1,0 +1,259 @@
+/// `CancelToken.noticed`: every wait that ends on a cancel marks it, and nothing else does. A wait missing
+/// here would let a deadline report a cut wait as a success.
+namespace std.tasks
+
+@derive(std.Eq, std.Show, Copy) priv enum NoticeWait { Sleep, SleepZero, Timer, Recv, Send, Flag, FlagTimed, Poll, Asked, ForN, Child }
+
+/// One wait of an hour (or a look at the scope) that only a cancel can end.
+priv fn notice_wait(w: NoticeWait) needs { Tasks, std.sys.Poll } {
+    match w {
+        NoticeWait.Sleep => { let _ = try sleep(std.time.seconds(3600)) },
+        NoticeWait.SleepZero => { while (try sleep(std.time.nanos(0))) is .Ok { fiber_yield() } },
+        NoticeWait.Timer => {
+            let slot = std.sync.IoSlot.new()
+            let far = slot.timer(std.sync.wait_clock_ns() + 3_600_000_000_000)
+            let _ = std.sync.wait_any(mut slot, [far], .None) catch { _ => .None }
+            std.sync.IoSlot.close(move slot) catch { std.sys.IoError { .. } => () }
+        },
+        NoticeWait.Recv => {
+            let ch = std.sync.Channel.new<u64>(1)
+            let _ = try ch.recv()
+            ch.release()
+        },
+        NoticeWait.Send => {
+            let ch = std.sync.Channel.new<u64>(1)
+            let _ = ch.send(1)
+            let _ = ch.send(2)
+            ch.close_drain(|move _x| { () })
+        },
+        NoticeWait.Flag => {
+            let f = std.sync.WaitFlag.new()
+            let _ = f.wait_cancel(.None)
+            f.close()
+        },
+        NoticeWait.FlagTimed => {
+            let f = std.sync.WaitFlag.new()
+            let _ = f.wait_cancel(.Some(3_600_000_000_000))
+            f.close()
+        },
+        NoticeWait.Poll => {
+            try {
+                let p: std.sys.Poller = std.sys.Poll.open()?
+                let out: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+                let _ = try std.sys.Poll.wait(mut p, mut out, .Some(3_600_000_000_000))
+                std.sys.Poll.close(mut p)?
+            } catch { std.sys.IoError { .. } => () }
+        },
+        NoticeWait.Asked => { while !scope_cancelled() { fiber_yield() } },
+        NoticeWait.ForN => { for_n_unordered(1_000_000_000_000, 1) { _ => fiber_yield() } },
+        NoticeWait.Child => { scope { let t = fork { let _ = try sleep(std.time.seconds(3600)) }; t.join_ok() } },
+    }
+}
+
+/// Runs `w` under a scope that another task cancels after 2 ms: `(marked before, marked after)`.
+priv fn notice_of(w: NoticeWait) -> (bool, bool) needs { Tasks, std.sys.Poll } {
+    scope {
+        let tok = scope_token()
+        scope {
+            let t = fork { if (try sleep(std.time.millis(2))) is .Ok { tok.cancel() } }
+            let before = tok.noticed()
+            notice_wait(w)
+            // A second cancel keeps the mark.
+            tok.cancel()
+            let after = tok.noticed()
+            t.join_ok()
+            (before, after)
+        }
+    }
+}
+
+priv fn notice_every_wait() needs { Tasks, std.sys.Poll, std.test.Asserts } {
+    for w in [NoticeWait.Sleep, NoticeWait.SleepZero, NoticeWait.Timer, NoticeWait.Recv, NoticeWait.Send, NoticeWait.Flag, NoticeWait.FlagTimed, NoticeWait.Poll, NoticeWait.Asked, NoticeWait.ForN, NoticeWait.Child] {
+        let got = (w, notice_of(w))
+        assert got == (w, (false, true))
+    }
+}
+
+/// A cancel that no wait met leaves no mark, however often its owner asks; nor does work that was ready.
+priv fn notice_not_for_slow_work() needs { Tasks, std.sys.Poll, std.test.Asserts } {
+    scope {
+        let tok = scope_token()
+        scope {
+            let ch = std.sync.Channel.new<u64>(1)
+            let f = std.sync.WaitFlag.new()
+            let _ = ch.send(7)
+            f.notify_all()
+            assert !tok.noticed()
+            tok.cancel()
+            assert (try ch.recv()) is .Ok(7)
+            assert f.wait_cancel(.None)
+            assert tok.is_cancelled() && scope_token().is_cancelled()
+            assert !tok.noticed()
+            assert (try sleep(std.time.millis(1))) is .Err
+            assert tok.noticed()
+            ch.close_drain(|move _x| { () })
+            f.close()
+        }
+    }
+}
+
+/// `wait_any_unmarked` ends on a cancel, before and during the wait, and leaves the mark to its caller.
+priv fn notice_left_to_the_caller() needs { Tasks, std.sys.Poll, std.test.Asserts } {
+    for early in [false, true] {
+        scope {
+            let tok = scope_token()
+            scope {
+                // A task that slept in a scope cancelled early would be told itself.
+                let t = fork { if early || (try sleep(std.time.millis(2))) is .Ok { tok.cancel() } }
+                while early && !tok.is_cancelled() { fiber_yield() }
+                let slot = std.sync.IoSlot.new()
+                let far = slot.timer(std.sync.wait_clock_ns() + 3_600_000_000_000)
+                let cut = false
+                let _ = std.sync.wait_any_unmarked(mut slot, [far], .None) catch {
+                    Cancelled { .. } => { cut = true; .None },
+                    std.sys.IoError { .. } => .None,
+                }
+                assert cut && tok.is_cancelled() && !tok.noticed()
+                assert scope_cancelled() && tok.noticed()
+                std.sync.IoSlot.close(move slot) catch { std.sys.IoError { .. } => () }
+                t.join_ok()
+            }
+        }
+    }
+}
+
+/// The mark goes to the nearest cancelled scope, so an inner limit does not blame the outer one.
+priv fn notice_goes_to_the_nearest() needs { Tasks, std.test.Asserts } {
+    scope {
+        let outer = scope_token()
+        scope {
+            let inner = scope_token()
+            inner.cancel()
+            let _ = try sleep(std.time.millis(1))
+            assert inner.noticed() && !outer.noticed()
+        }
+        // Asked of a live scope, the answer is that of the cancelled one around it.
+        outer.cancel()
+        scope {
+            assert !scope_token().noticed()
+            let _ = try sleep(std.time.millis(1))
+            assert scope_token().noticed() && outer.noticed()
+        }
+    }
+}
+
+/// A source marked by a wait under its token answers for the source.
+priv fn notice_from_a_source() needs { Tasks, std.test.Asserts } {
+    let src = CancelSource.new()
+    src.cancel()
+    assert !src.token().noticed()
+    let displaced = Tasks.scope_context(.Some(src.token()))
+    let cut = (try sleep(std.time.millis(1))) is .Err
+    let _ = Tasks.scope_context(.Some(displaced))
+    assert cut && src.token().noticed() && src.is_cancelled()
+    src.close()
+}
+
+/// Two tasks under one cancelled scope, each in a scope of its own: only the one whose wait ended was cut.
+priv fn cut_tells_tasks_apart() needs { Tasks, std.test.Asserts } {
+    let gate = std.sync.Latch.new(1)
+    let (a, b) = scope {
+        let tok = scope_token()
+        let one = fork { scope { let _ = try sleep(std.time.seconds(3600)); (scope_cut(), scope_token().noticed()) } }
+        let two = fork { scope { gate.wait(); (scope_cut(), scope_token().noticed()) } }
+        assert !scope_cut()
+        tok.cancel()
+        let a = one.join_ok()
+        gate.count_down()
+        let b = two.join_ok()
+        // The scope around both was told through the first.
+        assert scope_cut()
+        (a, b)
+    }
+    assert a == (true, true) && b == (false, true)
+    assert !scope_cut()
+}
+
+/// A scope keeps what it was told of the one around it when it is cancelled itself afterwards, and that second cancel
+/// has a mark of its own for [[with_deadline]].
+priv fn cut_outlives_a_second_cancel() needs { Tasks, std.test.Asserts } {
+    scope {
+        let outer = scope_token()
+        scope {
+            let inner = scope_token()
+            outer.cancel()
+            assert !scope_cut()
+            let _ = try sleep(std.time.millis(1))
+            assert scope_cut() && inner.noticed() && outer.noticed() && !scope_told(inner)
+            inner.cancel()
+            assert scope_cut() && inner.is_cancelled() && !scope_told(inner)
+            let _ = try sleep(std.time.millis(1))
+            assert scope_cut() && scope_told(inner)
+        }
+    }
+    // A deadline that ends a wait leaves the scope around it uncut.
+    scope {
+        let r = with_deadline<u64>(std.sync.wait_clock_ns() + 2_000_000) { { let _ = try sleep(std.time.seconds(3600)) }; 1 }
+        assert r is .None && !scope_cut()
+    }
+}
+
+/// Waits in a scope inside one of its own, which it may cancel itself; answers whether that one was cut.
+priv fn cut_child(itself: bool) -> bool needs { Tasks } {
+    scope {
+        let own = scope_token()
+        scope {
+            let t = fork { if itself { own.cancel() } }
+            let _ = try sleep(std.time.seconds(3600))
+            t.join_ok()
+        }
+        scope_cut()
+    }
+}
+
+/// Children told at once, half of them below a scope that is cancelled at the same moment: each says so.
+priv fn cut_under_many_cancels() needs { Tasks, std.test.Asserts } {
+    for _ in 0..50u64 {
+        let all = scope {
+            let tok = scope_token()
+            let a = fork { cut_child(true) }
+            let b = fork { cut_child(false) }
+            let c = fork { cut_child(true) }
+            let d = fork { cut_child(false) }
+            fiber_yield()
+            tok.cancel()
+            (a.join_ok(), b.join_ok(), c.join_ok(), d.join_ok())
+        }
+        assert all == (true, true, true, true)
+    }
+}
+
+priv fn notice_all() needs { Tasks, std.sys.Poll, std.test.Asserts } {
+    notice_every_wait()
+    notice_not_for_slow_work()
+    notice_goes_to_the_nearest()
+    notice_from_a_source()
+    notice_left_to_the_caller()
+    cut_tells_tasks_apart()
+    cut_outlives_a_second_cancel()
+    cut_under_many_cancels()
+}
+
+test "a cancel is noticed by every wait it ends and by nothing else, on threads" {
+    if std.os.target_os() == 3u8 { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } { notice_all() }
+}
+
+test "a cancel is noticed by every wait it ends and by nothing else, on cheap tasks" {
+    if std.os.target_os() == 3u8 { return }
+    provide { std.sys.Host, std.tasks.FiberTasks } { notice_all() }
+}
+
+/// Holds only in the simulator, which refuses a program whose waits reach the kernel directly.
+test "a sleep of no time takes no time on the simulated clock" {
+    provide { Tasks = Tasks.Deterministic, std.tasks.SimClock } {
+        let at = std.sync.wait_clock_ns()
+        for _i in 0u64..300u64 { let _ = try sleep(std.time.nanos(0)) }
+        assert std.sync.wait_clock_ns() == at
+    }
+}

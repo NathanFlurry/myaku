@@ -563,3 +563,180 @@ test "std.sys.Dns.Live enters blocking around getaddrinfo and skips invalid host
     }
 }
 
+
+// ---- A lookup its task leaves (fork:fiber) -----------------------------------------------------
+
+namespace std
+
+// glibc keeps the resolver's settings for each thread and uses what a program wrote there.
+@target(os = "linux")
+priv shareable extern service SilentDnsSys {
+    fn res_init() -> i32 = "__res_init";
+    fn res_state() -> std.ffi.Ptr<u8> = "__res_state";
+}
+
+/// Has the calling thread ask the server at `port` of 127.0.0.1 alone, once, and give up after 1 s. The offsets are those of
+/// `struct __res_state` in `<bits/types/res_state.h>`.
+@overflow(wrap)
+priv fn dns_silent_point(move port: u64) -> bool {
+    let (rc, at) = provide { SilentDnsSys } { (SilentDnsSys.res_init(), SilentDnsSys.res_state().raw()) }
+    if rc != 0i32 || at == 0u64 { return false }
+    let order = std.sync.Ordering.SeqCst
+    std.rt.atomic_store_at<u32>(at, 1u32, order) // retrans, s
+    std.rt.atomic_store_at<u32>(at + 4u64, 1u32, order) // retry
+    std.rt.atomic_store_at<u32>(at + 16u64, 1u32, order) // nscount
+    std.rt.atomic_store_at<u32>(at + 20u64, 2u32 | ((port >> 8u64) << 16u64).to_u32() | ((port & 255u64) << 24u64).to_u32(), order)
+    std.rt.atomic_store_at<u32>(at + 24u64, 0x0100_007Fu32, order)
+    true
+}
+
+/// What a lookup ended with when a deadline of `ms` was around it, and how many ms it took.
+priv fn dns_silent_ask(host: str, ms: u64) -> (Option<std.sys.DnsError>, u64) needs { std.sys.Dns } {
+    let t0 = std.rt.monotonic_ns()
+    let (r, _) = std.tasks.with_deadline_cut(std.sync.wait_clock_ns() + ms * 1_000_000) {
+        try { let _ = std.sys.Dns.resolve(host)?; Option<std.sys.DnsError>.None } catch { e => Option<std.sys.DnsError>.Some(e) }
+    }
+    (r, (std.rt.monotonic_ns() - t0) / 1_000_000)
+}
+
+/// Whether the server got a datagram that is not empty. Waits for it up to 2 s.
+priv fn dns_silent_asked(server: std.os.Fd) -> bool needs { std.sys.Net } {
+    let b = std.bytes.Bytes.new()
+    let (r, _) = std.tasks.with_deadline_cut(std.sync.wait_clock_ns() + 2_000_000_000) {
+        try { std.sys.Net.recv_from(server, mut b, 2_048)?.len > 0 } catch { _ => false }
+    }
+    r
+}
+
+/// Asks a server that never answers for a name, under a deadline of 30 ms: how the lookup ended, whether the server was asked, how
+/// many ms it took, and what the lookup left behind when it was given up and later: records and helper threads for names.
+priv fn dns_silent_round(server: std.os.Fd, port: u64) -> (bool, bool, u64, u64, u64, u64) needs { std.tasks.Tasks, std.sys.Net, std.sys.Dns } {
+    scope {
+        // The helper stays for the next lookup, and with it what it was told.
+        let told = fork { std.rt.fiber_blocking_leave(std.rt.BLOCK_NAMES, move port + 0u64, dns_silent_point) ?? false }
+        let ready = told.join_ok()
+        let t = fork { dns_silent_ask("silent.example.", 30) }
+        let (e, ms) = t.join_ok()
+        let held = std.rt.fiber_block_records()
+        let cut = if e is .Some(why) { std.sys.DnsError.is_cancelled(why) } else { false }
+        let asked = dns_silent_asked(server)
+        let end = std.rt.monotonic_ns() + 8_000_000_000
+        while std.rt.monotonic_ns() < end && (std.rt.fiber_block_records() != 0 || std.rt.fiber_block_class(std.rt.BLOCK_NAMES).threads != 0) {
+            let _ = try std.tasks.sleep(std.time.millis(5))
+        }
+        (ready && cut, asked, ms, held, std.rt.fiber_block_records(), std.rt.fiber_block_class(std.rt.BLOCK_NAMES).threads)
+    }
+}
+
+test "a lookup at a name server that never answers ends with its task's deadline, and the helper ends alone" {
+    // On threads the task waits for `getaddrinfo` as before.
+    if !std.rt.fiber_gate() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let server = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move server)
+        let port = std.sys.Net.local_port(server)?.to_u64()
+        // The least of three: a busy machine may hold up the task's own thread.
+        let least = loop (i: u64 = 0, least: u64 = 1_000_000) {
+            if i == 3 || least < 80 { break least }
+            let (cut, asked, ms, held, records, threads) = dns_silent_round(server, port)
+            std.sys.Stdio.eprintln("silent lookup: cut $cut asked $asked ms $ms held $held after $records helpers $threads")
+            assert cut && asked
+            assert held == 1
+            assert records == 0 && threads == 0
+            continue(i + 1, std.num.min(least, ms))
+        }
+        // 30 ms of deadline and 50 to come back. Waiting for the resolver takes 1 s and more.
+        assert least < 80
+    }
+}
+
+test "a lookup in a cancelled scope fails at once, and other names are found beside silent ones" {
+    if !std.rt.fiber_gate() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let server = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move server)
+        let port = std.sys.Net.local_port(server)?.to_u64()
+        let (early, found, held) = scope {
+            let ts = Vec.new_linear<std.tasks.Task<bool, std.tasks.NoError>>()
+            for _ in 0..8 { ts.push_linear(fork { std.rt.fiber_blocking_leave(std.rt.BLOCK_NAMES, move port + 0u64, dns_silent_lookup) ?? false }) }
+            let asked = dns_silent_asked(server)
+            let t = fork {
+                let (r, _) = std.tasks.with_deadline_cut(std.sync.wait_clock_ns()) {
+                    let _ = try std.tasks.sleep(std.time.millis(20))
+                    try { let _ = std.sys.Dns.resolve("127.0.0.1")?; false } catch { e => std.sys.DnsError.is_cancelled(e) }
+                }
+                r
+            }
+            let early = t.join_ok()
+            // glibc holds no lock while it waits for a server.
+            let f = fork { try { std.sys.Dns.resolve("localhost")?.len() > 0 } catch { _ => false } }
+            let found = f.join_ok()
+            let held = std.rt.fiber_block_records()
+            ts.drain_with { move t => assert t.join_ok() }
+            (early && asked, found, held)
+        }
+        assert early
+        assert found
+        // The eight were still waiting when `localhost` was found.
+        assert held == 8
+    }
+}
+
+/// Asks the server at `port` for a name on this thread, and whether that failed as it must.
+priv fn dns_silent_lookup(move port: u64) -> bool {
+    dns_silent_point(port) && dns_lookup_apart("silent.example.") is .Err(e) && !std.sys.DnsError.is_cancelled(e)
+}
+
+/// `DNS_LOOKUPS` sets the lookups (4,000 without it). A lookup uses its thread's arena, a block of 1 MiB of address space.
+test "lookups one after another leave no memory behind" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let n = if std.sys.Env.var("DNS_LOOKUPS") is .Some(text) { std.num.parse_u64(text) ?? 4_000 } else { 4_000 }
+        let (bad, before, after) = scope {
+            let t = fork {
+                let bad = dns_lookups_failed(50)
+                let before = dns_address_space()
+                bad += dns_lookups_failed(n)
+                (bad, before, dns_address_space())
+            }
+            t.join_ok()
+        }
+        std.sys.Stdio.eprintln("lookups $n address space $before $after resident ${std.perf.rss_bytes() ?? 0}")
+        assert bad == 0
+        // A quarter of a lost block for each: the C library takes 64 MiB for a thread it has not seen, and helpers come and go.
+        assert before > 0 && after < before + n * 262_144
+    }
+}
+
+priv fn dns_lookups_failed(n: u64) -> u64 needs { std.sys.Dns } {
+    let bad: u64 = 0
+    for _ in 0..n { try { let _ = std.sys.Dns.resolve("127.0.0.1")? } catch { _ => bad += 1 } }
+    bad
+}
+
+/// Bytes of address space of this process.
+priv fn dns_address_space() -> u64 needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("/proc/self/statm") catch { _ => "0 0" }
+    (std.num.parse_u64(text.split(" ")[0]) ?? 0) * 4096
+}
+
+test "a lookup that gets no helper thread is made on its scheduler, once" {
+    if !std.rt.fiber_gate() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let found = scope {
+            std.rt.fiber_block_refuse(true)
+            let t = fork { try { std.sys.Dns.resolve("127.0.0.1")? } catch { _ => [] } }
+            let found = t.join_ok()
+            std.rt.fiber_block_refuse(false)
+            found
+        }
+        assert found == ["127.0.0.1"]
+        assert std.rt.fiber_block_count(std.rt.FG_BLOCK_STUCK) == 1
+        assert std.rt.fiber_block_records() == 0
+    }
+}
+
+test "only a cancelled lookup is told apart as cancelled" {
+    assert std.sys.DnsError.is_cancelled(std.sys.DnsError.Platform { host: "a", code: std.sys.EAI_CANCELED })
+    assert !std.sys.DnsError.is_cancelled(std.sys.DnsError.Platform { host: "a", code: std.sys.EAI_SYSTEM })
+    assert !std.sys.DnsError.is_cancelled(std.sys.DnsError.NotFound { host: "a" })
+}

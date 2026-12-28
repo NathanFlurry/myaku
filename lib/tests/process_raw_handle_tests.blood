@@ -1,0 +1,7 @@
+/// Translated from tests/process_raw_handle.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 2 tests: 0 translated, 2 dropped.
+///
+/// Dropped:
+/// - obtain_raw_handle, drop_pending_child_unregisters_wait_before_closing_handle: Windows only.
+namespace myaku_tokio_tests

@@ -1,0 +1,232 @@
+/// Slab blocks that another thread freed, used again.
+///
+/// A free by another thread marks its block in `SLAB_RFREED` and counts it in `SLAB_REMOTE`. Without the
+/// functions here such a block stays dead until every block of its 16 KiB slab is free, so one long-lived
+/// block in a slab of 504 holds the other 503. Two ways bring them back, both only when a thread looks for
+/// a slab to carve from, and only for a slab with at least a quarter of its blocks to give, so what a carve
+/// costs stays spread over 63 blocks or more:
+///
+/// - **The owner collects** the marked blocks of its own slabs onto their free lists ([[slab_collect]]).
+/// - **A slab without an owner goes on a list of the process** ([[slab_share_abandoned]],
+///   [[slab_give_share]]), and the next thread that needs a slab of its class takes it over ([[slab_adopt]]).
+///   A pool worker or a helper thread gives up its filled slabs each time it parks, so this is the way for
+///   what helper threads make and other threads free.
+///
+/// The list is a ring through `SLAB_PREV` and `SLAB_NEXT`. Its head and its lock are one word
+/// ([[ROOT_SLAB_SHARED]]): slabs are 16 KiB aligned, so bit 0 is the lock. The lock is held for a few loads
+/// and stores and nothing is allocated under it. Linux only: elsewhere the word belongs to somebody else,
+/// and slabs without an owner wait for their last block as before.
+namespace std.rt;
+
+/// The head of the ring of ownerless slabs with room, and its lock in bit 0. A word only macOS uses otherwise.
+priv const ROOT_SLAB_SHARED: u64 = ROOT_DARWIN_TLS_LOCK
+/// The `SLAB_LIST` of a slab on that ring. A slab with a larger value is never put there (tests use that).
+priv const SLAB_SHARED: u64 = 3u64
+/// Tries at the ring's lock before each further one gives the processor away.
+priv const SLAB_SHARED_SPINS: u64 = 64u64
+
+/// How many blocks a slab of class `k` has.
+@inline(always)
+@overflow(wrap)
+priv fn slab_capacity(k: u64) -> u64 { (SLAB_BYTES - SLAB_HEADER) >> (5u64 + k) }
+
+/// The blocks a slab of class `k` must have to give before anybody collects or shares it: a quarter.
+@inline(always)
+@overflow(wrap)
+priv fn slab_worth(k: u64) -> u64 { slab_capacity(k) >> 2u64 }
+
+/// Whether an ownerless slab of class `k` with `left` blocks still out has enough to give.
+@inline(always)
+@overflow(wrap)
+priv fn slab_has_room(k: u64, left: u64) -> bool { left != 0u64 && left + slab_worth(k) <= slab_capacity(k) }
+
+/// Whether the owner's slab `s` has enough blocks that other threads freed.
+@inline
+@overflow(wrap)
+priv fn slab_collect_due(s: u64, k: u64) -> bool { rt_atomic_load_u64(s, SLAB_REMOTE) >= slab_worth(k) }
+
+/// Moves the blocks other threads freed onto the free list of slab `s`, which the caller owns; false when
+/// there are none or a free is not finished.
+///
+/// A peer marks its block first and counts it last. So the count is read before the marks: when the marks
+/// are no more than that count, every marked block's free is over and no peer touches it again. The
+/// `SLAB_BITS` store comes before the `SLAB_RFREED` bits go, so a second free of the block always finds one
+/// of the two set.
+@cold
+@overflow(trap)
+priv fn slab_collect(s: u64, k: u64) -> bool {
+    let counted: u64 = rt_atomic_load_u64(s, SLAB_REMOTE)
+    if counted == 0u64 { return false }
+    let words: [u64; 8] = [0u64; 8]
+    let marked: u64 = 0u64
+    for w: u64 in 0..SLAB_BITS_WORDS {
+        words[w] = rt_atomic_load_u64(s, SLAB_RFREED + (w << 3u64))
+        marked += popcount(words[w])
+    }
+    if marked != counted { return false }
+    // From the last block to the first, so the list hands them out in address order.
+    let free: u64 = rt_load_u64(s, SLAB_FREE)
+    for n: u64 in 0..SLAB_BITS_WORDS {
+        let w: u64 = SLAB_BITS_WORDS - 1u64 - n
+        let got: u64 = words[w]
+        if got == 0u64 { continue }
+        let at: u64 = w << 3u64
+        rt_atomic_store_u64(s, SLAB_BITS + at, rt_atomic_load_u64(s, SLAB_BITS + at) | got)
+        loop (old: u64 = rt_atomic_load_u64(s, SLAB_RFREED + at)) {
+            let (_, won): (u64, bool) = std.rt.atomic_cas_at<u64>(s + SLAB_RFREED + at, old, old & (got ^ 0xFFFF_FFFF_FFFF_FFFFu64), std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+            if won { break } else { continue(rt_atomic_load_u64(s, SLAB_RFREED + at)) }
+        }
+        loop (left: u64 = got) {
+            if left == 0u64 { break }
+            let bit: u64 = 63u64 - std.u64.leading_zeros(left)
+            let block: u64 = s + SLAB_HEADER + (((w << 6u64) + bit) << (5u64 + k))
+            rt_store_u64(block, 0u64, cache_encode_link(block, free))
+            free = block
+            continue(left ^ (1u64 << bit))
+        }
+    }
+    rt_store_u64(s, SLAB_FREE, free)
+    rt_store_u64(s, SLAB_OUT, rt_load_u64(s, SLAB_OUT) - counted)
+    let _ = rt_atomic_add_i64(s, SLAB_REMOTE, 0 - counted.to_i64())
+    true
+}
+
+/// Takes the ring's lock and answers its head.
+@overflow(wrap)
+priv fn slab_shared_lock() -> u64 {
+    let word: u64 = root_at(ROOT_SLAB_SHARED)
+    loop (spins: u64 = 0u64) {
+        let old: u64 = rt_atomic_load_u64(word, 0u64)
+        if (old & 1u64) == 0u64 {
+            let (_, won): (u64, bool) = std.rt.atomic_cas_at<u64>(word, old, old | 1u64, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+            if won { break old }
+        }
+        if spins < SLAB_SHARED_SPINS { pool_spin_pause(spins & 7u64) } else { pool_yield() }
+        continue(spins + 1u64)
+    }
+}
+
+/// Gives the lock back with `head` as the ring's head.
+@inline
+priv fn slab_shared_unlock(head: u64) { rt_atomic_store_u64(root_at(ROOT_SLAB_SHARED), 0u64, head) }
+
+/// Puts slab `s` at the end of the ring at `head`, whose lock is held, and answers the new head.
+@overflow(trap)
+priv fn slab_shared_link(head: u64, s: u64) -> u64 {
+    rt_atomic_store_u64(s, SLAB_LIST, SLAB_SHARED)
+    if head == 0u64 {
+        rt_store_u64(s, SLAB_PREV, s)
+        rt_store_u64(s, SLAB_NEXT, s)
+        return s
+    }
+    let tail: u64 = rt_load_u64(head, SLAB_PREV)
+    rt_store_u64(s, SLAB_PREV, tail)
+    rt_store_u64(s, SLAB_NEXT, head)
+    rt_store_u64(tail, SLAB_NEXT, s)
+    rt_store_u64(head, SLAB_PREV, s)
+    head
+}
+
+/// Takes slab `s` off the ring at `head`, whose lock is held, and answers the new head.
+@overflow(trap)
+priv fn slab_shared_unlink(head: u64, s: u64) -> u64 {
+    let next: u64 = rt_load_u64(s, SLAB_NEXT)
+    let prev: u64 = rt_load_u64(s, SLAB_PREV)
+    rt_atomic_store_u64(s, SLAB_LIST, SLAB_CUR)
+    if next == s { return 0u64 }
+    rt_store_u64(prev, SLAB_NEXT, next)
+    rt_store_u64(next, SLAB_PREV, prev)
+    if head == s { next } else { head }
+}
+
+/// The end of [[slab_abandon]] for a slab with room, its owner word already cleared: puts it on the ring and
+/// turns its count, under one hold of the lock. Answers false, with nothing done, for a slab that stays off
+/// the ring.
+@overflow(trap)
+priv fn slab_share_abandoned(s: u64, k: u64, out: u64) -> bool {
+    if !std.os.linux() || k >= SLAB_CLASSES || rt_load_u64(s, SLAB_LIST) > SLAB_SHARED { return false }
+    let back: u64 = rt_atomic_load_u64(s, SLAB_REMOTE)
+    if back >= out || !slab_has_room(k, out - back) { return false }
+    let head: u64 = slab_shared_link(slab_shared_lock(), s)
+    if rt_atomic_add_i64(s, SLAB_REMOTE, 0 - out.to_i64()) == out.to_i64() {
+        // The last blocks came back meanwhile.
+        slab_shared_unlock(slab_shared_unlink(head, s))
+        slab_release(s)
+    } else {
+        slab_shared_unlock(head)
+        rt_latch_slow_free()
+    }
+    true
+}
+
+/// Whether the free in progress of a block of slab `s` leaves an ownerless slab that belongs on the ring and
+/// is not there. The caller has not counted its free yet, which keeps the slab from being released.
+@inline
+@overflow(wrap)
+priv fn slab_share_due(s: u64, k: u64) -> bool {
+    let count: u64 = rt_atomic_load_u64(s, SLAB_REMOTE)
+    // An ownerless slab counts up from minus the blocks still out, this one among them.
+    (count >> 63u64) != 0u64 && std.os.linux() && slab_has_room(k, 0u64 - count - 1u64) && rt_atomic_load_u64(s, SLAB_LIST) < SLAB_SHARED
+}
+
+/// Counts the free in progress of a block of slab `s` and puts the slab on the ring, under one hold of the
+/// lock, so whoever takes the slab finds this free counted.
+@cold
+@overflow(trap)
+priv fn slab_give_share(s: u64) {
+    let old: u64 = slab_shared_lock()
+    // Somebody may have shared it, or taken it over, since the caller looked.
+    let link: bool = (rt_atomic_load_u64(s, SLAB_REMOTE) >> 63u64) != 0u64 && rt_atomic_load_u64(s, SLAB_LIST) < SLAB_SHARED
+    let head: u64 = if link { slab_shared_link(old, s) } else { old }
+    let last: bool = rt_atomic_add_i64(s, SLAB_REMOTE, 1) == -1
+    slab_shared_unlock(if last && rt_atomic_load_u64(s, SLAB_LIST) == SLAB_SHARED { slab_shared_unlink(head, s) } else { head })
+    if last { slab_release(s) }
+}
+
+/// The free that brought the last block of the ownerless slab `s` back: takes it off the ring and hands it
+/// back to the host. Nobody takes it over after that count ([[slab_claim]]).
+@cold
+@overflow(trap)
+priv fn slab_give_last(s: u64) {
+    if rt_atomic_load_u64(s, SLAB_LIST) == SLAB_SHARED { slab_shared_unlock(slab_shared_unlink(slab_shared_lock(), s)) }
+    slab_release(s)
+}
+
+/// Turns the count of the ownerless slab `s` back into an owner's, undoing [[slab_abandon]]; false when its
+/// last block came back, whose free then owns it.
+@overflow(wrap)
+priv fn slab_claim(s: u64) -> bool {
+    loop (old: u64 = rt_atomic_load_u64(s, SLAB_REMOTE)) {
+        if (old >> 63u64) == 0u64 { break false }
+        let (_, won): (u64, bool) = std.rt.atomic_cas_at<u64>(s + SLAB_REMOTE, old, old + rt_load_u64(s, SLAB_OUT), std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+        if won { break true } else { continue(rt_atomic_load_u64(s, SLAB_REMOTE)) }
+    }
+}
+
+/// A slab of class `k` from the ring, now owned by `table`'s thread and with blocks to carve; zero when none
+/// of the next [[SLAB_SCAN]] is one.
+@cold
+@overflow(trap)
+priv fn slab_adopt(table: u64, k: u64) -> u64 {
+    if !std.os.linux() || (rt_atomic_load_u64(root_at(ROOT_SLAB_SHARED), 0u64) >> 1u64) == 0u64 { return 0u64 }
+    let head: u64 = slab_shared_lock()
+    if head == 0u64 { slab_shared_unlock(0u64); return 0u64 }
+    let (got, start): (u64, u64) = loop (s: u64 = head, left: u64 = SLAB_SCAN) {
+        if left == 0u64 { break (0u64, s) }
+        else if slab_class(s) == k && slab_claim(s) { break (s, head) }
+        else {
+            let next: u64 = rt_load_u64(s, SLAB_NEXT)
+            if next == head { break (0u64, head) } else { continue(next, left - 1u64) }
+        }
+    }
+    slab_shared_unlock(if got != 0u64 { slab_shared_unlink(start, got) } else { start })
+    if got == 0u64 { return 0u64 }
+    rt_atomic_store_u64(got, SLAB_OWNER, table)
+    rt_store_u64(table, SLAB_OWNED_AT, rt_load_u64(table, SLAB_OWNED_AT) + 1u64)
+    let _ = slab_collect(got, k)
+    if rt_load_u64(got, SLAB_FREE) != 0u64 || rt_load_u64(got, SLAB_BUMP) + (BUF_CACHE_MIN << k) <= SLAB_BYTES { got } else {
+        // A free that is not finished held the blocks back: this thread's next look finds them.
+        ring_push(table, k, SLAB_FULL, got)
+        0u64
+    }
+}

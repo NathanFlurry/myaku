@@ -1,0 +1,586 @@
+/// Tasks that never leave their OS thread, and counts that stay right when a task ends under another scheduler than it
+/// started under. With several schedulers the tests send every task to another one at each wait ([[fiber_handoff_test]]).
+///
+/// A raw task borrows its starter's locals without the compiler knowing: a `Vec` among them must be used after the join.
+///
+/// A held task may use any wait here. One that moves is a raw task and waits as those of `fiber_handoff_tests.blood` do:
+/// every scheduler it names is the answer of the wait before. In `std.rt`, to read the counts.
+namespace std.rt
+
+/// Starts a raw task counted in `live` under the scheduler `on` (`0`: any).
+priv fn stay_fork(on: u64, live: std.sync.Atomic<u64>, job: || -> ()) {
+    let (code, env, pay) = rt_job_parts_fn(job)
+    let _ = fiber_fork_on(on, atomic_addr<u64>(live), code, env, pay)
+}
+
+priv fn stay_join(live: std.sync.Atomic<u64>) {
+    loop {
+        let left = live.load(std.sync.Ordering.SeqCst)
+        if left == 0 { break }
+        park_u32(atomic_addr<u64>(live), left.to_u32())
+    }
+}
+
+/// Yields on `s`, to `to` if that is not 0. Answers the scheduler afterwards.
+priv fn stay_go(s: u64, to: u64) -> u64 { det_sched_dispatch(FIBER_OP_GO, s, to, 0, 0) }
+
+/// The OS thread. Never inlined, so that nothing is kept from before a wait.
+@inline(never)
+priv fn stay_tid() -> u64 { fiber_os_tid() }
+
+/// Runs `body` in a scope of cheap tasks, with every task moving at each wait.
+priv fn stay_moving(body: || -> ()) {
+    if !fiber_supported() { return }
+    provide { std.tasks.Tasks = std.tasks.FiberTasks } {
+        scope {
+            fiber_handoff_test(true, 0, false)
+            defer fiber_handoff_test(false, 0, false)
+            body()
+        }
+    }
+}
+
+priv fn stay_many() -> bool { fiber_workers() > 1 }
+
+/// What ends a mover.
+priv const STAY_STOP: u32 = 0xFFFF_FFFFu32
+
+/// A mover: makes `turn` even each time it is odd, until it is [[STAY_STOP]].
+priv fn stay_answer(turn: std.sync.Atomic<u32>) {
+    let at = atomic_addr<u32>(turn)
+    let s = fiber_sched_here()
+    loop {
+        let v = turn.load(std.sync.Ordering.SeqCst)
+        if v == STAY_STOP { break }
+        if v % 2 == 0 { s = det_sched_dispatch(FIBER_OP_PARK_ON, s, at, v.to_u64(), 0) & ~1; continue }
+        let _ = turn.fetch_add(1, std.sync.Ordering.SeqCst)
+        let _ = det_sched_dispatch(DET_OP_WAKE_ALL, s, at, 0, 0)
+    }
+}
+
+priv fn stay_stop(turn: std.sync.Atomic<u32>) {
+    turn.store(STAY_STOP, std.sync.Ordering.SeqCst)
+    wake_all_u32(atomic_addr<u32>(turn))
+}
+
+/// Asks the mover at `turn` until this task has parked `n` times for its answer. Answers how often it then went on
+/// under another OS thread.
+priv fn stay_ask(turn: std.sync.Atomic<u32>, n: u64) -> u64 {
+    let at = atomic_addr<u32>(turn)
+    let tid = stay_tid()
+    let strays: u64 = 0
+    let parked: u64 = 0
+    while parked < n {
+        let v = turn.fetch_add(1, std.sync.Ordering.SeqCst) + 1
+        wake_all_u32(at)
+        while turn.load(std.sync.Ordering.SeqCst) == v {
+            parked += det_sched_dispatch(FIBER_OP_PARK_ON, fiber_sched_here(), at, v.to_u64(), 0) & 1
+        }
+        if stay_tid() != tid { strays += 1 }
+    }
+    strays
+}
+
+test "the thread that opened a scope keeps it through 10,000 waits, and closes it" {
+    if !fiber_supported() { return }
+    let tid = stay_tid()
+    stay_moving() {
+        let moves = fiber_count(FS_MOVES)
+        let turn = std.sync.Atomic.new(0u32)
+        let live = std.sync.Atomic.new(1u64)
+        assert fiber_held() == HELD_ROOT
+        stay_fork(0, live, || -> () { stay_answer(turn) })
+        assert stay_ask(turn, 10_000) == 0
+        stay_stop(turn)
+        stay_join(live)
+        if stay_many() { assert fiber_count(FS_MOVES) - moves >= 100 }
+    }
+    assert stay_tid() == tid
+    // Closed by this thread: its scheduler is idle, and nothing is counted in its tree any more.
+    assert det_sched_slot() == 0
+    let s = fiber_sched_addr()
+    assert fb_get(s, FS_DEPTH) == 0 && fb_get(s, FS_LIVE) == 0
+}
+
+// Never inlined, as `stay_tid`.
+@inline(never)
+priv fn stay_open() { fiber_scope_open() }
+@inline(never)
+priv fn stay_close() { fiber_scope_close() }
+
+/// Opens two scopes, one in the other, and goes on under another scheduler before and after each end. Answers its last
+/// scheduler.
+priv fn stay_nest(start: u64, turn: u64) -> u64 {
+    let s = start
+    stay_open()
+    s = stay_go(s, 0)
+    stay_open()
+    s = stay_go(s, fiber_worker_at(turn % 3))
+    stay_close()
+    s = stay_go(s, 0)
+    stay_close()
+    stay_go(s, fiber_worker_at((turn + 1) % 3))
+}
+
+test "a scope opened under one scheduler and closed under another leaves its tree's count of scopes right" {
+    if !fiber_supported() { return }
+    let tid = stay_tid()
+    for _ in 0..20u64 {
+        stay_moving() {
+            let live = std.sync.Atomic.new(16u64)
+            for _ in 0..16u64 {
+                stay_fork(0, live, || -> () {
+                    let s = fiber_sched_here()
+                    for i in 0..50u64 { s = stay_nest(s, i) }
+                })
+            }
+            stay_join(live)
+            // Only the test's own is open.
+            assert fb_get(fiber_sched_here(), FS_DEPTH) == 1
+        }
+        let s = fiber_sched_addr()
+        assert det_sched_slot() == 0 && fb_get(s, FS_LIVE) == 0 && fb_get(s, FS_DEPTH) == 0
+    }
+    assert stay_tid() == tid
+}
+
+/// Holds its thread for `ns` without a wait.
+priv fn stay_spin(ns: u64) { let end = monotonic_ns() + ns; while monotonic_ns() < end { let _ = std.u64.black_box(end) } }
+
+/// 20 scopes, in each of which a deadline's job forks 8 raw tasks that nobody joins: to workers that others keep busy
+/// if `busy`, so that they start long after the scope's own code has ended. With `nest` each opens a scope of its own.
+/// Answers how many of the scopes closed before the 8 had ended.
+priv fn stay_unjoined(busy: bool, nest: bool) -> u64 {
+    if !fiber_supported() { return 0 }
+    let ended = std.sync.Atomic.new(0u64)
+    let live = std.sync.Atomic.new(0u64)
+    let hogs = std.sync.Atomic.new(0u64)
+    let early: u64 = 0
+    for _ in 0..20u64 {
+        ended.store(0, std.sync.Ordering.SeqCst)
+        live.store(8, std.sync.Ordering.SeqCst)
+        provide { std.tasks.Tasks = std.tasks.FiberTasks } {
+            scope {
+                if busy {
+                    hogs.store(3, std.sync.Ordering.SeqCst)
+                    for k in 0..3u64 { stay_fork(fiber_worker_at(k), hogs, || -> () { stay_spin(3_000_000) }) }
+                }
+                let ran = std.sync.Atomic.new(0u32)
+                let at = atomic_addr<u32>(ran)
+                let (code, env, _) = rt_job_parts_fn(|| -> () {
+                    for k in 0..8u64 {
+                        stay_fork(if busy { fiber_worker_at(k % 3) } else { 0 }, live, || -> () {
+                            if nest { stay_open() }
+                            let s = stay_go(fiber_sched_here(), 0)
+                            if nest { stay_close() }
+                            let _ = stay_go(s, 0)
+                            let _ = ended.fetch_add(1, std.sync.Ordering.SeqCst)
+                        })
+                    }
+                    ran.store(1, std.sync.Ordering.SeqCst)
+                    wake_all_u32(at)
+                })
+                let block = fiber_deadline_add(monotonic_ns() + 10_000, code, env)
+                while ran.load(std.sync.Ordering.SeqCst) == 0 { park_u32(at, 0) }
+                fiber_deadline_remove(block)
+            }
+        }
+        if ended.load(std.sync.Ordering.SeqCst) != 8 { early += 1 }
+        // The tasks borrow this frame, so it outlives them whatever the scope did. One left on this thread's own
+        // scheduler runs only while a scope is open here.
+        while live.load(std.sync.Ordering.SeqCst) != 0 || hogs.load(std.sync.Ordering.SeqCst) != 0 {
+            provide { std.tasks.Tasks = std.tasks.FiberTasks } { scope { fiber_yield_now() } }
+        }
+    }
+    early
+}
+
+test "a scope waits for tasks that a deadline's job forked and nobody joins, even before they start" {
+    assert stay_unjoined(true, false) == 0
+    assert stay_unjoined(false, false) == 0
+    let s = fiber_sched_addr()
+    if s != 0 { assert fb_get(s + FS_ROOT, FB_KIN) == 0 }
+}
+
+test "and they may open scopes of their own while it waits" {
+    assert stay_unjoined(true, true) == 0
+    assert stay_unjoined(false, true) == 0
+}
+
+/// Takes `turns` turns, each asking to go on under `other`, a scheduler of another thread's scope, or a worker.
+priv fn stay_visit(other: u64, turns: u64, astray: std.sync.Atomic<u64>) {
+    let s = fiber_sched_here()
+    for i in 0..turns {
+        s = stay_go(s, if i % 2 == 0 { other } else { fiber_worker_at(i % 3) })
+        if s == other { let _ = astray.fetch_add(1, std.sync.Ordering.Relaxed) }
+    }
+}
+
+/// One thread's part of `rounds` rounds: opens a scope at about the same time as the other thread, whose scheduler is
+/// `theirs`, and has one of the two end long before the other.
+priv fn stay_rounds(me: u64, rounds: u64, ours: std.sync.Atomic<u64>, theirs: std.sync.Atomic<u64>, at: [std.sync.Atomic<u64>], astray: std.sync.Atomic<u64>) {
+    for r in 0..rounds {
+        at[me].store(r + 1, std.sync.Ordering.SeqCst)
+        while at[1 - me].load(std.sync.Ordering.SeqCst) < r + 1 { pool_yield_now() }
+        provide { std.tasks.Tasks = std.tasks.FiberTasks } {
+            scope {
+                ours.store(fiber_sched_here(), std.sync.Ordering.SeqCst)
+                let live = std.sync.Atomic.new(4u64)
+                let turns: u64 = if r % 2 == me { 4 } else { 40 }
+                for _ in 0..4u64 { stay_fork(0, live, || -> () { stay_visit(theirs.load(std.sync.Ordering.SeqCst), turns, astray) }) }
+                stay_join(live)
+            }
+        }
+    }
+}
+
+/// 500 rounds of two threads with a scope each.
+priv fn stay_two_threads() {
+    if !fiber_supported() { return }
+    let scheds = [std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64)]
+    let at = [std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64)]
+    let astray = std.sync.Atomic.new(0u64)
+    provide { std.tasks.Tasks = OffPoolTasks } {
+        scope {
+            let a = fork { stay_rounds(0, 500, scheds[0], scheds[1], at, astray) }
+            let b = fork { stay_rounds(1, 500, scheds[1], scheds[0], at, astray) }
+            a.join_ok()
+            b.join_ok()
+        }
+    }
+    assert scheds[0].load(std.sync.Ordering.SeqCst) != scheds[1].load(std.sync.Ordering.SeqCst)
+    assert astray.load(std.sync.Ordering.SeqCst) == 0
+    for i in 0..2u64 { let p = scheds[i].load(std.sync.Ordering.SeqCst); assert fb_get(p, FS_LIVE) == 0 && fb_get(p, FS_DEPTH) == 0 }
+}
+
+// A thousand rounds in two tests: 4 s in one on a busy machine, and the suites give a test 10.
+test "two threads' scopes end on their own, though the tasks of one ask to go on under the other, the first half" { stay_two_threads() }
+test "two threads' scopes end on their own, though the tasks of one ask to go on under the other, the second half" { stay_two_threads() }
+
+/// Whether the calling raw task, on `s`, goes on under another scheduler within 100 turns. Answers its scheduler too.
+priv fn stay_moves(s: u64) -> (bool, u64) {
+    loop (at: u64 = s, i: u64 = 0) {
+        if at != s { break (true, at) }
+        if i == 100 { break (false, at) }
+        continue(stay_go(at, 0), i + 1)
+    }
+}
+
+priv enum StayError { Left }
+
+priv fn stay_fails() fails { StayError } { std.tasks.pinned<()>() { fiber_yield_now(); fail StayError.Left }? }
+
+test "a pinned task has one thread through 10,000 waits, and moves again afterwards" {
+    stay_moving() {
+        let live = std.sync.Atomic.new(4u64)
+        let strays = std.sync.Atomic.new(0u64)
+        let moved = std.sync.Atomic.new(0u64)
+        let taken = fiber_count(FS_TAKEN)
+        let turns = [std.sync.Atomic.new(0u32), std.sync.Atomic.new(0u32)]
+        for i in 0..2u64 {
+            stay_fork(0, live, || -> () { stay_answer(turns[i]) })
+            stay_fork(0, live, || -> () {
+                let n = std.tasks.pinned<u64>() {
+                    // Calls nest: the inner one's end does not let the task go.
+                    let inner = std.tasks.pinned<u64>() { stay_ask(turns[i], 5_000) }
+                    assert fiber_held() == HELD_PIN
+                    inner + stay_ask(turns[i], 5_000)
+                }
+                stay_stop(turns[i])
+                let _ = strays.fetch_add(n, std.sync.Ordering.Relaxed)
+                assert (try stay_fails()) is .Err
+                assert fiber_held() == 0
+                let (went, _) = stay_moves(fiber_sched_here())
+                if went { let _ = moved.fetch_add(1, std.sync.Ordering.Relaxed) }
+            })
+        }
+        stay_join(live)
+        for i in 0..2u64 { assert turns[i].load(std.sync.Ordering.SeqCst) == STAY_STOP }
+        assert strays.load(std.sync.Ordering.SeqCst) == 0
+        // Or the scheduler it left took it back, each of the 100 times.
+        if stay_many() { assert moved.load(std.sync.Ordering.SeqCst) == 2 || fiber_count(FS_TAKEN) - taken >= 100 }
+    }
+}
+
+test "the thread that opened a scope still keeps it after a pinned block of its own" {
+    let tid = stay_tid()
+    stay_moving() {
+        let turn = std.sync.Atomic.new(0u32)
+        let live = std.sync.Atomic.new(1u64)
+        stay_fork(0, live, || -> () { stay_answer(turn) })
+        for _ in 0..50u64 {
+            assert std.tasks.pinned<u64>() { stay_ask(turn, 5) } == 0
+            assert (try stay_fails()) is .Err
+            assert fiber_held() == HELD_ROOT
+            assert stay_ask(turn, 20) == 0
+        }
+        stay_stop(turn)
+        stay_join(live)
+    }
+    assert stay_tid() == tid
+}
+
+/// A value that the C library keeps for each OS thread, and a C function that calls back.
+@target(os = "linux")
+priv extern service StayC {
+    fn key_new(key: u64, drop: u64) -> i32 = "pthread_key_create";
+    fn set(key: u32, value: u64) -> i32 = "pthread_setspecific";
+    fn get(key: u32) -> u64 = "pthread_getspecific";
+    fn search(key: u64, base: u64, n: u64, size: u64, order: u64) -> u64 = "bsearch";
+}
+
+@target(os = "linux")
+priv extern service StayOrder {
+    @c_symbol("stay_test_order") fn entry() -> std.ffi.CFn<u64>;
+}
+
+priv fn stay_key() -> u32 {
+    let key = std.sync.Atomic.new(0u32)
+    assert provide { StayC } { StayC.key_new(atomic_addr<u32>(key), 0) } == 0
+    key.load(std.sync.Ordering.SeqCst)
+}
+
+test "what a C library keeps for its thread is there after each of 10,000 waits of a pinned task" {
+    stay_moving() {
+        let key = stay_key()
+        let live = std.sync.Atomic.new(2u64)
+        let lost = std.sync.Atomic.new(0u64)
+        let turn = std.sync.Atomic.new(0u32)
+        stay_fork(0, live, || -> () { stay_answer(turn) })
+        stay_fork(0, live, || -> () {
+            std.tasks.pinned<()>() {
+                for i in 1..=10_000u64 {
+                    let _ = provide { StayC } { StayC.set(key, i) }
+                    let _ = stay_ask(turn, 1)
+                    if provide { StayC } { StayC.get(key) } != i { let _ = lost.fetch_add(1, std.sync.Ordering.Relaxed) }
+                }
+                stay_stop(turn)
+            }
+        })
+        stay_join(live)
+        assert lost.load(std.sync.Ordering.SeqCst) == 0
+    }
+}
+
+/// The order `bsearch` calls: waits ten times for the mover at `turn`, with the frame of `bsearch` below it, and finds
+/// what it was asked about.
+@c_fn("stay_test_order")
+pub fn stay_order(turn: u64, _item: u64) -> u64 {
+    if turn == 0 { return 0 }
+    for _ in 0..10u64 {
+        let v = atomic_fetch_add_at<u32>(turn, 1, std.sync.Ordering.SeqCst) + 1
+        wake_all_u32(turn)
+        while atomic_load_at<u32>(turn, std.sync.Ordering.SeqCst) == v { park_u32(turn, v) }
+    }
+    0
+}
+
+test "a pinned task may wait in a function that C calls back" {
+    stay_moving() {
+        if false { let _ = stay_order(0, 0) }
+        let order = provide { StayOrder } { StayOrder.entry() }.raw()
+        let live = std.sync.Atomic.new(2u64)
+        let bad = std.sync.Atomic.new(0u64)
+        let turn = std.sync.Atomic.new(0u32)
+        stay_fork(0, live, || -> () { stay_answer(turn) })
+        stay_fork(0, live, || -> () {
+            std.tasks.pinned<()>() {
+                let tid = stay_tid()
+                let at = atomic_addr<u32>(turn)
+                for _ in 0..1_000u64 {
+                    // One item, at `at` too: found at the first look.
+                    let found = provide { StayC } { StayC.search(at, at, 1, 4, order) }
+                    if found != at || stay_tid() != tid { let _ = bad.fetch_add(1, std.sync.Ordering.Relaxed) }
+                }
+                stay_stop(turn)
+            }
+        })
+        stay_join(live)
+        assert bad.load(std.sync.Ordering.SeqCst) == 0
+    }
+}
+
+@inline(never)
+priv fn stay_export_depth(n: u64) { tls_set(std.sync.TLS_EXPORT_DEPTH, n) }
+
+test "a task inside an @export frame stays on its thread, and moves once it is out" {
+    stay_moving() {
+        let live = std.sync.Atomic.new(2u64)
+        let strays = std.sync.Atomic.new(0u64)
+        let moved = std.sync.Atomic.new(0u64)
+        let turn = std.sync.Atomic.new(0u32)
+        stay_fork(0, live, || -> () { stay_answer(turn) })
+        stay_fork(0, live, || -> () {
+            // What `@__blood_export_enter` does to the word, as other tests of std do it.
+            stay_export_depth(1)
+            let _ = strays.fetch_add(stay_ask(turn, 10_000), std.sync.Ordering.Relaxed)
+            assert fiber_held() == HELD_C
+            stay_stop(turn)
+            stay_export_depth(0)
+            let (went, _) = stay_moves(fiber_sched_here())
+            if went { let _ = moved.fetch_add(1, std.sync.Ordering.Relaxed) }
+        })
+        stay_join(live)
+        assert strays.load(std.sync.Ordering.SeqCst) == 0
+        if stay_many() { assert moved.load(std.sync.Ordering.SeqCst) == 1 }
+    }
+}
+
+/// Adds 25 deadlines at a time, `n` in all, within the next 200 us; answers how many did not run exactly once on this thread.
+priv fn stay_deadlines(n: u64, turn: std.sync.Atomic<u32>) -> u64 {
+    let tid = stay_tid()
+    let bad: u64 = 0
+    for _ in 0..n / 25 {
+        // How often each ran.
+        let ran = rt_alloc_host(25 * 8)
+        for k in 0..25u64 { rt_store_u64(ran, k * 8, 0) }
+        let all = std.sync.Atomic.new(0u32)
+        stay_deadline_each(0, ran, all, tid, turn)
+        for k in 0..25u64 { if rt_atomic_load_u64(ran, k * 8) != 1 { bad += 1 } }
+        rt_free_host(ran)
+    }
+    bad
+}
+
+/// Deadline `k` and those after it. Recursive, since a job's environment lives in the frame that adds it.
+priv fn stay_deadline_each(k: u64, ran: u64, all: std.sync.Atomic<u32>, tid: u64, turn: std.sync.Atomic<u32>) {
+    if k == 25 {
+        // Waits of other kinds meanwhile, then for the last deadline.
+        let _ = stay_ask(turn, 4)
+        loop {
+            let seen = all.load(std.sync.Ordering.SeqCst)
+            if seen == 25 { break }
+            park_u32(atomic_addr<u32>(all), seen)
+        }
+        return
+    }
+    let slot = ran + k * 8
+    let (code, env, _) = rt_job_parts_fn(|| -> () {
+        // A job may wait, and goes on where it was. 100 for one that runs or goes on elsewhere: never 1 then.
+        assert fiber_held() == HELD_DUE
+        if stay_tid() == tid { fiber_yield_now() }
+        let _ = atomic_fetch_add_at<u64>(slot, if stay_tid() == tid { 1 } else { 100 }, std.sync.Ordering.SeqCst)
+        let _ = all.fetch_add(1, std.sync.Ordering.SeqCst)
+        wake_all_u32(atomic_addr<u32>(all))
+    })
+    let block = fiber_deadline_add(monotonic_ns() + (k * 7 % 25) * 8_000, code, env)
+    stay_deadline_each(k + 1, ran, all, tid, turn)
+    fiber_deadline_remove(block)
+}
+
+test "10,000 deadlines run once each, on the thread that set them, while other tasks move" {
+    stay_moving() {
+        let live = std.sync.Atomic.new(7u64)
+        let bad = std.sync.Atomic.new(0u64)
+        let turns = [std.sync.Atomic.new(0u32), std.sync.Atomic.new(0u32), std.sync.Atomic.new(0u32), std.sync.Atomic.new(0u32)]
+        for i in 0..4u64 { stay_fork(0, live, || -> () { stay_answer(turns[i]) }) }
+        for i in 1..4u64 {
+            stay_fork(fiber_worker_at(i - 1), live, || -> () {
+                let n = std.tasks.pinned<u64>() { stay_deadlines(2_500, turns[i]) }
+                stay_stop(turns[i])
+                let _ = bad.fetch_add(n, std.sync.Ordering.Relaxed)
+            })
+        }
+        let mine = stay_deadlines(2_500, turns[0])
+        stay_stop(turns[0])
+        stay_join(live)
+        assert mine == 0 && bad.load(std.sync.Ordering.SeqCst) == 0
+        // Also keeps `turns` alive until here. The compiler does not know that raw tasks borrow it, and would free it
+        // at its last use.
+        for i in 0..4u64 { assert turns[i].load(std.sync.Ordering.SeqCst) == STAY_STOP }
+    }
+}
+
+test "a deadline runs on time when nothing else wakes its scheduler" {
+    if !fiber_supported() { return }
+    provide { std.tasks.Tasks = std.tasks.FiberTasks } {
+        scope {
+            for _ in 0..100u64 {
+                let ran = std.sync.Atomic.new(0u32)
+                let at = atomic_addr<u32>(ran)
+                let (code, env, _) = rt_job_parts_fn(|| -> () { ran.store(1, std.sync.Ordering.SeqCst); wake_all_u32(at) })
+                let block = fiber_deadline_add(monotonic_ns() + 200_000, code, env)
+                while ran.load(std.sync.Ordering.SeqCst) == 0 { park_u32(at, 0) }
+                fiber_deadline_remove(block)
+            }
+        }
+    }
+}
+
+/// Goes on under another scheduler and ends there; counts itself in `away` if it did.
+priv fn stay_leave(away: std.sync.Atomic<u64>) {
+    let s = fiber_sched_here()
+    let first = fiber_worker_at(0)
+    if stay_go(s, if s == first { fiber_worker_at(1) } else { first }) != s { let _ = away.fetch_add(1, std.sync.Ordering.Relaxed) }
+}
+
+test "a scope closes whose 100,000 tasks all ended under another scheduler than they started under" {
+    if !fiber_supported() { return }
+    let away = std.sync.Atomic.new(0u64)
+    let here = fiber_count(FS_HERE)
+    provide { std.tasks.Tasks = std.tasks.FiberTasks } {
+        scope {
+            for _ in 0..200u64 {
+                let live = std.sync.Atomic.new(500u64)
+                for _ in 0..500u64 { stay_fork(0, live, || -> () { stay_leave(away) }) }
+                stay_join(live)
+            }
+        }
+    }
+    let s = fiber_sched_addr()
+    assert fb_get(s, FS_LIVE) == 0 && fb_get(s, FS_DEPTH) == 0
+    // Unless another takes it on its way and it ends where it began.
+    if fiber_workers() > 2 && !fiber_steals() { assert away.load(std.sync.Ordering.SeqCst) == 100_000 }
+    // Nor does any scheduler count a task that left it or never came.
+    assert fiber_count(FS_HERE) == here
+}
+
+test "held and other ready tasks are one line, first come first served" (seed: u64) {
+    if !fiber_supported() { return }
+    // A page of its own, that no thread runs, and 64 blocks for tasks.
+    let s = fiber_map(FS_BYTES)
+    let blocks = fiber_map(64 * FIBER_BLOCK)
+    fb_set(s, FS_MANY, 1)
+    fb_set(s, FS_RANDOM, seed | 1)
+    let next: u64 = 0
+    let want: u64 = 0
+    for _ in 0..2_000u64 {
+        let r = fiber_random(s)
+        if (r & 7) < 4 && next - want < 64 {
+            let f = blocks + next % 64 * FIBER_BLOCK
+            fb_set(f, FB_HELD, if (r & 24) == 0 { HELD_PIN } else { 0 })
+            fiber_ready_push(s, f)
+            next += 1
+        } else {
+            let f = fiber_ready_pop(s)
+            assert fiber_ready_any(s) == (next > want + 1)
+            assert f == (if next == want { 0u64 } else { blocks + want % 64 * FIBER_BLOCK })
+            if f != 0 { want += 1 }
+        }
+        // Whoever takes from the queue others may take from never finds a held task.
+        let q = fb_get(s, FS_READY_HEAD)
+        while q != 0 { assert fb_get(q, FB_HELD) == 0; q = fb_get(q, FB_QNEXT) }
+    }
+}
+
+test "a seed finds the deadline task ready and runs it once" {
+    if !fiber_supported() { return }
+    provide { std.tasks.Tasks = std.tasks.FiberTasks } {
+        scope {
+            let s = fiber_sched_here()
+            let ran = std.sync.Atomic.new(0u64)
+            let (code, env, _) = rt_job_parts_fn(|| -> () { let _ = ran.fetch_add(1, std.sync.Ordering.SeqCst) })
+            let block = fiber_deadline_add(1, code, env)
+            let _ = fiber_timers_run(s)
+            assert fiber_ready_any(s)
+            std.tasks.fiber_seed(7)
+            // The core has the deadline task now; from the ring it would run once more, at a time no seed picked.
+            assert fiber_ready_pop(s) == 0
+            for _ in 0..20u64 { fiber_yield_now() }
+            assert ran.load(std.sync.Ordering.SeqCst) == 1
+            fiber_deadline_remove(block)
+            let t = fork { fiber_yield_now(); 5u64 }
+            assert t.join_ok() == 5
+        }
+    }
+}

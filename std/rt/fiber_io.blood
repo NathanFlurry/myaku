@@ -1,0 +1,1274 @@
+/// Descriptors for the stackful tasks of `std/rt/fiber.blood`: one epoll set and one table of descriptors for the
+/// process.
+///
+/// - **Who looks into the set.** One idle scheduler at a time sleeps in it, the *poller*; the other idle ones sleep on their
+///   own word. A scheduler that is busy while there is no poller looks without waiting, every [[FIBER_TICK]] turns and when
+///   nobody has for [[FIBER_IO_STALE_NS]]. The watch thread looks when nobody has for [[FIBER_IO_DEAF_NS]], so a socket is
+///   heard also while every scheduler that is awake computes, and it wakes a sleeper to be the poller. A task that an event
+///   wakes is ready where the event was found.
+/// - **When the poller wakes.** At its own next timer, or as the scheduler on call at the time in `FG_COVER`, before a
+///   timer of one that computes is late (`std/rt/fiber_sched.blood`). A scheduler with an earlier timer than that calls
+///   one. The others that sleep wake for their own timers, so the poller need not. Another thread wakes it through the
+///   set's `eventfd`, which only the poller reads: a scheduler that looked in passing would else take the wake away.
+/// - **Rejected:** a set for each scheduler, as before. A descriptor then belongs to the first that waited on it, and
+///   nobody hears it while that one computes. Tokio and Go have one set too (tokio 1.55 `runtime/io/driver.rs`, Go
+///   `runtime/netpoll.go`), and Go's watch thread looks after 10 ms as well (`runtime/proc.go`, `sysmon`).
+///
+/// A descriptor is registered once, at its first wait, for both directions and edge-triggered; closing it
+/// forgets it. Its entry holds three counters, one for reads, one for writes and one for either. An event
+/// adds to them and wakes whoever parks on their address, so a wait here is an ordinary park on a word:
+/// a reader and a writer wait side by side, and on whichever scheduler.
+///
+/// A waiter must not miss an event between its own call and its park. Tokio clears a "ready" bit only if
+/// no event came since it looked. A counter needs no clearing: the task remembers the count it last saw,
+/// and one that still holds means its failed call came after the last event.
+///
+/// Whoever closes a descriptor calls [[fiber_fd_forget]], as `std.os.close` and the services do, and so do
+/// `accept`, `connect` and `pair` of std for a number they are given. A foreign `close` leaves the entry marked as
+/// watched, and foreign code may be given the number again. The kernel is therefore asked about a descriptor whose
+/// waiter has been parked for about [[FD_DOUBT_NS]] with no event on it, once for each such wait: a new descriptor is
+/// registered then ([[fiber_fd_doubt]]). Code that closes past std and wants no such pause calls
+/// [[fiber_fd_forget]] itself.
+///
+/// The kernel may refuse any of this: no descriptor is free for the epoll set, or it watches as many as the host
+/// allows. A wait then answers the `errno` ([[FIBER_FD_ERRNO]]) and the next one tries again.
+namespace std.rt;
+
+@target(os = "linux")
+priv shareable extern service FiberIoSys {
+    fn epoll_create1(flags: i32) -> i32 fails { std.os.Errno } = "epoll_create1";
+    fn epoll_ctl(ep: i32, op: i32, fd: i32, ev: u64) -> i32 fails { std.os.Errno } = "epoll_ctl";
+    fn epoll_wait(ep: i32, evs: u64, max: i32, ms: i32) -> i32 = "epoll_wait";
+    fn epoll_pwait2(nr: i64, ...ep: i64, evs: u64, max: i64, ts: u64, mask: u64, size: u64) -> i64 fails { std.os.Errno } = "syscall";
+    fn eventfd(initval: u32, flags: i32) -> i32 fails { std.os.Errno } = "eventfd";
+    fn poll(fds: u64, n: u64, ms: i32) -> i32 = "poll";
+    fn write(fd: i32, at: u64, n: u64) -> i64 = "write";
+    fn read(fd: i32, at: u64, n: u64) -> i64 = "read";
+    fn munmap(at: u64, n: u64) -> i32 = "munmap";
+    fn close(fd: i32) -> i32 = "close";
+}
+
+/// Operations on the [[det_sched_dispatch]] hook: [[fiber_fd_link]] of descriptor `a0`, claim word `a1` and tag
+/// `a2`, which answers `1` when it linked, and [[fiber_fd_unlink]] of `a0` and `a1`.
+pub const FIBER_OP_LINK_FD: u64 = 46u64;
+pub const FIBER_OP_UNLINK_FD: u64 = 47u64;
+
+// Scheduler words, 512 to 559.
+/// The process's epoll set plus one, once this scheduler has the page to use it with: at its first wait on a descriptor.
+priv const FS_EPOLL: u64 = 512u64;
+/// A page: a batch of 256 events of 12 bytes, then the words below.
+priv const FS_EVENTS: u64 = 536u64;
+/// Accepts made here, for [[fiber_accept_tick]].
+priv const FS_ACCEPTS: u64 = 552u64;
+/// When the sleep of a poller ends at the latest: [[FIBER_FOREVER]] if nothing ends it, or while that is not known yet.
+priv const FS_POLL_ENDS: u64 = 664u64;
+
+// Words of the page the schedulers share, 5568 to 5631.
+/// `1` once the kernel refused `epoll_pwait2`, which Linux before 5.11 and some sandboxes do: [[fiber_io_poll]]
+/// then waits in whole milliseconds.
+priv const FG_IO_MS: u64 = 5568u64;
+/// What [[fiber_io_refuse]] set.
+priv const FG_IO_REFUSE: u64 = 5576u64;
+/// The first descriptor in doubt plus one (low half) and how many schedulers hold a list they took (high half), and when
+/// to look at them ([[fiber_fd_doubt]]).
+priv const FG_DOUBTS: u64 = 5584u64;
+priv const DOUBTS_TAKEN: u64 = 0x1_0000_0000u64;
+priv const FG_DOUBTS_AT: u64 = 5592u64;
+/// Waits in whole milliseconds so far, for [[fiber_io_ms_waits]].
+priv const FG_IO_MS_WAITS: u64 = 5600u64;
+
+// Words of the page the schedulers share, 6144 to 6399.
+/// The epoll set plus one (low half) and its `eventfd` plus one (high half), in one word so that one step makes both known.
+priv const FG_SET: u64 = 6144u64;
+/// `1` once some task has waited on a descriptor. Until then nobody sleeps in the set or looks into it.
+priv const FG_IO_USED: u64 = 6152u64;
+/// `epoll_ctl` calls made, for [[fiber_fd_ctls]].
+priv const FG_FD_CTLS: u64 = 6160u64;
+/// The page of the watch thread, as at `FS_EVENTS`.
+priv const FG_WATCH_EVENTS: u64 = 6168u64;
+/// `1` once the watch thread looks after the set.
+priv const FG_WATCH_HERE: u64 = 6176u64;
+// On a line of their own, since they change with every sleep.
+/// The scheduler that sleeps in the set or is about to, `0` for none.
+priv const FG_POLLER: u64 = 6208u64;
+/// When somebody last looked into the set.
+priv const FG_POLLED_AT: u64 = 6216u64;
+/// `u32`: what the watch thread sleeps on. `1` in a short sleep, `2` in one longer than [[FIBER_IO_DEAF_NS]], which the
+/// poller ends when it leaves, `0` once somebody woke it. A timed wait goes on after a wake that left its word as it was.
+priv const FG_WATCH_NAP: u64 = 6224u64;
+/// Looks of the watch thread, for [[fiber_io_watch_looks]].
+priv const FG_WATCH_LOOKS: u64 = 6232u64;
+/// For tests: the pauses of [[fiber_fd_watch_test]].
+priv const FG_WATCH_DELAY: u64 = 6240u64;
+
+/// How long a busy scheduler lets the set go without a look, and when the watch thread steps in.
+priv const FIBER_IO_STALE_NS: u64 = 1_000_000u64;
+priv const FIBER_IO_DEAF_NS: u64 = 10_000_000u64;
+
+/// The records an `epoll_ctl` and a `poll` call read. A batch is still being read while tasks register,
+/// so they must not touch the events.
+priv const EVENTS_ARM: u64 = 3080u64;
+priv const EVENTS_PEEK: u64 = 3096u64;
+/// What the wake descriptor is read into.
+priv const EVENTS_WAKE: u64 = 4072u64;
+priv const EVENTS_TIMESPEC: u64 = 4080u64;
+
+// Task words, 384 to 423.
+/// The descriptor plus one (high half) and the read or write count (low half) the task last saw. During a
+/// poller's wait the first is `1`, or `0` once the scheduler woke every task.
+priv const FB_IO: u64 = 384u64;
+priv const FB_SEEN_WRITE: u64 = 392u64;
+/// The word a poller's wait parks on, `0` outside one.
+priv const FB_POLL: u64 = 400u64;
+/// Set by [[fiber_poll_end]]: the poller's wait, or its next one, ends with no events.
+priv const FB_POLL_ENDED: u64 = 408u64;
+/// What a poller that watches nothing parks on.
+priv const FB_POLL_NONE: u64 = 412u64;
+
+/// The claim word of [[fiber_fd_wait_first]].
+priv const FB_FIRST: u64 = 416u64;
+
+/// The table's directory: a word only Windows uses otherwise.
+priv const ROOT_FIBER_FDS: u64 = ROOT_WIN_NT_SET_INFO_FILE;
+/// 32,768 chunks of 65,536 entries cover every descriptor; both are mapped on first use and stay.
+priv const FD_DIR_BYTES: u64 = 262_144u64;
+priv const FD_CHUNK_BYTES: u64 = 4_194_304u64;
+priv const FD_BYTES: u64 = 64u64;
+
+// Entry words: the counts (`u32`), the state, the last event's bits (`u32`), the first of the further places for claims (`u32`), the first claim of
+// [[fiber_fd_link]], the lock of [[fiber_fd_lock]] (`u32`), the second claim, and the word of [[fiber_fd_doubt]] (`u32`). A claim is the address of
+// the claim word, its lowest bit set while an event uses it, and [[FD_CLAIM_TAG]] after it the tag (`u32`).
+priv const FD_READ: u64 = 0u64;
+priv const FD_WRITE: u64 = 4u64;
+priv const FD_ANY: u64 = 8u64;
+/// Whether the set holds the descriptor (low half) and how often its number was reused (high half, also `FD_GEN`). One word,
+/// so that nobody sees a number as watched that was closed and given out again meanwhile.
+priv const FD_STATE: u64 = 16u64;
+priv const FD_GEN: u64 = 20u64;
+priv const FD_SAW: u64 = 24u64;
+priv const FD_MORE: u64 = 28u64;
+priv const FD_CLAIM: u64 = 32u64;
+priv const FD_LOCK: u64 = 44u64;
+priv const FD_CLAIM_2: u64 = 48u64;
+priv const FD_CLAIM_TAG: u64 = 8u64;
+priv const FD_DOUBT: u64 = 60u64;
+
+/// The low half of `FD_STATE`: not in the set, being registered by some thread, in the set.
+priv const FD_UNWATCHED: u64 = 0u64;
+priv const FD_WATCHING: u64 = 1u64;
+priv const FD_WATCHED: u64 = 2u64;
+priv const FD_STATE_MASK: u64 = 0xFFFF_FFFFu64;
+priv const FD_ONE_GEN: u64 = 0x1_0000_0000u64;
+
+/// Event bits; `poll` and `epoll` share them.
+priv const FD_IN: u64 = 1u64;
+priv const FD_OUT: u64 = 4u64;
+priv const FD_FAILED: u64 = 0x18u64;
+priv const FD_NVAL: u64 = 0x20u64;
+priv const FD_RDHUP: u64 = 0x2000u64;
+priv const FD_WATCH_BITS: u64 = 0x8000_2005u64;
+
+/// Added to the events of a [[FIBER_OP_WAIT_FD]] by a caller that tried its call, was told it would block,
+/// and tries again after the wait. It may be told "ready" once too often; without the flag an answer is
+/// true when it is given.
+pub const FIBER_FD_TRIED: u64 = 0x1_0000u64;
+/// Added to the events of a [[FIBER_OP_WAIT_FD]] whose caller can report a cancel: once the task's scope is
+/// cancelled, a wait that would park answers [[FIBER_FD_CANCELLED]].
+pub const FIBER_FD_CANCEL: u64 = 0x2_0000u64;
+pub const FIBER_FD_CANCELLED: u64 = 0x2_0000_0000u64;
+/// Marks an `errno` in the answer of a [[FIBER_OP_WAIT_FD]] or a [[FIBER_OP_POLL_FD]]: the kernel refused to watch
+/// the descriptor. `u64.MAX`, which also has this bit, is no such answer.
+pub const FIBER_FD_ERRNO: u64 = 0x1_0000_0000u64;
+
+priv const FIBER_FOREVER: u64 = 0xFFFF_FFFF_FFFF_FFFFu64;
+
+/// Whether `s` can use the set: some task has waited on a descriptor there.
+@inline
+@overflow(wrap)
+priv fn fiber_io_open(s: u64) -> bool { fb_get(s, FS_EPOLL) != 0u64 }
+
+/// Whether nobody sleeps in the set although some task has used it.
+@inline
+@overflow(wrap)
+priv fn fiber_io_deaf(g: u64) -> bool { rt_atomic_load_u64(g, FG_IO_USED) != 0u64 && rt_atomic_load_u64(g, FG_POLLER) == 0u64 }
+
+/// Whether `s` has to look for events while its tasks stay ready. Not while there is a poller, which hears of each at once.
+/// In test mode always: what the clock does next must not depend on another thread.
+@inline
+priv fn fiber_io_waiting(s: u64) -> bool { fiber_io_deaf(fiber_shared()) || (fb_get(s, FS_TEST) != 0u64 && fiber_io_open(s)) }
+
+/// [[fiber_io_waiting]] at the start of turn `tick`: every [[FIBER_TICK]]th, and in between when nobody has looked for
+/// [[FIBER_IO_STALE_NS]], since a turn may take long. Of several that find that out at once one is told yes. A seeded run
+/// must not go by the time.
+@inline
+@overflow(wrap)
+priv fn fiber_io_due(s: u64, tick: u64) -> bool {
+    if tick % FIBER_TICK == 0u64 { return fiber_io_waiting(s) }
+    fiber_io_deaf(fiber_shared()) && fb_get(s, FS_TEST) == 0u64 && fiber_io_stale(fiber_shared())
+}
+
+@overflow(wrap)
+priv fn fiber_io_stale(g: u64) -> bool {
+    let last = rt_atomic_load_u64(g, FG_POLLED_AT)
+    let now = std.rt.monotonic_ns()
+    if now.saturating_sub(last) < FIBER_IO_STALE_NS { return false }
+    let (_, won) = std.rt.atomic_cas_at<u64>(g + FG_POLLED_AT, last, now, std.sync.Ordering.SeqCst, std.sync.Ordering.Relaxed)
+    won
+}
+
+/// Wakes the poller, from any thread. The caller has seen that `s` is the one and changed its idle word. If `s` leaves
+/// before this, the next poller finds the `eventfd` set and wakes once for nothing.
+@overflow(wrap)
+priv fn fiber_io_kick(_s: u64) {
+    let _ = provide { FiberIoSys } { FiberIoSys.write(((rt_atomic_load_u64(fiber_shared(), FG_SET) >> 32u64) - 1u64).to_i32(), root_at(ROOT_FIBER_ONE), 8u64) }
+}
+
+/// The epoll set, once there is one.
+@inline
+@overflow(wrap)
+priv fn fiber_io_set() -> i32 { ((rt_atomic_load_u64(fiber_shared(), FG_SET) & 0xFFFF_FFFFu64) - 1u64).to_i32() }
+
+/// Has `s` ready to use the set. What the kernel refuses is not told; the callers that can report it use
+/// [[fiber_io_try_start]].
+@cold
+priv fn fiber_io_start(s: u64) { let _ = fiber_io_try_start(s) }
+
+/// Has `s` ready to use the set, at its first wait on a descriptor; answers the `errno`. After a failure the next wait tries
+/// again.
+@cold
+@overflow(wrap)
+priv fn fiber_io_try_start(s: u64) -> i32 {
+    if fiber_io_refuses(FIBER_REFUSE_SET) { return std.os.EMFILE }
+    let page = fiber_io_page(s)
+    if page == 0u64 { return std.os.ENOMEM }
+    let code = fiber_io_make(page)
+    if code != 0i32 { return code }
+    let g = fiber_shared()
+    fb_set(s, FS_EPOLL, rt_atomic_load_u64(g, FG_SET) & 0xFFFF_FFFFu64)
+    if rt_atomic_load_u64(g, FG_IO_USED) == 0u64 {
+        std.rt.atomic_store_at<u64>(g + FG_POLLED_AT, std.rt.monotonic_ns(), std.sync.Ordering.SeqCst)
+        std.rt.atomic_store_at<u64>(g + FG_IO_USED, 1u64, std.sync.Ordering.SeqCst)
+    }
+    0i32
+}
+
+/// The page of `s` for its calls of the kernel, `0` if there is no memory for one.
+@inline
+priv fn fiber_io_page(s: u64) -> u64 {
+    let page = fb_get(s, FS_EVENTS)
+    if page != 0u64 { page } else { fiber_io_page_new(s) }
+}
+
+@cold
+priv fn fiber_io_page_new(s: u64) -> u64 {
+    let page = fiber_map(FIBER_PAGE)
+    fb_set(s, FS_EVENTS, page)
+    page
+}
+
+/// Makes the set when the first workers start, before any task needs it, so that the descriptors for it are there. A
+/// failure shows at the first wait, which tries again.
+@cold
+priv fn fiber_io_reserve(g: u64) {
+    let page = fiber_io_watch_page(g)
+    if page != 0u64 { let _ = fiber_io_make(page) }
+}
+
+/// The page of the watch thread, `0` if there is no memory for one. Until that thread starts it serves [[fiber_io_reserve]].
+@cold
+priv fn fiber_io_watch_page(g: u64) -> u64 {
+    let page = rt_atomic_load_u64(g, FG_WATCH_EVENTS)
+    if page != 0u64 { return page }
+    let fresh = fiber_map(FIBER_PAGE)
+    std.rt.atomic_store_at<u64>(g + FG_WATCH_EVENTS, fresh, std.sync.Ordering.SeqCst)
+    fresh
+}
+
+/// Makes the process's set and its `eventfd` unless they are there, with `page` for the call; answers the `errno`. Of two
+/// threads that do it at once one gives its own back.
+@cold
+@overflow(wrap)
+priv fn fiber_io_make(page: u64) -> i32 {
+    let g = fiber_shared()
+    if rt_atomic_load_u64(g, FG_SET) != 0u64 { return 0i32 }
+    let ep = try { provide { FiberIoSys } { FiberIoSys.epoll_create1(0x80000i32)? } } catch { std.os.Errno { code } => return code }
+    let ev = try { provide { FiberIoSys } { FiberIoSys.eventfd(0u32, 0x80800i32)? } } catch { std.os.Errno { code } => { fiber_io_close(ep); return code } }
+    fb_set(root_at(ROOT_FIBER_ONE), 0u64, 1u64)
+    // Reported again and again until the poller has read it, whoever looks meanwhile.
+    let code = fiber_io_ctl_on(page, ep, 1i32, ev.to_u64(), FD_IN, FIBER_FOREVER)
+    // Numbers that a foreign `close` may have left marked.
+    fiber_fd_forget(ep)
+    fiber_fd_forget(ev)
+    let both = (ep.to_u64() + 1u64) | ((ev.to_u64() + 1u64) << 32u64)
+    if code == 0i32 {
+        let (_, won) = std.rt.atomic_cas_at<u64>(g + FG_SET, 0u64, both, std.sync.Ordering.SeqCst, std.sync.Ordering.SeqCst)
+        if won { return 0i32 }
+    }
+    fiber_io_close(ep)
+    fiber_io_close(ev)
+    code
+}
+
+@cold
+priv fn fiber_io_close(fd: i32) { let _ = provide { FiberIoSys } { FiberIoSys.close(fd) } }
+
+/// One `epoll_ctl` on the set, with `page` for the call; answers the `errno`.
+priv fn fiber_io_ctl(page: u64, op: i32, fd: u64, events: u64, data: u64) -> i32 { fiber_io_ctl_on(page, fiber_io_set(), op, fd, events, data) }
+
+@overflow(wrap)
+priv fn fiber_io_ctl_on(page: u64, ep: i32, op: i32, fd: u64, events: u64, data: u64) -> i32 {
+    // `struct epoll_event` is packed on x86-64: u32 events, u64 data.
+    let at = page + EVENTS_ARM
+    fb_set(at, 0u64, events)
+    fb_set(at, 4u64, data)
+    let _ = std.rt.atomic_fetch_add_at<u64>(fiber_shared() + FG_FD_CTLS, 1u64, std.sync.Ordering.Relaxed)
+    if data != FIBER_FOREVER && fiber_io_refuses(FIBER_REFUSE_WATCH) { return std.os.ENOSPC }
+    try {
+        let _ = provide { FiberIoSys } { FiberIoSys.epoll_ctl(ep, op, fd.to_i32(), at)? }
+        0i32
+    } catch {
+        std.os.Errno { code } => code,
+    }
+}
+
+/// What [[fiber_io_refuse]] can refuse: an epoll set (`EMFILE`), a registration (`ENOSPC`), `epoll_pwait2` (`ENOSYS`).
+pub const FIBER_REFUSE_SET: u64 = 1u64;
+pub const FIBER_REFUSE_WATCH: u64 = 2u64;
+pub const FIBER_REFUSE_PWAIT2: u64 = 4u64;
+
+/// For tests: from now on the kernel seems to refuse the calls in `what`, a sum of the constants above, to every
+/// scheduler; `0` ends that. In place of a filter on system calls, which a process cannot take off again.
+pub fn fiber_io_refuse(what: u64) {
+    if !fiber_supported() { return }
+    let g = fiber_shared()
+    std.rt.atomic_store_at<u64>(g + FG_IO_REFUSE, what, std.sync.Ordering.SeqCst)
+    std.rt.atomic_store_at<u64>(g + FG_IO_MS, 0u64, std.sync.Ordering.SeqCst)
+}
+
+@inline
+priv fn fiber_io_refuses(what: u64) -> bool { (rt_atomic_load_u64(fiber_shared(), FG_IO_REFUSE) & what) != 0u64 }
+
+// ---- The table ---------------------------------------------------------------------------------
+
+/// The entry of descriptor `fd`, below 2^31.
+@inline
+@overflow(wrap)
+priv fn fiber_fd_entry(fd: u64) -> u64 {
+    let dir = fiber_fd_part(root_at(ROOT_FIBER_FDS), FD_DIR_BYTES)
+    fiber_fd_part(dir + (fd >> 16u64) * 8u64, FD_CHUNK_BYTES) + (fd & 0xFFFFu64) * FD_BYTES
+}
+
+@inline
+priv fn fiber_fd_part(slot: u64, bytes: u64) -> u64 {
+    let at = std.rt.atomic_load_at<u64>(slot, std.sync.Ordering.Acquire)
+    if at != 0u64 { at } else { fiber_fd_part_new(slot, bytes) }
+}
+
+@cold
+priv fn fiber_fd_part_new(slot: u64, bytes: u64) -> u64 {
+    let at = fiber_map(bytes)
+    fiber_check(at != 0u64)
+    let (other, won) = std.rt.atomic_cas_at<u64>(slot, 0u64, at, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+    if won { return at }
+    let _ = provide { FiberIoSys } { FiberIoSys.munmap(at, bytes) }
+    other
+}
+
+/// Forgets what the table holds for descriptor `raw`, from any thread. Called when it is closed and when
+/// a new socket is made, whose number an earlier descriptor may have had: the kernel dropped that one's
+/// registration, so the next wait must register again. A task that still waits on `raw` wakes, and its own
+/// call then reports the error.
+@overflow(wrap)
+pub fn fiber_fd_forget(raw: i32) {
+    if raw < 0i32 || std.perf.steps() != 0u64 || std.os.target_os() != 0u8 { return }
+    let dir = std.rt.atomic_load_at<u64>(root_at(ROOT_FIBER_FDS), std.sync.Ordering.Acquire)
+    if dir == 0u64 { return }
+    let fd = raw.to_u64()
+    let chunk = std.rt.atomic_load_at<u64>(dir + (fd >> 16u64) * 8u64, std.sync.Ordering.Acquire)
+    if chunk == 0u64 { return }
+    let e = chunk + (fd & 0xFFFFu64) * FD_BYTES
+    // An event of a duplicate that is still open carries the old number and is dropped.
+    loop {
+        let was = std.rt.atomic_load_at<u64>(e + FD_STATE, std.sync.Ordering.SeqCst)
+        if (was & FD_STATE_MASK) == FD_UNWATCHED { return }
+        if fiber_fd_claim_move(e + FD_STATE, was, (was & ~FD_STATE_MASK) + FD_ONE_GEN) { break }
+    }
+    let s = fiber_sched_here()
+    for at in [e + FD_READ, e + FD_WRITE, e + FD_ANY] { fiber_fd_tell(s, at) }
+    // This may come late, after another thread was given the number and linked it: its claim must register again.
+    fiber_fd_claim(s, e)
+}
+
+/// What the socket calls know of descriptor `raw` from asking the kernel once, so that a short wait costs no `fcntl` and no
+/// `getsockopt`: its calls block, a read has no time limit, a write has none. A guess and no more: whoever waits by it asks
+/// the kernel after a while (`net_assumed_wait` in `std/sys/net.blood`).
+pub const FD_BLOCKS: u32 = 1u32;
+pub const FD_READS_FOR_EVER: u32 = 2u32;
+pub const FD_WRITES_FOR_EVER: u32 = 4u32;
+
+/// Entry word (`u32`) with those bits, valid while the rest of it says so: the low 12 bits of the entry's count of reuses,
+/// and above them 17 of [[FG_FD_CHANGES]].
+///
+/// A number that is closed and given out again has another count of reuses. A change through [[std.os.fcntl_nonblocking]],
+/// as [[std.sys.Net.set_nonblocking]] makes, counts for every descriptor and not only for the one it names, since a
+/// duplicate shares the setting under another number. A change by a direct call of C, `std.os.Libc.fcntl` too, or by
+/// another process is not seen here; the next wait on that descriptor finds it, late.
+priv const FD_KNOWN: u64 = 12u64;
+priv const FD_KNOWN_BITS: u32 = 7u32;
+/// `u32`: how often std has changed such a setting of any descriptor.
+priv const FG_FD_CHANGES: u64 = 6816u64;
+
+/// The entry of `raw`, `0` if there is none. Never maps, as a direct call that did would make each layer above need `.Ffi`.
+@overflow(wrap)
+priv fn fiber_fd_entry_there(raw: i32) -> u64 {
+    // Not in test mode: a wait by what is known sets a timer, and the test's clock would go on by it.
+    if raw < 0i32 || std.perf.steps() != 0u64 || std.os.target_os() != 0u8 || tls_get(TLS_FIBER_SEEDED) != 0u64 { return 0u64 }
+    let dir = std.rt.atomic_load_at<u64>(root_at(ROOT_FIBER_FDS), std.sync.Ordering.Acquire)
+    if dir == 0u64 { return 0u64 }
+    let chunk = std.rt.atomic_load_at<u64>(dir + (raw.to_u64() >> 16u64) * 8u64, std.sync.Ordering.Acquire)
+    if chunk == 0u64 { 0u64 } else { chunk + (raw.to_u64() & 0xFFFFu64) * FD_BYTES }
+}
+
+/// What [[FD_KNOWN]] of the entry `e` says besides its bits when they are of now; `0`, which it never is, unless the set
+/// holds the descriptor: a number that is not in it may be given out again without a trace.
+@overflow(wrap)
+priv fn fiber_fd_known_now(e: u64) -> u32 {
+    let g = rt_atomic_load_u64(root_at(ROOT_FIBER_SHARED), 0u64)
+    let state = std.rt.atomic_load_at<u64>(e + FD_STATE, std.sync.Ordering.SeqCst)
+    if g == 0u64 || (state & FD_STATE_MASK) != FD_WATCHED { return 0u32 }
+    // Counted from 1, so that an entry nobody wrote to is not of now.
+    let changes = std.rt.atomic_load_at<u32>(g + FG_FD_CHANGES, std.sync.Ordering.SeqCst) % 0x1_FFFFu32 + 1u32
+    (changes << 15u32) | (((state >> 32u64) & 0xFFFu64).to_u32() << 3u32)
+}
+
+/// Whether `what`, one of the bits above, is known of `raw`.
+@overflow(wrap)
+pub fn fiber_fd_known(raw: i32, what: u32) -> bool {
+    let e = fiber_fd_entry_there(raw)
+    if e == 0u64 { return false }
+    let known = std.rt.atomic_load_at<u32>(e + FD_KNOWN, std.sync.Ordering.SeqCst)
+    (known & what) != 0u32 && (known & ~FD_KNOWN_BITS) == fiber_fd_known_now(e)
+}
+
+/// Call this before asking the kernel, and [[fiber_fd_learn]] with the answer after it.
+pub fn fiber_fd_asks(raw: i32) -> u32 {
+    let e = fiber_fd_entry_there(raw)
+    if e == 0u64 { 0u32 } else { fiber_fd_known_now(e) }
+}
+
+/// Notes `what` of `raw`, unless the setting or the number changed since `asked`.
+@overflow(wrap)
+pub fn fiber_fd_learn(raw: i32, asked: u32, what: u32) {
+    if asked == 0u32 { return }
+    let e = fiber_fd_entry_there(raw)
+    if e == 0u64 { return }
+    loop {
+        if fiber_fd_known_now(e) != asked { break }
+        let was = std.rt.atomic_load_at<u32>(e + FD_KNOWN, std.sync.Ordering.SeqCst)
+        let base = if (was & ~FD_KNOWN_BITS) == asked { was } else { asked }
+        let (_, won) = std.rt.atomic_cas_at<u32>(e + FD_KNOWN, was, base | what, std.sync.Ordering.SeqCst, std.sync.Ordering.SeqCst)
+        if won { break }
+    }
+}
+
+/// Forgets all of it. Whoever changes by a direct call of C whether a descriptor blocks (`F_SETFL`, `FIONBIO`) or its time
+/// limit (`SO_RCVTIMEO`, `SO_SNDTIMEO`) calls this after it. Without it the next wait goes by the old setting for 20 ms.
+pub fn fiber_fd_changed() {
+    if std.perf.steps() != 0u64 || std.os.target_os() != 0u8 { return }
+    let g = rt_atomic_load_u64(root_at(ROOT_FIBER_SHARED), 0u64)
+    if g != 0u64 { let _ = std.rt.atomic_fetch_add_at<u32>(g + FG_FD_CHANGES, 1u32, std.sync.Ordering.SeqCst) }
+}
+
+/// Holds descriptor `raw` against other tasks and threads that call this, until [[fiber_fd_unlock]]. For
+/// a call that cannot be told not to block: of two that both saw `raw` ready, the later one would stop its
+/// thread. The caller must not wait in between.
+pub fn fiber_fd_lock(raw: i32) { std.rt.mutex_lock_raw(fiber_fd_entry(raw.to_u64()) + FD_LOCK) }
+
+pub fn fiber_fd_unlock(raw: i32) { std.rt.mutex_unlock_raw(fiber_fd_entry(raw.to_u64()) + FD_LOCK) }
+
+/// The `epoll_ctl` calls so far, for tests and measurements.
+pub fn fiber_fd_ctls() -> u64 { if fiber_supported() { rt_atomic_load_u64(fiber_shared(), FG_FD_CTLS) } else { 0u64 } }
+
+/// How often a scheduler waited in whole milliseconds because `epoll_pwait2` is refused, for tests.
+pub fn fiber_io_ms_waits() -> u64 { if fiber_supported() { rt_atomic_load_u64(fiber_shared(), FG_IO_MS_WAITS) } else { 0u64 } }
+
+/// Whether the set holds the descriptor of `e`.
+@inline
+priv fn fiber_fd_covered(e: u64) -> bool { (std.rt.atomic_load_at<u64>(e + FD_STATE, std.sync.Ordering.SeqCst) & FD_STATE_MASK) == FD_WATCHED }
+
+/// Registers `fd`, from the thread of `s`, unless it is; answers the `errno`. Registering reports what
+/// the descriptor is ready for already, so a wait that read its count before this call misses nothing.
+///
+/// The state goes from "being registered" to "watched" only if the number was not reused meanwhile. If it was, the kernel
+/// call may have hit the new descriptor and put the old number of reuses on it, also on one that another thread has
+/// registered since, whose events would then be dropped. So this thread registers it once more, whatever its state says.
+@overflow(wrap)
+priv fn fiber_fd_watch(s: u64, fd: u64, e: u64) -> i32 {
+    loop (looks: u64 = 0u64, again: bool = false) {
+        let was = std.rt.atomic_load_at<u64>(e + FD_STATE, std.sync.Ordering.SeqCst)
+        let state = was & FD_STATE_MASK
+        if state == FD_WATCHED && !again { fiber_fd_doubt(fd, e); break 0i32 }
+        // Another thread is inside the one system call of a registration.
+        if state == FD_WATCHING { fiber_fd_linger(e + FD_STATE, looks); continue(looks + 1u64, again) }
+        let gen = was & ~FD_STATE_MASK
+        if !fiber_fd_claim_move(e + FD_STATE, was, gen | FD_WATCHING) { continue(looks, again) }
+        fiber_fd_hold_up()
+        let code = fiber_fd_register(s, fd, gen)
+        fiber_fd_hold_up()
+        if !fiber_fd_claim_move(e + FD_STATE, gen | FD_WATCHING, gen | (if code == 0i32 { FD_WATCHED } else { FD_UNWATCHED })) { continue(looks, true) }
+        break code
+    }
+}
+
+@inline
+priv fn fiber_fd_hold_up() {
+    let ns = rt_atomic_load_u64(fiber_shared(), FG_WATCH_DELAY)
+    if ns != 0u64 { fiber_fd_hold_up_for(std.rt.monotonic_ns().saturating_add(ns)) }
+}
+
+@cold
+priv fn fiber_fd_hold_up_for(until: u64) { while std.rt.monotonic_ns() < until { pool_spin_pause(7u64) } }
+
+/// For tests: holds up each registration for `delay` nanoseconds before its kernel call and again after it.
+pub fn fiber_fd_watch_test(delay: u64) { std.rt.atomic_store_at<u64>(fiber_shared() + FG_WATCH_DELAY, delay, std.sync.Ordering.SeqCst) }
+
+/// A pause between two looks at the word `at`, which another thread is about to change. After 100 looks this thread
+/// sleeps between them: the other one may be off its core, and with few cores it needs this one to get back on. Nobody
+/// wakes the word; the other thread must not have to look for sleepers at every descriptor it registers.
+@cold
+priv fn fiber_fd_linger(at: u64, looks: u64) {
+    if looks < 100u64 { pool_spin_pause(7u64) } else {
+        std.rt.park_u32_timeout_raw(at, std.rt.atomic_load_at<u32>(at, std.sync.Ordering.SeqCst), 20_000u64)
+    }
+}
+
+@cold
+@overflow(wrap)
+priv fn fiber_fd_register(s: u64, fd: u64, gen: u64) -> i32 {
+    fiber_room_seen(fd)
+    let page = fb_get(s, FS_EVENTS)
+    let code = fiber_io_ctl(page, 1i32, fd, FD_WATCH_BITS, fd | gen)
+    // The set holds the number already: from an earlier wait, or from a socket a duplicate kept alive.
+    if code == std.os.EEXIST { fiber_io_ctl(page, 3i32, fd, FD_WATCH_BITS, fd | gen) } else { code }
+}
+
+/// What a wait answers when epoll refused its descriptor with `code`. A plain file (`EPERM`) and a closed number
+/// (`EBADF`) count as ready: the caller's own call does not block and reports what is wrong. Everything else is a
+/// failure, since that call would find nothing and the caller would come straight back.
+@cold
+priv fn fiber_fd_refused(code: i32, ready: u64) -> u64 {
+    if code == std.os.EPERM || code == std.os.EBADF { ready } else { FIBER_FD_ERRNO | code.to_u64() }
+}
+
+// ---- Doubts ------------------------------------------------------------------------------------
+
+/// How long a list of descriptors in doubt gathers before a scheduler looks at it. A waiter that got no event through
+/// one whole such time is asked about, so within twice this.
+pub const FD_DOUBT_NS: u64 = 15_000_000u64;
+
+// The word at `FD_DOUBT`: `0` when the descriptor is on no list, else the next one on it plus one, or `DOUBT_LAST`, and
+// `DOUBT_NEW` if a wait began since the last look.
+priv const DOUBT_LAST: u32 = 0x7FFF_FFFFu32;
+priv const DOUBT_NEW: u32 = 0x8000_0000u32;
+
+/// Notes that a task is about to wait on `fd` on the strength of a registration made earlier. No system call: one here
+/// would double the cost of a wait on a busy socket. A busy socket is never asked about, since its waits begin anew.
+///
+/// One list for the process, so that the end of a scope's scheduler strands no descriptor. Rejected: a list for each
+/// scheduler, and comparing the inode at each wait, which is that system call.
+@inline
+priv fn fiber_fd_doubt(fd: u64, e: u64) {
+    if std.rt.atomic_load_at<u32>(e + FD_DOUBT, std.sync.Ordering.SeqCst) & DOUBT_NEW == 0u32 { fiber_fd_doubt_new(fd, e) }
+}
+
+@overflow(wrap)
+priv fn fiber_fd_doubt_new(fd: u64, e: u64) {
+    loop {
+        let was = std.rt.atomic_load_at<u32>(e + FD_DOUBT, std.sync.Ordering.SeqCst)
+        let (_, won) = std.rt.atomic_cas_at<u32>(e + FD_DOUBT, was, if was == 0u32 { DOUBT_NEW | DOUBT_LAST } else { was | DOUBT_NEW }, std.sync.Ordering.SeqCst, std.sync.Ordering.SeqCst)
+        if !won { continue }
+        if was == 0u32 { fiber_fd_doubt_push(fd, e) }
+        break
+    }
+}
+
+/// Puts `fd` on the list; the caller has just made its word one that is not `0`. Nobody else changes that word but to
+/// set `DOUBT_NEW` until `fd` is on the list.
+@overflow(wrap)
+priv fn fiber_fd_doubt_push(fd: u64, e: u64) {
+    let g = fiber_shared()
+    loop {
+        let list = std.rt.atomic_load_at<u64>(g + FG_DOUBTS, std.sync.Ordering.SeqCst)
+        let head = list % DOUBTS_TAKEN
+        let was = std.rt.atomic_load_at<u32>(e + FD_DOUBT, std.sync.Ordering.SeqCst)
+        let next = if head == 0u64 { DOUBT_LAST } else { head.to_u32() }
+        let (_, set) = std.rt.atomic_cas_at<u32>(e + FD_DOUBT, was, (was & DOUBT_NEW) | next, std.sync.Ordering.SeqCst, std.sync.Ordering.SeqCst)
+        if !set { continue }
+        if head == 0u64 { std.rt.atomic_store_at<u64>(g + FG_DOUBTS_AT, std.rt.monotonic_ns() + FD_DOUBT_NS, std.sync.Ordering.SeqCst) }
+        let (_, won) = std.rt.atomic_cas_at<u64>(g + FG_DOUBTS, list, list - head + fd + 1u64, std.sync.Ordering.SeqCst, std.sync.Ordering.SeqCst)
+        if won { break }
+    }
+}
+
+/// Looks at the descriptors in doubt if it is time to, with `page` for the calls, and answers how long the caller may sleep: `wait_ns`, or less while
+/// there are any (`0`: for ever).
+@inline
+priv fn fiber_fd_doubts(page: u64, wait_ns: u64) -> u64 {
+    if rt_atomic_load_u64(fiber_shared(), FG_DOUBTS) == 0u64 { wait_ns } else { fiber_fd_doubts_look(page, wait_ns) }
+}
+
+@cold
+@overflow(wrap)
+priv fn fiber_fd_doubts_look(page: u64, wait_ns: u64) -> u64 {
+    let g = fiber_shared()
+    let now = std.rt.monotonic_ns()
+    let due = std.rt.atomic_load_at<u64>(g + FG_DOUBTS_AT, std.sync.Ordering.SeqCst)
+    let list = std.rt.atomic_load_at<u64>(g + FG_DOUBTS, std.sync.Ordering.SeqCst)
+    let head = list % DOUBTS_TAKEN
+    if now >= due && head != 0u64 {
+        // This one takes them all; a wait that begins from here on starts a new list. The word stays other than `0` until
+        // the last one is dealt with: else a scheduler whose task waits on one of them could go to sleep for ever, and this
+        // one, if its scope ends next, would not look again.
+        let (_, won) = std.rt.atomic_cas_at<u64>(g + FG_DOUBTS, list, list - head + DOUBTS_TAKEN, std.sync.Ordering.SeqCst, std.sync.Ordering.SeqCst)
+        let at = if won { head } else { 0u64 }
+        while at != 0u64 {
+            let fd = at - 1u64
+            let e = fiber_fd_entry(fd)
+            let was = std.rt.atomic_load_at<u32>(e + FD_DOUBT, std.sync.Ordering.SeqCst)
+            let next = was & DOUBT_LAST
+            if (was & DOUBT_NEW) != 0u32 {
+                let (_, won) = std.rt.atomic_cas_at<u32>(e + FD_DOUBT, was, DOUBT_LAST, std.sync.Ordering.SeqCst, std.sync.Ordering.SeqCst)
+                if !won { continue }
+                fiber_fd_doubt_push(fd, e)
+            } else {
+                // Off the list first: a wait that begins now puts it back.
+                let (_, won) = std.rt.atomic_cas_at<u32>(e + FD_DOUBT, was, 0u32, std.sync.Ordering.SeqCst, std.sync.Ordering.SeqCst)
+                if !won { continue }
+                fiber_fd_prove(page, fd, e)
+            }
+            at = if next == DOUBT_LAST { 0u64 } else { next.to_u64() }
+        }
+        if won { let _ = std.rt.atomic_fetch_add_at<u64>(g + FG_DOUBTS, 0u64 - DOUBTS_TAKEN, std.sync.Ordering.SeqCst) }
+    }
+    if rt_atomic_load_u64(g, FG_DOUBTS) == 0u64 { return wait_ns }
+    let left = std.num.max<u64>(std.rt.atomic_load_at<u64>(g + FG_DOUBTS_AT, std.sync.Ordering.SeqCst).saturating_sub(now), 1_000_000u64)
+    if wait_ns == 0u64 || left < wait_ns { left } else { wait_ns }
+}
+
+/// Asks the kernel whether the set still holds `fd`, by registering it once more. `EEXIST`:
+/// it does. If the call succeeds, the number belongs to another descriptor than the one registered, and that one is
+/// watched from here on; what it is ready for comes as an event. Any other answer: whoever waits wakes and finds out.
+@overflow(wrap)
+priv fn fiber_fd_prove(page: u64, fd: u64, e: u64) {
+    let was = std.rt.atomic_load_at<u64>(e + FD_STATE, std.sync.Ordering.SeqCst)
+    if (was & FD_STATE_MASK) != FD_WATCHED { return }
+    let code = fiber_io_ctl(page, 1i32, fd, FD_WATCH_BITS, fd | (was & ~FD_STATE_MASK))
+    if code == 0i32 || code == std.os.EEXIST { return }
+    fiber_fd_forget(fd.to_i32())
+    // A scheduler asks this right before it sleeps, after its last look at its queues, and a task it wakes for itself calls
+    // nobody. So it calls itself, or that task would wait for the end of the sleep.
+    let here = fiber_sched_here()
+    if here != 0u64 && fiber_asleep(here) { fiber_kick(0u64, here) }
+}
+
+/// What `fd` is ready for now, of `want`, a failure and "not open".
+@overflow(wrap)
+priv fn fiber_fd_peek(s: u64, fd: u64, want: u64) -> u64 {
+    // `struct pollfd`: i32 fd, i16 events, i16 revents.
+    let at = fb_get(s, FS_EVENTS) + EVENTS_PEEK
+    fb_set(at, 0u64, fd | (want << 32u64))
+    if provide { FiberIoSys } { FiberIoSys.poll(at, 1u64, 0i32) } <= 0i32 { return 0u64 }
+    fb_get(at, 0u64) >> 48u64
+}
+
+// ---- Waits -------------------------------------------------------------------------------------
+
+/// Counts one accept against the running task's budget: the eighth part of what another wait costs, so the task
+/// gives way after 1,024. At the full price a server behind 500 busy connections let in 128 clients a round and
+/// those further back timed out. Rejected: no price at all, with which clients that keep coming hold up every
+/// connection of the scheduler.
+@inline
+@overflow(wrap)
+pub fn fiber_accept_tick() {
+    let s = det_sched_slot()
+    if s == 0u64 || fb_get(s, DET_TLS_TURN_ADDR) != 0u64 { return }
+    let made = fb_get(s, FS_ACCEPTS) + 1u64
+    fb_set(s, FS_ACCEPTS, made)
+    if made % 8u64 == 0u64 { fiber_budget_tick() }
+}
+
+@inline
+priv fn fiber_fd_count(at: u64) -> u64 { std.rt.atomic_load_at<u32>(at, std.sync.Ordering.SeqCst).to_u64() }
+
+/// Parks the calling task `cur` until the count at `at` is no longer `seen` or `until` passes ([[FIBER_FOREVER]]:
+/// never), and answers whether it changed.
+///
+/// A task may go on under another scheduler after each park. So these waits hand on the task, whose block never moves,
+/// and take the scheduler from its `FB_SCHED` each time they need one: an address kept from before the park would link
+/// the task, or arm its timer, on lists that another thread uses. Not from the thread-local, whose address compiled
+/// code may keep across the park.
+@overflow(wrap)
+priv fn fiber_fd_park(cur: u64, at: u64, seen: u64, until: u64) -> bool {
+    while fiber_fd_count(at) == seen {
+        let s = fb_get(cur, FB_SCHED)
+        if until == FIBER_FOREVER { fiber_park(s, at, seen) } else {
+            if std.rt.monotonic_ns() >= until { break }
+            fiber_park_until(s, cur, at, seen, until)
+        }
+        // The scheduler lost count of its wakes from other threads, one of which may end this poll.
+        if fb_get(cur, FB_POLL) != 0u64 && fb_get(cur, FB_IO) == 0u64 { break }
+    }
+    fiber_fd_count(at) != seen
+}
+
+/// How often a wait that may not link itself to its scope looks whether that was cancelled.
+priv const FD_CANCEL_SLICE_NS: u64 = 20_000_000u64;
+
+/// [[fiber_fd_park]] that a cancel of the task's scope ends too: `1` for a changed count, `0` for a timeout,
+/// or [[FIBER_FD_CANCELLED]]. A cancel adds to the count and wakes this task alone; another waiter on it that
+/// is just about to park makes one call that finds nothing.
+@overflow(wrap)
+priv fn fiber_fd_park_cancel(cur: u64, at: u64, seen: u64, until: u64) -> u64 {
+    let state = std.rt.cancel_scope_state()
+    if state == std.rt.CANCEL_SCOPE_NONE { return if fiber_fd_park(cur, at, seen, until) { 1u64 } else { 0u64 } }
+    if state == std.rt.CANCEL_SCOPE_CANCELLED { return FIBER_FD_CANCELLED }
+    // Inside an `@export` frame, whose trap would leave the node linked.
+    if !std.rt.cancel_poll_trackable() {
+        return loop {
+            let end = std.rt.monotonic_ns().saturating_add(FD_CANCEL_SLICE_NS)
+            let changed = fiber_fd_park(cur, at, seen, if end < until { end } else { until })
+            if fiber_fd_cancelled() { break FIBER_FD_CANCELLED }
+            if changed { break 1u64 }
+            if end >= until { break 0u64 }
+        }
+    }
+    let node = std.rt.cancel_wait_futex_node(at)
+    if !std.rt.cancel_poll_arm(node) { return FIBER_FD_CANCELLED }
+    let changed = fiber_fd_park(cur, at, seen, until)
+    if fiber_fd_disarm(node) { FIBER_FD_CANCELLED } else if changed { 1u64 } else { 0u64 }
+}
+
+/// Whether the task's scope is cancelled, asked after a park. Never inlined, nor is [[fiber_fd_disarm]]: both read
+/// thread-local words, and beside the reads before the park the compiler would use the first thread's address again.
+@inline(never)
+priv fn fiber_fd_cancelled() -> bool { std.rt.cancel_scope_state() == std.rt.CANCEL_SCOPE_CANCELLED }
+
+/// [[fiber_fd_cancelled]], and takes `node` off the scope.
+@inline(never)
+priv fn fiber_fd_disarm(node: std.tasks.CancelWaitNode) -> bool {
+    let cancelled = fiber_fd_cancelled()
+    std.rt.cancel_wait_unregister(node)
+    cancelled
+}
+
+@inline
+priv fn fiber_fd_until(timeout_ns: u64) -> u64 {
+    if timeout_ns == FIBER_FOREVER { FIBER_FOREVER } else { std.rt.monotonic_ns().saturating_add(timeout_ns) }
+}
+
+/// Parks until descriptor `fd` is ready for `events` (`POLLIN` 1, `POLLOUT` 4, and the flags
+/// [[FIBER_FD_TRIED]] and [[FIBER_FD_CANCEL]]) or `timeout_ns` pass (`u64.MAX`: never). Answers the events,
+/// `0` for a timeout, [[FIBER_FD_CANCELLED]], or [[FIBER_FD_ERRNO]] and an `errno` when the kernel refuses to watch
+/// it ([[fiber_fd_refused]]).
+@overflow(wrap)
+priv fn fiber_io_wait(s: u64, fd: u64, events: u64, timeout_ns: u64) -> u64 {
+    let e = fiber_fd_entry(fd)
+    let want = events & 0xFFFFu64
+    let cancel = (events & FIBER_FD_CANCEL) != 0u64
+    let cur = fb_get(s, FS_CUR)
+    if (events & FIBER_FD_TRIED) != 0u64 { return fiber_fd_wait_tried(cur, fd, e, want, timeout_ns, cancel) }
+    let until = fiber_fd_until(timeout_ns)
+    loop {
+        // Each time round: after a park the task may be on a scheduler that has not used the set yet.
+        let refused = fiber_fd_set_of(cur)
+        if refused != 0u64 { break refused }
+        let own = fb_get(cur, FB_SCHED)
+        let seen = fiber_fd_count(e + FD_ANY)
+        let code = fiber_fd_watch(own, fd, e)
+        if code != 0i32 { break fiber_fd_refused(code, want) }
+        let got = fiber_fd_peek(own, fd, want)
+        if got != 0u64 { break got }
+        if !cancel { if fiber_fd_park(cur, e + FD_ANY, seen, until) { continue }; break 0u64 }
+        let how = fiber_fd_park_cancel(cur, e + FD_ANY, seen, until)
+        if how != 1u64 { break how }
+    }
+}
+
+/// Has the scheduler that task `cur` runs on ready to use the set: `0`, or what a wait answers when the kernel
+/// refuses it.
+@inline
+@overflow(wrap)
+priv fn fiber_fd_set_of(cur: u64) -> u64 {
+    let s = fb_get(cur, FB_SCHED)
+    if fiber_io_open(s) { return 0u64 }
+    let code = fiber_io_try_start(s)
+    if code == 0i32 { 0u64 } else { FIBER_FD_ERRNO | code.to_u64() }
+}
+
+/// [[fiber_io_wait]] for one direction after a call that would have blocked. No system call once the
+/// descriptor is registered.
+@overflow(wrap)
+priv fn fiber_fd_wait_tried(cur: u64, fd: u64, e: u64, want: u64, timeout_ns: u64, cancel: bool) -> u64 {
+    let refused = fiber_fd_set_of(cur)
+    if refused != 0u64 { return refused }
+    // Until the park only.
+    let s = fb_get(cur, FB_SCHED)
+    let read = (want & FD_IN) != 0u64
+    let at = e + (if read { FD_READ } else { FD_WRITE })
+    let last = cur + (if read { FB_IO } else { FB_SEEN_WRITE })
+    let key = (fd + 1u64) << 32u64
+    let seen = fiber_fd_count(at)
+    if !fiber_fd_covered(e) {
+        let code = fiber_fd_watch(s, fd, e)
+        if code != 0i32 { return fiber_fd_refused(code, want) }
+    } else if fb_get(last, 0u64) != (key | seen) {
+        // An event may have come between the caller's call and now: it looks once more.
+        fb_set(last, 0u64, key | seen)
+        return want
+    } else { fiber_fd_doubt(fd, e) }
+    let until = fiber_fd_until(timeout_ns)
+    let how = if cancel { fiber_fd_park_cancel(cur, at, seen, until) } else if fiber_fd_park(cur, at, seen, until) { 1u64 } else { 0u64 }
+    if how != 1u64 { return how }
+    fb_set(last, 0u64, key | fiber_fd_count(at))
+    want
+}
+
+/// [[fiber_io_wait]] for a poller: `0` may also mean [[std.rt.fiber_poll_wake]] ended it, and `u64.MAX`
+/// a descriptor that is a plain file or closed. `fd` `0xFFFF_FFFF` is no descriptor. Without events and time it
+/// registers `fd` anew and answers `0`. What the kernel refuses is told as [[FIBER_FD_ERRNO]] and the `errno`.
+@overflow(wrap)
+priv fn fiber_poll_fd(s: u64, fd: u64, events: u64, timeout_ns: u64) -> u64 {
+    let none = fd == 0xFFFF_FFFFu64
+    let cur = fb_get(s, FS_CUR)
+    // A wait for the time or a cancel needs no epoll set.
+    let refused = if none { 0u64 } else { fiber_fd_set_of(cur) }
+    if refused != 0u64 { return refused }
+    let e = if none { 0u64 } else { fiber_fd_entry(fd) }
+    if events == 0u64 && timeout_ns == 0u64 {
+        let code = fiber_fd_rewatch(s, fd, e)
+        return if code == 0i32 { 0u64 } else { FIBER_FD_ERRNO | code.to_u64() }
+    }
+    let at = if none { cur + FB_POLL_NONE } else { e + FD_ANY }
+    let until = fiber_fd_until(timeout_ns)
+    // `fiber_inbox_drain` clears this when it wakes every task because its inbox overflowed.
+    fb_set(cur, FB_IO, 1u64)
+    std.rt.atomic_store_at<u64>(cur + FB_POLL, at, std.sync.Ordering.SeqCst)
+    let got = loop (saw: u64 = 0u64) {
+        let seen = fiber_fd_count(at)
+        if std.rt.atomic_load_at<u32>(cur + FB_POLL_ENDED, std.sync.Ordering.SeqCst) != 0u32 { break 0u64 }
+        if saw != 0u64 { break saw }
+        if !none {
+            // As in [[fiber_io_wait]].
+            let refused = fiber_fd_set_of(cur)
+            if refused != 0u64 { break refused }
+            let own = fb_get(cur, FB_SCHED)
+            let code = fiber_fd_watch(own, fd, e)
+            if code != 0i32 { break fiber_fd_refused(code, FIBER_FOREVER) }
+            let now = fiber_fd_peek(own, fd, events)
+            if now != 0u64 { break if (now & FD_NVAL) != 0u64 { FIBER_FOREVER } else { now } }
+        }
+        if !fiber_fd_park(cur, at, seen, until) { break 0u64 }
+        continue(if none { 0u64 } else { std.rt.atomic_load_at<u32>(e + FD_SAW, std.sync.Ordering.SeqCst).to_u64() & (events | FD_FAILED) })
+    }
+    std.rt.atomic_store_at<u64>(cur + FB_POLL, 0u64, std.sync.Ordering.SeqCst)
+    // A swap, so that the caller sees what a waker wrote before it found this set and went away.
+    let _ = std.rt.atomic_swap_at<u32>(cur + FB_POLL_ENDED, 0u32, std.sync.Ordering.SeqCst)
+    got
+}
+
+/// Asks the kernel about `fd` even if the table says it is watched, since a descriptor closed
+/// outside std leaves its entry behind. `EEXIST`: it is still the one that was registered.
+@overflow(wrap)
+priv fn fiber_fd_rewatch(s: u64, fd: u64, e: u64) -> i32 {
+    let was = std.rt.atomic_load_at<u64>(e + FD_STATE, std.sync.Ordering.SeqCst)
+    if (was & FD_STATE_MASK) == FD_WATCHED { return fiber_io_ctl(fb_get(s, FS_EVENTS), 1i32, fd, FD_WATCH_BITS, fd | (was & ~FD_STATE_MASK)) }
+    let code = fiber_fd_watch(s, fd, e)
+    if code == 0i32 && (was & FD_STATE_MASK) == FD_WATCHING { std.os.EEXIST } else { code }
+}
+
+/// Ends the poller wait of task `f` with no events, or its next one, from any thread; `s` is the caller's scheduler,
+/// `0` for none.
+///
+/// It does not ask which scheduler `f` is on. The task writes `FB_POLL` and then reads `FB_POLL_ENDED`, this writes the
+/// second and then reads the first, so one of the two sees the other; the wake then goes through the wait table, which
+/// finds `f` wherever it is. Rejected: a list on the scheduler of `f`, which that one works off. `f` may move between
+/// the look at `FB_SCHED` and the push, and an outside scheduler whose scope has ended reads no list.
+@overflow(wrap)
+priv fn fiber_poll_end(s: u64, f: u64) {
+    // Told already, and not read yet: whoever told it does the rest.
+    if std.rt.atomic_swap_at<u32>(f + FB_POLL_ENDED, 1u32, std.sync.Ordering.SeqCst) != 0u32 { return }
+    let at = std.rt.atomic_load_at<u64>(f + FB_POLL, std.sync.Ordering.SeqCst)
+    if at == 0u64 { return }
+    let _ = std.rt.atomic_fetch_add_at<u32>(at, 1u32, std.sync.Ordering.SeqCst)
+    fiber_wake(s, at, true)
+}
+
+// ---- Events ------------------------------------------------------------------------------------
+
+/// Wakes every task that parks on `addr`, on any scheduler. `s` is the caller's, `0` for none.
+@inline
+@overflow(wrap)
+priv fn fiber_fd_wake(s: u64, addr: u64) { fiber_wake(s, addr, true) }
+
+/// Counts an event at `at` and wakes the tasks that park there.
+@inline
+@overflow(wrap)
+priv fn fiber_fd_tell(s: u64, at: u64) {
+    let _ = std.rt.atomic_fetch_add_at<u32>(at, 1u32, std.sync.Ordering.SeqCst)
+    fiber_fd_wake(s, at)
+}
+
+/// One look into the set `ep` for at most 256 events, which go to `at`; answers how many, or less than `1`.
+///
+/// `epoll_pwait2` waits in nanoseconds. Where it is refused the wait is rounded up to whole milliseconds: rounded
+/// down, the last part of each one would be spent looking again and again.
+@overflow(wrap)
+priv fn fiber_io_collect(at: u64, ep: i32, block: bool, wait_ns: u64) -> i64 {
+    let max = 256i32
+    if !block { return provide { FiberIoSys } { FiberIoSys.epoll_wait(ep, at, max, 0i32).to_i64() } }
+    if wait_ns == 0u64 { return provide { FiberIoSys } { FiberIoSys.epoll_wait(ep, at, max, -1i32).to_i64() } }
+    let g = fiber_shared()
+    if rt_atomic_load_u64(g, FG_IO_MS) == 0u64 {
+        fb_set(at, EVENTS_TIMESPEC, wait_ns / 1_000_000_000u64)
+        fb_set(at, EVENTS_TIMESPEC + 8u64, wait_ns % 1_000_000_000u64)
+        let code = if fiber_io_refuses(FIBER_REFUSE_PWAIT2) { std.os.ENOSYS } else {
+            try { return provide { FiberIoSys } { FiberIoSys.epoll_pwait2(441i64, ep.to_i64(), at, max.to_i64(), at + EVENTS_TIMESPEC, 0u64, 8u64)? } } catch { std.os.Errno { code } => code }
+        }
+        // A signal came: the caller looks round and comes back. Any other failure would come again at once.
+        if code == std.os.EINTR { return 0i64 }
+        std.rt.atomic_store_at<u64>(g + FG_IO_MS, 1u64, std.sync.Ordering.SeqCst)
+    }
+    let _ = std.rt.atomic_fetch_add_at<u64>(g + FG_IO_MS_WAITS, 1u64, std.sync.Ordering.Relaxed)
+    let ms = std.num.min<u64>((wait_ns - 1u64) / 1_000_000u64 + 1u64, 0x7FFF_FFFFu64)
+    provide { FiberIoSys } { FiberIoSys.epoll_wait(ep, at, max, ms.to_i32()).to_i64() }
+}
+
+/// Collects events, waiting `wait_ns` (`0`: for ever) when `block`, and wakes the tasks that wait for them. Only the poller
+/// blocks ([[fiber_poller_take]]), and it is none any more when this returns.
+@overflow(wrap)
+priv fn fiber_io_poll(s: u64, block: bool, wait_ns: u64) {
+    let page = fiber_io_page(s)
+    if page != 0u64 { fiber_io_look(s, page, block, wait_ns) }
+}
+
+/// [[fiber_io_poll]] with the batch in `page`; `s` is `0` on the watch thread.
+@overflow(wrap)
+priv fn fiber_io_look(s: u64, page: u64, block: bool, wait_ns: u64) {
+    let g = fiber_shared()
+    // Not known before the look at the list and told after it, for [[fiber_fd_doubts_kept]].
+    let tells = block && s != 0u64
+    if tells { std.rt.atomic_store_at<u64>(s + FS_POLL_ENDS, FIBER_FOREVER, std.sync.Ordering.SeqCst) }
+    let wait = fiber_fd_doubts(page, wait_ns)
+    if tells && wait != 0u64 { std.rt.atomic_store_at<u64>(s + FS_POLL_ENDS, std.rt.monotonic_ns() + wait, std.sync.Ordering.SeqCst) }
+    let got = fiber_io_collect(page, fiber_io_set(), block, wait)
+    let n = if got < 0i64 { 0u64 } else { got.to_u64() }
+    std.rt.atomic_store_at<u64>(g + FG_POLLED_AT, std.rt.monotonic_ns(), std.sync.Ordering.SeqCst)
+    if s == 0u64 { let _ = std.rt.atomic_fetch_add_at<u64>(g + FG_WATCH_LOOKS, 1u64, std.sync.Ordering.Relaxed) }
+    if block {
+        // Before the place is free: a wake that comes after that is meant for the next one.
+        for i in 0u64..n {
+            if fb_get(page, i * 12u64 + 4u64) == FIBER_FOREVER { let _ = provide { FiberIoSys } { FiberIoSys.read(((rt_atomic_load_u64(g, FG_SET) >> 32u64) - 1u64).to_i32(), page + EVENTS_WAKE, 8u64) } }
+        }
+        fiber_poller_leave(g)
+    }
+    let i = 0u64
+    while i < n {
+        let ev = fb_get(page, i * 12u64) & 0xFFFF_FFFFu64
+        let data = fb_get(page, i * 12u64 + 4u64)
+        i += 1u64
+        if data == FIBER_FOREVER { continue }
+        let e = fiber_fd_entry(data & 0xFFFF_FFFFu64)
+        if fiber_fd_count(e + FD_GEN) != (data >> 32u64) { continue }
+        std.rt.atomic_store_at<u32>(e + FD_SAW, ev.to_u32(), std.sync.Ordering.SeqCst)
+        // An error or a hang-up answers every wait.
+        if (ev & (FD_IN | FD_RDHUP | FD_FAILED)) != 0u64 { fiber_fd_tell(s, e + FD_READ) }
+        if (ev & (FD_OUT | FD_FAILED)) != 0u64 { fiber_fd_tell(s, e + FD_WRITE) }
+        fiber_fd_tell(s, e + FD_ANY)
+        fiber_fd_claim(s, e)
+    }
+}
+
+// ---- The poller --------------------------------------------------------------------------------
+// That somebody looks into the set does not hang on a wake that must not be lost. A scheduler that goes to sleep takes the
+// place if it is free, one that leaves it to work has another called at its next turn ([[fiber_offer]]), and if neither
+// happens the watch thread finds the place empty within 10 ms. Events stay in the set until somebody looks.
+
+/// Makes `s`, which is about to sleep, the poller if there is none and some task has used the set.
+@inline
+@overflow(wrap)
+priv fn fiber_poller_take(s: u64) -> bool {
+    let g = fiber_shared()
+    if !fiber_io_deaf(g) || fiber_io_page(s) == 0u64 { return false }
+    fiber_fd_claim_move(g + FG_POLLER, 0u64, s)
+}
+
+/// The poller is none any more. Its first turn may take long and calls nobody, so the watch thread must be on its way.
+@inline
+@overflow(wrap)
+priv fn fiber_poller_leave(g: u64) {
+    std.rt.atomic_store_at<u64>(g + FG_POLLER, 0u64, std.sync.Ordering.SeqCst)
+    if std.rt.atomic_load_at<u32>(g + FG_WATCH_NAP, std.sync.Ordering.SeqCst) == 2u32 { fiber_watch_wake(g) }
+}
+
+/// Ends the sleep of the watch thread, from any thread.
+@overflow(wrap)
+priv fn fiber_watch_wake(g: u64) {
+    if std.rt.atomic_swap_at<u32>(g + FG_WATCH_NAP, 0u32, std.sync.Ordering.SeqCst) != 0u32 { std.rt.wake_one_u32_raw(g + FG_WATCH_NAP) }
+}
+
+/// Whether the poller looks at the descriptors in doubt soon, so that a scheduler that goes to sleep need not. Else each idle
+/// one would wake every [[FD_DOUBT_NS]] for as long as messages come. If the poller leaves the set earlier, to work, the
+/// watch thread finds the place empty, looks at them and calls another.
+///
+/// The caller has put its own descriptors on the list before it asks. A poller that has not told the end of its sleep looks
+/// at the list later than that; one whose sleep nothing ends has looked at it before, and does not count.
+@overflow(wrap)
+priv fn fiber_fd_doubts_kept(g: u64) -> bool {
+    let p = std.rt.atomic_load_at<u64>(g + FG_POLLER, std.sync.Ordering.SeqCst)
+    if p == 0u64 || rt_atomic_load_u64(g, FG_WATCH_HERE) == 0u64 { return false }
+    let ends = std.rt.atomic_load_at<u64>(p + FS_POLL_ENDS, std.sync.Ordering.SeqCst)
+    let now = std.rt.monotonic_ns()
+    ends >= now && ends - now <= 2u64 * FD_DOUBT_NS
+}
+
+/// How long a scheduler that is not the poller may sleep of `wait_ns` (`0`: for ever): less while descriptors are in doubt,
+/// or if the host refused the watch thread and nobody else would find the place of the poller empty.
+@overflow(wrap)
+priv fn fiber_io_nap(s: u64, wait_ns: u64) -> u64 {
+    let g = fiber_shared()
+    if rt_atomic_load_u64(g, FG_IO_USED) == 0u64 { return wait_ns }
+    let page = fiber_io_page(s)
+    let wait = if page == 0u64 || rt_atomic_load_u64(g, FG_DOUBTS) == 0u64 || fiber_fd_doubts_kept(g) { wait_ns } else { fiber_fd_doubts(page, wait_ns) }
+    if rt_atomic_load_u64(g, FG_WATCH_HERE) != 0u64 || (wait != 0u64 && wait < FIBER_IO_DEAF_NS) { wait } else { FIBER_IO_DEAF_NS }
+}
+
+/// The sleep of the watch thread, of `nap_ns` at most; answers how long it was to be. Before it the thread looks into the
+/// set if nobody has for [[FIBER_IO_DEAF_NS]].
+///
+/// While somebody looks into the set more often than that, the poller comes and goes with the messages, and a long sleep would be
+/// ended by each time it leaves: two calls of the kernel or more for a message. So the sleeps are short then, 100 a second at most.
+@overflow(wrap)
+priv fn fiber_watch_nap(g: u64, most: u64) -> u64 {
+    let quiet = rt_atomic_load_u64(g, FG_IO_USED) == 0u64 || std.rt.monotonic_ns().saturating_sub(rt_atomic_load_u64(g, FG_POLLED_AT)) >= FIBER_IO_DEAF_NS
+    let nap_ns = if quiet { most } else { std.num.min<u64>(most, FIBER_IO_DEAF_NS) }
+    std.rt.atomic_store_at<u64>(g + FG_WATCH_HERE, 1u64, std.sync.Ordering.Relaxed)
+    let word = if nap_ns > FIBER_IO_DEAF_NS { 2u32 } else { 1u32 }
+    // Before the look at the poller, which looks at this after it has left.
+    let _ = std.rt.atomic_swap_at<u32>(g + FG_WATCH_NAP, word, std.sync.Ordering.SeqCst)
+    let nap = if fiber_io_deaf(g) { fiber_io_watch(g, nap_ns) } else { nap_ns }
+    park_u32_timeout_raw(g + FG_WATCH_NAP, word, nap)
+    nap
+}
+
+/// Looks into the set for the poller that is not there, if nobody has for [[FIBER_IO_DEAF_NS]], and has a scheduler that
+/// sleeps take the place. Answers how long the watch thread may sleep of `nap_ns`.
+@cold
+@overflow(wrap)
+priv fn fiber_io_watch(g: u64, nap_ns: u64) -> u64 {
+    let (used, sleeper) = fiber_io_sleeper()
+    // Every scope is closed and there is no worker: nobody waits.
+    if !used { return nap_ns }
+    let since = std.rt.monotonic_ns().saturating_sub(rt_atomic_load_u64(g, FG_POLLED_AT))
+    if since < FIBER_IO_DEAF_NS { return std.num.min<u64>(nap_ns, FIBER_IO_DEAF_NS - since) }
+    let page = fiber_io_watch_page(g)
+    if page != 0u64 {
+        fiber_io_look(0u64, page, false, 0u64)
+    }
+    if sleeper != 0u64 { fiber_kick(0u64, sleeper) }
+    std.num.min<u64>(nap_ns, FIBER_IO_DEAF_NS)
+}
+
+/// Whether any scheduler has or may get tasks, and one that sleeps outside the set, `0` for none.
+@overflow(wrap)
+priv fn fiber_io_sleeper() -> (bool, u64) {
+    loop (s: u64 = fiber_sched_head(), used: bool = false) {
+        if s == 0u64 { break (used, 0u64) }
+        if std.rt.atomic_load_at<u32>(s + FS_IDLE, std.sync.Ordering.SeqCst) == 2u32 { break (true, s) }
+        continue(fb_get(s, FS_NEXT), used || fiber_in_use(s))
+    }
+}
+
+/// How often the watch thread looked into the set, for tests.
+pub fn fiber_io_watch_looks() -> u64 { if fiber_supported() { rt_atomic_load_u64(fiber_shared(), FG_WATCH_LOOKS) } else { 0u64 } }
+
+// ---- Claims ------------------------------------------------------------------------------------
+
+/// Makes the next event of descriptor `raw` claim a waiter: it moves the word at `claim_a` from `0` to
+/// `tag` and wakes it, as an inbox or a channel does for a `wait_any` that lists them. From a task; the
+/// caller looks at `raw` once after this, since what was ready before may tell it nothing. Answers
+/// `false`, and links nothing, when epoll refuses `raw`.
+///
+/// Any number of waiters may link one descriptor. An event reports every direction that is ready and claims them all.
+/// The first two, say a task that reads a socket and one that writes it, have a place in the entry; the others
+/// take one of [[fiber_fd_place]].
+///
+/// Through the hook, like a wait: a direct call would put the kernel calls of a registration in the call tree
+/// of every `wait_any`, and the compiler would then ask a package for `.Ffi` to provide any layer that waits so.
+pub fn fiber_fd_link(raw: i32, claim_a: u64, tag: u32) -> bool {
+    if raw < 0i32 { return false }
+    det_sched_dispatch(FIBER_OP_LINK_FD, fiber_sched_here(), raw.to_u64(), claim_a, tag.to_u64()) != 0u64
+}
+
+/// [[fiber_fd_link]] on scheduler `s`.
+@overflow(wrap)
+priv fn fiber_fd_link_on(s: u64, raw: u64, claim_a: u64, tag: u32) -> bool {
+    if !fiber_io_open(s) && fiber_io_try_start(s) != 0i32 { return false }
+    let e = fiber_fd_entry(raw)
+    // The tag belongs to whoever holds the claim, so take it locked and publish it with the tag.
+    let at = if fiber_fd_claim_move(e + FD_CLAIM, 0u64, claim_a | 1u64) { e + FD_CLAIM }
+        else if fiber_fd_claim_move(e + FD_CLAIM_2, 0u64, claim_a | 1u64) { e + FD_CLAIM_2 }
+        else { fiber_fd_place(e, claim_a | 1u64) }
+    if at == 0u64 { return false }
+    let gen = fiber_fd_count(e + FD_GEN)
+    if fiber_fd_watch(s, raw, e) != 0i32 {
+        std.rt.atomic_store_at<u64>(at, 0u64, std.sync.Ordering.SeqCst)
+        return false
+    }
+    std.rt.atomic_store_at<u32>(at + FD_CLAIM_TAG, tag, std.sync.Ordering.SeqCst)
+    std.rt.atomic_store_at<u64>(at, claim_a, std.sync.Ordering.SeqCst)
+    // A `fiber_fd_forget` in between passed the locked claim by, so its claim is made here. The waiter then
+    // looks at `raw` and links again.
+    if fiber_fd_count(e + FD_GEN) != gen || !fiber_fd_covered(e) { fiber_fd_claim_at(s, at) }
+    true
+}
+
+/// Undoes [[fiber_fd_link]], on the task that linked. No event touches the claim word after it returns.
+pub fn fiber_fd_unlink(raw: i32, claim_a: u64) {
+    let _ = det_sched_dispatch(FIBER_OP_UNLINK_FD, fiber_sched_here(), raw.to_u64(), claim_a, 0u64)
+}
+
+@overflow(wrap)
+priv fn fiber_fd_unlink_on(raw: u64, claim_a: u64) {
+    let e = fiber_fd_entry(raw)
+    loop (looks: u64 = 0u64) {
+        if fiber_fd_claim_move(e + FD_CLAIM, claim_a, 0u64) || fiber_fd_claim_move(e + FD_CLAIM_2, claim_a, 0u64) { return }
+        let busy = if rt_atomic_load_u64(e, FD_CLAIM) == claim_a | 1u64 { e + FD_CLAIM } else { e + FD_CLAIM_2 }
+        let at = fiber_fd_more(e + FD_MORE)
+        while at != 0u64 {
+            if rt_atomic_load_u64(at, 0u64) & ~1u64 == claim_a {
+                if fiber_fd_claim_move(at, claim_a, 0u64) { return }
+                busy = at
+            }
+            at = fiber_fd_more(at + PLACE_NEXT)
+        }
+        // Not free yet, for a moment: an event on another thread is between its claim and its wake.
+        fiber_fd_linger(busy, looks)
+        continue(looks + 1u64)
+    }
+}
+
+// Further places, for a third waiter of one descriptor and those after it: the claim, its tag as at `FD_CLAIM_TAG`, and the
+// next place of the same descriptor plus one (`u32`). A place that a number got stays with it, free or taken, like
+// its entry, so nobody who walks from one to the next can lose the way, and a number has as many as it ever had such waiters at once.
+// Rejected: a list with a lock, which every event of the descriptor would have to take, and a look every millisecond, which came before.
+priv const PLACE_NEXT: u64 = 12u64;
+priv const PLACE_BYTES: u64 = 16u64;
+/// Shared words: the directory of the places, 512 parts of 4,096 that are mapped on first use, and how many are given out.
+priv const FG_PLACES: u64 = 6824u64;
+priv const FG_PLACES_OUT: u64 = 6832u64;
+priv const PLACES_MOST: u64 = 2_097_152u64;
+
+/// The place that the word at `next` names, `0` for none. A place that is named was mapped before; code that could map
+/// here would make each layer above [[fiber_fd_forget]] need `.Ffi`.
+@inline
+@overflow(wrap)
+priv fn fiber_fd_more(next: u64) -> u64 {
+    let i = std.rt.atomic_load_at<u32>(next, std.sync.Ordering.SeqCst)
+    if i == 0u32 { 0u64 } else { fiber_fd_more_at(i.to_u64() - 1u64) }
+}
+
+@cold
+@overflow(wrap)
+priv fn fiber_fd_more_at(i: u64) -> u64 {
+    let dir = std.rt.atomic_load_at<u64>(rt_atomic_load_u64(root_at(ROOT_FIBER_SHARED), 0u64) + FG_PLACES, std.sync.Ordering.Acquire)
+    std.rt.atomic_load_at<u64>(dir + (i >> 12u64) * 8u64, std.sync.Ordering.Acquire) + (i & 4_095u64) * PLACE_BYTES
+}
+
+/// Place `i`, on the way to give it out.
+@overflow(wrap)
+priv fn fiber_fd_place_at(i: u64) -> u64 {
+    let dir = fiber_fd_part(fiber_shared() + FG_PLACES, FIBER_PAGE)
+    fiber_fd_part(dir + (i >> 12u64) * 8u64, 4_096u64 * PLACE_BYTES) + (i & 4_095u64) * PLACE_BYTES
+}
+
+/// Puts `claim` into a place of entry `e` beyond its own two and answers which; `0` once [[PLACES_MOST]] are given out.
+@cold
+@overflow(wrap)
+priv fn fiber_fd_place(e: u64, claim: u64) -> u64 {
+    let at = fiber_fd_more(e + FD_MORE)
+    while at != 0u64 {
+        if fiber_fd_claim_move(at, 0u64, claim) { return at }
+        at = fiber_fd_more(at + PLACE_NEXT)
+    }
+    let out = fiber_shared() + FG_PLACES_OUT
+    let i = std.rt.atomic_load_at<u64>(out, std.sync.Ordering.Relaxed)
+    loop {
+        if i >= PLACES_MOST { return 0u64 }
+        let (was, won) = std.rt.atomic_cas_at<u64>(out, i, i + 1u64, std.sync.Ordering.SeqCst, std.sync.Ordering.Relaxed)
+        if won { break }
+        i = was
+    }
+    let fresh = fiber_fd_place_at(i)
+    std.rt.atomic_store_at<u64>(fresh, claim, std.sync.Ordering.SeqCst)
+    loop {
+        let first = std.rt.atomic_load_at<u32>(e + FD_MORE, std.sync.Ordering.SeqCst)
+        std.rt.atomic_store_at<u32>(fresh + PLACE_NEXT, first, std.sync.Ordering.SeqCst)
+        let (_, won) = std.rt.atomic_cas_at<u32>(e + FD_MORE, first, i.to_u32() + 1u32, std.sync.Ordering.SeqCst, std.sync.Ordering.SeqCst)
+        if won { break }
+    }
+    fresh
+}
+
+/// Places given out so far, for tests.
+pub fn fiber_fd_places() -> u64 { if fiber_supported() { rt_atomic_load_u64(fiber_shared(), FG_PLACES_OUT) } else { 0u64 } }
+
+/// Parks the calling task until one of `a`, `b` and `c` may be readable or `timeout_ns` pass (`u64.MAX`:
+/// never); a negative one is none. With `cancel` a cancel of the task's scope ends it too. `false`, at once,
+/// when one of them cannot be linked.
+@overflow(wrap)
+pub fn fiber_fd_wait_first(a: i32, b: i32, c: i32, timeout_ns: u64, cancel: bool) -> bool {
+    let cur = std.rt.fiber_sched_task()
+    let word = cur + FB_FIRST
+    std.rt.atomic_store_at<u32>(word, 0u32, std.sync.Ordering.SeqCst)
+    if a >= 0i32 && !fiber_fd_link(a, word, 1u32) { return false }
+    defer { if a >= 0i32 { fiber_fd_unlink(a, word) } }
+    if b >= 0i32 && !fiber_fd_link(b, word, 1u32) { return false }
+    defer { if b >= 0i32 { fiber_fd_unlink(b, word) } }
+    if c >= 0i32 && !fiber_fd_link(c, word, 1u32) { return false }
+    defer { if c >= 0i32 { fiber_fd_unlink(c, word) } }
+    // What came before the links told the word nothing.
+    let s = fb_get(cur, FB_SCHED)
+    for fd in [a, b, c] { if fd >= 0i32 && fiber_fd_peek(s, fd.to_u64(), FD_IN) != 0u64 { return true } }
+    let until = fiber_fd_until(timeout_ns)
+    let _ = if cancel { fiber_fd_park_cancel(cur, word, 0u64, until) } else if fiber_fd_park(cur, word, 0u64, until) { 1u64 } else { 0u64 }
+    true
+}
+
+@inline
+priv fn fiber_fd_claim_move(at: u64, from: u64, to: u64) -> bool {
+    let (_, won) = std.rt.atomic_cas_at<u64>(at, from, to, std.sync.Ordering.SeqCst, std.sync.Ordering.SeqCst)
+    won
+}
+
+@inline
+@overflow(wrap)
+priv fn fiber_fd_claim(s: u64, e: u64) {
+    fiber_fd_claim_at(s, e + FD_CLAIM)
+    fiber_fd_claim_at(s, e + FD_CLAIM_2)
+    let at = fiber_fd_more(e + FD_MORE)
+    while at != 0u64 {
+        fiber_fd_claim_at(s, at)
+        at = fiber_fd_more(at + PLACE_NEXT)
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn fiber_fd_claim_at(s: u64, at: u64) {
+    let claim_a = std.rt.atomic_load_at<u64>(at, std.sync.Ordering.SeqCst)
+    if claim_a == 0u64 || (claim_a & 1u64) != 0u64 { return }
+    if !fiber_fd_claim_move(at, claim_a, claim_a | 1u64) { return }
+    let (_, won) = std.rt.atomic_cas_at<u32>(claim_a, 0u32, std.rt.atomic_load_at<u32>(at + FD_CLAIM_TAG, std.sync.Ordering.SeqCst), std.sync.Ordering.SeqCst, std.sync.Ordering.SeqCst)
+    if won { fiber_fd_wake(s, claim_a) }
+    std.rt.atomic_store_at<u64>(at, claim_a, std.sync.Ordering.SeqCst)
+}

@@ -1,0 +1,277 @@
+/// The rows of what carries items one by one: bodies, broadcasts, watches, answers, pipes and std's queues.
+namespace myaku_tokio_tests.matrix
+
+pub fn flow_rows() -> Vec<str> {
+    let rows: Vec<str> = []
+    for n in ["myaku.body.Reader.next", "myaku.body.Writer.write", "myaku.body.Writer.write_or_back", "myaku.broadcast.Receiver.recv", "myaku.io.PipeEnd.read", "myaku.io.PipeEnd.write",
+        "myaku.io.PipeEnd.write_some", "myaku.oneshot.Receiver.recv", "myaku.queue.recv", "myaku.stream.recv_batch", "myaku.watch.Receiver.changed", "myaku.watch.Receiver.wait_for"] { rows.push(n.clone()) }
+    rows
+}
+priv fn flow_cell(name: str, rule: u64, seed: u64) -> Saw needs { std.tasks.Tasks, std.sys.Poll } {
+    if name == "myaku.body.Reader.next" { flow_reads(rule, seed) }
+    else if name.starts_with("myaku.body.") { flow_writes(name, rule, seed) }
+    else if name.starts_with("myaku.broadcast.") { flow_broadcast(rule, seed) }
+    else if name == "myaku.io.PipeEnd.read" { flow_pipe_reads(rule, seed) }
+    else if name.starts_with("myaku.io.") { flow_pipe_writes(name, rule, seed) }
+    else if name.starts_with("myaku.oneshot.") { flow_answer(rule, seed) }
+    else if name.starts_with("myaku.watch.") { flow_watch(name, rule, seed) }
+    else { flow_channel(name, rule, seed) }
+}
+
+// An end that has to go away while others still use it waits in a queue of one.
+priv fn flow_put(hold: std.sync.Channel<myaku.body.Writer>, chunk: u64) {
+    if held(hold) is .Some(w) { let _ = w.try_write([chunk.to_u8()]); put(hold, move w) }
+}
+priv fn flow_reads(rule: u64, seed: u64) -> Saw needs { std.tasks.Tasks, std.sys.Poll } {
+    let (w, r) = myaku.body.new(4)
+    let hold = std.sync.Channel.new<myaku.body.Writer>(1)
+    put(hold, move w)
+    let there = std.sync.Atomic.new<u64>(0)
+    let s = if rule == 1 {
+        keeps_items(seed, { sum => match (r.next() catch { _ => return false }) { .Some(c) => { note(sum, c[0].to_u64()); true }, .None => false } }, { i => flow_put(hold, i) },
+            { sum => while r.try_next() is .Some(c) { note(sum, c[0].to_u64()) } })
+    } else {
+        judge(rule, seed, .Closed, .Cut, { what => match what {
+            .Call => match (r.next() catch { _ => return .Cut }) { .Some(c) => { there.store(0, std.sync.Ordering.SeqCst); ready(c == [7]) }, .None => .Closed },
+            .Feed => { if there.swap(1, std.sync.Ordering.SeqCst) == 0 { flow_put(hold, 7) }; .Ready },
+            .Last => { if held(hold) is .Some(w) { w.end(myaku.body.End.Finished) }; .Ready },
+        } }, { mut sel => .Some(r.arm(mut sel)) })
+    }
+    let _ = std.sync.Atomic.into_inner<u64>(move there)
+    std.sync.Channel.close_drain<myaku.body.Writer>(move hold) { move w => w.end(myaku.body.End.Finished) }
+    r.leave()
+    s
+}
+priv fn flow_write(name: str, w: myaku.body.Writer, item: u64) -> Got needs { std.sys.Poll } {
+    let chunk: Vec<u8> = [item.to_u8()]
+    if name == "myaku.body.Writer.write" { return match (w.write(chunk) catch { _ => return .Cut }) { .Ok(_) => .Ready, .Err(back) => if back[0] == item.to_u8() { .Closed } else { .Wrong } } }
+    match w.write_or_back(chunk) {
+        .Ok(_) => .Ready,
+        .Err(myaku.queue.Unsent.Closed { item: back }) => if back[0] == item.to_u8() { .Closed } else { .Wrong },
+        .Err(myaku.queue.Unsent.Cancelled { item: back }) => if back[0] == item.to_u8() { .Cut } else { .Wrong },
+    }
+}
+priv fn flow_take(hold: std.sync.Channel<myaku.body.Reader>) -> Option<u64> {
+    let .Some(r) = held(hold) else { return .None }
+    let got: Option<u64> = match r.try_next() { .Some(c) => .Some(c[0].to_u64()), .None => .None }
+    put(hold, move r)
+    got
+}
+priv fn flow_writes(name: str, rule: u64, seed: u64) -> Saw needs { std.tasks.Tasks, std.sys.Poll } {
+    let (w, r) = myaku.body.new(1)
+    let hold = std.sync.Channel.new<myaku.body.Reader>(1)
+    put(hold, move r)
+    let s = if rule == 1 { keeps_sends(seed, { i => flow_write(name, w, i) }, { => flow_take(hold) }) } else {
+        let _ = w.try_write([7])
+        judge(rule, seed, .Closed, .Cut, { what => match what {
+            .Call => flow_write(name, w, 7),
+            .Feed => { let _ = flow_take(hold); .Ready },
+            .Last => { if held(hold) is .Some(r) { r.leave() }; .Ready },
+        } }, { mut sel => .Some(w.arm(mut sel)) })
+    }
+    std.sync.Channel.close_drain<myaku.body.Reader>(move hold) { move r => r.leave() }
+    w.end(myaku.body.End.Finished)
+    s
+}
+
+priv fn flow_say(hold: std.sync.Channel<myaku.broadcast.Sender<u64>>, item: u64) {
+    if held(hold) is .Some(tx) { let _ = try tx.send(item); put(hold, move tx) }
+}
+priv fn flow_broadcast(rule: u64, seed: u64) -> Saw needs { std.tasks.Tasks, std.sys.Poll } {
+    let tx = myaku.broadcast.new<u64>(4)
+    let rx = tx.subscribe()
+    let hold = std.sync.Channel.new<myaku.broadcast.Sender<u64>>(1)
+    put(hold, move tx)
+    let s = if rule == 1 {
+        keeps_items(seed, { sum => { note(sum, rx.recv() catch { _ => return false }); true } }, { i => flow_say(hold, i) },
+            { sum => while (rx.try_recv() catch { _ => .None }) is .Some(v) { note(sum, v) } })
+    } else {
+        judge(rule, seed, .Closed, .Cut, { what => match what {
+            .Call => ready((rx.recv() catch { std.tasks.Cancelled { .. } => return .Cut, myaku.Closed { .. } => return .Closed, _ => return .Wrong }) == 7),
+            .Feed => { if rx.len() == 0 { flow_say(hold, 7) }; .Ready },
+            .Last => { if held(hold) is .Some(tx) { tx.close() }; .Ready },
+        } }, { mut sel => .Some(rx.arm(mut sel)) })
+    }
+    std.sync.Channel.close_drain<myaku.broadcast.Sender<u64>>(move hold) { move tx => tx.close() }
+    rx.close()
+    s
+}
+
+priv fn flow_pipe_get(p: myaku.io.PipeEnd) -> Option<u64> {
+    let buf = std.bytes.Bytes.new()
+    if (p.try_read(mut buf, 1) ?? 0) == 1 { .Some(buf.view_of()[0].to_u64()) } else { .None }
+}
+priv fn flow_pipe_put(p: myaku.io.PipeEnd, item: u64) { let _ = try p.try_write([item.to_u8()]) }
+/// One byte, or `None` at the end.
+priv fn flow_pipe_read(p: myaku.io.PipeEnd) -> Option<u64> needs { std.sys.Poll } fails { std.tasks.Cancelled } {
+    let buf = std.bytes.Bytes.new()
+    if p.read(mut buf, 1)? == 1 { .Some(buf.view_of()[0].to_u64()) } else { .None }
+}
+priv fn flow_pipe_reads(rule: u64, seed: u64) -> Saw needs { std.tasks.Tasks, std.sys.Poll } {
+    // Room for one byte in the cells that feed again and again: a second one is not taken.
+    let (a, b) = myaku.io.pipe(if rule == 1 { 4 } else { 1 })
+    let s = if rule == 1 {
+        keeps_items(seed, { sum => match (flow_pipe_read(b) catch { _ => return false }) { .Some(v) => { note(sum, v); true }, .None => false } }, { i => flow_pipe_put(a, i) },
+            { sum => while flow_pipe_get(b) is .Some(v) { note(sum, v) } })
+    } else {
+        judge(rule, seed, .Closed, .Cut, { what => match what {
+            .Call => match (flow_pipe_read(b) catch { _ => return .Cut }) { .Some(v) => ready(v == 7), .None => .Closed },
+            .Feed => { flow_pipe_put(a, 7); .Ready },
+            .Last => { a.finish(); .Ready },
+        } }, { mut sel => .Some(b.arm_readable(mut sel)) })
+    }
+    a.close()
+    b.close()
+    s
+}
+priv fn flow_pipe_write(name: str, a: myaku.io.PipeEnd, item: u64) -> Got needs { std.sys.Poll } {
+    if name == "myaku.io.PipeEnd.write" { a.write([item.to_u8()]) catch { std.tasks.Cancelled { .. } => return .Cut, _ => return .Closed }; return .Ready }
+    ready((a.write_some([item.to_u8()]) catch { std.tasks.Cancelled { .. } => return .Cut, _ => return .Closed }) == 1)
+}
+priv fn flow_pipe_writes(name: str, rule: u64, seed: u64) -> Saw needs { std.tasks.Tasks, std.sys.Poll } {
+    let (a, b) = myaku.io.pipe(1)
+    let hold = std.sync.Channel.new<myaku.io.PipeEnd>(1)
+    let s = if rule == 1 {
+        let s = keeps_sends(seed, { i => flow_pipe_write(name, a, i) }, { => flow_pipe_get(b) })
+        b.close()
+        s
+    } else {
+        flow_pipe_put(a, 7)
+        put(hold, move b)
+        judge(rule, seed, .Closed, .Cut, { what => match what {
+            .Call => flow_pipe_write(name, a, 7),
+            .Feed => { if held(hold) is .Some(b) { let _ = flow_pipe_get(b); put(hold, move b) }; .Ready },
+            .Last => { if held(hold) is .Some(b) { b.close() }; .Ready },
+        } }, { mut sel => .Some(a.arm_writable(mut sel)) })
+    }
+    std.sync.Channel.close_drain<myaku.io.PipeEnd>(move hold) { move b => b.close() }
+    a.close()
+    s
+}
+
+priv fn flow_answered(hold: std.sync.Channel<myaku.oneshot.Receiver<u64>>) -> Got needs { std.sys.Poll } {
+    let .Some(rx) = held(hold) else { return .Wrong }
+    ready((rx.recv() catch { std.tasks.Cancelled { .. } => return .Cut, _ => return .Closed }) == 7)
+}
+priv fn flow_answer(rule: u64, seed: u64) -> Saw needs { std.tasks.Tasks, std.sys.Poll } {
+    if rule == 4 {
+        // The call takes the receiver, so an answer that is there comes out in a cancelled scope too.
+        return judge(rule, seed, .Ready, .Ready, { what => {
+            if what != .Call { return .Ready }
+            let (tx, rx) = myaku.oneshot.new<u64>()
+            let _ = tx.send(7)
+            ready((rx.recv() catch { std.tasks.Cancelled { .. } => return .Cut, _ => return .Closed }) == 7)
+        } }, { mut sel => { let _ = sel.signal(); .None } })
+    }
+    let (tx, rx) = myaku.oneshot.new<u64>()
+    let to = std.sync.Channel.new<myaku.oneshot.Sender<u64>>(LOOKS + 3)
+    let from = std.sync.Channel.new<myaku.oneshot.Receiver<u64>>(LOOKS + 2)
+    put(to, move tx)
+    let s = if rule == 1 || rule == 5 {
+        put(from, move rx)
+        if rule == 5 { judge(rule, seed, .Closed, .Cut, { _ => flow_answered(from) }, { mut sel => { let _ = sel.signal(); .None } }) } else { flow_answer_kept(seed, to, from) }
+    } else {
+        // A call takes its receiver, so rule 2 has one for each of its calls: two that sleep when their senders give up,
+        // and the later ones. The arm is on a receiver of its own.
+        if rule == 2 { for _ in 0..LOOKS + 2 { let (t, r) = myaku.oneshot.new<u64>(); put(to, move t); put(from, move r) } }
+        let s = judge(rule, seed, .Closed, .Cut, { what => match what {
+            .Call => flow_answered(from),
+            .Feed => { if held(to) is .Some(tx) { let _ = tx.send(7) }; .Ready },
+            .Last => { while held(to) is .Some(tx) { tx.abandon() }; .Ready },
+        } }, { mut sel => .Some(rx.arm(mut sel)) })
+        let _ = rx.close()
+        s
+    }
+    std.sync.Channel.close_drain<myaku.oneshot.Sender<u64>>(move to) { move tx => tx.abandon() }
+    std.sync.Channel.close_drain<myaku.oneshot.Receiver<u64>>(move from) { move rx => { let _ = rx.close() } }
+    s
+}
+/// An answer is with the one who asked, or back with the sender.
+priv fn flow_answer_kept(seed: u64, to: std.sync.Channel<myaku.oneshot.Sender<u64>>, from: std.sync.Channel<myaku.oneshot.Receiver<u64>>) -> Saw needs { std.tasks.Tasks, std.sys.Poll } {
+    let sum = std.sync.Atomic.new<u64>(0)
+    cut_beside(seed, { => if flow_answered(from) == .Ready { note(sum, 0) } }, { => if held(to) is .Some(tx) { if tx.send(7) is .Err(_) { note(sum, 1) } } })
+    let n = std.sync.Atomic.into_inner<u64>(move sum)
+    Saw { bad: if n == 1 || n == 16 { "" } else { "answer received or given back, by digit: $n" }, cut: n == 16, took: n == 1 }
+}
+
+priv fn flow_channel(name: str, rule: u64, seed: u64) -> Saw needs { std.tasks.Tasks, std.sys.Poll } {
+    let q = std.sync.Channel.new<u64>(4)
+    let rx = q.with_receiver { r => r.share() }
+    let s = if rule == 1 {
+        keeps_items(seed, { sum => {
+            if name == "myaku.queue.recv" { note(sum, myaku.queue.recv<u64>(rx) catch { _ => return false }); return true }
+            let batch: Vec<u64> = []
+            let _ = myaku.stream.recv_batch<u64>(rx, mut batch, 2) catch { _ => return !batch.is_empty() }
+            for v in batch { note(sum, v) }
+            true
+        } }, { i => { let _ = q.try_send(i) } }, { sum => while q.try_recv().ok() is .Some(v) { note(sum, v) } })
+    } else {
+        judge(rule, seed, .Closed, .Cut, { what => {
+            if what == .Last { q.close(); return .Ready }
+            if what == .Feed { if q.len() == 0 { let _ = q.try_send(7) }; return .Ready }
+            if name == "myaku.queue.recv" { return ready((myaku.queue.recv<u64>(rx) catch { std.tasks.Cancelled { .. } => return .Cut, _ => return .Closed }) == 7) }
+            let batch: Vec<u64> = []
+            let n = myaku.stream.recv_batch<u64>(rx, mut batch, 2) catch { std.tasks.Cancelled { .. } => return .Cut, _ => return .Closed }
+            ready(n == 1 && batch == [7])
+        } }, { mut sel => { let _ = sel.signal(); .None } })
+    }
+    std.sync.Receiver.release(move rx)
+    std.sync.Channel.release(move q)
+    s
+}
+
+priv fn flow_watch_wait(name: str, rx: myaku.watch.Receiver<u64>) -> Got needs { std.sys.Poll } {
+    // A copy, so that the value stays unseen for the next call.
+    let r = rx.share()
+    let got = flow_watch_once(name, mut r)
+    r.close()
+    got
+}
+priv fn flow_watch_once(name: str, mut r: myaku.watch.Receiver<u64>) -> Got needs { std.sys.Poll } {
+    if name == "myaku.watch.Receiver.changed" { r.changed() catch { std.tasks.Cancelled { .. } => return .Cut, _ => return .Closed }; return ready(r.get() == 7) }
+    ready((r.wait_for({ v => v == 7 }) catch { std.tasks.Cancelled { .. } => return .Cut, _ => return .Closed }) == 7)
+}
+priv fn flow_watch(name: str, rule: u64, seed: u64) -> Saw needs { std.tasks.Tasks, std.sys.Poll } {
+    let (tx, rx) = myaku.watch.new<u64>(0)
+    let from = std.sync.Channel.new<myaku.watch.Receiver<u64>>(1)
+    let to = std.sync.Channel.new<myaku.watch.Sender<u64>>(1)
+    let s = if rule == 1 {
+        put(from, move rx.share())
+        let last = std.sync.Atomic.new<u64>(0)
+        cut_beside(seed, { => flow_watch_loop(name, from, last) }, { => for v in 1u64..4 { let _ = try tx.send(v); nap(seed, 5 + v) } })
+        tx.close()
+        let saw_last = std.sync.Atomic.into_inner<u64>(move last)
+        let unseen = match held(from) { .Some(r) => { let u = r.has_changed() catch { _ => false }; r.close(); u }, .None => false }
+        // Several changes count as one, so only the newest value counts.
+        Saw { bad: if saw_last == 3 || unseen { "" } else { "last seen $saw_last of 3, and nothing unseen" }, cut: saw_last != 3, took: saw_last != 0 }
+    } else {
+        put(to, move tx)
+        judge(rule, seed, .Closed, .Cut, { what => match what {
+            .Call => flow_watch_wait(name, rx),
+            .Feed => { if !(rx.has_changed() catch { _ => true }) { if held(to) is .Some(t) { let _ = try t.send(7); put(to, move t) } }; .Ready },
+            .Last => { if held(to) is .Some(t) { t.close() }; .Ready },
+        } }, { mut sel => .Some(rx.arm(mut sel)) })
+    }
+    std.sync.Channel.close_drain<myaku.watch.Receiver<u64>>(move from) { move r => r.close() }
+    std.sync.Channel.close_drain<myaku.watch.Sender<u64>>(move to) { move t => t.close() }
+    rx.close()
+    s
+}
+/// Waits until it is cancelled, and gives its receiver back.
+priv fn flow_watch_loop(name: str, from: std.sync.Channel<myaku.watch.Receiver<u64>>, last: std.sync.Atomic<u64>) needs { std.sys.Poll } {
+    let .Some(r) = held(from) else { return }
+    loop {
+        if name == "myaku.watch.Receiver.changed" { r.changed() catch { _ => break }; last.store(r.get(), std.sync.Ordering.SeqCst) }
+        else {
+            let v = r.wait_for({ v => v > 0 }) catch { _ => break }
+            last.store(v, std.sync.Ordering.SeqCst)
+            // `wait_for` answers a value that will do again and again.
+            std.tasks.fiber_yield()
+        }
+    }
+    put(from, move r)
+}
+
+test "matrix: flows" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert run_rows(flow_rows()) { name, rule, seed => flow_cell(name, rule, seed) } == 0 }
+}

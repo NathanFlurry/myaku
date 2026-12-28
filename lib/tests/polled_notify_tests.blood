@@ -1,0 +1,277 @@
+/// Translated from tests/sync_notify.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// The 9 tests of that file that poll a future by hand, all translated. The other 10 are in
+/// sync_notify_tests.blood.
+///
+/// This file also holds the helpers of every `polled_*` file. A future that is polled by hand becomes a
+/// task that waits. "Is pending" becomes: run every task until it waits, then see that this one has not
+/// ended. "Is woken" and the poll after it become: let the tasks run again, then see how this one ended. A
+/// future that is dropped is a task that is cancelled, or a `Waiter` that is closed.
+///
+/// On cheap tasks that is exact: one scheduler, a clock that stands still, and a count of the tasks that
+/// wait. On threads nothing can tell that a task waits. There the tests give the others a moment, and what
+/// they say about a task that must still wait can miss a mistake but cannot fail for a slow machine.
+namespace myaku_tokio_tests
+
+/// How the wait of a task ended, kept in an `Atomic<u64>` that the test can read while the task runs.
+priv const POLLED_PENDING: u64 = 0
+priv const POLLED_READY: u64 = 1
+priv const POLLED_CLOSED: u64 = 2
+priv const POLLED_CANCELLED: u64 = 3
+
+/// Starts a scenario and says whether its tasks are cheap ones. Call it before the first fork.
+///
+/// A seed does nothing on threads. On cheap tasks it stops the clock when the first scope opens, which is
+/// how this tells the two apart. Rejected: `clock_pause`, because a scope of threads traps after it.
+priv fn polled_start() -> bool needs { std.tasks.Tasks } {
+    std.tasks.fiber_seed(1)
+    scope { std.tasks.fiber_now() != 0 }
+}
+/// An assert for the helpers. A function that holds a value that must be used cannot `assert`: the compiler
+/// wants the value used up on that way out too. A broken contract is a trap, which has no way out.
+priv fn polled_must(ok: bool) requires ok {}
+/// Lets the other tasks run until each one waits or has ended.
+priv fn polled_settle(cheap: bool) needs { std.tasks.Tasks } {
+    if cheap { std.tasks.run_until_idle() } else { let _ = try std.tasks.sleep(std.time.millis(5)) }
+}
+/// Whether exactly `n` tasks wait, once everything has settled. On threads there is no such count, and the
+/// answer is always yes.
+priv fn polled_parked(cheap: bool, n: u64) -> bool needs { std.tasks.Tasks } {
+    polled_settle(cheap)
+    !cheap || std.tasks.parked_tasks() == n
+}
+priv fn polled_now(end: Atomic<u64>) -> u64 { end.load(std.sync.Ordering.SeqCst) }
+priv fn polled_set(end: Atomic<u64>, how: u64) { end.store(how, std.sync.Ordering.SeqCst) }
+/// How a task that must have been woken ended. On cheap tasks it has one chance to run. On threads this
+/// waits for it, and a task that is never woken runs into the time limit of the test command.
+priv fn polled_end(cheap: bool, end: Atomic<u64>) -> u64 needs { std.tasks.Tasks } {
+    polled_settle(cheap)
+    while !cheap && polled_now(end) == POLLED_PENDING { polled_settle(cheap) }
+    polled_now(end)
+}
+/// Whether one wake reached `first` and left `second` waiting. On threads the two may have come in line in
+/// either order, so there it only asks that one of them, and not both, was woken.
+priv fn polled_only_first(cheap: bool, first: Atomic<u64>, second: Atomic<u64>) -> bool needs { std.tasks.Tasks } {
+    polled_settle(cheap)
+    while !cheap && polled_now(first) == POLLED_PENDING && polled_now(second) == POLLED_PENDING { polled_settle(cheap) }
+    let (a, b) = (polled_now(first), polled_now(second))
+    (a == POLLED_READY && b == POLLED_PENDING) || (!cheap && a == POLLED_PENDING && b == POLLED_READY)
+}
+
+/// `notify.notified().await`.
+priv fn polled_notify_wait(n: myaku.Notify, end: Atomic<u64>) needs { std.sys.Poll } {
+    let r = try n.wait()
+    polled_set(end, if r is .Ok(_) { POLLED_READY } else { POLLED_CANCELLED })
+}
+/// The same as a future that can be dropped, which is what a cancel of `drop` does. `Task.cancel` will not do:
+/// it cancels the whole scope, the test and the other tasks included.
+priv fn polled_notify_wait_or_drop(n: myaku.Notify, drop: myaku.Cancel, end: Atomic<u64>) needs { std.tasks.Tasks, std.sys.Poll } {
+    let _ = drop.scope() { polled_notify_wait(n, end) }
+    // A cancel that came before the wait began.
+    if polled_now(end) == POLLED_PENDING { polled_set(end, POLLED_CANCELLED) }
+}
+/// The same in two steps: in line first, which it says in `enabled`, then the wait.
+priv fn polled_notify_enable_wait(n: myaku.Notify, enabled: Atomic<u64>, end: Atomic<u64>) needs { std.sys.Poll } {
+    let w = n.waiter()
+    polled_set(enabled, POLLED_READY)
+    let r = try w.wait()
+    polled_set(end, if r is .Ok(_) { POLLED_READY } else { POLLED_CANCELLED })
+    w.close()
+}
+
+// sync_notify.rs: notify_multi_notified_one
+test "polled_notify: notify_multi_notified_one" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cheap = polled_start()
+        let n = myaku.Notify.new()
+        let one = Atomic.new<u64>(0)
+        let two = Atomic.new<u64>(0)
+        scope {
+            let t1 = fork { polled_notify_wait(n, one) }
+            assert polled_parked(cheap, 1)
+            let t2 = fork { polled_notify_wait(n, two) }
+            assert polled_parked(cheap, 2)
+            assert polled_now(one) == POLLED_PENDING && polled_now(two) == POLLED_PENDING
+            n.notify_one()
+            assert polled_only_first(cheap, one, two)
+            t1.cancel()
+            t2.cancel()
+        }
+        n.release()
+    }
+}
+
+// sync_notify.rs: notified_one_notify
+test "polled_notify: notified_one_notify" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cheap = polled_start()
+        let n = myaku.Notify.new()
+        let end = Atomic.new<u64>(0)
+        scope {
+            let t = fork { polled_notify_wait(n, end) }
+            assert polled_parked(cheap, 1) && polled_now(end) == POLLED_PENDING
+            n.notify_one()
+            assert polled_end(cheap, end) == POLLED_READY
+            t.join_ok()
+        }
+        n.release()
+    }
+}
+
+// sync_notify.rs: notified_multi_notify. The source ends here. A second wake shows that the one left in line
+// was not forgotten.
+test "polled_notify: notified_multi_notify" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cheap = polled_start()
+        let n = myaku.Notify.new()
+        let one = Atomic.new<u64>(0)
+        let two = Atomic.new<u64>(0)
+        scope {
+            let t1 = fork { polled_notify_wait(n, one) }
+            assert polled_parked(cheap, 1)
+            let t2 = fork { polled_notify_wait(n, two) }
+            assert polled_parked(cheap, 2)
+            assert polled_now(one) == POLLED_PENDING && polled_now(two) == POLLED_PENDING
+            n.notify_one()
+            assert polled_only_first(cheap, one, two)
+            assert polled_parked(cheap, 1)
+            n.notify_one()
+            assert polled_end(cheap, one) == POLLED_READY && polled_end(cheap, two) == POLLED_READY
+            t1.join_ok()
+            t2.join_ok()
+        }
+        n.release()
+    }
+}
+
+// sync_notify.rs: notify_notified_multi
+test "polled_notify: notify_notified_multi" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cheap = polled_start()
+        let n = myaku.Notify.new()
+        let one = Atomic.new<u64>(0)
+        let two = Atomic.new<u64>(0)
+        n.notify_one()
+        scope {
+            let t1 = fork { polled_notify_wait(n, one) }
+            assert polled_end(cheap, one) == POLLED_READY
+            let t2 = fork { polled_notify_wait(n, two) }
+            assert polled_parked(cheap, 1) && polled_now(two) == POLLED_PENDING
+            n.notify_one()
+            assert polled_end(cheap, two) == POLLED_READY
+            t1.join_ok()
+            t2.join_ok()
+        }
+        n.release()
+    }
+}
+
+// sync_notify.rs: notified_drop_notified_notify
+test "polled_notify: notified_drop_notified_notify" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cheap = polled_start()
+        let n = myaku.Notify.new()
+        let drop = myaku.Cancel.new()
+        let one = Atomic.new<u64>(0)
+        let two = Atomic.new<u64>(0)
+        scope {
+            let t1 = fork { polled_notify_wait_or_drop(n, drop, one) }
+            polled_settle(cheap)
+            assert polled_now(one) == POLLED_PENDING
+            drop.cancel()
+            assert polled_end(cheap, one) == POLLED_CANCELLED
+            t1.join_ok()
+            let t2 = fork { polled_notify_wait(n, two) }
+            assert polled_parked(cheap, 1) && polled_now(two) == POLLED_PENDING
+            n.notify_one()
+            assert polled_end(cheap, two) == POLLED_READY
+            t2.join_ok()
+        }
+        drop.release()
+        n.release()
+    }
+}
+
+// sync_notify.rs: notified_multi_notify_drop_one. The first future is a waiter, not a task: it must leave after
+// it was picked and before it has run, and a task that is cancelled may have run by then.
+test "polled_notify: notified_multi_notify_drop_one" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cheap = polled_start()
+        let n = myaku.Notify.new()
+        let first = n.waiter()
+        let two = Atomic.new<u64>(0)
+        scope {
+            let t2 = fork { polled_notify_wait(n, two) }
+            assert polled_parked(cheap, 1) && polled_now(two) == POLLED_PENDING
+            n.notify_one()
+            // The wake went to the first.
+            assert polled_parked(cheap, 1) && polled_now(two) == POLLED_PENDING
+            first.close()
+            assert polled_end(cheap, two) == POLLED_READY
+            t2.join_ok()
+        }
+        n.release()
+    }
+}
+
+// sync_notify.rs: notified_multi_notify_one_drop. The first future is a waiter here too.
+test "polled_notify: notified_multi_notify_one_drop" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cheap = polled_start()
+        let n = myaku.Notify.new()
+        let first = n.waiter()
+        let two = Atomic.new<u64>(0)
+        let three = Atomic.new<u64>(0)
+        scope {
+            let t2 = fork { polled_notify_wait(n, two) }
+            assert polled_parked(cheap, 1)
+            let t3 = fork { polled_notify_wait(n, three) }
+            assert polled_parked(cheap, 2)
+            assert polled_now(two) == POLLED_PENDING && polled_now(three) == POLLED_PENDING
+            n.notify_one()
+            first.close()
+            assert polled_only_first(cheap, two, three)
+            t2.cancel()
+            t3.cancel()
+        }
+        n.release()
+    }
+}
+
+// sync_notify.rs: test_poll_after_enable. The source ends with the pending poll. The wake after it shows that
+// the wait is one that can end.
+test "polled_notify: test_poll_after_enable" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cheap = polled_start()
+        let n = myaku.Notify.new()
+        let enabled = Atomic.new<u64>(0)
+        let end = Atomic.new<u64>(0)
+        scope {
+            let t = fork { polled_notify_enable_wait(n, enabled, end) }
+            assert polled_end(cheap, enabled) == POLLED_READY
+            assert polled_parked(cheap, 1) && polled_now(end) == POLLED_PENDING
+            n.notify_one()
+            assert polled_end(cheap, end) == POLLED_READY
+            t.join_ok()
+        }
+        n.release()
+    }
+}
+
+// sync_notify.rs: test_enable_after_poll. A wait that a time limit cuts is the pending poll: the waiter keeps
+// its place. The second look finds no wake either, and the place still gets the next one.
+test "polled_notify: test_enable_after_poll" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let _ = polled_start()
+        let n = myaku.Notify.new()
+        let w = n.waiter()
+        let polled = myaku.time.timeout(std.time.millis(1)) { (try w.wait()) is .Ok(_) }
+        assert polled is .None
+        let enabled = myaku.time.timeout(std.time.millis(1)) { (try w.wait()) is .Ok(_) }
+        assert enabled is .None
+        n.notify_one()
+        assert (try w.wait()) is .Ok(_)
+        w.close()
+        n.release()
+    }
+}

@@ -324,18 +324,64 @@ priv shareable extern service NetSys {
     fn recvfrom(fd: i32, mut buf: [u8], flags: i32, mut addr: std.os.SockAddrIn, mut addrlen: std.os.SockLen) -> i64 fails { std.os.Errno } = "recvfrom";
 }
 
+// fork:fiber
+/// Parks the calling task until `raw` is ready for `events` (`1`) or `end_ns` passes (`0`). With
+/// [[std.rt.FIBER_FD_TRIED]] in `events` the caller has just been told its call would block. Fails
+/// `ECANCELED` once the task's scope is cancelled.
+priv fn std.net_fiber_wait(raw: i32, events: u64, end_ns: u64, has_deadline: bool) -> i32 fails { std.os.Errno } {
+    let ns: u64 = if !has_deadline { std.u64.MAX } else { end_ns.saturating_sub(std.rt.monotonic_ns()) }
+    if ns == 0u64 { return 0i32 }
+    let got = std.rt.det_sched_dispatch(std.rt.FIBER_OP_WAIT_FD, std.rt.det_sched_slot(), raw.to_u64(), events | std.rt.FIBER_FD_CANCEL, ns)
+    std.net_fiber_answer(got)?
+}
+
+// fork:fiber
+/// What a [[std.rt.FIBER_OP_WAIT_FD]] answered, for a socket call: `0` for a timeout, `1` for ready. A cancel
+/// fails `ECANCELED`, and what the kernel refused ([[std.rt.FIBER_FD_ERRNO]]) fails with that `errno`. Taken
+/// for ready, a refusal would send the caller round its loop without a wait for as long as it lasts.
+priv fn std.net_fiber_answer(got: u64) -> i32 fails { std.os.Errno } {
+    if got == std.rt.FIBER_FD_CANCELLED { fail net_cancelled() }
+    if (got & std.rt.FIBER_FD_ERRNO) != 0u64 { fail std.os.Errno { code: (got & 0xFFFF_FFFFu64).to_i32() } }
+    if got == 0u64 { 0i32 } else { 1i32 }
+}
+
+// fork:fiber
+/// `ECANCELED` (89 on macOS): a wait ended because its task scope was cancelled. See
+/// [[std.sys.IoError.is_cancelled]].
+priv const std.NET_ECANCELED: i32 = if std.os.target() is .MacOs { 89 } else { 125 };
+
+/// The longest a wait on a thread goes on before it looks whether its task scope was cancelled, as in
+/// [[std.sys.Poll]]. Rejected: a wake descriptor beside the socket, three system calls for each wait.
+priv const std.NET_CANCEL_SLICE_NS: u64 = 20_000_000u64;
+
+/// The failure of a cancelled wait, marked as told ([[std.tasks.CancelToken.noticed]]).
+@cold
+priv fn net_cancelled() -> std.os.Errno { std.rt.cancel_notice(); std.os.Errno { code: std.NET_ECANCELED } }
+
+/// How long one step of a socket wait may take, `0` for as long as it likes: what the pool asks for
+/// ([[std.rt.pool_host_wait_slice_ns]]), and at most [[std.NET_CANCEL_SLICE_NS]] in a task scope.
+priv fn std.net_wait_slice_ns() -> u64 {
+    let s: u64 = std.rt.pool_host_wait_slice_ns()
+    if std.rt.cancel_scope_state() == std.rt.CANCEL_SCOPE_NONE { return s }
+    if s == 0u64 || s > std.NET_CANCEL_SLICE_NS { std.NET_CANCEL_SLICE_NS } else { s }
+}
+
 /// Waits for `events` on POSIX descriptor `raw`, retrying `EINTR` and, when `sliced`, clamping
 /// each `poll(2)` step to `std.rt.pool_host_wait_slice_ns()` when non-zero (calling
 /// `std.rt.pool_block_hint()` after each empty slice so rescue-less pools never strand). Callers
 /// must only pass `sliced == true` while holding an active `std.rt.enter_blocking` bracket (so
 /// `std.rt.pool_block_hint()` cannot release `P` without a matching `std.rt.exit_blocking`).
-/// Returns `> 0` when ready or `0` once `end_ns` expires (`has_deadline == true`).
+/// Returns `> 0` when ready or `0` once `end_ns` expires (`has_deadline == true`). When `sliced`, and
+/// always on a cheap task, it fails `ECANCELED` once the scope around the caller is cancelled and
+/// `raw` is not ready. (fork:fiber)
 priv fn std.net_poll_wait_sliced(raw: i32, events: i16, end_ns: u64, has_deadline: bool, sliced: bool) -> i32 needs { std.os.Libc } fails { std.os.Errno } {
     if std.os.target() is .Windows {
         fail std.os.Errno { code: std.os.ENOSYS }
     }
+    if std.rt.fiber_sched_here() != 0u64 && raw >= 0i32 { return std.net_fiber_wait(raw, events.to_u64(), end_ns, has_deadline)? } // fork:fiber
     loop {
-        let s: u64 = if sliced { std.rt.pool_host_wait_slice_ns() } else { 0u64 }
+        let s: u64 = if sliced { std.net_wait_slice_ns() } else { 0u64 } // fork:fiber
+        let cancelled: bool = sliced && std.rt.cancel_scope_state() == std.rt.CANCEL_SCOPE_CANCELLED
         let left: i32 = if has_deadline {
             let l: i32 = std.os.remaining_ms(end_ns, std.rt.monotonic_ns())
             if l <= 0i32 { return 0i32 }
@@ -343,7 +389,7 @@ priv fn std.net_poll_wait_sliced(raw: i32, events: i16, end_ns: u64, has_deadlin
         } else {
             -1i32
         }
-        let step: i32 = if s == 0u64 {
+        let step: i32 = if cancelled { 0i32 } else if s == 0u64 { // fork:fiber
             left
         } else {
             let cap: i32 = std.sys.poll_timeout_ms(Option.Some(s))
@@ -359,10 +405,11 @@ priv fn std.net_poll_wait_sliced(raw: i32, events: i16, end_ns: u64, has_deadlin
         }
         if std.os.settle(got)? is .Some(rc) {
             if rc > 0i32 { return rc }
+            if cancelled { fail net_cancelled() } // fork:fiber
             if has_deadline && std.os.remaining_ms(end_ns, std.rt.monotonic_ns()) <= 0i32 {
                 return 0i32
             }
-            if s != 0u64 {
+            if std.rt.pool_host_wait_slice_ns() != 0u64 { // fork:fiber
                 std.rt.pool_block_hint()
             }
         }
@@ -613,7 +660,7 @@ priv fn socket_domain_posix(domain: i32, ty: i32) -> i32 needs { std.os.Libc } f
                     std.os.close_quiet(std.os.Fd { raw })
                     std.os.interrupted<i32>(code)
                 },
-                .None => std.os.Attempt.Done { value: raw },
+                .None => { std.rt.fiber_fd_forget(raw); std.os.Attempt.Done { value: raw } }, // fork:fiber
             }
         } catch {
             std.os.Errno { code } => std.os.interrupted<i32>(code)
@@ -856,6 +903,7 @@ priv fn accept_posix_fd(
         }
         if std.os.settle(got)? is .Some(value) { break value }
     }
+    std.rt.fiber_fd_forget(accepted.raw) // fork:fiber
     let client: std.os.Fd = std.os.Fd { raw: accepted.raw }
     let opt_err: Option<i32> = try {
         if !accepted.cloexec {
@@ -1647,6 +1695,28 @@ pub fn std.os.peer_addr(fd: std.os.Fd) -> u32 needs { std.os.Libc } fails { std.
         if std.os.settle(got)? is .Some(value) { break value } else { continue }
     }
 }
+
+// fork:fiber
+/// The IPv4 or IPv6 address and port `fd` is connected to, as `getpeername` answers it. Fails
+/// `ENOTCONN` on an unconnected socket, `EAFNOSUPPORT` for another family and `ENOTSUP` on Windows.
+pub fn std.os.peer_socket_addr(fd: std.os.Fd) -> std.sys.SocketAddr needs { std.os.Libc } fails { std.os.Errno } {
+    if std.os.target() is .Windows { fail std.os.Errno { code: std.os.ENOTSUP } }
+    let raw: i32 = fd.raw
+    loop {
+        let got: std.os.Attempt<std.sys.SocketAddr> = {
+            let sin: std.os.SockAddrIn = std.os.SockAddrIn { len: 0u8, family: 0u8, port: 0u16, addr: 0u32, zero: [0u8; 120] }
+            let len: std.os.SockLen = std.os.SockLen { len: SOCKADDR_STORAGE_LEN }
+            try {
+                std.os.Libc.getpeername(raw, mut sin, mut len)?
+                std.os.Attempt.Done { value: std.os.sockaddr_decode(sin, len.len)? }
+            } catch {
+                std.os.Errno { code } => std.os.interrupted<std.sys.SocketAddr>(code)
+            }
+        }
+        if std.os.settle(got)? is .Some(value) { break value } else { continue }
+    }
+}
+
 /// Outcome of starting a non-blocking TCP dial ([[std.os.tcp_connect_start]]).
 ///
 /// Both variants carry an owned, non-blocking, close-on-exec stream socket (`O_NONBLOCK` /
@@ -1764,7 +1834,7 @@ priv fn std.tcp_connect_addr_at(addr: std.sys.SocketAddr, deadline_end_ns: Optio
         match deadline_end_ns {
             .Some(end_ns) => connect_deadline_sa_at(raw, sin, namelen, end_ns, sliced)?,
             .None => {
-                if sliced && std.rt.pool_host_wait_slice_ns() != 0u64 {
+                if sliced && std.net_wait_slice_ns() != 0u64 { // fork:fiber
                     if std.os.target() is .Windows {
                         win_net_connect_blocking_sliced(raw, sin, namelen.to_i32())?
                     } else if std.os.target() is .Linux | .MacOs {
@@ -1835,7 +1905,7 @@ priv fn std.connect_fd_at(fd: std.os.Fd, addr: std.sys.SocketAddr, sliced: bool)
     }
     let raw: i32 = fd.borrow().raw_fd()
     let (sin, namelen): (std.os.SockAddrIn, u32) = std.os.sockaddr_encode(addr)
-    if sliced && std.rt.pool_host_wait_slice_ns() != 0u64 {
+    if sliced && std.net_wait_slice_ns() != 0u64 { // fork:fiber
         let stream: bool = get_option_raw(raw, std.os.SOL_SOCKET, std.NET_SO_TYPE)? == std.os.SOCK_STREAM
         if stream {
             if std.os.target() is .Windows {
@@ -2062,6 +2132,7 @@ pub fn std.os.fcntl_nonblocking(raw: i32, nonblocking: bool) -> () needs { std.o
     loop {
         let got: std.os.Attempt<()> = try {
             std.os.Libc.fcntl(raw, std.os.F_SETFL, wanted)?
+            std.rt.fiber_fd_changed() // fork:fiber
             std.os.Attempt.Done { value: () }
         } catch {
             std.os.Errno { code } => std.os.interrupted(code)

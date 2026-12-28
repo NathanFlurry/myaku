@@ -65,9 +65,9 @@ priv fn tm_walk_crossing_in(dh: blood.Hash, types: blood.Types, env: blood.Sigs,
         let w = try {
             tm_walk_crossing_body(ctx, mut m, mut local, stack, at, cn)?
         } catch {
-            blood.Unsupported { feature, site } => {
+            blood.Unsupported { feature, site, rule } => {
                 for b in local { note_slot_bound(mut bounds, b) }
-                fail blood.Unsupported { feature, site }
+                fail blood.Unsupported { feature, site, rule }
             }
         }
         tm_crossing_keep(mut m, types, env, tq, a, depth, stack.len(), w, m.shared_cell_hits == sc_before, local)

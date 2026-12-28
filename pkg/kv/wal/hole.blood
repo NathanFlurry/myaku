@@ -1,0 +1,201 @@
+/// Decides whether a hole inside the tail of a marked WAL segment is what a power loss leaves.
+///
+/// A disk may write the sectors of an append in any order, so a power loss can keep a later sector
+/// and lose an earlier one: a hole before written bytes. The same file could be damage: a sector of
+/// a synced frame that reads zero. The synced marks tell them apart ([[wal_lag_code]]). Every frame
+/// says how far the log was synced when it was written, so a frame after the hole that claims the
+/// hole as synced proves that the lost bytes had been on disk: damage. If no such frame is left, the
+/// lost bytes were never confirmed to be on disk, and the log is cut before them.
+///
+/// What this cannot see: until a later frame claims it, nothing in the file says that a frame was synced.
+/// A frame that loses a whole sector afterwards is then cut with all that follows it, and the bytes are
+/// kept in `.torn-<seq>`. That can happen to
+/// - the last frame of a store that was not closed;
+/// - the last synced frame before a kill, also behind any number of `Async` frames written after the
+///   reopen: a reopened log claims nothing before its own first sync;
+/// - the last sector of the last frame before a close: closing writes a frame for the purpose
+///   ([[wal_append_close_mark]]), which protects the earlier sectors but mostly begins in that one.
+/// A flipped bit is refused anywhere below the last frame's end, because a lost sector reads as zeros only.
+namespace kv;
+
+/// Judges the raw bytes from the end of the last whole frame to the end of the file, one sector at a
+/// time ([[wal_hole_feed]]), in constant memory. The frame expected there is "the frame" below.
+priv struct WalHole {
+    /// Frame offset where the frame starts, and the sequence number it would carry.
+    priv at: u64,
+    priv seq: u64,
+    /// Frame offset of the next byte to be fed.
+    priv next: u64,
+    priv hdr: [u8; 32],
+    priv hdr_got: u64,
+    priv hdr_lost: bool,
+    /// Frame offsets where the frame's body and the whole frame end, once its header was read.
+    priv known: bool,
+    priv body_end: u64,
+    priv frame_end: u64,
+    priv body: WalBodyPrefix,
+    /// The last bytes fed, while they could begin a frame header, and the frame offset of the first.
+    priv carry: std.bytes.Bytes,
+    priv carry_at: u64,
+    /// A sector the frame lies in reads as lost.
+    priv lost: bool,
+    /// Bytes no crash leaves there.
+    priv bad: bool,
+    /// A later frame says the hole was synced.
+    priv claimed: bool,
+}
+
+priv fn wal_hole_new(at: u64, seq: u64) -> WalHole {
+    WalHole {
+        at, seq, next: at, hdr: [0u8; 32], hdr_got: 0u64, hdr_lost: false,
+        known: false, body_end: 0u64, frame_end: 0u64, body: wal_body_prefix_empty(),
+        carry: std.bytes.Bytes.new(), carry_at: at,
+        lost: false, bad: seq == 0u64 || seq > MAX_SEQ, claimed: false,
+    }
+}
+
+priv fn wal_all_zero(bytes: [u8]) -> bool {
+    for b: u8 in bytes { if b != 0u8 { return false } }
+    true
+}
+
+/// Feeds `part`, the bytes of one sector from slice offset `p` to the sector's end or the file's.
+/// Only the first part may start inside a sector. A sector is written whole or not at all, and one
+/// that was written before holds the frames of then with zeros behind them. So a part that is zero
+/// throughout was lost, and in any other part every byte is one that was written.
+priv fn wal_hole_feed(mut h: WalHole, p: u64, part: [u8]) {
+    if h.bad || h.claimed || part.len == 0u64 { return }
+    let lost: bool = wal_all_zero(part)
+    let has_mark: bool = wal_is_mark_pos(p)
+    if has_mark && !lost && part[0u64] != WAL_SECTOR_MARK { h.bad = true; return }
+    let bytes: [u8] = part[(if has_mark { 1u64 } else { 0u64 })..part.len]
+    let start: u64 = h.next
+    let end: u64 = start + bytes.len
+    h.next = end
+
+    if h.hdr_got < WAL_HEADER_LEN {
+        let need: u64 = WAL_HEADER_LEN - h.hdr_got
+        let n: u64 = if bytes.len < need { bytes.len } else { need }
+        if lost {
+            h.hdr_lost = true
+            h.lost = true
+        } else {
+            for i: u64 in 0u64..n {
+                if !wal_header_byte_ok(h.hdr_got + i, bytes[i], h.seq, true) { h.bad = true; return }
+                h.hdr[h.hdr_got + i] = bytes[i]
+            }
+        }
+        h.hdr_got += n
+        if h.hdr_got < WAL_HEADER_LEN { return }
+        if !h.hdr_lost {
+            let .Some(hdr) = wal_decode_header_at(h.hdr, 0u64, WalPlace { marked: true, start: h.at }) else {
+                h.bad = true
+                return
+            }
+            if hdr.base_seq != h.seq { h.bad = true; return }
+            h.known = true
+            h.body_end = h.at + WAL_HEADER_LEN + hdr.body_len
+            h.frame_end = h.body_end + wal_tag_len(hdr.csum)
+            h.body = wal_body_prefix_new(hdr.body_len, hdr.op_count)
+        }
+    }
+
+    if h.known && start < h.frame_end {
+        if lost {
+            h.lost = true
+        } else if !h.lost {
+            // Up to the first lost sector the operation headers have to fit the frame header.
+            let body_at: u64 = h.at + WAL_HEADER_LEN
+            let lo: u64 = if start > body_at { start } else { body_at }
+            let hi: u64 = if end < h.body_end { end } else { h.body_end }
+            if lo < hi { wal_body_prefix_feed(mut h.body, bytes[lo - start..hi - start]) }
+            if h.body.fail_at is .Some(_) { h.bad = true; return }
+        }
+    }
+
+    if lost { h.carry.clear(); return }
+    // Headers inside the frame's own value are no frames: skip it when its end is known.
+    let from: u64 = if h.known { h.frame_end } else { h.at + WAL_HEADER_LEN }
+    if end <= from { return }
+    if h.carry.is_empty() { h.carry_at = start }
+    h.carry.push_bytes(bytes)
+    let n: u64 = h.carry.len()
+    if n < WAL_HEADER_LEN { return }
+    let last: u64 = n - WAL_HEADER_LEN
+    for i: u64 in 0u64..last + 1u64 {
+        if h.carry_at + i >= from && wal_header_claims(h.carry.view_of(), i, h.carry_at + i, h.at, h.seq) {
+            h.claimed = true
+            return
+        }
+    }
+    let rest: Vec<u8> = owned_vec(h.carry.view_range(last + 1u64, n))
+    h.carry.clear()
+    h.carry.push_bytes(rest.view_of())
+    h.carry_at += last + 1u64
+}
+
+/// Whether `bytes[i..i + 32]`, which lies at frame offset `start`, is the header of a frame after the
+/// one with sequence number `seq` and says that the log was synced past `at`.
+@inline
+priv fn wal_header_claims(bytes: [u8], i: u64, start: u64, at: u64, seq: u64) -> bool {
+    if !wal_magic_at(bytes, i) { return false }
+    let .Some(hdr) = wal_decode_header_at(bytes, i, WalPlace { marked: true, start }) else { return false }
+    hdr.base_seq > seq && wal_synced_claim(start, hdr.flags) > at
+}
+
+/// The verdict once every byte of the tail was fed.
+priv fn wal_hole_is_torn(h: WalHole) -> bool { h.lost && !h.bad && !h.claimed }
+
+/// [[wal_hole_is_torn]] for a log in memory: `phys` is the file after its segment header.
+priv fn wal_tail_hole_is_torn(phys: [u8], at: u64, seq: u64) -> bool {
+    let h: WalHole = wal_hole_new(at, seq)
+    let p: u64 = wal_phys_end(at)
+    while p < phys.len {
+        let sec: u64 = wal_sector_end(p)
+        let end: u64 = if sec < phys.len { sec } else { phys.len }
+        wal_hole_feed(mut h, p, phys[p..end])
+        p = end
+    }
+    wal_hole_is_torn(h)
+}
+
+/// Streaming counterpart of [[wal_tail_hole_is_torn]], with the arguments and answer of
+/// [[wal_stream_tail_is_torn]]: the reread prefix must match `pass1_digest`, and the digest answered
+/// covers the whole tail.
+priv fn wal_stream_hole_is_torn(
+    fd: std.os.Fd, mut r: WalStreamBuf, at: u64, ps: u64, seq: u64,
+    pass1_len: u64, pass1_digest: [u8; 32],
+) -> (bool, u64, [u8; 32]) needs { std.sys.Fs } fails { Error } {
+    wal_stream_seek(mut r, WAL_SEG_HEADER_LEN + ps)
+    let h: WalHole = wal_hole_new(at, seq)
+    let tail_hash: std.hash.Blake3 = std.hash.Blake3.new()
+    let tail_seen: u64 = 0u64
+    let prefix_ok: bool = pass1_len == 0u64 && std.crypto.ct_eq(tail_hash.finish(), pass1_digest)
+    let part: std.bytes.Bytes = std.bytes.Bytes.with_capacity(WAL_SECTOR)
+    let p: u64 = ps
+    while wal_stream_refill(fd, mut r)? {
+        let buf_len: u64 = r.buf.len()
+        if !wal_stream_tail_hash_feed(
+            mut tail_hash, mut tail_seen, mut prefix_ok,
+            pass1_len, pass1_digest, r.buf.view_range(r.pos, buf_len),
+        ) {
+            return (false, p, [0u8; 32])
+        }
+        while r.pos < buf_len {
+            let room: u64 = wal_sector_end(p) - p - part.len()
+            let take: u64 = if buf_len - r.pos < room { buf_len - r.pos } else { room }
+            part.push_bytes(r.buf.view_range(r.pos, r.pos + take))
+            r.pos += take
+            r.cur_file_off += take
+            if take == room {
+                wal_hole_feed(mut h, p, part.view_of())
+                p += part.len()
+                part.clear()
+            }
+        }
+    }
+    wal_hole_feed(mut h, p, part.view_of())
+    p += part.len()
+    if !prefix_ok || !wal_hole_is_torn(h) { return (false, p, [0u8; 32]) }
+    (true, p, tail_hash.finish())
+}

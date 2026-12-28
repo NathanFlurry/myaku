@@ -1,0 +1,625 @@
+// The rules of the tree (who is cancelled with whom, what happens to the children of a token that is
+// given up, a cancelled token leaves the tree) are those of src/sync/cancellation_token/tree_node.rs in
+// tokio-util 0.7.20 (MIT, see NOTICE). The structure is not: Tokio locks each node, this file each tree.
+
+/// `Cancel`, a token you can store, hand out and select on, and `Gate`, a flag tasks wait at.
+///
+/// Blood already cancels a scope. `Cancel` adds a value that outlives the scope it was made in, and
+/// children that are cancelled with their parent.
+///
+/// Three rules hold for both:
+///
+/// 1. **A value that a block returned is never dropped.** [[Cancel.scope]] answers `None` only if the block did not
+///    start or a wait inside it was cut. [[Cancel.scope_strict]] is the form that drops a late value.
+/// 2. **A lasting state stays ready.** The arm of a cancelled token wins every wait of its select, and so does the arm
+///    of a gate for as long as the gate is open.
+/// 3. **Every wait is a turn and a cancel point.** [[Cancel.wait]] and [[Gate.pass]] let other tasks run also when they
+///    need not wait, and in a cancelled scope they fail `std.tasks.Cancelled`, also when they need not wait.
+///
+/// ```blood
+/// fn cancel_reaches_children() -> bool {
+///     let root = myaku.Cancel.new()
+///     let child = root.child()
+///     root.cancel()
+///     let hit = child.is_cancelled()
+///     child.release()
+///     root.release()
+///     hit
+/// }
+/// ```
+namespace myaku
+
+/// A cancel token in a tree. Every handle must end in [[Cancel.release]].
+///
+/// ```blood
+/// /// Stops when `stop` is cancelled. A worker gets its own handle, and a select its own arm.
+/// fn work_until(stop: myaku.Cancel, mut sel: myaku.Select) needs { std.tasks.Tasks, std.sys.Poll } fails { std.tasks.Cancelled } {
+///     let mine = stop.share()
+///     defer myaku.Cancel.release(move mine)
+///     let first = sel.signal()
+///     mine.attach(sel, first)
+///     let again = mine.arm(mut sel)
+///     if sel.wait()? == again { return }
+///     mine.wait()?
+///     let src = mine.source()
+///     let _ = src.is_cancelled()
+///     std.tasks.CancelSource.close(move src)
+/// }
+/// ```
+pub struct Cancel {
+    priv tree: Shared<Mutex<CancelTree>>,
+    /// Set once, never cleared. It sits outside the tree so that [[Cancel.is_cancelled]] takes no lock.
+    priv flag: Shared<Atomic<u32>>,
+    priv id: u32,
+}
+
+/// All tokens that descend from one [[Cancel.new]], under one lock, linked by their place in `nodes`.
+///
+/// Rejected: Tokio's lock per node. It needs a lock order from parent to child and a retry when a
+/// parent changes in between, and nodes that own each other in both directions, which is a leak where
+/// nothing is dropped by itself. The price here is that all tokens of a tree share a lock; it is held
+/// for a few links at a time, except by a cancel, which holds it while it walks the tokens it cancels,
+/// and a release, while it moves the children up. A place is used again, but `nodes` never shrinks: a
+/// tree keeps the room its largest moment took until its last handle is gone.
+///
+/// Rejected too: several trees, each with a lock, for the children of one token. In a release build four tasks that only make and
+/// release children need 0.31 s for two million of one token and 0.27 s of four tokens, so little is lost at the lock;
+/// the extra trees needed 0.39 s.
+priv struct CancelTree {
+    nodes: Vec<CancelNode>,
+    /// The first free place, chained through `next`.
+    free: u32,
+}
+
+priv struct CancelNode {
+    parent: u32,
+    first_child: u32,
+    prev: u32,
+    next: u32,
+    handles: u64,
+    /// `None` in a free place.
+    flag: Option<Shared<Atomic<u32>>>,
+    /// Made the first time someone asks for it: most tokens are only waited on.
+    src: Option<std.tasks.CancelSource>,
+    /// What the tasks in [[Cancel.wait]] park on. Made by the first of them and kept, so a wait makes no allocation.
+    bell: Option<CancelBell>,
+    waiters: CancelSignals,
+}
+
+/// A flag to park on that is set once. Rejected: a select for each wait, which made seven allocations and 0.6 KB.
+priv struct CancelBell { on: Shared<std.sync.WaitFlag> }
+
+priv fn cancel_bell_new() -> CancelBell { CancelBell { on: Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new()) } }
+priv fn cancel_bell_share(b: CancelBell) -> CancelBell { CancelBell { on: b.on.share() } }
+priv fn cancel_bell_ring(b: CancelBell) { Shared.with(b.on) { f => f.notify_all() } }
+priv fn cancel_bell_end(move b: CancelBell) {
+    let CancelBell { on } = b
+    Shared.release_with<std.sync.WaitFlag>(move on) { move f => std.sync.WaitFlag.close(move f) }
+}
+/// Parks until `b` rings. It gives `b` up.
+///
+/// A bell that rang says nothing about whether the scope was cancelled before it, so the scope is looked at once more.
+/// Rejected: finding out which of the two came first. It takes a word that both claim, one for each wait.
+priv fn cancel_bell_wait(move b: CancelBell) fails { std.tasks.Cancelled } {
+    let rung = Shared.with(b.on) { f => f.wait_cancel(.None) }
+    cancel_bell_end(move b)
+    if !rung || std.tasks.scope_cancelled() { fail std.tasks.Cancelled {} }
+}
+/// The bell in `at`, made if there is none.
+priv fn cancel_bell_in(mut at: Option<CancelBell>) -> CancelBell {
+    if at is .Some(b) { return cancel_bell_share(b) }
+    let b = cancel_bell_new()
+    let none = std.mem.replace(mut at, .Some(cancel_bell_share(b)))
+    if move none is .Some(old) { cancel_bell_end(move old) }
+    b
+}
+
+/// A signal to fire. `word` is the flag of a token that was released while an arm still read it: nobody else
+/// can set it any more, so it is set just before the signal.
+priv struct CancelWaiter { sig: std.sync.InboxSignal, word: Option<Shared<Atomic<u32>>> }
+
+/// Signals to fire. The ones whose select is gone are dropped as the list grows, so a token that
+/// lives long does not keep one for every wait it ever saw.
+priv struct CancelSignals { sigs: Vec<CancelWaiter>, sweep_at: u64 }
+
+/// What a cancel or a release takes out of the tree, to be dealt with once the lock is free: firing a
+/// signal starts a task that may want the same lock.
+priv struct CancelTaken {
+    sigs: Vec<CancelSignals>,
+    srcs: Vec<std.tasks.CancelSource>,
+    bells: Vec<CancelBell>,
+    flags: Vec<Shared<Atomic<u32>>>,
+}
+
+/// No node.
+priv const CANCEL_NIL: u32 = 0xFFFF_FFFF
+
+priv fn cancel_signals_new() -> CancelSignals { CancelSignals { sigs: Vec.new_linear<CancelWaiter>(), sweep_at: 8 } }
+
+priv fn cancel_waiter_end(move w: CancelWaiter) {
+    let CancelWaiter { sig, word } = w
+    std.sync.InboxSignal.release(move sig)
+    if move word is .Some(f) { Shared.release_atomic<u32>(move f) }
+}
+
+priv fn cancel_waiter_fire(w: CancelWaiter) {
+    if w.word is .Some(f) { cancel_flag_set(f) }
+    let _ = w.sig.signal()
+}
+
+priv fn cancel_signals_sweep(mut l: CancelSignals) {
+    let i: u64 = 0
+    while i < l.sigs.len() {
+        if !l.sigs[i].sig.is_closed() { i += 1; continue }
+        let gone = l.sigs.swap_remove(i) catch { std.NotFound { .. } => return }
+        cancel_waiter_end(move gone)
+    }
+    let twice = l.sigs.len() * 2
+    l.sweep_at = if twice < 8 { 8 } else { twice }
+}
+
+priv fn cancel_signals_add(mut l: CancelSignals, move w: CancelWaiter) {
+    if l.sigs.len() >= l.sweep_at { cancel_signals_sweep(mut l) }
+    l.sigs.push_linear(move w)
+}
+
+priv fn cancel_signals_drop(move l: CancelSignals) {
+    let CancelSignals { sigs, sweep_at } = l
+    let _ = sweep_at
+    sigs.drain_with { move w => cancel_waiter_end(move w) }
+}
+
+priv fn cancel_taken_new() -> CancelTaken {
+    CancelTaken { sigs: Vec.new_linear<CancelSignals>(), srcs: Vec.new_linear<std.tasks.CancelSource>(), bells: Vec.new_linear<CancelBell>(), flags: Vec.new_linear<Shared<Atomic<u32>>>() }
+}
+
+priv fn cancel_taken_end(move t: CancelTaken, fire: bool) {
+    let CancelTaken { sigs, srcs, bells, flags } = t
+    // Sources first: a task woken by its arm then finds the blocks under the token ending as well.
+    srcs.drain_with { move s => {
+        if fire { s.cancel() }
+        std.tasks.CancelSource.close(move s)
+    } }
+    bells.drain_with { move b => {
+        if fire { cancel_bell_ring(b) }
+        cancel_bell_end(move b)
+    } }
+    sigs.drain_with { move l => {
+        if fire { for w in l.sigs { cancel_waiter_fire(w) } }
+        cancel_signals_drop(move l)
+    } }
+    flags.drain_with { move f => Shared.release_atomic<u32>(move f) }
+}
+
+priv fn cancel_flag_is_set(f: Shared<Atomic<u32>>) -> bool { Shared.with(f) { v => v.load(std.sync.Ordering.Acquire) != 0 } }
+priv fn cancel_flag_set(f: Shared<Atomic<u32>>) { Shared.with(f) { v => v.store(1, std.sync.Ordering.Release) } }
+
+/// Lets other tasks run where a call returns without a wait: a loop over such calls must not keep its core. The shield
+/// keeps it from seeing a cancel, which it would mark as told.
+priv fn cancel_turn() { std.tasks.shielded() { std.tasks.checkpoint() catch { std.tasks.Cancelled { .. } => () } } }
+
+/// Adds a node with one handle. The caller links it.
+priv fn cancel_node_add(mut t: CancelTree, move flag: Shared<Atomic<u32>>) -> u32 {
+    if t.free != CANCEL_NIL {
+        let id = t.free
+        let i = id.to_u64()
+        t.free = t.nodes[i].next
+        t.nodes[i].next = CANCEL_NIL
+        t.nodes[i].handles = 1
+        let none = std.mem.replace(mut t.nodes[i].flag, .Some(move flag))
+        if move none is .Some(old) { Shared.release_atomic<u32>(move old) }
+        return id
+    }
+    t.nodes.push_linear(CancelNode {
+        parent: CANCEL_NIL, first_child: CANCEL_NIL, prev: CANCEL_NIL, next: CANCEL_NIL,
+        handles: 1, flag: .Some(move flag), src: .None, bell: .None, waiters: cancel_signals_new(),
+    })
+    (t.nodes.len() - 1).to_u32()
+}
+
+/// Puts `id`, which has no parent, under `parent`.
+priv fn cancel_link(mut t: CancelTree, parent: u32, id: u32) {
+    let i = id.to_u64()
+    let first = t.nodes[parent.to_u64()].first_child
+    t.nodes[i].parent = parent
+    t.nodes[i].prev = CANCEL_NIL
+    t.nodes[i].next = first
+    if first != CANCEL_NIL { t.nodes[first.to_u64()].prev = id }
+    t.nodes[parent.to_u64()].first_child = id
+}
+
+/// Takes `id` out from under its parent, if it has one. Its own children stay with it.
+priv fn cancel_unlink(mut t: CancelTree, id: u32) {
+    let i = id.to_u64()
+    let parent = t.nodes[i].parent
+    if parent == CANCEL_NIL { return }
+    let prev = t.nodes[i].prev
+    let next = t.nodes[i].next
+    if prev == CANCEL_NIL { t.nodes[parent.to_u64()].first_child = next } else { t.nodes[prev.to_u64()].next = next }
+    if next != CANCEL_NIL { t.nodes[next.to_u64()].prev = prev }
+    t.nodes[i].parent = CANCEL_NIL
+    t.nodes[i].prev = CANCEL_NIL
+    t.nodes[i].next = CANCEL_NIL
+}
+
+/// Moves the signals and the source of `id` to `out`.
+priv fn cancel_take_wakes(mut t: CancelTree, id: u32, mut out: CancelTaken) {
+    let i = id.to_u64()
+    if !t.nodes[i].waiters.sigs.is_empty() {
+        out.sigs.push_linear(std.mem.replace(mut t.nodes[i].waiters, cancel_signals_new()))
+    }
+    let src = std.mem.replace(mut t.nodes[i].src, .None)
+    if move src is .Some(s) { out.srcs.push_linear(move s) }
+    let bell = std.mem.replace(mut t.nodes[i].bell, .None)
+    if move bell is .Some(b) { out.bells.push_linear(move b) }
+}
+
+/// Cancels `id` and everything under it. Each one leaves the tree: nothing can happen to it any more.
+priv fn cancel_subtree(mut t: CancelTree, id: u32, mut out: CancelTaken) {
+    cancel_unlink(mut t, id)
+    // Children before parents, going down to a leaf and cutting it off, so no stack or list of nodes
+    // is needed however deep the tree is. Nobody sees a half-cancelled tree through the lock; a reader
+    // of the flags alone may see a child cancelled a moment before its parent.
+    let at = id
+    loop {
+        let down = t.nodes[at.to_u64()].first_child
+        if down != CANCEL_NIL { at = down; continue }
+        if t.nodes[at.to_u64()].flag is .Some(f) { cancel_flag_set(f) }
+        cancel_take_wakes(mut t, at, mut out)
+        if at == id { break }
+        let up = t.nodes[at.to_u64()].parent
+        cancel_unlink(mut t, at)
+        at = up
+    }
+}
+
+/// Frees `id`, whose last handle is gone. Its children go to its parent, so a cancel from above still
+/// reaches them; so do its waiters, because an arm may outlive the handle that made it.
+priv fn cancel_node_free(mut t: CancelTree, id: u32, mut out: CancelTaken) {
+    let i = id.to_u64()
+    let parent = t.nodes[i].parent
+    cancel_unlink(mut t, id)
+    loop {
+        let child = t.nodes[i].first_child
+        if child == CANCEL_NIL { break }
+        cancel_unlink(mut t, child)
+        if parent != CANCEL_NIL { cancel_link(mut t, parent, child) }
+    }
+    if parent != CANCEL_NIL {
+        while (try t.nodes[i].waiters.sigs.pop_linear()).ok() is .Some(w) {
+            if w.sig.is_closed() { cancel_waiter_end(move w); continue }
+            // The arm reads the flag of `id`, which no cancel reaches once `id` is out of the tree.
+            if w.word is .None && t.nodes[i].flag is .Some(f) {
+                let none = std.mem.replace(mut w.word, .Some(f.share()))
+                if move none is .Some(old) { Shared.release_atomic<u32>(move old) }
+            }
+            cancel_signals_add(mut t.nodes[parent.to_u64()].waiters, move w)
+        }
+    }
+    cancel_take_wakes(mut t, id, mut out)
+    let flag = std.mem.replace(mut t.nodes[i].flag, .None)
+    if move flag is .Some(f) { out.flags.push_linear(move f) }
+    t.nodes[i].next = t.free
+    t.free = id
+}
+
+priv fn cancel_tree_release(move tree: Shared<Mutex<CancelTree>>) {
+    Shared.release_mutex_with<CancelTree>(move tree) { move t => {
+        let CancelTree { nodes, free } = t
+        let _ = free
+        nodes.drain_with { move n => {
+            let CancelNode { parent, first_child, prev, next, handles, flag, src, bell, waiters } = n
+            let _ = (parent, first_child, prev, next, handles)
+            if move flag is .Some(f) { Shared.release_atomic<u32>(move f) }
+            if move src is .Some(s) { std.tasks.CancelSource.close(move s) }
+            if move bell is .Some(b) { cancel_bell_end(move b) }
+            cancel_signals_drop(move waiters)
+        } }
+    } }
+}
+
+/// A new token with no parent.
+pub fn Cancel.new() -> Cancel {
+    let flag = Shared.new_atomic<u32>(0)
+    let t = CancelTree { nodes: Vec.new_linear<CancelNode>(), free: CANCEL_NIL }
+    let id = cancel_node_add(mut t, flag.share())
+    Cancel { tree: Shared.new_mutex<CancelTree>(move t), flag, id }
+}
+/// A token that is cancelled when `c` is. Cancelling the child leaves `c` alone.
+pub fn Cancel.child(c: Cancel) -> Cancel {
+    let flag = Shared.new_atomic<u32>(0)
+    let id = Shared.with_mutex(c.tree) { mut t => {
+        let id = cancel_node_add(mut t, flag.share())
+        // Under the lock, so a cancel either finds the child or is seen here.
+        if c.is_cancelled() { cancel_flag_set(flag) } else { cancel_link(mut t, c.id, id) }
+        id
+    } }
+    Cancel { tree: c.tree.share(), flag, id }
+}
+/// Another handle to the same token.
+pub fn Cancel.share(c: Cancel) -> Cancel {
+    Shared.with_mutex(c.tree) { mut t => { t.nodes[c.id.to_u64()].handles += 1 } }
+    Cancel { tree: c.tree.share(), flag: c.flag.share(), id: c.id }
+}
+/// Gives this handle up. This does not cancel; write `defer c.cancel()` for Tokio's drop guard.
+pub fn Cancel.release(move c: Cancel) {
+    let Cancel { tree, flag, id } = c
+    let out = cancel_taken_new()
+    Shared.with_mutex(tree) { mut t => {
+        t.nodes[id.to_u64()].handles -= 1
+        if t.nodes[id.to_u64()].handles == 0 { cancel_node_free(mut t, id, mut out) }
+    } }
+    cancel_taken_end(move out, false)
+    Shared.release_atomic<u32>(move flag)
+    cancel_tree_release(move tree)
+}
+/// Cancels the token and all its children, and wakes everything that waits on them. Once is enough:
+/// later calls do nothing. Needs no task layer, so code that runs outside of one can cancel too.
+pub fn Cancel.cancel(c: Cancel) {
+    if c.is_cancelled() { return }
+    let out = cancel_taken_new()
+    Shared.with_mutex(c.tree) { mut t => { if !c.is_cancelled() { cancel_subtree(mut t, c.id, mut out) } } }
+    cancel_taken_end(move out, true)
+}
+/// Whether the token or a parent was cancelled.
+pub fn Cancel.is_cancelled(c: Cancel) -> bool { cancel_flag_is_set(c.flag) }
+/// Returns once the token is cancelled. Fails `std.tasks.Cancelled` if the caller's own scope is
+/// cancelled first, and always in a scope that was cancelled before the call, whatever the token's state.
+/// If the token ends the sleep and the scope is cancelled before the waiting task runs again, it fails too.
+pub fn Cancel.wait(c: Cancel) needs { std.sys.Poll } fails { std.tasks.Cancelled } {
+    // The flag first and the scope second, here and below: the other way round, a scope and then the token, both cancelled
+    // between the two looks, would let the wait through.
+    if c.is_cancelled() { return std.tasks.checkpoint()? }
+    // Under the lock: a cancel takes the bells out under it, so it either finds this one or is seen here.
+    let bell = Shared.with_mutex(c.tree) { mut t =>
+        if c.is_cancelled() { Option<CancelBell>.None } else { Option<CancelBell>.Some(cancel_bell_in(mut t.nodes[c.id.to_u64()].bell)) }
+    }
+    match move bell { .Some(b) => cancel_bell_wait(move b)?, .None => std.tasks.checkpoint()? }
+}
+/// The std cancel source this token fires, as a handle of its own. Close it when done. It is fired
+/// only while the token still has a handle. Firing it yourself ends the blocks that run under it and
+/// goes no further: the token, its children and its waiters do not notice. Use [[Cancel.cancel]].
+///
+/// Rejected: `link(tok)`, which would tie this token to a std `CancelToken`. The compiler does not
+/// let a `CancelToken` be stored; a source can be.
+pub fn Cancel.source(c: Cancel) -> std.tasks.CancelSource {
+    let made = std.tasks.CancelSource.new()
+    let kept: Option<std.tasks.CancelSource> = Shared.with_mutex(c.tree) { mut t => {
+        let i = c.id.to_u64()
+        if c.is_cancelled() { made.cancel(); Option<std.tasks.CancelSource>.None } else if t.nodes[i].src is .Some(s) { Option<std.tasks.CancelSource>.Some(s.share()) } else {
+            let none = std.mem.replace(mut t.nodes[i].src, .Some(made.share()))
+            if move none is .Some(old) { std.tasks.CancelSource.close(move old) }
+            Option<std.tasks.CancelSource>.None
+        }
+    } }
+    if move kept is .Some(s) { std.tasks.CancelSource.close(move made); return s }
+    made
+}
+/// How a block under a token ended ([[Cancel.scope_cut]]).
+pub enum Scoped<R> {
+    /// The block returned this, and the token cut no wait inside it.
+    Done(R),
+    /// The token cut a wait inside the block, and the block returned this afterwards.
+    Cut(R),
+    /// The token was cancelled before, so the block did not start.
+    Unstarted,
+}
+
+/// Runs `f` in the calling task so that cancelling the token ends every wait inside it. What `f` returned
+/// counts, unless the token cut a wait inside it. The answer is `None` if it cut one, and if the token is cancelled at the
+/// start: then `f` does not run. No task is started. A source from [[Cancel.source]] that was fired by hand counts
+/// as a cancel here.
+///
+/// So an item that `f` received is not lost: it is in the answer, also if the token was cancelled meanwhile. What `f` took
+/// before a later wait of it was cut is not, so receive once per call, or put what you take into a buffer of the
+/// caller. `std.tasks.scope_cancelled()` inside `f` counts as such a wait once it has answered `true`.
+///
+/// A wait that is cut fails with `std.tasks.Cancelled` inside `f`. **Handle that inside `f`:** a failure that `f` lets out
+/// leaves this call as it is, whatever it is. Blood does not let a function catch the failure of a block it was handed, so
+/// this call cannot turn a `Cancelled` of the token into `None`. If one got out, `std.tasks.scope_cancelled()`
+/// tells whose it was: `true` for the caller's own scope, `false` for the token. [[Cancel.scope_cut]] tells it
+/// without that question, and keeps a failure of the block's own.
+///
+/// Cancelling the scope around the call ends the waits in `f` too. The token cut nothing then, so what `f`
+/// returned counts.
+///
+/// ```blood
+/// fn guarded(c: myaku.Cancel) -> bool needs { std.tasks.Tasks } {
+///     let r = c.scope() { try std.tasks.sleep(std.time.seconds(60)) }
+///     r is .None
+/// }
+/// ```
+//
+// These three work on tasks but do not say `needs { std.tasks.Tasks }`: Blood takes a block handed to a function that
+// needs `Tasks` for one that may run in another task, and refuses a failure that would leave it.
+pub fn Cancel.scope<R>(c: Cancel, f: || -> R from { f } fails E) -> Option<R> fails E {
+    match move c.scope_cut<R>(f)? { .Done(r) => .Some(r), _ => .None }
+}
+/// [[Cancel.scope]] for a caller that wants to know what happened: what `f` returned in any case, and whether the token cut
+/// a wait inside it. With the failures handled inside the block, a cancel by the token is told apart from
+/// one of the caller's own scope, and from a failure of the block's own:
+///
+/// ```blood
+/// /// The next item, or a number that says why there is none.
+/// fn next_or_why(c: myaku.Cancel, rx: std.sync.Receiver<u64>) -> u64 needs { std.sys.Poll } {
+///     let end = c.scope_cut() {
+///         // The two of this block's own: the queue has ended, and the caller's own scope was cancelled.
+///         myaku.queue.recv<u64>(rx) catch { myaku.Closed { .. } => 1001, std.tasks.Cancelled { .. } => 1002 }
+///     }
+///     match end { .Done(v) => v, .Cut(_) => 1003, .Unstarted => 1003 }
+/// }
+/// ```
+pub fn Cancel.scope_cut<R>(c: Cancel, f: || -> R from { f } fails E) -> Scoped<R> fails E {
+    if c.is_cancelled() { cancel_turn(); return .Unstarted }
+    let src = c.source()
+    defer std.tasks.CancelSource.close(move src)
+    if src.is_cancelled() { cancel_turn(); return .Unstarted }
+    let (r, cut) = std.tasks.with_cancel_cut<R>(src, f)?
+    if cut { .Cut(r) } else { .Done(r) }
+}
+/// [[Cancel.scope]], except that the token wins: `None` whenever it is cancelled by the time `f` has ended, even if `f`
+/// returned a value. **That value is lost**, so do not receive in `f`. For an answer that nobody wants after a cancel.
+///
+/// ```blood
+/// /// Never `true` once `leader` was cancelled.
+/// fn still_leading(leader: myaku.Cancel) -> bool { (leader.scope_strict() { true }) == .Some(true) }
+/// ```
+pub fn Cancel.scope_strict<R>(c: Cancel, f: || -> R from { f } fails E) -> Option<R> fails E {
+    if c.is_cancelled() { cancel_turn(); return .None }
+    let src = c.source()
+    defer std.tasks.CancelSource.close(move src)
+    if src.is_cancelled() { cancel_turn(); return .None }
+    let r = std.tasks.with_cancel<R>(src, f)?
+    // A cancel sets the token first and fires the source a moment later. Whoever sees the token cancelled
+    // must not get a value.
+    if c.is_cancelled() { .None } else { r }
+}
+
+/// Binds the token to a signal arm made earlier, so the arm keeps the priority it was made with. From the
+/// cancel on, the arm is ready on every wait. It is so also if the handle was released in between and a parent is
+/// cancelled. Bind an arm once: every call adds a binding.
+pub fn Cancel.attach(c: Cancel, sel: Select, a: Arm) {
+    sel.add_state(a, c.flag)
+    cancel_bind(c, sel, a)
+}
+/// Makes an arm that is ready on every wait once the token is cancelled, and binds it.
+pub fn Cancel.arm(c: Cancel, mut sel: Select) -> Arm {
+    let a = sel.state(c.flag)
+    cancel_bind(c, sel, a)
+    a
+}
+/// Has a cancel wake the select. That the arm is ready it reads from the flag.
+@inline(never)
+priv fn cancel_bind(c: Cancel, sel: Select, a: Arm) {
+    let .Some(sig) = sel.wake_of(a) else { return }
+    Shared.with_mutex(c.tree) { mut t => {
+        // Cancelled already: the select reads the flag before it sleeps.
+        if !c.is_cancelled() { cancel_signals_add(mut t.nodes[c.id.to_u64()].waiters, CancelWaiter { sig: sig.share(), word: .None }) }
+    } }
+    std.sync.InboxSignal.release(move sig)
+}
+
+/// A flag that opens and shuts. Tasks pass while it is open and wait while it is shut.
+///
+/// ```blood
+/// fn pause_point(g: myaku.Gate) needs { std.sys.Poll } fails { std.tasks.Cancelled } { g.pass()? }
+/// fn toggle(mut sel: myaku.Select) -> bool {
+///     let g = myaku.Gate.new(false)
+///     let ui = g.share()
+///     let first = sel.signal()
+///     g.attach(sel, first)
+///     let second = g.arm(mut sel)
+///     ui.open()
+///     let was = g.is_open() && first != second
+///     ui.shut()
+///     ui.release()
+///     g.release()
+///     was
+/// }
+/// ```
+pub struct Gate { priv st: Shared<GateState> }
+
+/// The flag is read without the lock and changed only under it, so passing an open gate takes no lock.
+/// It is a `Shared` of its own because the arms of a select read it.
+/// `bell` is what the tasks in [[Gate.pass]] park on: one for all that wait for the same opening, which takes it out. So a
+/// task let through passes even if the gate shuts again before it runs. Its lock is taken inside that of `waiters`.
+priv struct GateState { open: Shared<Atomic<u32>>, waiters: Mutex<CancelSignals>, bell: Mutex<Option<CancelBell>> }
+
+priv fn gate_is_open(s: GateState) -> bool { cancel_flag_is_set(s.open) }
+
+// The lock is taken in functions of their own: a closure inside a closure is refused.
+priv fn gate_open(s: GateState) {
+    let bell = s.waiters.with { mut l => gate_open_in(s, mut l) }
+    // After the lock, so that the tasks it wakes do not run into it.
+    if move bell is .Some(b) { cancel_bell_ring(b); cancel_bell_end(move b) }
+}
+
+/// Opens the gate, fires the arms, and answers the bell to ring.
+priv fn gate_open_in(s: GateState, mut l: CancelSignals) -> Option<CancelBell> {
+    if gate_is_open(s) { return .None }
+    let bell = gate_bell_out(s)
+    // Under the lock: an arm stays bound for the next opening, so the list cannot be taken
+    // out. Rejected: taking it out and putting it back, which hides the arms from an opening
+    // in between.
+    for w in l.sigs { cancel_waiter_fire(w) }
+    cancel_signals_sweep(mut l)
+    bell
+}
+
+/// Sets the flag and takes the bell out under one lock, so that a task either sees the gate open or leaves a bell here.
+priv fn gate_bell_out(s: GateState) -> Option<CancelBell> {
+    s.bell.with { mut b => { cancel_flag_set(s.open); std.mem.replace(mut b, .None) } }
+}
+
+/// The bell of the next opening, or `None` if the gate is open.
+priv fn gate_bell(s: GateState) -> Option<CancelBell> {
+    s.bell.with { mut b => if gate_is_open(s) { Option<CancelBell>.None } else { Option<CancelBell>.Some(cancel_bell_in(mut b)) } }
+}
+
+priv fn gate_shut(s: GateState) {
+    s.waiters.with { mut l => {
+        let _ = l.sweep_at
+        Shared.with(s.open) { v => v.store(0, std.sync.Ordering.Release) }
+    } }
+}
+
+/// Fires `sig` at the next opening and all later ones, and now if the gate is open.
+priv fn gate_bind(s: GateState, sig: std.sync.InboxSignal) {
+    s.waiters.with { mut l => {
+        cancel_signals_add(mut l, CancelWaiter { sig: sig.share(), word: .None })
+        if gate_is_open(s) { let _ = sig.signal() }
+    } }
+}
+
+/// A new gate, open or shut.
+pub fn Gate.new(open: bool) -> Gate {
+    Gate { st: Shared.new<GateState>(GateState { open: Shared.new_atomic<u32>(if open { 1 } else { 0 }), waiters: Mutex.new<CancelSignals>(cancel_signals_new()), bell: Mutex.new<Option<CancelBell>>(.None) }) }
+}
+/// Another handle to the same gate.
+pub fn Gate.share(g: Gate) -> Gate { Gate { st: g.st.share() } }
+/// Gives this handle up. Every handle must end here.
+pub fn Gate.release(move g: Gate) {
+    let Gate { st } = g
+    Shared.release_with<GateState>(move st) { move s => {
+        let GateState { open, waiters, bell } = s
+        Shared.release_atomic<u32>(move open)
+        cancel_signals_drop(Mutex.into_inner<CancelSignals>(move waiters))
+        let left = Mutex.into_inner<Option<CancelBell>>(move bell)
+        if move left is .Some(b) { cancel_bell_end(move b) }
+    } }
+}
+/// Opens the gate and lets every waiting task pass.
+pub fn Gate.open(g: Gate) { Shared.with(g.st) { s => gate_open(s) } }
+/// Shuts the gate for tasks that arrive from now on.
+pub fn Gate.shut(g: Gate) { Shared.with(g.st) { s => gate_shut(s) } }
+/// Whether the gate is open now.
+pub fn Gate.is_open(g: Gate) -> bool { Shared.with(g.st) { s => gate_is_open(s) } }
+/// Returns once the gate is open. A task let through by [[Gate.open]] passes even if the gate shuts
+/// again before it runs. In a scope that is cancelled already it fails, also at an open gate, and it fails if the
+/// scope is cancelled before the task let through runs again.
+pub fn Gate.pass(g: Gate) needs { std.sys.Poll } fails { std.tasks.Cancelled } {
+    if g.is_open() { return std.tasks.checkpoint()? }
+    // The bell alone decides: looking at the flag again would keep a task waiting that a short opening had let through.
+    let bell = Shared.with(g.st) { s => gate_bell(s) }
+    match move bell { .Some(b) => cancel_bell_wait(move b)?, .None => std.tasks.checkpoint()? }
+}
+priv fn gate_wake(g: Gate, sel: Select, a: Arm) {
+    let .Some(sig) = sel.wake_of(a) else { return }
+    Shared.with(g.st) { s => gate_bind(s, sig) }
+    std.sync.InboxSignal.release(move sig)
+}
+/// Binds the gate to a signal arm made earlier, so the arm keeps the priority it was made with. The arm is ready
+/// on every wait while the gate is open. Unlike an arm of [[Gate.arm]] it also remembers an opening: it may win one more
+/// wait after the gate has shut, so ask [[Gate.is_open]] where that matters. Bind an arm once: every call adds
+/// a binding.
+pub fn Gate.attach(g: Gate, sel: Select, a: Arm) {
+    Shared.with(g.st) { s => sel.add_state(a, s.open) }
+    gate_wake(g, sel, a)
+}
+/// Makes an arm that is ready on every wait while the gate is open, and binds it. An opening that is over before the
+/// select looks is not seen; [[Gate.pass]] sees each.
+pub fn Gate.arm(g: Gate, mut sel: Select) -> Arm {
+    let a = Shared.with(g.st) { s => sel.state(s.open) }
+    gate_wake(g, sel, a)
+    a
+}

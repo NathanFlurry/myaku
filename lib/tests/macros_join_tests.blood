@@ -1,0 +1,189 @@
+/// Translated from tests/macros_join.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 14 tests: 11 translated, 3 dropped. `join!` is the language's `all { }`: every branch is a task of
+/// its own and the value is a tuple. It takes two branches or more; one branch or none is written with
+/// `fork` or with `std.tasks.for_n_bounded`, whose count is a value. There is one form, so where the
+/// source repeats a test with `biased;` this file tests once. A oneshot is a queue with one slot.
+///
+/// Dropped:
+/// - join_size, join_size_biased: they measure the future the macro builds. There are no future values
+///   here.
+/// - a_different_future_is_polled_first_every_time_poll_fn_is_polled: `join!` polls its branches itself
+///   and rotates which goes first. `all` polls nothing; the task layer runs the branches.
+namespace myaku_tokio_tests
+
+// macros_join.rs: sync_one_lit_expr_comma
+test "macros_join: sync_one_lit_expr_comma" {
+    provide { std.tasks.PoolTasks } {
+        let foo = scope {
+            let one = fork { 1u64 }
+            one.join_ok()
+        }
+        assert foo == 1
+    }
+}
+
+// macros_join.rs: sync_one_lit_expr_no_comma
+test "macros_join: sync_one_lit_expr_no_comma" {
+    provide { std.tasks.PoolTasks } {
+        let foo = std.tasks.for_n_bounded<u64>(1, 1) { i => i + 1 }
+        assert foo == [1]
+    }
+}
+
+// macros_join.rs: sync_two_lit_expr_comma
+test "macros_join: sync_two_lit_expr_comma" {
+    provide { std.tasks.PoolTasks } {
+        let foo = all { 1u64, 2u64, }
+        assert foo == (1, 2)
+    }
+}
+
+// macros_join.rs: sync_two_lit_expr_no_comma
+test "macros_join: sync_two_lit_expr_no_comma" {
+    provide { std.tasks.PoolTasks } {
+        let foo = all { 1u64, 2u64 }
+        assert foo == (1, 2)
+    }
+}
+
+/// The value of a queue with one slot, or `none` if it was closed first.
+priv fn join_recv<T: std.Portable>(q: std.sync.Channel<T>, move none: T) -> T {
+    q.recv() catch { std.sync.ChannelClosed { .. } => none }
+}
+
+// macros_join.rs: two_await
+test "macros_join: two_await" {
+    provide { std.tasks.PoolTasks } {
+        let rx1 = std.sync.Channel.new<str>(1)
+        let rx2 = std.sync.Channel.new<u32>(1)
+        let done = Atomic.new<bool>(false)
+        scope {
+            let join = fork {
+                let both = all { join_recv<str>(rx1, ""), join_recv<u32>(rx2, 0) }
+                done.store(true, std.sync.Ordering.SeqCst)
+                both
+            }
+            select_settle()
+            assert !done.load(std.sync.Ordering.SeqCst)
+            assert rx2.try_send(123) is .Ok(_)
+            select_settle()
+            assert !done.load(std.sync.Ordering.SeqCst)
+            assert rx1.try_send("hello") is .Ok(_)
+            let (a, b) = join.join_ok()
+            assert a == "hello" && b == 123
+        }
+        std.sync.Channel.release(move rx1)
+        std.sync.Channel.release(move rx2)
+    }
+}
+
+/// Takes and gives back a permit 640 times. Tokio's budget is 128 operations, so this is five of them.
+priv fn join_non_cooperative(permits: std.sync.Semaphore) -> u64 {
+    let exceeded_budget: u64 = 0
+    for _ in 0..5 {
+        for _ in 0..128 { permits.with_permit(1) { () } }
+        exceeded_budget += 1
+    }
+    exceeded_budget
+}
+priv fn join_poor_little(permits: std.sync.Semaphore) -> u64 {
+    let times_i_got_to_run: u64 = 0
+    for _ in 0..5 { permits.with_permit(1) { () }; times_i_got_to_run += 1 }
+    times_i_got_to_run
+}
+
+// macros_join.rs: join_does_not_allow_tasks_to_starve
+test "macros_join: join_does_not_allow_tasks_to_starve" {
+    provide { std.tasks.PoolTasks } {
+        let permits = std.sync.Semaphore.new(1)
+        let (non_cooperative, little) = all { join_non_cooperative(permits), join_poor_little(permits) }
+        assert non_cooperative == 5
+        assert little == 5
+        assert permits.available_permits() == 1
+    }
+}
+
+/// Four rounds: write down `x`, then wait until every branch has.
+priv fn join_rounds(x: u64, order: std.sync.Channel<u64>, round: std.sync.Barrier) {
+    for _ in 0..4 {
+        let _ = order.send(x)
+        let _ = round.wait()
+    }
+}
+
+// macros_join.rs: futures_are_polled_in_order_in_biased_mode. No order holds inside a round, since the
+// branches are tasks. What must hold is that all three advance together: a branch that ran to its end
+// first would wait at the barrier for good.
+test "macros_join: futures_are_polled_in_order_in_biased_mode" {
+    provide { std.tasks.PoolTasks } {
+        let order = std.sync.Channel.new<u64>(0)
+        let round = std.sync.Barrier.new(3)
+        let _ = all { join_rounds(1, order, round), join_rounds(2, order, round), join_rounds(3, order, round) }
+        let seen = std.sync.Channel.into_vec(move order)
+        assert seen.len() == 12
+        for r in 0..4 {
+            let three = seen.slice(r * 3, r * 3 + 3)
+            three.sort()
+            assert three == [1, 2, 3]
+        }
+    }
+}
+
+@derive(std.Eq, Copy) priv struct JoinNotAWait { tag: u64 }
+
+// macros_join.rs: empty_join
+test "macros_join: empty_join" {
+    provide { std.tasks.PoolTasks } {
+        let none = std.tasks.for_n_bounded<u64>(0, 1) { i => i }
+        assert none.is_empty()
+    }
+}
+
+// macros_join.rs: join_into_future. `IntoFuture` lets a type of its own be a branch. Any expression can be
+// one here, also one that never waits.
+test "macros_join: join_into_future" {
+    provide { std.tasks.PoolTasks } {
+        let (thing, two) = all { JoinNotAWait { tag: 1 }, 2u64 }
+        assert thing == JoinNotAWait { tag: 1 } && two == 2
+    }
+}
+
+// macros_join.rs: caller_names_const_count
+test "macros_join: caller_names_const_count" {
+    provide { std.tasks.PoolTasks } {
+        let count: u32 = 2
+        let q = std.sync.Channel.new<u32>(1)
+        let _ = all { q.try_send(count) is .Ok(_), true }
+        assert q.try_recv() is .Ok(got) && got == 2
+        std.sync.Channel.release(move q)
+    }
+}
+
+/// Never ends by itself.
+priv fn join_pending() needs { std.tasks.Tasks } { let _ = try std.tasks.sleep(std.time.seconds(3600)) }
+
+/// Which end came first: `true` for the deadline.
+priv fn join_cut_off(first: bool, second: bool) -> bool needs { std.tasks.Tasks } {
+    let r = try {
+        with_timeout(std.time.millis(20)) {
+            let _ = all { { if first { join_pending() } }, { if second { join_pending() } } }
+            // A cancelled branch ends early, so the body can get here before the deadline is reported.
+            std.tasks.scope_cancelled()
+        }
+    }
+    match r { .Ok(cancelled) => cancelled, .Err(_) => true }
+}
+
+// macros_join.rs: uninhabited_output_type. A branch that never ends keeps the join waiting, wherever it
+// stands, until the scope is cancelled.
+test "macros_join: uninhabited_output_type" {
+    provide { std.tasks.PoolTasks } {
+        let t0 = std.sync.wait_clock_ns()
+        assert join_cut_off(true, false)
+        assert join_cut_off(false, true)
+        assert join_cut_off(true, true)
+        assert std.sync.wait_clock_ns() - t0 >= 57_000_000
+        assert !join_cut_off(false, false)
+    }
+}

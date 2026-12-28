@@ -341,12 +341,13 @@ priv enum DefTwoLaw { First, Second }
 priv enum DefOneLaw { Tick }
 
 @derive(Copy)
-priv struct DefMinimalTemp {}
+priv struct DefMinimalTemp { priv vouches: bool = false }
 
 impl verify.Model<u8, u8> for DefMinimalTemp {
     fn init(_m: Self, mut out: Vec<u8>) { out.push(0u8) }
     fn actions(_m: Self, s: u8, mut out: Vec<u8>) { if s == 0u8 { out.push(1u8) } }
     fn step(_m: Self, s: u8, a: u8) -> Option<u8> { if s == 0u8 && a == 1u8 { .Some(1u8) } else { .None } }
+    fn outside(m: Self, _a: u8) -> bool { !m.vouches }
 }
 
 impl verify.Named<u8> for DefMinimalTemp {
@@ -434,7 +435,13 @@ test "default trait method bodies cover Model, Temporal, and Statechart and fail
     assert mt.try_liveness(mt_space, .{}) is .Unknown { reason: .EmptyProperties, .. }
     let mt_props: Vec<verify.Property<u8>> = [verify.Property.Eventually { pred: 0u8 }]
     let mt_fair: Vec<verify.Fairness<DefOneLaw>> = []
-    assert mt.try_liveness_of(mt_space, mt_props, mt_fair, .{}) is .Proved { .. }
+    // An action no law promises may never come, until the model vouches for it.
+    assert mt.try_liveness_of(mt_space, mt_props, mt_fair, .{}) is .Violated { .. }
+    let vouched = verify.spec<DefMinimalTemp, u8, u8>(DefMinimalTemp { vouches: true })
+    assert vouched.try_liveness_of(vouched.try_explore(.{ deadlock: false }).space, mt_props, mt_fair, .{}) is .Proved { .. }
+
+    // `Model.outside` left out answers that every action comes from outside.
+    assert verify.Model.outside(DefSingleLawTemp {}, 1u8)
 
     // Single-law Temporal inherits `law_bit == 0u8` and proves liveness under fairness.
     let st = verify.spec<DefSingleLawTemp, u8, u8>(DefSingleLawTemp {})

@@ -1,0 +1,7 @@
+/// Translated from tests/signal_no_rt.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 1 test: 0 translated, 1 dropped.
+///
+/// Dropped:
+/// - no_runtime_panics_creating_signals: a watcher needs no runtime around it. It opens in `main` as well as in a task.
+namespace myaku_tokio_tests

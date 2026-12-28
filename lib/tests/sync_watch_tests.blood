@@ -1,0 +1,372 @@
+/// Translated from tests/sync_watch.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 23 tests: 17 translated, 6 that poll a future by hand and are left to
+/// polled_watch_tests.blood. `borrow` is `get`, `borrow_and_update` is `take`, and what the source drops
+/// is closed.
+///
+/// Differs from Tokio on purpose: `Receiver.has_changed` still answers `true` for an unseen value once the
+/// senders are closed, and fails `Closed` only after it was seen. So
+/// `has_changed_errors_on_closed_channel_with_unseen_value` is translated with that expectation.
+///
+/// Differs from Tokio: an edit that traps breaks the watch. The value may be half changed, so whoever reads or
+/// changes it later traps too, as with a [[myaku.Lock]], and nobody is told of a new value. There the watch goes on
+/// with what the edit left behind. See send_modify_panic.
+///
+/// Left to polled_watch_tests.blood: single_rx_recv, multi_rx, rx_observes_final_value, poll_close,
+/// multiple_sender, receiver_is_notified_when_last_sender_is_dropped.
+namespace myaku_tokio_tests
+
+/// What a receiver says when it is asked without waiting.
+@derive(Copy, Eq) priv enum SyncWatchNow { Changed, Same, Closed }
+priv fn sync_watch_now(rx: myaku.watch.Receiver<str>) -> SyncWatchNow {
+    let news = rx.has_changed() catch { myaku.Closed { .. } => return SyncWatchNow.Closed }
+    if news { SyncWatchNow.Changed } else { SyncWatchNow.Same }
+}
+/// How a wait ended.
+@derive(Copy, Eq) priv enum SyncWatchEnd { Ok, Closed, Cancelled }
+priv fn sync_watch_changed<T: ?Discard + std.Portable>(mut rx: myaku.watch.Receiver<T>) -> SyncWatchEnd needs { std.sys.Poll } {
+    rx.changed() catch { myaku.Closed { .. } => return SyncWatchEnd.Closed, std.tasks.Cancelled { .. } => return SyncWatchEnd.Cancelled }
+    SyncWatchEnd.Ok
+}
+priv fn sync_watch_wait_for_one(mut rx: myaku.watch.Receiver<u64>) -> SyncWatchEnd needs { std.sys.Poll } {
+    let v = rx.wait_for { v => v == 1 } catch { myaku.Closed { .. } => return SyncWatchEnd.Closed, std.tasks.Cancelled { .. } => return SyncWatchEnd.Cancelled }
+    assert v == 1
+    SyncWatchEnd.Ok
+}
+/// Whether `changed()` would wait. An arm on a select is a future that was polled once: it fires at once
+/// if there is something to see.
+priv fn sync_watch_would_wait(rx: myaku.watch.Receiver<str>) -> bool needs { std.sys.Poll } {
+    let sel = myaku.Select.new()
+    let _ = rx.arm(mut sel)
+    let hit = try sel.wait_until(.Some(0))
+    sel.close()
+    hit is .Ok(.None)
+}
+
+// The five `is_cooperative` tests: a loop over a wait that never has to wait must still let another task
+// run. The source races the loop against one `yield_now`. Here the other task is one that ends the loop,
+// so a wait that never gives its core away runs into the time limit of the test command.
+priv fn sync_watch_goes_on(stop: Atomic<bool>) -> bool { !stop.load(std.sync.Ordering.SeqCst) }
+
+// sync_watch.rs: borrow_and_update
+test "sync_watch: borrow_and_update" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = myaku.watch.new<str>("one")
+        assert sync_watch_now(rx) == SyncWatchNow.Same
+
+        assert (try tx.send("two")) is .Ok(_)
+        assert sync_watch_now(rx) == SyncWatchNow.Changed
+        assert sync_watch_changed<str>(mut rx) == SyncWatchEnd.Ok
+        assert sync_watch_would_wait(rx)
+        assert sync_watch_now(rx) == SyncWatchNow.Same
+
+        assert (try tx.send("three")) is .Ok(_)
+        assert sync_watch_now(rx) == SyncWatchNow.Changed
+        assert rx.take() == "three"
+        assert sync_watch_would_wait(rx)
+        assert sync_watch_now(rx) == SyncWatchNow.Same
+
+        tx.close()
+        assert rx.take() == "three"
+        assert sync_watch_changed<str>(mut rx) == SyncWatchEnd.Closed
+        assert sync_watch_now(rx) == SyncWatchNow.Closed
+        rx.close()
+    }
+}
+
+// sync_watch.rs: rx_version_underflow
+test "sync_watch: rx_version_underflow" {
+    let (tx, rx) = myaku.watch.new<str>("one")
+    rx.mark_changed()
+    rx.mark_changed()
+    assert sync_watch_now(rx) == SyncWatchNow.Changed
+    tx.close()
+    rx.close()
+}
+
+// sync_watch.rs: rx_mark_changed
+test "sync_watch: rx_mark_changed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = myaku.watch.new<str>("one")
+        let rx2 = rx.share()
+        let rx3 = rx.share()
+        let rx4 = rx.share()
+
+        rx.mark_changed()
+        assert sync_watch_now(rx) == SyncWatchNow.Changed
+        assert sync_watch_changed<str>(mut rx) == SyncWatchEnd.Ok
+
+        assert sync_watch_now(rx2) == SyncWatchNow.Same
+        assert sync_watch_would_wait(rx2)
+
+        rx3.mark_changed()
+        assert rx3.get() == "one"
+        assert sync_watch_now(rx3) == SyncWatchNow.Changed
+        assert !sync_watch_would_wait(rx3)
+        assert rx3.take() == "one"
+        assert sync_watch_now(rx3) == SyncWatchNow.Same
+        assert sync_watch_would_wait(rx3)
+
+        assert (try tx.send("two")) is .Ok(_)
+        assert sync_watch_now(rx4) == SyncWatchNow.Changed
+        assert rx4.take() == "two"
+        rx4.mark_changed()
+        assert sync_watch_now(rx4) == SyncWatchNow.Changed
+        assert rx4.take() == "two"
+
+        assert rx.get() == "two"
+        tx.close()
+        rx.close()
+        rx2.close()
+        rx3.close()
+        rx4.close()
+    }
+}
+
+// sync_watch.rs: rx_mark_unchanged
+test "sync_watch: rx_mark_unchanged" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = myaku.watch.new<str>("one")
+        let rx2 = rx.share()
+
+        assert sync_watch_now(rx) == SyncWatchNow.Same
+        rx.mark_changed()
+        assert sync_watch_now(rx) == SyncWatchNow.Changed
+        rx.mark_unchanged()
+        assert sync_watch_now(rx) == SyncWatchNow.Same
+        assert sync_watch_would_wait(rx)
+
+        assert sync_watch_now(rx2) == SyncWatchNow.Same
+        assert (try tx.send("two")) is .Ok(_)
+        assert sync_watch_now(rx2) == SyncWatchNow.Changed
+        rx2.mark_unchanged()
+        assert sync_watch_now(rx2) == SyncWatchNow.Same
+        assert rx2.take() == "two"
+
+        assert rx.get() == "two"
+        tx.close()
+        rx.close()
+        rx2.close()
+    }
+}
+
+// sync_watch.rs: reopened_after_subscribe. A sender without receivers is a closed one.
+test "sync_watch: reopened_after_subscribe" {
+    let (tx, first) = myaku.watch.new<str>("one")
+    assert tx.receivers() == 1
+    first.close()
+    assert tx.receivers() == 0
+    assert (try tx.send("lost")) is .Err(_)
+
+    let second = tx.subscribe()
+    assert tx.receivers() == 1
+    assert (try tx.send("two")) is .Ok(_)
+    second.close()
+    assert tx.receivers() == 0
+    assert (try tx.send("lost")) is .Err(_)
+    tx.close()
+}
+
+// sync_watch.rs: receiver_changed_is_cooperative
+test "sync_watch: receiver_changed_is_cooperative" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = myaku.watch.new<u64>(0)
+        tx.close()
+        let stop = Atomic.new<bool>(false)
+        scope {
+            let t = fork { stop.store(true, std.sync.Ordering.SeqCst) }
+            while sync_watch_goes_on(stop) { assert sync_watch_changed<u64>(mut rx) == SyncWatchEnd.Closed }
+            t.join_ok()
+        }
+        let _ = Atomic.into_inner<bool>(move stop)
+        rx.close()
+    }
+}
+
+// sync_watch.rs: receiver_changed_is_cooperative_ok
+test "sync_watch: receiver_changed_is_cooperative_ok" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = myaku.watch.new<u64>(0)
+        let stop = Atomic.new<bool>(false)
+        scope {
+            let t = fork { stop.store(true, std.sync.Ordering.SeqCst) }
+            while sync_watch_goes_on(stop) {
+                assert (try tx.send(0)) is .Ok(_)
+                assert sync_watch_changed<u64>(mut rx) == SyncWatchEnd.Ok
+            }
+            t.join_ok()
+        }
+        let _ = Atomic.into_inner<bool>(move stop)
+        tx.close()
+        rx.close()
+    }
+}
+
+// sync_watch.rs: receiver_wait_for_is_cooperative
+test "sync_watch: receiver_wait_for_is_cooperative" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = myaku.watch.new<u64>(0)
+        tx.close()
+        let stop = Atomic.new<bool>(false)
+        scope {
+            let t = fork { stop.store(true, std.sync.Ordering.SeqCst) }
+            while sync_watch_goes_on(stop) { assert sync_watch_wait_for_one(mut rx) == SyncWatchEnd.Closed }
+            t.join_ok()
+        }
+        let _ = Atomic.into_inner<bool>(move stop)
+        rx.close()
+    }
+}
+
+// sync_watch.rs: receiver_wait_for_is_cooperative_ok
+test "sync_watch: receiver_wait_for_is_cooperative_ok" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = myaku.watch.new<u64>(0)
+        let stop = Atomic.new<bool>(false)
+        scope {
+            let t = fork { stop.store(true, std.sync.Ordering.SeqCst) }
+            while sync_watch_goes_on(stop) {
+                assert (try tx.send(1)) is .Ok(_)
+                assert sync_watch_wait_for_one(mut rx) == SyncWatchEnd.Ok
+            }
+            t.join_ok()
+        }
+        let _ = Atomic.into_inner<bool>(move stop)
+        tx.close()
+        rx.close()
+    }
+}
+
+// sync_watch.rs: sender_closed_is_cooperative
+test "sync_watch: sender_closed_is_cooperative" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = myaku.watch.new<u64>(0)
+        rx.close()
+        let stop = Atomic.new<bool>(false)
+        scope {
+            let t = fork { stop.store(true, std.sync.Ordering.SeqCst) }
+            while sync_watch_goes_on(stop) { assert (try tx.wait_closed()) is .Ok(_) }
+            t.join_ok()
+        }
+        let _ = Atomic.into_inner<bool>(move stop)
+        tx.close()
+    }
+}
+
+// sync_watch.rs: changed_succeeds_on_closed_channel_with_unseen_value
+test "sync_watch: changed_succeeds_on_closed_channel_with_unseen_value" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = myaku.watch.new<str>("A")
+        assert (try tx.send("B")) is .Ok(_)
+        tx.close()
+        assert sync_watch_changed<str>(mut rx) == SyncWatchEnd.Ok
+        rx.close()
+    }
+}
+
+// sync_watch.rs: changed_errors_on_closed_channel_with_seen_value
+test "sync_watch: changed_errors_on_closed_channel_with_seen_value" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = myaku.watch.new<str>("A")
+        tx.close()
+        assert sync_watch_changed<str>(mut rx) == SyncWatchEnd.Closed
+        rx.close()
+    }
+}
+
+// sync_watch.rs: has_changed_errors_on_closed_channel_with_unseen_value. Tokio fails here; see the top of
+// this file. The failure comes once the value was seen.
+test "sync_watch: has_changed_errors_on_closed_channel_with_unseen_value" {
+    let (tx, rx) = myaku.watch.new<str>("A")
+    assert (try tx.send("B")) is .Ok(_)
+    tx.close()
+    assert sync_watch_now(rx) == SyncWatchNow.Changed
+    assert rx.take() == "B"
+    assert sync_watch_now(rx) == SyncWatchNow.Closed
+    rx.close()
+}
+
+// sync_watch.rs: has_changed_errors_on_closed_channel_with_seen_value
+test "sync_watch: has_changed_errors_on_closed_channel_with_seen_value" {
+    let (tx, rx) = myaku.watch.new<str>("A")
+    tx.close()
+    assert sync_watch_now(rx) == SyncWatchNow.Closed
+    rx.close()
+}
+
+// sync_watch.rs: receiver_is_closed_after_all_senders_are_dropped. A receiver has no `is_closed`. With the
+// value seen, `has_changed` says the same.
+test "sync_watch: receiver_is_closed_after_all_senders_are_dropped" {
+    let (tx, rx) = myaku.watch.new<str>("A")
+    let tx2 = tx.share()
+    assert sync_watch_now(rx) == SyncWatchNow.Same
+    tx.close()
+    assert sync_watch_now(rx) == SyncWatchNow.Same
+    tx2.close()
+    assert sync_watch_now(rx) == SyncWatchNow.Closed
+    rx.close()
+}
+
+// sync_watch.rs: wait_for_errors_on_closed_channel_true_predicate. The name says "errors"; the source, and
+// this test, ask for the opposite.
+test "sync_watch: wait_for_errors_on_closed_channel_true_predicate" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = myaku.watch.new<str>("A")
+        assert (try tx.send("B")) is .Ok(_)
+        tx.close()
+        let seen: Option<str> = try rx.wait_for { _ => true }
+        assert seen is .Some(v) && v == "B"
+        rx.close()
+    }
+}
+
+/// Uses the watch from four tasks, one after the other: an edit that traps with its change made, a read, a read that
+/// counts as seen, and another edit. How many of them trapped.
+priv fn sync_watch_traps(tx: myaku.watch.Sender<str>, rx: myaku.watch.Receiver<str>) -> u64 needs { std.tasks.Tasks, std.sys.Poll } {
+    std.tasks.TaskSet.run<u64, u64, u64>(.{ isolate: true, keep_results: true }, { move job => {
+        let none: Vec<u64> = []
+        if job == 0 { let _ = tx.modify() { mut v => { v = "panicked"; none[0] == 0 } } }
+        if job == 1 { let _ = rx.get() }
+        if job == 2 { let mine = rx.share(); let _ = mine.take(); mine.close() }
+        if job == 3 { let _ = tx.modify() { mut v => { v = "three"; true } } }
+        job
+    } }) { set =>
+        let p = set.spawner()
+        let ends = set.done()
+        let trapped = 0u64
+        for job in 0..4u64 {
+            let _ = p.start(job)
+            let d = ends.recv() ?? break
+            if d.end is .Trapped { .. } { trapped += 1 }
+        }
+        std.sync.Receiver.release(move ends)
+        p.release()
+        trapped
+    }
+}
+
+// sync_watch.rs: send_modify_panic. See the head of this file. An arm of a select that did not fire stands for the
+// future that was polled before the edit.
+test "sync_watch: send_modify_panic" {
+    // Only some compilers can contain a trap. In a program of any other one it ends the program.
+    if !std.tasks.isolates() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = myaku.watch.new<str>("one")
+        let changed = tx.modify() { mut v => { v = "two"; true } }
+        let two = rx.take()
+        let sel = myaku.Select.new()
+        let _ = rx.arm(mut sel)
+        let before = try sel.wait_until(.Some(0))
+        let trapped = sync_watch_traps(tx, rx)
+        let after = try sel.wait_until(.Some(0))
+        sel.close()
+        // The ends can still be closed, and closing the last sender is still told.
+        tx.close()
+        let end = sync_watch_now(rx)
+        rx.close()
+        assert changed && two == "two"
+        assert before is .Ok(.None) && after is .Ok(.None)
+        assert trapped == 4
+        assert end == SyncWatchNow.Closed
+    }
+}

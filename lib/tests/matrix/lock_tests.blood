@@ -1,0 +1,180 @@
+/// The rows of the locks, the semaphore and the wakes.
+namespace myaku_tokio_tests.matrix
+
+pub fn lock_rows() -> Vec<str> {
+    let rows: Vec<str> = []
+    for n in ["myaku.Lock.acquire", "myaku.Lock.with", "myaku.Lock.with_cancel", "myaku.RwLock.acquire_read", "myaku.RwLock.acquire_write", "myaku.RwLock.read", "myaku.RwLock.read_cancel",
+        "myaku.RwLock.write", "myaku.RwLock.write_cancel", "myaku.Semaphore.acquire", "myaku.Notify.wait", "myaku.Waiter.wait"] { rows.push(n.clone()) }
+    rows
+}
+priv fn lock_cell(name: str, rule: u64, seed: u64) -> Saw needs { std.tasks.Tasks, std.sys.Poll } {
+    if name.starts_with("myaku.Lock.") { lock_plain(name, rule, seed) }
+    else if name.starts_with("myaku.RwLock.") { lock_rw(name, rule, seed) }
+    else if name == "myaku.Semaphore.acquire" { lock_permits(rule, seed) }
+    else { lock_wakes(name, rule, seed) }
+}
+/// What rule 4 expects: the plain forms go on.
+priv fn lock_late(name: str) -> Got { if name == "myaku.Lock.with" || name == "myaku.RwLock.read" || name == "myaku.RwLock.write" { .Ready } else { .Cut } }
+
+/// Rule 1 for a lock: a waiter calls it three times and is cancelled, while another task holds the lock again and again.
+/// How many calls got the lock.
+priv fn lock_calls(seed: u64, call: || -> Got from {}, hold: |u64| -> () from {}) -> u64 needs { std.tasks.Tasks } {
+    let done = std.sync.Atomic.new<u64>(0)
+    scope {
+        let w = fork { for _ in 0u64..3 { if call() == .Ready { let _ = done.fetch_add(1, std.sync.Ordering.SeqCst) } } }
+        let o = fork { for i in 0u64..3 { hold(i); nap(seed, 5 + i) } }
+        nap(seed, 2)
+        w.cancel()
+        o.join_ok()
+    }
+    std.sync.Atomic.into_inner<u64>(move done)
+}
+priv fn lock_saw(name: str, done: u64, value: u64, free: bool) -> Saw {
+    // A form that goes on gets the lock every time.
+    let on = lock_late(name) == .Ready
+    Saw { bad: if value == done && free && (!on || done == 3) { "" } else { "$done calls got the lock, $value changes in it, free afterwards $free" }, cut: on || done < 3, took: done > 0 }
+}
+
+priv fn lock_call(name: str, l: myaku.Lock<u64>) -> Got needs { std.sys.Poll } {
+    if name == "myaku.Lock.with" { l.with() { mut v => { v += 1 } } }
+    else if name == "myaku.Lock.with_cancel" { l.with_cancel() { mut v => { v += 1 } } catch { _ => return .Cut } }
+    else { let h = l.acquire() catch { _ => return .Cut }; l.get(h) { mut v => { v += 1 } }; l.unlock(move h) }
+    .Ready
+}
+priv fn lock_plain(name: str, rule: u64, seed: u64) -> Saw needs { std.tasks.Tasks, std.sys.Poll } {
+    let l = myaku.Lock.new<u64>(0)
+    let s = if rule == 1 {
+        let done = lock_calls(seed, { => lock_call(name, l) }, { i => l.with() { mut v => { v += 0; nap(seed, 8 + i) } } })
+        let value = l.with() { mut v => v.clone() }
+        let free = match l.try_acquire() { .Some(h) => { l.unlock(move h); true }, .None => false }
+        lock_saw(name, done, value, free)
+    } else {
+        let h: Option<myaku.Held> = if rule == 5 { l.try_acquire() } else { .None }
+        let s = judge(rule, seed, .Ready, lock_late(name), { what => if what == .Call { lock_call(name, l) } else { .Ready } }, { mut sel => { let _ = sel.signal(); .None } })
+        match move h { .Some(h) => l.unlock(move h), .None => () }
+        s
+    }
+    l.release()
+    s
+}
+
+/// Reads count with `reads`, as they cannot change the value.
+priv fn lock_rw_call(name: str, l: myaku.RwLock<u64>, reads: std.sync.Atomic<u64>) -> Got needs { std.sys.Poll } {
+    if name == "myaku.RwLock.write" { l.write() { mut v => { v += 1 } } }
+    else if name == "myaku.RwLock.write_cancel" { l.write_cancel() { mut v => { v += 1 } } catch { _ => return .Cut } }
+    else if name == "myaku.RwLock.acquire_write" { let h = l.acquire_write() catch { _ => return .Cut }; l.get_write(h) { mut v => { v += 1 } }; l.unlock_write(move h) }
+    else {
+        if name == "myaku.RwLock.read" { let _ = l.read() { v => v.clone() } }
+        else if name == "myaku.RwLock.read_cancel" { let _ = l.read_cancel() { v => v.clone() } catch { _ => return .Cut } }
+        else { let h = l.acquire_read() catch { _ => return .Cut }; l.unlock_read(move h) }
+        let _ = reads.fetch_add(1, std.sync.Ordering.SeqCst)
+    }
+    .Ready
+}
+priv fn lock_rw(name: str, rule: u64, seed: u64) -> Saw needs { std.tasks.Tasks, std.sys.Poll } {
+    let l = myaku.RwLock.new<u64>(0)
+    let reads = std.sync.Atomic.new<u64>(0)
+    let s = if rule == 1 {
+        let done = lock_calls(seed, { => lock_rw_call(name, l, reads) }, { i => l.write() { mut v => { v += 0; nap(seed, 8 + i) } } })
+        let value = l.read() { v => v.clone() } + noted(reads)
+        // Free for a writer: no reader's place was lost either.
+        let free = match l.try_acquire_write() { .Some(h) => { l.unlock_write(move h); true }, .None => false }
+        lock_saw(name, done, value, free)
+    } else {
+        let h: Option<myaku.WriteHeld> = if rule == 5 { l.try_acquire_write() } else { .None }
+        let s = judge(rule, seed, .Ready, lock_late(name), { what => if what == .Call { lock_rw_call(name, l, reads) } else { .Ready } }, { mut sel => { let _ = sel.signal(); .None } })
+        match move h { .Some(h) => l.unlock_write(move h), .None => () }
+        s
+    }
+    let _ = std.sync.Atomic.into_inner<u64>(move reads)
+    l.release()
+    s
+}
+
+/// Three permits at once, of which two come one by one.
+priv fn lock_parts(seed: u64) -> Saw needs { std.tasks.Tasks, std.sys.Poll } {
+    let sem = myaku.Semaphore.new(1)
+    let seen = keeps_parts(seed, { => {
+        let p = sem.acquire(3) catch { std.tasks.Cancelled { .. } => return .Cut, _ => return .Closed }
+        p.release()
+        .Ready
+    } }, { => sem.add(1) }, { => sem.available() })
+    sem.release()
+    seen
+}
+/// Each permit is one that `add` brings and the call uses up.
+priv fn lock_permits(rule: u64, seed: u64) -> Saw needs { std.tasks.Tasks, std.sys.Poll } {
+    let sem = myaku.Semaphore.new(0)
+    let s = if rule == 1 {
+        let n = std.sync.Atomic.new<u64>(0)
+        let s = keeps_items(seed, { sum => {
+            let p = sem.acquire(1) catch { _ => return false }
+            p.forget()
+            note(sum, n.fetch_add(1, std.sync.Ordering.SeqCst))
+            true
+        } }, { _ => sem.add(1) }, { sum => for _ in 0..sem.available() { note(sum, n.fetch_add(1, std.sync.Ordering.SeqCst)) } })
+        let _ = std.sync.Atomic.into_inner<u64>(move n)
+        both(s, lock_parts(seed))
+    } else {
+        judge(rule, seed, .Closed, .Cut, { what => {
+            if what == .Last { sem.close() }
+            else if what == .Feed { if sem.available() == 0 { sem.add(1) } }
+            else { let p = sem.acquire(1) catch { std.tasks.Cancelled { .. } => return .Cut, _ => return .Closed }; p.forget() }
+            .Ready
+        } }, { mut sel => .Some(sem.arm(1, mut sel)) })
+    }
+    sem.release()
+    s
+}
+
+priv fn lock_wait(name: str, n: myaku.Notify) -> bool needs { std.sys.Poll } {
+    if name == "myaku.Notify.wait" { n.wait() catch { _ => return false }; return true }
+    let w = n.waiter()
+    let got = try w.wait()
+    w.close()
+    got is .Ok(_)
+}
+/// One wake for two waiters, the first of which is cancelled: either it says that it was woken, or the other one is.
+priv fn lock_wake_kept(name: str, seed: u64, n: myaku.Notify) -> Saw needs { std.tasks.Tasks, std.sys.Poll } {
+    let first = std.sync.Atomic.new<u64>(0)
+    let second = scope {
+        let other = fork { nap(seed, 3); myaku.time.timeout(std.time.seconds(5)) { lock_wait(name, n) } == .Some(true) }
+        scope {
+            let w = fork { if lock_wait(name, n) { note(first, 0) } }
+            nap(seed, 1)
+            if seed % 2 == 0 { n.notify_one(); nap(seed, 2); w.cancel() } else { w.cancel(); nap(seed, 2); n.notify_one() }
+        }
+        // The first is over. If it took the wake, the second needs one of its own.
+        if noted(first) == 1 { n.notify_one() }
+        other.join_ok()
+    }
+    let took = std.sync.Atomic.into_inner<u64>(move first) == 1
+    Saw { bad: if second { "" } else { "a wake was lost, the cancelled waiter had it: $took" }, cut: !took, took: took }
+}
+priv fn lock_wakes(name: str, rule: u64, seed: u64) -> Saw needs { std.tasks.Tasks, std.sys.Poll } {
+    let n = myaku.Notify.new()
+    let s = if rule == 1 { lock_wake_kept(name, seed, n) }
+        else if name == "myaku.Notify.wait" {
+            judge(rule, seed, .Ready, .Cut, { what => if what == .Call { n.wait() catch { _ => return .Cut } } else { n.notify_one() }; .Ready }, { mut sel => .Some(n.arm(mut sel)) })
+        } else {
+            judge(rule, seed, .Ready, .Cut, { what => if what == .Call { lock_waiter(n, rule == 4) } else { .Ready } }, { mut sel => { let _ = sel.signal(); .None } })
+        }
+    n.release()
+    s
+}
+/// A wake that came before the wait is still there after a cancelled one.
+priv fn lock_waiter(n: myaku.Notify, woken: bool) -> Got needs { std.sys.Poll } {
+    let w = n.waiter()
+    if woken { n.notify_all() }
+    let got = if (try w.wait()) is .Ok(_) { Got.Ready } else { Got.Cut }
+    if woken && got == .Cut {
+        let there = std.tasks.shielded() { (try w.wait()) is .Ok(_) }
+        if !there { got = .Wrong }
+    }
+    w.close()
+    got
+}
+
+test "matrix: locks" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert run_rows(lock_rows()) { name, rule, seed => lock_cell(name, rule, seed) } == 0 }
+}

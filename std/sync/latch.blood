@@ -146,16 +146,43 @@ priv fn latch_wait_slow(l: Latch) {
 }
 
 /// Blocks until the latch count reaches `0`. Returns immediately if already `0`. Traps if poisoned.
+/// Cancelling the caller's scope does not end the wait; see [[Latch.wait_cancel]]. (fork:fiber)
 @inline
 pub fn Latch.wait(l: Latch) {
+    std.rt.fiber_budget_tick() // fork:fiber a wait on an open latch never parks, so a loop of them must give way
     if l.try_wait() { return }
     latch_wait_slow(l)
+}
+
+// fork:fiber
+/// [[Latch.wait]] that a cancel ends: `false` once the calling task's scope is cancelled, and at once in a scope
+/// that is cancelled already, open latch or not, so that a loop of waits hears of it. For a caller that waits, a
+/// count that reached `0` just before the cancel wins over it.
+pub fn std.rt.latch_wait_or_cancelled(l: Latch) -> bool {
+    std.rt.fiber_budget_tick() // fork:fiber a wait on an open latch never parks, so a loop of them must give way
+    if std.tasks.scope_cancelled() { return false }
+    if l.try_wait() { return true }
+    let addr: u64 = atomic_addr_of(l.done.wake);
+    let limit: Option<u64> = if std.rt.cancel_poll_trackable() { .None } else { .Some(WAIT_FLAG_EXPORT_CANCEL_SLICE_NS) };
+    loop {
+        let seq: u32 = wait_flag_wake_seq(l.done);
+        let st: u32 = l.done.state.load(Ordering.SeqCst);
+        // Between the load and the test, as in [[latch_wait_slow]].
+        latch_check_unpoisoned(l);
+        if (st & WAIT_FLAG_SET) != 0u32 { break true }
+        if park_or_cancelled(addr, seq, limit) { continue }
+        // The last count may have come just before the cancel.
+        if l.try_wait() { break true }
+        std.rt.cancel_notice();
+        break false
+    }
 }
 
 /// Blocks up to `timeout` until the latch count reaches `0`, returning `true` if released or
 /// `false` on timeout. Returns `true` immediately when already `0`, even for a zero or negative
 /// `timeout`. Traps if the latch is or becomes poisoned.
 pub fn Latch.wait_timeout(l: Latch, timeout: std.time.Duration) -> bool {
+    std.rt.fiber_budget_tick() // fork:fiber a wait on an open latch never parks, so a loop of them must give way
     if l.try_wait() { return true }
     if timeout.ns <= 0 { return false }
     let total_ns: u64 = timeout.ns.to_u64();

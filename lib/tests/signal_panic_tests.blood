@@ -1,0 +1,7 @@
+/// Translated from tests/signal_panic.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 1 test: 0 translated, 1 dropped.
+///
+/// Dropped:
+/// - signal_panic_caller: a number that no signal has cannot be written here, `std.sys.Signal` is a list of names.
+namespace myaku_tokio_tests

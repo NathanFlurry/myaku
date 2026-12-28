@@ -1,0 +1,174 @@
+/// The hashes of the maps, the sets and the deque: equal values hash alike, others do not.
+namespace std.extras_maps_tests;
+
+priv fn hash_of<T: std.Hash>(v: T) -> u64 { std.Hash.hash(v) }
+
+/// `keys` as a map from each to three times itself, put in in the order given.
+priv fn map_of(keys: [u64]) -> Map<u64, u64> {
+    let m: Map<u64, u64> = Map.new()
+    for i in 0..keys.len { m.insert(keys[i], keys[i] * 3) }
+    m
+}
+
+test "a Map hashes alike in every order of its entries, and after a removal" {
+    let a = map_of([1, 2, 3, 4])
+    let b = map_of([4, 2, 1, 3])
+    assert a == b && hash_of(a) == hash_of(b)
+    let c = map_of([9, 4, 3, 8, 2, 1])
+    let _ = c.remove(9)
+    let _ = c.remove(8)
+    assert a == c && hash_of(a) == hash_of(c)
+}
+
+test "a Map's hash tells apart another value, another key, a swap and a missing entry" {
+    let a = map_of([1, 2, 3])
+    let value = map_of([1, 2, 3])
+    value.insert(2, 7)
+    assert hash_of(a) != hash_of(value)
+    assert hash_of(a) != hash_of(map_of([1, 2, 4])) && hash_of(a) != hash_of(map_of([1, 2]))
+    let one: Map<u64, u64> = Map.new()
+    one.insert(1, 2)
+    let other: Map<u64, u64> = Map.new()
+    other.insert(2, 1)
+    assert hash_of(one) != hash_of(other)
+    let x: Map<u64, u64> = Map.new()
+    x.insert(1, 10)
+    x.insert(2, 20)
+    let y: Map<u64, u64> = Map.new()
+    y.insert(1, 20)
+    y.insert(2, 10)
+    assert hash_of(x) != hash_of(y)
+}
+
+test "a Set hashes alike in every order, and 4,096 small sets have as many hashes" {
+    let a: Set<u64> = Set.new()
+    let b: Set<u64> = Set.new()
+    for i in 0..50 { let _ = a.insert(i) }
+    for i in 0..50 { let _ = b.insert(49 - i) }
+    assert a == b && hash_of(a) == hash_of(b)
+    let _ = b.remove(7)
+    assert hash_of(a) != hash_of(b)
+    // Every subset of twelve items: sums of plain item hashes would meet (1 + 2 = 3).
+    let seen: Set<u64> = Set.new()
+    for bits in 0..4096 {
+        let s: Set<u64> = Set.new()
+        for k in 0..12 { if (bits >> k) & 1 == 1 { let _ = s.insert(k) } }
+        let _ = seen.insert(hash_of(s))
+    }
+    assert seen.len() == 4096
+}
+
+test "an OrderedMap's hash follows the order of insertion, as its equality does" {
+    let a: std.OrderedMap<str, u64> = std.OrderedMap.new()
+    let b: std.OrderedMap<str, u64> = std.OrderedMap.new()
+    let c: std.OrderedMap<str, u64> = std.OrderedMap.new()
+    a.insert("x", 1)
+    a.insert("y", 2)
+    b.insert("y", 2)
+    b.insert("x", 1)
+    c.insert("x", 1)
+    c.insert("w", 5)
+    c.insert("y", 2)
+    let _ = c.remove("w")
+    assert a != b && hash_of(a) != hash_of(b)
+    assert a == c && hash_of(a) == hash_of(c)
+}
+
+test "sorted maps and sets hash alike whatever the shape of their trees" {
+    let up: std.BTreeMap<u64, u64> = std.BTreeMap.new()
+    let down: std.BTreeMap<u64, u64> = std.BTreeMap.new()
+    let ups: std.BTreeSet<u64> = std.BTreeSet.new()
+    let downs: std.BTreeSet<u64> = std.BTreeSet.new()
+    for i in 0..500 {
+        up.insert(i, i * 2)
+        down.insert(499 - i, (499 - i) * 2)
+        let _ = ups.insert(i)
+        let _ = downs.insert(499 - i)
+    }
+    for i in 500..900 { down.insert(i, 0) }
+    for i in 500..900 { let _ = down.remove(i) }
+    assert up == down && hash_of(up) == hash_of(down)
+    assert ups == downs && hash_of(ups) == hash_of(downs)
+    down.insert(250, 1)
+    let _ = downs.remove(250)
+    assert hash_of(up) != hash_of(down) && hash_of(ups) != hash_of(downs)
+}
+
+/// A sorted set of `items`.
+priv fn sorted(items: [u64]) -> std.BTreeSet<u64> {
+    let s: std.BTreeSet<u64> = std.BTreeSet.new()
+    for i in 0..items.len { let _ = s.insert(items[i]) }
+    s
+}
+
+test "every entry counts in an ordered hash, not only the last one and the count" {
+    let a = sorted([1, 5, 9])
+    assert hash_of(a) == hash_of(sorted([9, 5, 1]))
+    assert hash_of(a) != hash_of(sorted([1, 6, 9])) && hash_of(a) != hash_of(sorted([2, 5, 9]))
+    assert hash_of(a) != hash_of(sorted([1, 5, 8]))
+    let x: std.OrderedMap<u64, u64> = std.OrderedMap.new()
+    let y: std.OrderedMap<u64, u64> = std.OrderedMap.new()
+    let up: std.BTreeMap<u64, u64> = std.BTreeMap.new()
+    let other: std.BTreeMap<u64, u64> = std.BTreeMap.new()
+    for k in [1u64, 5, 9] {
+        let changed: u64 = if k == 5 { 6 } else { k }
+        x.insert(k, 0)
+        y.insert(changed, 0)
+        up.insert(k, 0)
+        other.insert(changed, 0)
+    }
+    assert hash_of(x) != hash_of(y) && hash_of(up) != hash_of(other)
+}
+
+test "a VecDeque compares, hashes and prints by its items, however it was filled" {
+    let back: std.VecDeque<u64> = std.VecDeque.new()
+    let front: std.VecDeque<u64> = std.VecDeque.new()
+    for i in 0..40 { back.push_back(i) }
+    for i in 0..20 { front.push_front(19 - i) }
+    for i in 20..41 { front.push_back(i) }
+    assert back != front && hash_of(back) != hash_of(front)
+    let _ = front.pop_back()
+    assert back == front && hash_of(back) == hash_of(front)
+    let _ = front.pop_front()
+    front.push_back(0)
+    assert back != front && hash_of(back) != hash_of(front)
+    // One item differs, in the middle and then at the end only.
+    for at in [20u64, 39] {
+        let other: std.VecDeque<u64> = std.VecDeque.new()
+        for i in 0..40 { other.push_back(if i == at { 99 } else { i }) }
+        assert back != other && hash_of(back) != hash_of(other)
+    }
+    let few: std.VecDeque<u64> = std.VecDeque.new()
+    assert std.text.show(few) == "[]"
+    few.push_back(2)
+    few.push_front(1)
+    few.push_back(3)
+    assert std.text.show(few) == "[1, 2, 3]"
+}
+
+/// A state as a model checker keeps it: a derived hash takes the containers as fields.
+@derive(std.Eq, std.Hash, std.Show)
+priv struct State {
+    owners: std.BTreeMap<str, u64>,
+    waiting: std.VecDeque<u64>,
+    seen: Set<u64>,
+    id: [u8; 16],
+    last: Result<(), str>,
+}
+
+priv fn state(waiting: u64) -> State {
+    let owners: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    owners.insert("a", 1)
+    let queue: std.VecDeque<u64> = std.VecDeque.new()
+    queue.push_back(waiting)
+    let id: [u8; 16] = [0; 16]
+    State { owners, waiting: queue, seen: Set.new(), id, last: .Ok(()) }
+}
+
+test "a struct that holds containers and an array derives Hash and is a key" {
+    let visited: Set<State> = Set.new()
+    assert visited.insert(state(1))
+    assert !visited.insert(state(1))
+    assert visited.insert(state(2))
+    assert visited.len() == 2
+}

@@ -552,7 +552,7 @@ priv fn open_kind_put(mut open: OpenKindCache, key: OpenKindKey, depth: u32, siz
 
 /// Internal recursive walk for `tm_walk_basic`; `q` must not be a crossing query (`Portable`, `Shareable`, `Scoped`).
 priv fn walk_basic_in(g: TypeGrants, types: blood.Types, env: blood.Sigs, node: u32, q: TypeQ, mut m: TypeMemo, mut stack: Vec<StackFrame>, mut open: OpenKindCache, home: u32, t: blood.TyId, guards: u32, depth: u32) -> Walked fails { blood.Unsupported } {
-    if depth >= MAX_TYPE_DEPTH { fail own_gap(g.def_hash, node, if q is TypeQ.Reference { blood.Feature.Region } else { blood.Feature.Budget }) }
+    if depth >= MAX_TYPE_DEPTH { fail own_deep_gap(g.def_hash, node, q) }
     if uses_open_cache(q) {
         if open.steps >= MAX_KIND_WALK_STEPS { fail own_gap(g.def_hash, node, blood.Feature.Budget) }
         open.steps += 1u64
@@ -612,7 +612,7 @@ priv fn reset_query_root(mut stack: Vec<StackFrame>) {
 priv fn query_basic_in(grants: TypeGrants, types: blood.Types, env: blood.Sigs, mut memo: TypeMemo, mut stack: Vec<StackFrame>, query: TypeQ, ty: blood.TyId) -> u8 fails { blood.Unsupported } {
     if stack.len() != 1 || stack[0].id != 0u32 || !(stack[0].q is CrossingQ.Portable) || stack[0].guards != 0u32 { reset_query_root(mut stack) }
     try { tm_walk_basic(grants, types, env, 0u32, query, mut memo, mut stack, 0u32, ty, 0u32, 0u32)?.value }
-    catch { blood.Unsupported { feature, site } => { reset_query_root(mut stack); fail blood.Unsupported { feature, site } } }
+    catch { blood.Unsupported { feature, site, rule } => { reset_query_root(mut stack); fail blood.Unsupported { feature, site, rule } } }
 }
 
 pub fn TypeQuery.new() -> TypeQuery {
@@ -767,7 +767,7 @@ priv fn tm_walk_nominal(ctx: BasicWalkCtx, mut m: TypeMemo, mut stack: Vec<Stack
     // tm_fields above: even a shell must validate the application and scope.
     if ctx.env.shell(r) is .Some(facts) {
         if scope is .One || !shell_within_depth(depth, facts) {
-            fail own_gap(ctx.g.def_hash, ctx.node, if q is .Reference { blood.Feature.Region } else { blood.Feature.Budget })
+            fail own_deep_gap(ctx.g.def_hash, ctx.node, q)
         }
         let high = depth + facts.height()
         let value: u8 = match q {
@@ -822,7 +822,7 @@ priv fn tm_walk_nominal(ctx: BasicWalkCtx, mut m: TypeMemo, mut stack: Vec<Stack
             }
             _ => fail own_malformed(ctx.g.def_hash, ctx.node)
         }
-    } catch { blood.Unsupported { feature, site } => { stack.truncate(saved); fail blood.Unsupported { feature, site } } }
+    } catch { blood.Unsupported { feature, site, rule } => { stack.truncate(saved); fail blood.Unsupported { feature, site, rule } } }
     stack.truncate(saved)
     if uses_open_cache(q) {
         let nom_anc = anc_clear(open.cur_anc, saved)

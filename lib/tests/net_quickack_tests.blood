@@ -1,0 +1,36 @@
+/// Translated from tests/net_quickack.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 1 test, translated. The option is read and set through std's C layer.
+namespace myaku_tokio_tests
+
+/// Turns quick acknowledgements on or off, and whether the socket says so afterwards.
+priv fn quickack(s: std.os.Fd, on: bool) -> bool needs { std.os.Libc } {
+    let set = try std.os.set_option(s, std.os.IPPROTO_TCP, std.os.TCP_QUICKACK, if on { 1 } else { 0 })
+    let got = try std.os.get_option(s, std.os.IPPROTO_TCP, std.os.TCP_QUICKACK)
+    set is .Ok && got is .Ok(v) && (v != 0) == on
+}
+
+test "net_quickack: socket_works_with_quickack" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let (client, server) = bidi_socketpair()?
+        let (at_server, at_client) = all {
+            {
+                let on = quickack(server, true)
+                net_send(server, b"Hello, tokio!")
+                let got = bidi_exact(server, 13)
+                let off = quickack(server, false)
+                net_shutdown(server) && on && off && got == "Hello, tokio!"
+            },
+            {
+                let on = quickack(client, true)
+                let got = bidi_exact(client, 13)
+                net_send(client, b"Hello, tokio!")
+                let off = quickack(client, false)
+                net_shutdown(client) && on && off && got == "Hello, tokio!"
+            },
+        }
+        std.sys.Net.close_quiet(move client)
+        std.sys.Net.close_quiet(move server)
+        assert at_server && at_client
+    }
+}

@@ -1,0 +1,286 @@
+/// `time`: deadlines, intervals and retries.
+///
+/// The rule of a deadline: a value that the block returned counts, however late, unless the deadline cut a wait
+/// inside the block.
+///
+/// The rule for a late tick is adapted from tokio/src/time/interval.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// There is no clock here. Everything reads `std.sync.wait_clock_ns`, the clock every wait uses, so
+/// whatever pauses that clock in a test pauses this module too.
+///
+/// The functions that take a block ([[deadline]], [[deadline_work_first]], [[deadline_strict]], [[timeout]],
+/// [[retry]]) nest in each other in any order. Inside a `fork { }`, call [[retry]] from a named function: the
+/// compiler refuses its block there.
+///
+/// ```blood
+/// fn three_ticks() -> u64 needs { std.tasks.Tasks } fails { std.tasks.Cancelled } {
+///     let every = myaku.time.Interval.every(std.time.millis(10), myaku.time.Missed.Skip)
+///     let n: u64 = 0
+///     while n < 3 {
+///         let _ = every.tick()?
+///         n += 1
+///     }
+///     n
+/// }
+/// ```
+namespace myaku.time
+
+/// A point on the wait clock. Pass it down a call chain, so no step waits longer than the caller will.
+///
+/// ```blood
+/// fn poll_until(d: myaku.time.Deadline) -> u64 needs { std.tasks.Tasks } fails { std.tasks.Cancelled } {
+///     let sooner = myaku.time.Deadline.at_ns(d.ns() - 1)
+///     if sooner.passed() || sooner.left() == std.time.millis(0) { return 0 }
+///     myaku.time.sleep_until(sooner)?
+///     1
+/// }
+/// ```
+@derive(std.Eq, std.Ord, Copy) pub struct Deadline { priv at_ns: u64 }
+
+/// The point `d` from now. A negative `d` is now.
+pub fn Deadline.after(d: std.time.Duration) -> Deadline { Deadline { at_ns: add_ns(std.sync.wait_clock_ns(), span_ns(d)) } }
+/// The point `ns` on `std.sync.wait_clock_ns`.
+pub fn Deadline.at_ns(ns: u64) -> Deadline { Deadline { at_ns: ns } }
+/// The point as a number, for `Select.set_timer`.
+pub fn Deadline.ns(d: Deadline) -> u64 { d.at_ns }
+/// Whether it has passed. A deadline that is exactly now has.
+pub fn Deadline.passed(d: Deadline) -> bool { std.sync.wait_clock_ns() >= d.at_ns }
+/// The time left, zero once it has passed.
+pub fn Deadline.left(d: Deadline) -> std.time.Duration {
+    let now = std.sync.wait_clock_ns()
+    std.time.nanos(if now >= d.at_ns { 0 } else { d.at_ns - now })
+}
+/// Sleeps until `d`. If it has passed, only gives the other ready tasks a turn. Fails if the scope is
+/// cancelled, even then, so a loop that is always behind still ends.
+pub fn sleep_until(d: Deadline) needs { std.tasks.Tasks } fails { std.tasks.Cancelled } {
+    // A turn every time. std's sleep of zero gives one only once in many calls, and a loop that is always
+    // behind may do much work between two of them. Before the sleep, which then sees a cancel made meanwhile.
+    if d.passed() { std.tasks.fiber_yield() }
+    std.tasks.sleep(d.left())?
+    // One sleep holds at most what a `Duration` can, so a far deadline takes more than one.
+    while !d.passed() { std.tasks.sleep(d.left())? }
+}
+
+/// `a + b`, or the largest number: a point that far away is never reached. Rejected: letting the sum
+/// trap, which would make "no limit" written as a huge duration end the process.
+priv fn add_ns(a: u64, b: u64) -> u64 { if b > std.u64.MAX - a { std.u64.MAX } else { a + b } }
+/// `d` in nanoseconds, zero if it is negative.
+priv fn span_ns(d: std.time.Duration) -> u64 { if d.ns <= 0 { 0 } else { d.ns.to_u64() } }
+
+/// What an [[Interval]] does after a tick that came late. `Burst` catches up at once, `Delay` starts a
+/// new period from now, `Skip` goes to the next multiple of the period.
+///
+/// Up to 5 ms late counts as on time, as in Tokio. Without that, `Delay` would slip a little on every
+/// tick, because a wait always ends slightly after its due time.
+///
+/// There is no default, so each caller says what a late tick means. Tokio's is `Burst`.
+@derive(std.Eq, std.Show, Copy) pub enum Missed { Burst, Delay, Skip }
+
+/// A repeating timer as a plain value: it holds the next due time and starts no task.
+///
+/// In a select, set a timer arm to [[Interval.due_ns]] and call [[Interval.fired]] when it wins.
+///
+/// ```blood
+/// fn tick_in_select(mut sel: myaku.Select, timer: myaku.Arm, mut every: myaku.time.Interval) -> bool needs { std.sys.Poll } fails { std.tasks.Cancelled } {
+///     sel.set_timer(timer, every.due_ns())
+///     let ticked = sel.wait()? == timer
+///     if ticked { let _ = every.fired() } else { every.reset() }
+///     ticked
+/// }
+/// ```
+@derive(Copy) pub struct Interval { priv period_ns: u64, priv next_ns: u64, priv missed: Missed }
+
+/// How late a tick may be and still count as on time.
+priv const ON_TIME_NS: u64 = 5_000_000
+/// Traps on a period no interval can have.
+priv fn check_period(period: std.time.Duration) requires period.ns > 0 {}
+/// The due time after the tick that was due at `due` and was taken at `now`.
+priv fn next_due(missed: Missed, due: u64, now: u64, period: u64) -> u64 {
+    if now <= add_ns(due, ON_TIME_NS) { return add_ns(due, period) }
+    match missed {
+        Missed.Burst => add_ns(due, period),
+        Missed.Delay => add_ns(now, period),
+        Missed.Skip => add_ns(now, period - (now - due) % period),
+    }
+}
+
+/// An interval whose first tick is due now. Traps if `period` is not positive, as Tokio's does: every
+/// tick would be due at once, and a loop over it would never wait.
+pub fn Interval.every(period: std.time.Duration, missed: Missed) -> Interval {
+    interval_at(Deadline { at_ns: std.sync.wait_clock_ns() }, period, missed)
+}
+/// An interval whose first tick is due at `start`, and the others at whole periods after it. A `start` that has
+/// passed is a late first tick, and `missed` says what follows it. Traps if `period` is not positive.
+///
+/// ```blood
+/// fn first_after_one_period(period: std.time.Duration) -> myaku.time.Interval {
+///     let every = myaku.time.interval_at(myaku.time.Deadline.after(period), period, myaku.time.Missed.Burst)
+///     if every.missed_rule() == myaku.time.Missed.Burst { every.set_missed_rule(myaku.time.Missed.Skip) }
+///     // A tick now, then one after half a period, then one at a set time.
+///     every.reset_immediately()
+///     every.reset_after(std.time.nanos((every.period().ns / 2).to_u64()))
+///     every.reset_at(myaku.time.Deadline.after(period))
+///     every
+/// }
+/// ```
+pub fn interval_at(start: Deadline, period: std.time.Duration, missed: Missed) -> Interval {
+    check_period(period)
+    Interval { period_ns: span_ns(period), next_ns: start.at_ns, missed }
+}
+/// When the next tick is due, on `std.sync.wait_clock_ns`.
+pub fn Interval.due_ns(i: Interval) -> u64 { i.next_ns }
+/// Takes the tick that is due, moves on to the next one, and returns when the tick had been due.
+pub fn Interval.fired(mut i: Interval) -> u64 {
+    let due = i.next_ns
+    i.next_ns = next_due(i.missed, due, std.sync.wait_clock_ns(), i.period_ns)
+    due
+}
+/// Waits for the next tick and takes it.
+pub fn Interval.tick(mut i: Interval) -> u64 needs { std.tasks.Tasks } fails { std.tasks.Cancelled } {
+    sleep_until(Deadline { at_ns: i.next_ns })?
+    i.fired()
+}
+/// Starts over: the next tick is one period from now.
+pub fn Interval.reset(mut i: Interval) { i.next_ns = add_ns(std.sync.wait_clock_ns(), i.period_ns) }
+/// Starts over: the next tick is due now.
+pub fn Interval.reset_immediately(mut i: Interval) { i.next_ns = std.sync.wait_clock_ns() }
+/// Starts over: the next tick is `d` from now, which may be more or less than a period. A negative `d` is now.
+pub fn Interval.reset_after(mut i: Interval, d: std.time.Duration) { i.next_ns = Deadline.after(d).at_ns }
+/// Starts over: the next tick is due at `at`, which may have passed.
+pub fn Interval.reset_at(mut i: Interval, at: Deadline) { i.next_ns = at.at_ns }
+/// The time from one tick to the next.
+pub fn Interval.period(i: Interval) -> std.time.Duration { std.time.nanos(i.period_ns) }
+/// What it does after a late tick.
+pub fn Interval.missed_rule(i: Interval) -> Missed { i.missed }
+/// Changes what it does after a late tick, from the next one on. When that one is due does not change.
+pub fn Interval.set_missed_rule(mut i: Interval, missed: Missed) { i.missed = missed }
+
+// These four do not name `needs { std.tasks.Tasks }`, though they work on the caller's task layer.
+// Blood takes a block handed to a function that needs `Tasks` for one that may run in another task, and
+// refuses a failure that would leave it. Rejected: `@inline` functions, which may name the need. They cannot
+// hand their block on, so they could not stand on the one of std, and a `fork` refuses to call them.
+
+/// Runs `f` in the calling task and ends its waits at `d`. What `f` returned counts, however late, unless the
+/// deadline cut a wait inside it. The answer is `None` if it cut one, and if `d` has passed at the start: then `f`
+/// does not run at all.
+///
+/// So an item that `f` received is not lost: it is in the answer. What `f` took before a later wait of it was
+/// cut is not, so receive once per call, or put what you take into a buffer of the caller.
+///
+/// A wait that the deadline cuts fails with `std.tasks.Cancelled` inside `f`. If `f` lets that failure out, so
+/// does this call, so handle it inside. "Cut" means just that failure, from this deadline. If only the scope
+/// around the call was cancelled, what `f` returned counts, and the caller's next wait reports the cancel.
+/// `std.tasks.scope_cancelled()` inside `f` counts as such a wait once it has answered `true`.
+///
+/// Only waits are cut, and of them those that a cancel ends. A block that computes past `d` runs to its end, and
+/// this call returns then. So does one that waits for a lock in a form that cannot fail, such as `Lock.with`.
+///
+/// On cheap tasks the scheduler looks for a deadline that passed when the running task gives it a turn. A wait
+/// that is ready at once does so too, some of them only once in many calls, so a loop over such waits is cut a
+/// little late.
+///
+/// Tokio polls the work once even when `d` has passed; that is [[deadline_work_first]]. Rejected as the default:
+/// a caller that has no time left would still start work. For a value that must not come late, take
+/// [[deadline_strict]].
+///
+/// ```blood
+/// fn recv_within(rx: std.sync.Receiver<u64>, d: std.time.Duration) -> Option<u64> needs { std.tasks.Tasks, std.sys.Poll } {
+///     let got = myaku.time.deadline(myaku.time.Deadline.after(d)) {
+///         myaku.queue.recv<u64>(rx) catch { myaku.Closed { .. } => 0, std.tasks.Cancelled { .. } => 0 }
+///     }
+///     got
+/// }
+/// ```
+pub fn deadline<R>(d: Deadline, f: || -> R from { f } fails E) -> Option<R> fails E {
+    if d.passed() {
+        // The turn that a wait inside `f` would have given: a loop that is always too late must not keep its core.
+        std.tasks.fiber_yield()
+        return .None
+    }
+    deadline_work_first<R>(d, f)?
+}
+/// [[deadline]], except that `f` runs even when `d` has passed already. Its waits are cut then, and a value that
+/// it had without one counts. This is the order of Tokio's `timeout_at`.
+pub fn deadline_work_first<R>(d: Deadline, f: || -> R from { f } fails E) -> Option<R> fails E {
+    // Rejected: asking the clock, or whether the deadline has cancelled the block. Both are also true for a block
+    // that was only slow, or whose last wait succeeded just as `d` passed. Its value would be lost.
+    let (v, cut) = std.tasks.with_deadline_cut<R>(d.at_ns, f)?
+    if cut { .None } else { .Some(v) }
+}
+/// [[deadline_work_first]], except that the deadline wins: `None` whenever `d` has passed at the end, even if `f`
+/// returned a value. **That value is lost**, so do not receive in `f`. For an answer that is of no use late.
+pub fn deadline_strict<R>(d: Deadline, f: || -> R from { f } fails E) -> Option<R> fails E {
+    let (v, _) = std.tasks.with_deadline_cut<R>(d.at_ns, f)?
+    if d.passed() { .None } else { .Some(v) }
+}
+/// [[deadline]] from now: `deadline(Deadline.after(d)) { }`. A `d` of zero or less has passed, so the block does
+/// not run. The language's `with_timeout` runs its block in a second task; this does not, so the block can fill
+/// the caller's buffers. [[deadline]] says which waits are cut.
+///
+/// ```blood
+/// fn three_rules(rx: std.sync.Receiver<u64>) -> bool needs { std.tasks.Tasks, std.sys.Poll } {
+///     let d = myaku.time.Deadline.after(std.time.millis(5))
+///     let kept = myaku.time.timeout(std.time.millis(5)) { rx.try_recv() is .Ok(_) }
+///     let lenient = myaku.time.deadline_work_first(d) { rx.try_recv() is .Ok(_) }
+///     let strict = myaku.time.deadline_strict(d) { rx.len() == 0 }
+///     kept is .Some(_) || lenient is .Some(_) || strict is .Some(_)
+/// }
+/// fn first_delay(b: myaku.time.Backoff) -> std.time.Duration { b.delay(0) }
+/// ```
+pub fn timeout<R>(d: std.time.Duration, f: || -> R from { f } fails E) -> Option<R> fails E { deadline<R>(Deadline.after(d), f)? }
+
+/// How to space retries: the first delay, doubled each time up to `cap`, for at most `tries` attempts.
+/// `jitter_seed` spreads the delays; the same seed gives the same delays. Seed 0 means no spread. `tries`
+/// of 0 still makes one attempt.
+///
+/// ```blood
+/// fn third_time_lucky() -> u64 needs { std.tasks.Tasks } {
+///     let b = myaku.time.Backoff { base: std.time.millis(1), cap: std.time.millis(20), tries: 5, jitter_seed: 1 }
+///     let r = myaku.time.retry<u64, u64>(b) { attempt => if attempt < 2 { .Err(attempt) } else { .Ok(attempt) } } catch { std.tasks.Cancelled { .. } => return 0 }
+///     match r { .Ok(v) => v, .Err(_) => 0 }
+/// }
+/// ```
+@derive(Copy) pub struct Backoff { pub base: std.time.Duration, pub cap: std.time.Duration, pub tries: u64, pub jitter_seed: u64 }
+
+/// A number that looks random and depends only on `x` (the SplitMix64 step).
+@overflow(wrap)
+priv fn mix(x: u64) -> u64 {
+    let a = x + 0x9e3779b97f4a7c15
+    let b = (a ^ (a >> 30)) * 0xbf58476d1ce4e5b9
+    let c = (b ^ (b >> 27)) * 0x94d049bb133111eb
+    c ^ (c >> 31)
+}
+
+/// The delay after attempt number `attempt`, counted from 0. With a seed it lies between half the full
+/// delay and all of it. Rejected: anywhere from zero up, which lets a retry follow at once.
+pub fn Backoff.delay(b: Backoff, attempt: u64) -> std.time.Duration {
+    let cap = span_ns(b.cap)
+    let full = std.num.min<u64>(span_ns(b.base), cap)
+    let n: u64 = 0
+    // Stops at the cap, so a large attempt number costs at most 64 turns.
+    while n < attempt && full > 0 && full < cap {
+        full = if full > cap / 2 { cap } else { full * 2 }
+        n += 1
+    }
+    if b.jitter_seed == 0 { return std.time.nanos(full) }
+    let low = full / 2
+    std.time.nanos(low + mix(b.jitter_seed ^ mix(attempt)) % (full - low + 1))
+}
+/// Calls `f` with the attempt number, from 0, until it returns `Ok` or `b.tries` attempts are used up,
+/// and returns the last result. Runs in the calling task. A cancel ends the sleep between attempts, and
+/// other tasks get a turn there even when the delay is zero. In a scope that is cancelled already `f` is not called.
+@inline
+pub fn retry<T, X>(b: Backoff, f: |u64| -> Result<T, X> from { f }) -> Result<T, X> needs { std.tasks.Tasks } fails { std.tasks.Cancelled } {
+    // Also for the turn, in a loop over calls whose first attempt succeeds without a wait.
+    std.tasks.checkpoint()?
+    let attempt: u64 = 0
+    loop {
+        let r = f(attempt)
+        if r is .Ok(_) || attempt + 1 >= b.tries { break r }
+        // A turn every time, as in `sleep_until`. For every delay, because a very short one can be
+        // over before the sleep looks at the clock.
+        std.tasks.fiber_yield()
+        std.tasks.sleep(b.delay(attempt))?
+        attempt += 1
+    }
+}

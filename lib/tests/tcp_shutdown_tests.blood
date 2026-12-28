@@ -1,0 +1,63 @@
+/// Translated from tests/tcp_shutdown.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 3 tests, all translated. `shutdown` is `std.sys.Net.shutdown_write`. It fails with "not connected" once both ends
+/// have ended, or after a reset. Tokio turns that into a success, and so does `net_shutdown` here.
+///
+/// shutdown_after_tcp_reset: Tokio gets its reset from a linger time of zero, which std cannot set. Closing a socket
+/// that holds unread data sends a reset as well.
+namespace myaku_tokio_tests
+
+test "tcp_shutdown: shutdown" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (client, server) = bidi_socketpair()?
+        let (n, seen) = scope {
+            let t = fork {
+                let b = std.bytes.Bytes.new()
+                if (try std.sys.Net.shutdown_write(client)) is .Ok(_) {
+                    std.sys.Net.recv_upto(client, mut b, 1) catch { std.sys.IoError { .. } => 99 }
+                } else { 98 }
+            }
+            let n = net_echo(server)
+            net_shut_write(server)
+            (n, t.join_ok())
+        }
+        std.sys.Net.close_quiet(move client)
+        std.sys.Net.close_quiet(move server)
+        assert n == 0
+        assert seen == 0
+    }
+}
+
+test "tcp_shutdown: shutdown_after_tcp_reset" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (client, server) = bidi_socketpair()?
+        net_send(client, b"unread")
+        assert net_wait(server.borrow(), .Readable)
+        std.sys.Net.close_quiet(move server)
+        assert net_wait(client.borrow(), .Readable)
+        let state = net_state(client.borrow(), std.sys.Interest.of(.Readable))
+        let ended = net_shutdown(client)
+        std.sys.Net.close_quiet(move client)
+        // The other end did reset the connection, or this is the test above.
+        assert state is .Some(e) && e.error
+        assert ended
+    }
+}
+
+test "tcp_shutdown: shutdown_multiple_calls" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (client, server) = bidi_socketpair()?
+        let again = scope {
+            let t = fork {
+                let good: u64 = 0
+                for _ in 0..3 { if net_shutdown(client) { good += 1 } }
+                good
+            }
+            let also = net_shutdown(server)
+            if also { t.join_ok() } else { let _ = t.join_ok(); 0 }
+        }
+        std.sys.Net.close_quiet(move client)
+        std.sys.Net.close_quiet(move server)
+        assert again == 3
+    }
+}

@@ -534,6 +534,7 @@ pub fn det_locked_run(run: u64, hook: (u64, u64, u64)) -> u8 {
         let at: u64 = if hook.2 == 0u64 { 0u64 } else { hook.1 }
         provide { JobSys } { JobSys.run(hook.0, at) }
         let _ = std.u64.black_box(hook.1)
+        tls = rt_tls_addr<RtTls>() // fork:fiber the job may have moved this task
         let raw_trap = rt_load_u64(tls, TLS_JOB_TRAP_CODE)
         rt_store_u64(tls, TLS_JOB_TRAP_CODE, prev_trap)
         rt_store_u64(tls, TLS_PENDING_BOX, prev_box)
@@ -725,10 +726,12 @@ pub fn det_worker_run(rec: u64) {
         let slot_a = det_tls_slot_addr(slot)
         let boot = rt_job_parts_fn(|| -> () { det_worker_boot_into(task_raw, slot_a) })
         let boot_at: u64 = if boot.2 == 0u64 { 0u64 } else { boot.1 }
+        tls = rt_tls_addr<RtTls>() // fork:fiber the wait for the token may have moved this task
         rt_store_u64(tls, TLS_PENDING_BOX, 0u64)
         rt_store_u64(tls, TLS_PENDING_DROP, 0u64)
         provide { JobSys } { JobSys.run(boot.0, boot_at) }
         let _ = std.u64.black_box(boot.1)
+        tls = rt_tls_addr<RtTls>() // fork:fiber the job may have moved this task
         let trap: u32 = (rt_load_u64(tls, TLS_JOB_TRAP_CODE) & 0x7Fu64).to_u32()
         rt_store_u64(tls, TLS_JOB_TRAP_CODE, 0u64)
         rt_store_u64(tls, TLS_PENDING_BOX, prev_box)
@@ -742,6 +745,7 @@ pub fn det_worker_run(rec: u64) {
             rt_store_u64(tls, TLS_PENDING_BOX, 0u64)
             rt_store_u64(tls, TLS_PENDING_DROP, 0u64)
             provide { JobSys } { JobSys.run(rt_load_u64(run, DET_RUN_JOB_CODE), job_at) }
+            tls = rt_tls_addr<RtTls>() // fork:fiber the job may have moved this task
             trap = (rt_load_u64(tls, TLS_JOB_TRAP_CODE) & 0x7Fu64).to_u32()
             rt_store_u64(tls, TLS_JOB_TRAP_CODE, 0u64)
             rt_store_u64(tls, TLS_PENDING_BOX, prev_box)
@@ -766,10 +770,12 @@ pub fn det_worker_run(rec: u64) {
         let current = step
         let leave = rt_job_parts_fn(|| -> () { det_worker_exit_step(current) })
         let leave_at: u64 = if leave.2 == 0u64 { 0u64 } else { leave.1 }
+        tls = rt_tls_addr<RtTls>() // fork:fiber the job before may have moved this task
         rt_store_u64(tls, TLS_PENDING_BOX, 0u64)
         rt_store_u64(tls, TLS_PENDING_DROP, 0u64)
         provide { JobSys } { JobSys.run(leave.0, leave_at) }
         let _ = std.u64.black_box(leave.1)
+        tls = rt_tls_addr<RtTls>() // fork:fiber the job may have moved this task
         let trap: u32 = (rt_load_u64(tls, TLS_JOB_TRAP_CODE) & 0x7Fu64).to_u32()
         rt_store_u64(tls, TLS_JOB_TRAP_CODE, 0u64)
         rt_store_u64(tls, TLS_PENDING_BOX, prev_box)
@@ -838,6 +844,7 @@ pub fn det_hook_run(op: u64, run: u64, a0: u64, a1: u64, a2: u64) -> u64 {
     let poison = std.rt.atomic_load_at<u32>(run + DET_RUN_POISON, std.sync.Ordering.Acquire)
     let answer: u64 = if trap == 0u8 && poison == 0u32 { rt_load_u64(out_a, DET_ANSWER_VALUE) } else { 0u64 }
     let _ = std.u64.black_box(out_a)
+    tls = rt_tls_addr<RtTls>() // fork:fiber the job may have moved this task
     rt_store_u64(tls, TLS_DET_SCHED, slot_a)
     answer
 }

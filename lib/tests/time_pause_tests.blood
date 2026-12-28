@@ -1,0 +1,299 @@
+/// Translated from tests/time_pause.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 18 tests: 17 translated, 1 dropped. `time::pause` is `std.tasks.clock_pause` and `time::advance` is
+/// `std.tasks.clock_advance`. The head of `time_sleep_tests.blood` says which tests run on a stopped clock.
+///
+/// Differs from Tokio:
+/// - The clock has to stop before the first fork, on every kind of runtime. There a task of a
+///   single-threaded runtime may stop it.
+/// - Cheap tasks may have several schedulers and still stop the clock: from then on all of them run on one.
+///   There a runtime with worker threads refuses, as threads do here.
+///
+/// Dropped:
+/// - pause_time_in_task: a task that stops the clock. Here that traps, which is what
+///   pause_time_in_spawn_threads checks.
+namespace myaku_tokio_tests
+
+// time_pause.rs: pause_time_in_main
+test "time_pause: pause_time_in_main" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.tasks.clock_pause()
+        assert std.tasks.fiber_now() == time_now()
+    }
+}
+
+/// Stops the clock, then starts a task that sleeps for an hour. Whether that took an hour of the clock.
+priv fn pause_then_fork() -> bool needs { std.tasks.Tasks } {
+    std.tasks.clock_pause()
+    let start = time_now()
+    scope {
+        let t = fork { let _ = try std.tasks.sleep(std.time.seconds(3600)) }
+        t.join_ok()
+    }
+    time_now() == start + 3_600_000 * TIME_MS
+}
+
+// time_pause.rs: pause_time_in_main_threads. The trap comes with the first task and not with the pause.
+test "time_pause: pause_time_in_main_threads" {
+    provide { std.sys.Host, std.os.Libc, std.test.TrapChild, std.tasks.PoolTasks } {
+        if time_stop() {
+            assert pause_then_fork()
+        } else {
+            std.r#test.expect_trap_msg("test_mode_refuses_other_threads") { let _ = pause_then_fork() }
+        }
+    }
+}
+
+// time_pause.rs: pause_time_in_spawn_threads
+test "time_pause: pause_time_in_spawn_threads" {
+    provide { std.sys.Host, std.os.Libc, std.test.TrapChild, std.tasks.PoolTasks } {
+        std.r#test.expect_trap_msg("test_mode_must_start_before_the_first_fork") {
+            scope {
+                let t = fork { std.tasks.clock_pause() }
+                t.join_ok()
+            }
+        }
+    }
+}
+
+/// The times at which 10,000 sleeps of up to a second end.
+priv fn pause_stress_run() -> Vec<u64> needs { std.tasks.Tasks } {
+    let x: u64 = 1
+    let times: Vec<u64> = []
+    let start = time_now()
+    for _ in 0..10_000 {
+        x = x * 48_271 % 2_147_483_647
+        let _ = try std.tasks.sleep(std.time.nanos(x % 1_000_000_000))
+        times.push(time_now() - start)
+    }
+    times
+}
+
+// time_pause.rs: paused_time_is_deterministic
+test "time_pause: paused_time_is_deterministic" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.tasks.clock_pause()
+        let first = pause_stress_run()
+        let second = pause_stress_run()
+        assert first == second
+        assert first.len() == 10_000
+    }
+}
+
+// time_pause.rs: advance_after_poll
+test "time_pause: advance_after_poll" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.tasks.clock_pause()
+        std.tasks.sleep(std.time.millis(1))?
+        let start = time_now()
+        let sleep = TimeSleep.until(start + 300 * TIME_MS)
+        assert !sleep.ready()
+        std.tasks.clock_advance(std.time.millis(100))
+        assert time_now() == start + 100 * TIME_MS
+        assert !sleep.ready()
+        sleep.close()
+    }
+}
+
+// time_pause.rs: sleep_no_poll
+test "time_pause: sleep_no_poll" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.tasks.clock_pause()
+        let start = time_now()
+        std.tasks.clock_advance(std.time.millis(1))
+        let sleep = TimeSleep.until(start + 300 * TIME_MS)
+        std.tasks.clock_advance(std.time.millis(100))
+        assert time_now() == start + 101 * TIME_MS
+        assert !sleep.ready()
+        sleep.close()
+    }
+}
+
+/// `Tester`: one forked task polls a sleep or not, moves the clock, and polls the sleep. Whether it saw what
+/// it should.
+priv fn pause_tester(at: u64, poll: bool) -> bool needs { std.tasks.Tasks, std.sys.Poll } {
+    let sleep = TimeSleep.until(at)
+    let good = !poll || !sleep.ready()
+    let before = time_now()
+    std.tasks.clock_advance(std.time.millis(100))
+    if time_now() != before + 100 * TIME_MS || sleep.ready() { good = false }
+    sleep.close()
+    good
+}
+/// Runs it. On threads, where the clock cannot stop beside another task, in the calling task.
+priv fn pause_run_tester(poll: bool) -> bool needs { std.tasks.Tasks, std.sys.Poll } {
+    if time_stop() {
+        let at = time_now() + 301 * TIME_MS
+        return scope {
+            let t = fork { pause_tester(at, poll) }
+            t.join_ok()
+        }
+    }
+    std.tasks.clock_pause()
+    pause_tester(time_now() + 301 * TIME_MS, poll)
+}
+
+// time_pause.rs: sleep_same_task
+test "time_pause: sleep_same_task" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert pause_run_tester(true) }
+}
+
+// time_pause.rs: sleep_same_task_no_poll
+test "time_pause: sleep_same_task_no_poll" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert pause_run_tester(false) }
+}
+
+// time_pause.rs: interval
+test "time_pause: interval" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.tasks.clock_pause()
+        let start = time_now()
+        let i = myaku.time.Interval.every(std.time.millis(300), myaku.time.Missed.Burst)
+        std.tasks.clock_advance(std.time.millis(1))
+        assert interval_gives(mut i, start, [0])
+        std.tasks.clock_advance(std.time.millis(100))
+        assert time_now() == start + 101 * TIME_MS
+        assert interval_gives(mut i, start, [])
+        std.tasks.clock_advance(std.time.millis(200))
+        assert interval_gives(mut i, start, [300])
+        std.tasks.clock_advance(std.time.millis(400))
+        assert interval_gives(mut i, start, [600])
+        std.tasks.clock_advance(std.time.millis(500))
+        assert time_now() == start + 1201 * TIME_MS
+        assert interval_gives(mut i, start, [900, 1200])
+    }
+}
+
+/// Whether an advance by `us` microseconds moves the clock by exactly that.
+priv fn pause_advances_by(us: u64) -> bool {
+    let now = time_now()
+    std.tasks.clock_advance(std.time.nanos(us * TIME_US))
+    time_now() == now + us * TIME_US
+}
+
+// time_pause.rs: test_time_advance_sub_ms
+test "time_pause: test_time_advance_sub_ms" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.tasks.clock_pause()
+        assert pause_advances_by(51_592)
+        assert pause_advances_by(1)
+    }
+}
+
+// time_pause.rs: test_time_advance_3ms_and_change
+test "time_pause: test_time_advance_3ms_and_change" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.tasks.clock_pause()
+        assert pause_advances_by(3_141_592)
+        assert pause_advances_by(3_123_456)
+    }
+}
+
+// time_pause.rs: regression_3710_with_submillis_advance
+test "time_pause: regression_3710_with_submillis_advance" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.tasks.clock_pause()
+        let start = time_now()
+        std.tasks.clock_advance(std.time.millis(1))
+        let sleep = TimeSleep.until(start + 60_000 * TIME_MS)
+        assert !sleep.ready()
+        assert pause_advances_by(51_592)
+        assert !sleep.ready()
+        sleep.close()
+    }
+}
+
+// time_pause.rs: exact_1ms_advance
+test "time_pause: exact_1ms_advance" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.tasks.clock_pause()
+        assert pause_advances_by(1_000)
+        assert pause_advances_by(1_000)
+    }
+}
+
+/// A task sleeps for a millisecond while the clock moves by each of `steps_us`. Whether it woke at the last
+/// step and not before.
+priv fn pause_wakes_at_last(steps_us: [u64]) -> bool needs { std.tasks.Tasks } {
+    let stopped = time_stop()
+    let start = time_now()
+    let at = start + TIME_MS
+    let woke = Atomic.new<u64>(0)
+    let good = true
+    scope {
+        let sleep = fork { time_sleeper(at, woke) }
+        time_advance(stopped, std.time.nanos(0))
+        for us in steps_us {
+            if !time_asleep(stopped, at, woke) { good = false }
+            time_advance(stopped, std.time.nanos(us * TIME_US))
+        }
+        // `is_woken`: before anything waits for it.
+        if stopped && !time_woke(stopped, at, time_now(), woke) { good = false }
+        sleep.join_ok()
+    }
+    good && time_woke(stopped, at, time_now(), woke)
+}
+
+// time_pause.rs: advance_once_with_timer
+test "time_pause: advance_once_with_timer" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert pause_wakes_at_last([250, 1500]) }
+}
+
+// time_pause.rs: advance_multi_with_timer
+test "time_pause: advance_multi_with_timer" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert pause_wakes_at_last([250, 250, 250, 250]) }
+}
+
+/// Waits for a byte in the pipe and takes it. The time at which it came, 0 if none did.
+priv fn pause_byte_at(e: PipeEnds) -> u64 needs { std.sys.Poll, PipeSys } {
+    let rfd = std.os.from_raw(e.r)
+    let sel = myaku.Select.new()
+    let data = readable(mut sel, rfd.borrow())
+    let hit = next_arm(mut sel)
+    let at = time_now()
+    let got = hit == data.index() && pipe_take(e.r) == 1
+    sel.close()
+    // The caller closes the descriptor.
+    let _ = std.os.into_raw(move rfd)
+    if got { at } else { 0 }
+}
+
+// time_pause.rs: paused_time_join_unix_datagram_and_sleep. A pipe stands in for the pair of sockets.
+test "time_pause: paused_time_join_unix_datagram_and_sleep" {
+    provide { std.sys.Host, std.tasks.PoolTasks, PipeSys } {
+        let stopped = time_stop()
+        let start = time_now()
+        let e = pipe_open()
+        scope {
+            let send = fork {
+                pipe_put(e.w)
+                let _ = try std.tasks.sleep(std.time.millis(100))
+            }
+            let recv = fork { pause_byte_at(e) }
+            let at = recv.join_ok()
+            assert if stopped { at == start } else { at >= start }
+            send.join_ok()
+        }
+        pipe_shut(e.w)
+        pipe_shut(e.r)
+    }
+}
+
+// time_pause.rs: paused_time_spawn_unix_datagram_and_sleep. A pipe stands in for the pair of sockets.
+test "time_pause: paused_time_spawn_unix_datagram_and_sleep" {
+    provide { std.sys.Host, std.tasks.PoolTasks, PipeSys } {
+        let stopped = time_stop()
+        let start = time_now()
+        let e = pipe_open()
+        pipe_put(e.w)
+        scope {
+            let recv = fork { pause_byte_at(e) }
+            let _ = try std.tasks.sleep(std.time.millis(100))
+            let at = recv.join_ok()
+            assert if stopped { at == start } else { at >= start }
+        }
+        assert if stopped { time_now() == start + 100 * TIME_MS } else { time_now() >= start + 100 * TIME_MS }
+        pipe_shut(e.w)
+        pipe_shut(e.r)
+    }
+}

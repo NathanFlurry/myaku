@@ -1,0 +1,126 @@
+/// The stamp of a program built under the reload rule ([[reload_stamp_ir]]): who gets one, and that it is still
+/// in the file, and mapped, after every kind of link.
+namespace blood.link;
+
+priv const STAMP_LINUX: str = "x86_64-unknown-linux-gnu"
+
+priv fn stamp_rt(mode: compiler.RtMode, triple: str) -> compiler.RtInput {
+    compiler.RtInput { target: triple.clone(), arena_capacity_bytes: 0, unchecked_bounds: false, mode }
+}
+
+priv fn stamp_word(b: [u8], at: u64, bytes: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..bytes { v = v | (b[at + i].to_u64() << (i * 8)) }
+    v
+}
+
+/// The versions in the `Blood` notes that the program headers of the ELF file `b` name, so of the notes the
+/// loader maps. A file that is no 64-bit ELF has none.
+priv fn stamp_notes(b: [u8]) -> Vec<u64> {
+    let found: Vec<u64> = []
+    if b.len < 64 || stamp_word(b, 0, 4) != 0x464c457f { return found }
+    let (table, entry, count) = (stamp_word(b, 32, 8), stamp_word(b, 54, 2), stamp_word(b, 56, 2))
+    for i in 0..count {
+        let ph = table + i * entry
+        if stamp_word(b, ph, 4) != 4 { continue }
+        let at = stamp_word(b, ph + 8, 8)
+        let end = at + stamp_word(b, ph + 32, 8)
+        while at < end {
+            let (name, desc) = (stamp_word(b, at, 4), stamp_word(b, at + 4, 4))
+            if name == 6 && desc == 4 && stamp_word(b, at + 8, 4) == 1 && stamp_word(b, at + 12, 6) == 0x646f_6f6c_42 {
+                found.push(stamp_word(b, at + 20, 4))
+            }
+            at = at + 12 + ((name + 3) / 4) * 4 + ((desc + 3) / 4) * 4
+        }
+    }
+    found
+}
+
+/// Links a program of `units` and a `main` that never names the stamp, and answers its `Blood` notes, or `None`
+/// with the compiler's words printed.
+priv fn stamp_link(cc: str, flags: Vec<str>, units: Vec<str>) -> Option<Vec<u64>> needs { std.os.Libc } fails { std.os.Errno, std.sys.IoError } {
+    let dir = std.os.temp_dir("/tmp", "blood-stamp")?
+    let cmd = std.sys.command(cc)
+    for f in flags { std.sys.arg(mut cmd, f) }
+    for a in ["-fuse-ld=lld", "-Wl,--gc-sections", "-Wno-override-module", "-o", "$dir/program", "-x", "ir"] { std.sys.arg(mut cmd, a) }
+    compiler.shard_test_write("$dir/main.ll", "target triple = \"$STAMP_LINUX\"\ndefine i32 @main() {\n  ret i32 0\n}\n")?
+    std.sys.arg(mut cmd, "$dir/main.ll")
+    for i in 0..units.len() {
+        compiler.shard_test_write("$dir/unit$i.ll", "target triple = \"$STAMP_LINUX\"\n${units[i]}")?
+        std.sys.arg(mut cmd, "$dir/unit$i.ll")
+    }
+    let built = provide { std.sys.SystemProcess } { std.sys.Process.run_status(cmd)? }
+    let notes: Option<Vec<u64>> = if built.status is std.sys.Exit.Code { code: 0 } {
+        let bytes = std.bytes.Bytes.new()
+        std.os.read_file("$dir/program", mut bytes)?
+        .Some(stamp_notes(bytes.view_of()))
+    } else {
+        std.os.print(built.stderr)?
+        .None
+    }
+    std.os.remove_all(dir)?
+    notes
+}
+
+/// A clang whose link-time optimization works with the lld of this machine, or `""`: lld reads what an older clang
+/// wrote, and refuses a newer one's.
+priv fn stamp_lto_cc() -> str needs { std.os.Libc } fails { std.os.Errno, std.sys.IoError } {
+    for cc in [compiler.ir_judge_cc(), "/usr/bin/clang", "clang"] {
+        if cc == "" || compiler.ir_judge_major(cc) == 0 { continue }
+        if stamp_link(cc, ["-O3", "-flto"], [])? is .Some(_) { return cc.clone() }
+    }
+    ""
+}
+
+priv fn stamp_host() -> bool { std.os.linux() && compiler.ir_judge_host_target().starts_with("x86_64") }
+
+test "stamp: a program on x86-64 Linux gets one, and no other image does" {
+    let ir = reload_stamp_ir(stamp_rt(.Program, STAMP_LINUX))
+    assert ir.contains("@__blood_reload_rule = weak hidden constant ")
+    assert ir.contains("section \".note.blood.reload\", align 4")
+    // Only this line keeps the note through link-time optimization, and not every machine can link that way.
+    assert ir.contains("@llvm.used = appending global [1 x ptr] [ptr @__blood_reload_rule], section \"llvm.metadata\"")
+    // A module that is loaded later keeps the intrinsic, and so may what a host with exports loads.
+    for mode in [compiler.RtMode.HostExport, compiler.RtMode.Library, compiler.RtMode.Shared, compiler.RtMode.Resident] {
+        assert reload_stamp_ir(stamp_rt(mode, STAMP_LINUX)) == ""
+    }
+    for triple in ["aarch64-unknown-linux-gnu", "arm64-apple-macosx15.0.0", "x86_64-pc-windows-msvc", "wasm32-wasip1", "no such target"] {
+        assert reload_stamp_ir(stamp_rt(.Program, triple)) == ""
+    }
+}
+
+test "stamp: a stamped program never reads a thread-local through the intrinsic" {
+    let rt = stamp_rt(.Program, STAMP_LINUX)
+    assert reload_stamped(rt)
+    assert compiler.tls_addr_call(rt.mode, compiler.LlvmTarget.X86_64Linux, "@x").contains("@GOTTPOFF")
+}
+
+test "stamp: the note is mapped in every kind of link, and absent without it" {
+    if stamp_host() { provide { std.os.Libc } {
+        let cc = compiler.ir_judge_cc()
+        assert cc != ""
+        let stamp = reload_stamp_ir(stamp_rt(.Program, STAMP_LINUX))
+        let builds: Vec<Vec<str>> = [["-O0"], ["-O3"], ["-O3", "-no-pie"], ["-O3", "-s"], ["-O3", "-static-pie"]]
+        for flags in builds {
+            assert stamp_link(cc, flags.clone(), [stamp.clone()])? == Option.Some([RELOAD_RULE.to_u64()])
+        }
+        // Two units with a stamp are no clash.
+        assert stamp_link(cc, ["-O3"], [stamp.clone(), stamp.clone()])? == Option.Some([RELOAD_RULE.to_u64(), RELOAD_RULE.to_u64()])
+        let none: Vec<u64> = []
+        assert stamp_link(cc, ["-O3"], [])? == Option.Some(none)
+    } }
+}
+
+test "stamp: the note outlives link-time optimization" {
+    if stamp_host() { provide { std.os.Libc } {
+        let cc = stamp_lto_cc()?
+        if cc == "" {
+            std.os.print("no clang here writes what lld can optimize at link time: only the text of the stamp was checked\n")?
+            return
+        }
+        let stamp = reload_stamp_ir(stamp_rt(.Program, STAMP_LINUX))
+        for lto in ["-flto=thin", "-flto"] {
+            assert stamp_link(cc, ["-O3", lto.clone()], [stamp.clone()])? == Option.Some([RELOAD_RULE.to_u64()])
+        }
+    } }
+}

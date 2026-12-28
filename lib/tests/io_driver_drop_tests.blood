@@ -1,0 +1,8 @@
+/// Translated from tests/io_driver_drop.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 3 tests, all dropped.
+///
+/// Dropped:
+/// - tcp_doesnt_block, drop_wakes, shutdown_drops_waker_holding_registration: there are not several runtimes, so none
+///   can go away under a listener. A scope waits for its tasks before it ends.
+namespace myaku_tokio_tests

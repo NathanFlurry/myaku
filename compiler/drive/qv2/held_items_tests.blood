@@ -1,0 +1,27 @@
+/// What `blood check` leaves out to find the other errors of a file with an unknown name.
+namespace blood.drive;
+
+priv const HI_SRC: str = "namespace h;\npub fn bad() -> u64 {\n    nosuch(1)\n}\npub fn worse() -> u64 { \"text\" }\n"
+
+priv fn hi_fault(src: str, word: str, code: blood.Code) -> blood.ingest.LocatedFault fails { std.NotFound } {
+    let lo = (std.text.find(src, word) ?? fail std.NotFound {}).to_u32()
+    let hi = lo + word.len.to_u32()
+    blood.ingest.LocatedFault { path: "h/a.blood", span: blood.TextSpan { lo, hi }, diags: [blood.Diag { code, site: blood.Site.Text { lo, hi }, args: [blood.DiagArg.Word { text: word.clone() }] }] }
+}
+
+priv fn hi_held(src: str, word: str, code: blood.Code) -> Option<HeldCapture> fails { std.NotFound } {
+    let delta = blood.ingest.IngestDelta { ops: [.Upsert { unit: blood.ingest.SourceUnit { path: "h/a.blood", batch: "h", text: src.clone() } }] }
+    held_capture([hi_fault(src, word, code)?], delta)
+}
+
+test "a body with an unknown name is blanked in place and its function left out" {
+    let held = hi_held(HI_SRC, "nosuch", blood.Code.UnboundName)? ?? fail std.NotFound {}
+    let blood.ingest.DeltaOp.Upsert { unit } = held.delta.ops[0] else { fail std.NotFound {} }
+    assert unit.text == "namespace h;\npub fn bad() -> u64 {\n             \n}\npub fn worse() -> u64 { \"text\" }\n"
+    assert held.names.contains("h.bad") && !held.names.contains("h.worse") && held.paths.contains("h/a.blood")
+}
+
+test "an unknown name in a signature, or another load error, leaves nothing to check" {
+    assert hi_held("namespace h;\npub fn bad(x: NoSuch) -> u64 { 1 }\n", "NoSuch", blood.Code.UnboundName)? is .None
+    assert hi_held(HI_SRC, "nosuch", blood.Code.Syntax)? is .None
+}

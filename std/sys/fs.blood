@@ -166,12 +166,15 @@ pub shareable service std.sys.Fs default std.sys.SystemFs {
     /// bytes landed, `0` at end of file.
     fn read_some(fd: std.os.Fd, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError };
     /// Writes all of `bytes` to `fd`.
+    /// A cheap task's write into a full pipe holds one of the helper threads of [[std.tasks.blocking]] until it is through. // fork:fiber
     fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError };
     /// Flushes `fd`'s written bytes as `how` asks (`std.os.sync_as`).
     fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError };
     /// Takes the advisory lock `how` names on `fd`, or releases it (`Unlock`). To test a
     /// whole-file lock without waiting, open the file again and lock that descriptor with
     /// `.ExclusiveNonBlocking`: `IoKind.WouldBlock` means someone holds it.
+    /// A cheap task that waits for a lock tries again every 10 ms or sooner, so the lock goes to whichever waiter // fork:fiber
+    /// tries first and not to the longest one. // fork:fiber
     fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError };
     /// The size in bytes of the file open as `fd` (`fstat`).
     fn size(fd: std.os.Fd) -> u64 fails { std.sys.IoError };
@@ -236,6 +239,12 @@ pub shareable service std.sys.Fs default std.sys.SystemFs {
     fn create_dir_mode_os(path: std.path.OsPath, mode: u32) fails { std.sys.IoError };
     /// Flushes directory metadata at lossless `OsPath` `dir` (`""` means working directory `"."`).
     fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError };
+    /// Lists the directory at lossless `OsPath` `dir` as [[std.sys.Fs.list_lossless]] lists one that a `str` names. // fork:fiber
+    /// A layer that does not override this lists only a `dir` that is valid UTF-8, and fails `std.os.ENOTSUP` for another. // fork:fiber
+    fn list_lossless_os(dir: std.path.OsPath) -> std.os.DirListing fails { std.sys.IoError } { // fork:fiber
+        let path: str = try { std.bytes.to_str(dir.view_of())?.clone() } catch { std.Malformed { .. } => fail std.sys.io_of(std.os.ENOTSUP, dir.display_safe()) }; // fork:fiber
+        std.sys.Fs.list_lossless(path)? // fork:fiber
+    } // fork:fiber
     /// Maps regular file at lossless `OsPath` `path` read-only as a linear `std.ReadMap`.
     fn mmap_ro_os(path: std.path.OsPath) -> std.ReadMap from {} fails { std.sys.IoError };
     /// Maps the regular file already open as `fd` read-only over that descriptor, without
@@ -462,6 +471,36 @@ priv fn fs_flock_blocks(how: std.os.FlockMode) -> bool {
     }
 }
 
+/// The `resolve` of [[std.sys.SystemFs]] on a helper thread. Written in place, the compiler refuses its closure. // fork:fiber
+priv fn fs_resolve_on_helper(path: str) -> str fails { std.sys.IoError } { // fork:fiber
+    std.rt.fiber_blocking_io(|| try { provide { std.sys.SystemFs } { std.sys.Fs.resolve(path)? } })? // fork:fiber
+} // fork:fiber
+
+/// The first and the longest sleep between two tries of [[fs_flock_task]]. // fork:fiber
+priv const FS_FLOCK_NAP_NS: u64 = 100_000u64; // fork:fiber
+priv const FS_FLOCK_NAP_MAX_NS: u64 = 10_000_000u64; // fork:fiber
+// fork:fiber
+/// A blocking `flock` of a cheap task: it tries and sleeps by turns, so it holds no helper thread. With the kernel's // fork:fiber
+/// own wait, as many waiters as there are helpers would leave none for the call the lock's holder makes before it // fork:fiber
+/// lets go. The price: up to 10 ms from the release to the next holder, and no order among waiters. // fork:fiber
+priv fn fs_flock_task(fd: std.os.Fd, how: std.os.FlockMode) needs { std.os.Libc } fails { std.os.Errno } { // fork:fiber
+    let shared = how is .Shared // fork:fiber
+    loop (nap: u64 = FS_FLOCK_NAP_NS) { // fork:fiber
+        let code: i32 = try { std.os.flock(fd, if shared { std.os.FlockMode.SharedNonBlocking } else { std.os.FlockMode.ExclusiveNonBlocking })?; 0i32 } catch { std.os.Errno { code } => code } // fork:fiber
+        if code == 0i32 { break } // fork:fiber
+        if code != std.os.EAGAIN { fail std.os.Errno { code } } // fork:fiber
+        std.rt.fiber_block_nap(nap) // fork:fiber
+        continue(std.num.min<u64>(nap * 2u64, FS_FLOCK_NAP_MAX_NS)) // fork:fiber
+    } // fork:fiber
+} // fork:fiber
+// fork:fiber
+/// Parks a cheap task until a read of `fd` finds something, so that a wait for an empty pipe holds no helper thread. // fork:fiber
+/// Returns at once for a plain file and for a descriptor that does not block. // fork:fiber
+priv fn fs_wait_bytes(fd: std.os.Fd) { // fork:fiber
+    let raw: i32 = fd.borrow().raw_fd() // fork:fiber
+    if task_wait_here() && net_fd_block_state(raw).0 is .Blocking { task_wait_read(raw, .None) } // fork:fiber
+} // fork:fiber
+
 /// The machine's filesystem, through `libc` on every backend but Metal. A failure is an
 /// `IoError` raised here, naming the path. Blocking file, lock, sync, listing, mapping,
 /// path-resolve, make_dir_all and remove_tree operations bracket their host calls with
@@ -472,6 +511,7 @@ pub layer std.sys.SystemFs: std.sys.Fs {
     /// The file's bytes as one list: the read's buffer handed over whole, not copied byte by
     /// byte. A failed read fails before any of that, so it copies nothing.
     fn read(path: str) -> std.Vec<u8> fails { std.sys.IoError } {
+        if std.rt.fiber_block_moves() { return std.rt.fiber_blocking_io(|| try { provide { std.sys.SystemFs } { std.sys.Fs.read(path)? } })? } // fork:fiber
         let b: std.bytes.Bytes = std.bytes.Bytes.new();
         {
             let tok = fs_enter_blocking();
@@ -484,6 +524,7 @@ pub layer std.sys.SystemFs: std.sys.Fs {
         std.bytes.Bytes.into_vec(move b)
     }
     fn read_into(path: str, mut into: std.bytes.Bytes) fails { std.sys.IoError } {
+        if std.rt.fiber_block_moves() { return std.rt.fiber_blocking_io(|| try { provide { std.sys.SystemFs } { std.sys.Fs.read_into(path, mut into)? } })? } // fork:fiber
         {
             let tok = fs_enter_blocking();
             defer std.rt.exit_blocking(tok);
@@ -497,6 +538,7 @@ pub layer std.sys.SystemFs: std.sys.Fs {
     /// without copying. A failed read fails before validation; invalid UTF-8 drops the buffer and
     /// fails `Malformed`.
     fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } {
+        if std.rt.fiber_block_moves() { return std.bytes.Bytes.into_str(std.bytes.Bytes.from_vec(provide { std.sys.SystemFs } { std.sys.Fs.read(path)? }))? } // fork:fiber
         let b: std.bytes.Bytes = std.bytes.Bytes.new();
         {
             let tok = fs_enter_blocking();
@@ -509,6 +551,7 @@ pub layer std.sys.SystemFs: std.sys.Fs {
         std.bytes.Bytes.into_str(move b)?
     }
     fn write(path: str, bytes: std.Vec<u8>) fails { std.sys.IoError } {
+        if std.rt.fiber_block_moves() { return std.rt.fiber_blocking_io(|| try { provide { std.sys.SystemFs } { std.sys.Fs.write(path, bytes)? } })? } // fork:fiber
         {
             let tok = fs_enter_blocking();
             defer std.rt.exit_blocking(tok);
@@ -519,6 +562,7 @@ pub layer std.sys.SystemFs: std.sys.Fs {
         }
     }
     fn list(dir: str) -> std.Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        if std.rt.fiber_block_moves() { return std.rt.fiber_blocking_io(|| try { provide { std.sys.SystemFs } { std.sys.Fs.list(dir)? } })? } // fork:fiber
         let out: std.Vec<std.sys.DirEntry> = std.Vec.new();
         {
             let tok = fs_enter_blocking();
@@ -534,6 +578,7 @@ pub layer std.sys.SystemFs: std.sys.Fs {
         out
     }
     fn list_lossless(dir: str) -> std.os.DirListing fails { std.sys.IoError } {
+        if std.rt.fiber_block_moves() { return std.rt.fiber_blocking_io(|| try { provide { std.sys.SystemFs } { std.sys.Fs.list_lossless(dir)? } })? } // fork:fiber
         let listing: std.os.DirListing = {
             let tok = fs_enter_blocking();
             defer std.rt.exit_blocking(tok);
@@ -591,6 +636,7 @@ pub layer std.sys.SystemFs: std.sys.Fs {
         }
     }
     fn resolve(path: str) -> str fails { std.sys.IoError } {
+        if std.rt.fiber_block_moves() { return fs_resolve_on_helper(path)? } // fork:fiber
         if path.len == 0 { fail std.sys.io(std.sys.IoKind.NotFound, path) };
         if std.text.find_byte_in(path, 0, path.len, 0u8) < path.len {
             fail std.sys.io(std.sys.IoKind.Invalid, path)
@@ -652,6 +698,7 @@ pub layer std.sys.SystemFs: std.sys.Fs {
         }
     }
     fn make_dir_all(path: str) fails { std.sys.IoError } {
+        if std.rt.fiber_block_moves() { return std.rt.fiber_blocking_io(|| try { provide { std.sys.SystemFs } { std.sys.Fs.make_dir_all(path)? } })? } // fork:fiber
         let tok = fs_enter_blocking();
         defer std.rt.exit_blocking(tok);
         try {
@@ -661,6 +708,7 @@ pub layer std.sys.SystemFs: std.sys.Fs {
         }
     }
     fn remove_tree(path: str) fails { std.sys.IoError } {
+        if std.rt.fiber_block_moves() { return std.rt.fiber_blocking_io(|| try { provide { std.sys.SystemFs } { std.sys.Fs.remove_tree(path)? } })? } // fork:fiber
         let tok = fs_enter_blocking();
         defer std.rt.exit_blocking(tok);
         try {
@@ -670,6 +718,7 @@ pub layer std.sys.SystemFs: std.sys.Fs {
         }
     }
     fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if std.rt.fiber_block_moves() { return std.os.from_raw(std.rt.fiber_blocking_io(|| try { provide { std.sys.SystemFs } { std.os.into_raw(std.sys.Fs.open(path, how)?) } })?) } // fork:fiber
         let tok = fs_enter_blocking();
         defer std.rt.exit_blocking(tok);
         try {
@@ -679,6 +728,7 @@ pub layer std.sys.SystemFs: std.sys.Fs {
         }
     }
     fn read_some(fd: std.os.Fd, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        if std.rt.fiber_block_moves() { fs_wait_bytes(fd); return std.rt.fiber_blocking_io(|| try { provide { std.sys.SystemFs } { std.sys.Fs.read_some(fd, mut into)? } })? } // fork:fiber
         let tok = fs_enter_blocking();
         defer std.rt.exit_blocking(tok);
         try {
@@ -688,6 +738,7 @@ pub layer std.sys.SystemFs: std.sys.Fs {
         }
     }
     fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        if bytes.len > 0u64 && std.rt.fiber_block_moves() { return std.rt.fiber_blocking_io(|| try { provide { std.sys.SystemFs } { std.sys.Fs.write_all(fd, bytes)? } })? } // fork:fiber
         let tok = if bytes.len > 0u64 { fs_enter_blocking() } else { std.rt.block_token_none() };
         defer std.rt.exit_blocking(tok);
         try {
@@ -697,6 +748,7 @@ pub layer std.sys.SystemFs: std.sys.Fs {
         }
     }
     fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        if std.rt.fiber_block_moves() { return std.rt.fiber_blocking_io(|| try { provide { std.sys.SystemFs } { std.sys.Fs.sync(fd, how)? } })? } // fork:fiber
         let tok = fs_enter_blocking();
         defer std.rt.exit_blocking(tok);
         try {
@@ -706,10 +758,10 @@ pub layer std.sys.SystemFs: std.sys.Fs {
         }
     }
     fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } {
-        let tok = if fs_flock_blocks(how) { fs_enter_blocking() } else { std.rt.block_token_none() };
+        let tok = if fs_flock_blocks(how) && !std.rt.fiber_block_moves() { fs_enter_blocking() } else { std.rt.block_token_none() }; // fork:fiber
         defer std.rt.exit_blocking(tok);
         try {
-            provide { std.os.Libc } { std.os.flock(fd, how)? }
+            provide { std.os.Libc } { if fs_flock_blocks(how) && std.rt.fiber_block_moves() { fs_flock_task(fd, how)? } else { std.os.flock(fd, how)? } } // fork:fiber
         } catch {
             std.os.Errno { code } => fail std.sys.io_of(code, ""),
         }
@@ -719,6 +771,7 @@ pub layer std.sys.SystemFs: std.sys.Fs {
         meta.len
     }
     fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        if len > 0u64 && std.rt.fiber_block_moves() { return std.rt.fiber_blocking_io(|| try { provide { std.sys.SystemFs } { std.sys.Fs.read_at(fd, at, len, mut into)? } })? } // fork:fiber
         let start: u64 = into.len();
         if at > std.sys.MAX_FILE_LEN || len > std.sys.MAX_FILE_LEN - at || len > std.sys.MAX_FILE_LEN - start {
             fail std.sys.io(std.sys.IoKind.Invalid, "")
@@ -763,9 +816,11 @@ pub layer std.sys.SystemFs: std.sys.Fs {
         }
     }
     fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if bytes.len > 0u64 && std.rt.fiber_block_moves() { return std.rt.fiber_blocking_io(|| try { provide { std.sys.SystemFs } { std.sys.Fs.write_at(fd, at, bytes)? } })? } // fork:fiber
         provide { std.os.Libc } { write_at_host(fd.borrow(), at, bytes, true)? }
     }
     fn truncate(fd: std.os.Fd, len: u64) fails { std.sys.IoError } {
+        if std.rt.fiber_block_moves() { return std.rt.fiber_blocking_io(|| try { provide { std.sys.SystemFs } { std.sys.Fs.truncate(fd, len)? } })? } // fork:fiber
         if len > std.sys.MAX_FILE_LEN {
             fail std.sys.io(std.sys.IoKind.Invalid, "")
         };
@@ -799,6 +854,7 @@ pub layer std.sys.SystemFs: std.sys.Fs {
         (p, std.rt.temp_nonce(p, leaf))
     }
     fn copy_file_with(from: str, to: str, opts: std.sys.CopyOptions) -> u64 fails { std.sys.IoError } {
+        if std.rt.fiber_block_moves() { return std.rt.fiber_blocking_io(|| try { provide { std.sys.SystemFs } { std.sys.Fs.copy_file_with(from, to, opts)? } })? } // fork:fiber
         let tok = fs_enter_blocking();
         defer std.rt.exit_blocking(tok);
         provide { std.os.Libc, std.sys.SystemFs } { fs_copy_host(from, to, opts)? }
@@ -818,6 +874,7 @@ pub layer std.sys.SystemFs: std.sys.Fs {
         }
     }
     fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        if std.rt.fiber_block_moves() { return std.os.from_raw(std.rt.fiber_blocking_io(|| try { provide { std.sys.SystemFs } { std.os.into_raw(std.sys.Fs.open_mode_os(path, how, mode)?) } })?) } // fork:fiber
         let tok = fs_enter_blocking();
         defer std.rt.exit_blocking(tok);
         try {
@@ -827,6 +884,7 @@ pub layer std.sys.SystemFs: std.sys.Fs {
         }
     }
     fn read_into_os(path: std.path.OsPath, mut into: std.bytes.Bytes) fails { std.sys.IoError } {
+        if std.rt.fiber_block_moves() { return std.rt.fiber_blocking_io(|| try { provide { std.sys.SystemFs } { std.sys.Fs.read_into_os(path, mut into)? } })? } // fork:fiber
         let tok = fs_enter_blocking();
         defer std.rt.exit_blocking(tok);
         try {
@@ -836,6 +894,7 @@ pub layer std.sys.SystemFs: std.sys.Fs {
         }
     }
     fn write_os(path: std.path.OsPath, bytes: std.Vec<u8>) fails { std.sys.IoError } {
+        if std.rt.fiber_block_moves() { return std.rt.fiber_blocking_io(|| try { provide { std.sys.SystemFs } { std.sys.Fs.write_os(path, bytes)? } })? } // fork:fiber
         let tok = fs_enter_blocking();
         defer std.rt.exit_blocking(tok);
         try {
@@ -902,6 +961,7 @@ pub layer std.sys.SystemFs: std.sys.Fs {
         }
     }
     fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        if std.rt.fiber_block_moves() { return std.rt.fiber_blocking_io(|| try { provide { std.sys.SystemFs } { std.sys.Fs.sync_dir_os(dir)? } })? } // fork:fiber
         let tok = fs_enter_blocking();
         defer std.rt.exit_blocking(tok);
         try {
@@ -910,6 +970,20 @@ pub layer std.sys.SystemFs: std.sys.Fs {
             std.os.Errno { code } => fail std.sys.io_of(code, dir.display_safe()),
         }
     }
+    fn list_lossless_os(dir: std.path.OsPath) -> std.os.DirListing fails { std.sys.IoError } { // fork:fiber
+        if std.rt.fiber_block_moves() { return std.rt.fiber_blocking_io(|| try { provide { std.sys.SystemFs } { std.sys.Fs.list_lossless_os(dir)? } })? } // fork:fiber
+        let listing: std.os.DirListing = { // fork:fiber
+            let tok = fs_enter_blocking(); // fork:fiber
+            defer std.rt.exit_blocking(tok); // fork:fiber
+            try { // fork:fiber
+                provide { std.os.Libc } { std.os.list_dir_lossless_bytes(dir.view_of())? } // fork:fiber
+            } catch { // fork:fiber
+                std.os.Errno { code } => fail std.sys.io_of(code, dir.display_safe()), // fork:fiber
+            } // fork:fiber
+        }; // fork:fiber
+        listing.entries.sort_by(|a: std.sys.DirEntry, b: std.sys.DirEntry| -> std.Ordering { a.name.cmp(b.name) }); // fork:fiber
+        listing // fork:fiber
+    } // fork:fiber
     fn mmap_ro_os(path: std.path.OsPath) -> std.ReadMap fails { std.sys.IoError } {
         let tok = fs_enter_blocking();
         defer std.rt.exit_blocking(tok);
@@ -930,6 +1004,7 @@ pub layer std.sys.SystemFs: std.sys.Fs {
         provide { std.os.Libc } { fs_mmap_shm_ro_fd(fd)? }
     }
     fn read_some_max(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        if max_bytes > 0u64 && std.rt.fiber_block_moves() { fs_wait_bytes(fd); return std.rt.fiber_blocking_io(|| try { provide { std.sys.SystemFs } { std.sys.Fs.read_some_max(fd, mut into, max_bytes)? } })? } // fork:fiber
         if max_bytes == 0u64 { return 0u64 };
         let spare: u64 = into.cap() - into.len();
         let budget: u64 = if spare > std.sys.READ_SPARE { spare } else { std.sys.READ_SPARE };

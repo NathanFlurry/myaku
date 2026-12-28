@@ -1,0 +1,75 @@
+/// Translated from tests/task_panic.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 7 tests: 0 translated, 7 dropped.
+///
+/// Each test there makes one call in a place where Tokio panics, and checks that the panic names the caller's file. None
+/// of the seven calls traps here, so there is nothing to translate. The tests in this file are ours: the first two show
+/// what the reasons below say, the others that a wrong call of the task API that does trap ends one member of an
+/// isolated set and no other.
+///
+/// Dropped:
+/// - block_in_place_panic_caller: `block_in_place` on a runtime with one thread. `std.tasks.blocking` works there too.
+/// - local_set_spawn_local_panic_caller, spawn_panic_caller: a task that is started outside a runtime. A `fork` outside a
+///   `scope`, and a `scope` without `needs { std.tasks.Tasks }`, are refused by the compiler.
+/// - local_set_block_on_panic_caller: a runtime that waits inside a runtime. A scope may stand in a scope.
+/// - local_key_sync_scope_panic_caller: a new value for a key while a closure borrows the old one. A value here is a word
+///   that is copied, so nothing is borrowed and the blocks nest.
+/// - local_key_with_panic_caller, local_key_get_panic_caller: a key without a value. It reads 0 here.
+namespace myaku_tokio_tests
+
+/// A blocking call in a task of a scope of its own.
+priv fn task_panic_inner() -> u64 needs { std.tasks.Tasks } { scope { let t = fork { std.tasks.blocking() { 21u64 } }; t.join_ok() } }
+test "task_panic, here: a blocking call and a scope inside a scope work with any number of schedulers" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let got = scope {
+            let t = fork { task_panic_inner() }
+            task_panic_inner() + t.join_ok()
+        }
+        assert got == 42
+    }
+}
+
+test "task_panic, here: a key without a value reads 0, and blocks with values nest" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let key = std.tasks.LocalKey.new()
+        assert std.tasks.local_get(key) == 0
+        let (inner, outer) = std.tasks.with_local(key, 1) {
+            let inner = std.tasks.with_local(key, 2) { std.tasks.local_get(key) }
+            (inner, std.tasks.local_get(key))
+        }
+        assert inner == 2 && outer == 1 && std.tasks.local_get(key) == 0
+    }
+}
+
+/// Opens a set that keeps no results and asks for them, if `wrong`.
+priv fn task_panic_misuse(wrong: bool) needs { std.tasks.Tasks } {
+    std.tasks.TaskSet.run<u64, u64, ()>(.{ keep_results: !wrong }, { move i => i }) { set => std.sync.Receiver.release(set.done()) }
+}
+
+test "task_panic, here: a wrong call ends one member of an isolated set, 100 times, and its neighbours go on" {
+    if !std.tasks.isolates() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (trapped, finished) = std.tasks.TaskSet.run<u64, u64, (u64, u64)>(.{ isolate: true, keep_results: true }, { move i => { rt_yield(); task_panic_misuse(i % 2 == 0); rt_yield(); i } }) { set =>
+            let p = set.spawner()
+            for i in 0..200u64 { polled_must(p.start(i) is .Ok(_)) }
+            p.release()
+            let (trapped, finished) = (0u64, 0u64)
+            for _ in 0..200 {
+                match task_abort_end(set) {
+                    .Trapped { code } => { if code == std.r#test.TrapKind.RequiresViolation.code().to_u64() { trapped += 1 } },
+                    .Finished(i) => { if i % 2 == 1 { finished += 1 } },
+                    .Cancelled => (),
+                }
+            }
+            (trapped, finished)
+        }
+        assert trapped == 100
+        assert finished == 100
+    }
+}
+
+test "task_panic, here: the same call in a set that is not isolated ends the process and says what was wrong" {
+    provide { std.sys.Host, std.os.Libc, std.test.TrapChild, std.tasks.PoolTasks } {
+        std.r#test.expect_trap_msg("TaskSet.done on a set that keeps no results") { task_panic_misuse(true) }
+    }
+}

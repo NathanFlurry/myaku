@@ -1,0 +1,9 @@
+/// Translated from tests/fs_uring_completed_then_dropped_before_repoll.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 1 test: 0 translated, 1 dropped.
+///
+/// Dropped:
+/// - uring_completed_then_dropped: polls a future once, lets it complete and never polls it again. A task that is
+///   cancelled runs on to its end, so it takes the result of the call itself. `fs_uring_cancel_open_tests.blood`
+///   checks that no descriptor is left over.
+namespace myaku_tokio_tests

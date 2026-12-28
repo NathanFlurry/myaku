@@ -67,7 +67,7 @@ pub struct VerbSpec {
 pub const VERB_SPECS: [VerbSpec; 18] = [
     VerbSpec { kind: CommandVerb.New, verb: "new", args_help: "[PATH] [--name PKG] [--lib | --workspace]", flags: "--name= --lib --workspace", store_policy: StorePolicy.NoStore, stage: blood.drive_core.ProfileStage.StoreCommit, identity: false, accepts_db: false, accepts_store_branch: false, accepts_frozen: false },
     VerbSpec { kind: CommandVerb.Pkg, verb: "pkg", args_help: "add|remove|update|lock|fetch|why|info", flags: "--name= --test --path= --tag= --branch= --rev= --hash= --caps=+ --allow-ffi --allow-callback=+ --dry-run --offline", store_policy: StorePolicy.NoStore, stage: blood.drive_core.ProfileStage.StoreCommit, identity: false, accepts_db: false, accepts_store_branch: false },
-    VerbSpec { kind: CommandVerb.Cache, verb: "cache", args_help: "prune [--max-gb N] [--dry-run]", flags: "--max-gb= --dry-run", store_policy: StorePolicy.NoStore, stage: blood.drive_core.ProfileStage.StoreCommit, identity: false, accepts_store_branch: false },
+    VerbSpec { kind: CommandVerb.Cache, verb: "cache", args_help: "prune [--store] [--max-gb N] [--dry-run]", flags: "--store --max-gb= --dry-run", store_policy: StorePolicy.NoStore, stage: blood.drive_core.ProfileStage.StoreCommit, identity: false, accepts_store_branch: false },
     VerbSpec { kind: CommandVerb.Toolchain, verb: "toolchain", args_help: "install <ver> | list | default <ver> | use <ver>", flags: "", store_policy: StorePolicy.NoStore, stage: blood.drive_core.ProfileStage.StoreCommit, identity: false, accepts_db: false, accepts_store_branch: false, accepts_frozen: false },
     VerbSpec { kind: CommandVerb.Update, verb: "update", args_help: "[--check] [--offline]", flags: "--check --offline", store_policy: StorePolicy.NoStore, stage: blood.drive_core.ProfileStage.StoreCommit, identity: false, accepts_db: false, accepts_store_branch: false, accepts_frozen: false },
     VerbSpec { kind: CommandVerb.Daemon, verb: "daemon", args_help: "start|stop|status|serve [--stdio]", flags: "--stdio", store_policy: StorePolicy.NoStore, stage: blood.drive_core.ProfileStage.StoreCommit, identity: false, accepts_frozen: false },
@@ -75,7 +75,7 @@ pub const VERB_SPECS: [VerbSpec; 18] = [
     VerbSpec { kind: CommandVerb.Load, verb: "load", args_help: "[--stage-only] DIR", flags: "--stage-only", store_policy: StorePolicy.ReadOnly, stage: blood.drive_core.ProfileStage.Stage, identity: true },
     VerbSpec { kind: CommandVerb.Check, verb: "check", args_help: "[PATH|SYM...]", flags: "", store_policy: StorePolicy.SyncWorkspace, stage: blood.drive_core.ProfileStage.Check, identity: true },
     VerbSpec { kind: CommandVerb.Lint, verb: "lint", args_help: "[--fix [--dry-run]] [--dead [--entry NAME]...] [NAME|FILE...]", flags: "--fix --dry-run --dead --entry=+", store_policy: StorePolicy.SyncWorkspace, stage: blood.drive_core.ProfileStage.Check, identity: true },
-    VerbSpec { kind: CommandVerb.Test, verb: "test", args_help: "[TARGET...] [-k TEXT]... [--exact] [--tag TAG]... [--skip-tag TAG]... [-x | --fail-fast] [--all-reaching] [--list] [--last] [--failed] [--dev | --release] [--guard[=underflow]] [--asan | --tsan | --ubsan] [--seed N | --seeds N|START:COUNT | --fuzz N|Ns | --replay TOKEN] [--trials N] [--shrink-probes N] [--engine vm|native] [--trace] [--timeout SEC|TEST=SEC]... [--show-output] [--update] [--slowest N]", flags: "--all-reaching --timeout=+ -k=+ --exact --tag=+ --skip-tag=+ -x --fail-fast --show-output --update --list --last --failed --dev --release --guard? --asan --tsan --ubsan --trace --seed= --seeds= --fuzz= --engine= --replay= --slowest= --trials= --shrink-probes=", store_policy: StorePolicy.SyncWorkspace, stage: blood.drive_core.ProfileStage.TestRun, identity: true },
+    VerbSpec { kind: CommandVerb.Test, verb: "test", args_help: "[TARGET...] [-k TEXT]... [--exact] [--tag TAG]... [--skip-tag TAG]... [-x | --fail-fast] [--all-reaching] [--list] [--last] [--failed] [--dev | --release] [--guard[=underflow]] [--asan | --tsan | --ubsan] [--seed N | --seeds N|START:COUNT | --fuzz N|Ns | --replay TOKEN] [--trials N] [--shrink-probes N] [--engine vm|native] [--trace] [--timeout SEC|TEST=SEC]... [--show-output] [--update] [--slowest N] [--require-run]", flags: "--all-reaching --timeout=+ -k=+ --exact --tag=+ --skip-tag=+ -x --fail-fast --show-output --update --list --last --failed --dev --release --guard? --asan --tsan --ubsan --trace --seed= --seeds= --fuzz= --engine= --replay= --slowest= --trials= --shrink-probes= --require-run", store_policy: StorePolicy.SyncWorkspace, stage: blood.drive_core.ProfileStage.TestRun, identity: true },
     VerbSpec { kind: CommandVerb.Bench, verb: "bench", args_help: "[-k SUBSTR] [--samples N] [--warmup-ms MS] [--min-ms MS] [--hw] [--compare REF] [--save PATH|NAME] [--sums TSV] [--twin NAME] [FILE|DIR|NAME...]", flags: "-k= --samples= --warmup-ms= --min-ms= --hw --save= --compare= --sums= --twin=", store_policy: StorePolicy.SyncWorkspace, stage: blood.drive_core.ProfileStage.TestRun, identity: true },
     VerbSpec { kind: CommandVerb.Show, verb: "show", args_help: "[--sig [--docs] | --docs | --callers [--kind calls|types|traits|impls|all] | --expanded] [--all] SYM...", flags: "--sig --docs --callers --expanded --all --kind=", store_policy: StorePolicy.SyncWorkspace, stage: blood.drive_core.ProfileStage.StoreCommit, identity: false },
     VerbSpec { kind: CommandVerb.Build, verb: "build", args_help: "[ENTRY] [-o OUT] [--dev | --release] [--emit exe|dylib|cdylib|staticlib|ir] [--opt 0|1|2|3|s|z] [--lto off|thin|full] [--pgo off|generate[=DIR]|use=PATH] [--asan | --tsan | --ubsan] [--symbols] [--emit-header PATH] [--rt-prefix NAME] [--state-type TYPE] [--target TRIPLE]", flags: "--dev --release --emit= --opt= --lto= --pgo= --asan --tsan --ubsan --symbols --emit-header= --rt-prefix= --state-type= -o= --target=", hidden_flags: "--strip-blame --no-fallback --export-rt --dylib --cdylib --staticlib --emit-ir --std-store=", store_policy: StorePolicy.SyncWorkspace, stage: blood.drive_core.ProfileStage.Emit, identity: true },
@@ -123,7 +123,8 @@ pub enum Command {
     /// `blood cache prune`: trim the shared host cache and the active `--db` project store's
     /// rebuildable `k2-objects`, `k2-objects/object_receipt`, `k2-objects/thinlto`,
     /// `k2-cache/presentations-v2` and `k2-cache/build/presentations-v2` caches under one shared
-    /// byte budget, honoring `--db DIR`. It opens no `store_v2` session under `k2/`.
+    /// byte budget, honoring `--db DIR`. It opens no `store_v2` session under `k2/`. With `--store`
+    /// it trims that store alone, until all of it fits in `--max-gb`.
     Cache { req: CacheRequest }
     /// `blood toolchain install|list|default|use`: manage installed compiler toolchains. Reads no store.
     Toolchain { args: Vec<str> }
@@ -892,7 +893,12 @@ priv fn parse_verb_operands(kind: CommandVerb, verb: str, split: SplitFlags) -> 
                 }
                 Option.None => Option<u64>.None
             }
-            Command.Cache { req: CacheRequest.Prune { max_gb, dry_run: split.switches.contains("--dry-run") } }
+            let store = split.switches.contains("--store")
+            // The default limit is for the cache all projects share; no store ever reaches it.
+            if store && max_gb is Option.None {
+                fail CliError.BadOperand { verb: "cache", arg: "--store", want: "--max-gb N with --store: the size the project store may keep" }
+            }
+            Command.Cache { req: CacheRequest.Prune { max_gb, dry_run: split.switches.contains("--dry-run"), store } }
         }
         CommandVerb.Daemon => {
             let sub = take_one(mut pos, "daemon", "start|stop|status|serve")?
@@ -1738,6 +1744,8 @@ pub struct TestRequest {
     show_output: bool = false
     update: bool = false
     slowest: u64 = 0u64
+    /// `--require-run`: a run in which no test passed or failed is not a success.
+    require_run: bool = false
     trials: Option<u64> = Option<u64>.None
     shrink_probes: Option<u64> = Option<u64>.None
 }
@@ -2032,7 +2040,7 @@ priv fn test_list_conflict(
     for (key, _) in split.ordered {
         let hit: Option<str> = match key {
             "-x" | "--fail-fast" | "--trace" | "--timeout" | "--show-output" | "--update"
-            | "--slowest" | "--trials" | "--shrink-probes" | "--dev" | "--release" => Option<str>.Some(key.clone())
+            | "--slowest" | "--trials" | "--shrink-probes" | "--require-run" | "--dev" | "--release" => Option<str>.Some(key.clone())
             "--fuzz" | "--replay" | "--seed" | "--seeds" =>
                 if !(cases is .Default) { Option<str>.Some(key.clone()) } else { Option<str>.None }
             "--engine" =>
@@ -2073,6 +2081,7 @@ fn test_request(verb: str, split: SplitFlags) -> TestRequest fails { CliError } 
     let all_reaching = split.switches.contains("--all-reaching")
     let show_output = split.switches.contains("--show-output")
     let update = split.switches.contains("--update")
+    let require_run = split.switches.contains("--require-run")
     let filter: Vec<str> = split.repeats.lookup("-k") ?? []
     let filtered = filter.len() > 0u64
     let tags = parse_tag_groups(verb, "--tag", split.repeats.lookup("--tag") ?? [])?
@@ -2094,7 +2103,7 @@ fn test_request(verb: str, split: SplitFlags) -> TestRequest fails { CliError } 
     if dev && release {
         fail CliError.BadOperand { verb: verb.clone(), arg: "--dev/--release", want: "either --dev or --release, not both" }
     }
-    if last && (n > 0 || filtered || tag_filtered || exact || fail_fast || all_reaching || list || trace || timed || show_output || update || has_slowest || trials is Option.Some || shrink_probes is Option.Some || dev || release || guard.enabled() || sanitizer.is_enabled() || !(cases is .Default) || !(engine is .Auto)) {
+    if last && (n > 0 || filtered || tag_filtered || exact || fail_fast || all_reaching || list || trace || timed || show_output || update || require_run || has_slowest || trials is Option.Some || shrink_probes is Option.Some || dev || release || guard.enabled() || sanitizer.is_enabled() || !(cases is .Default) || !(engine is .Auto)) {
         fail CliError.BadOperand { verb: verb.clone(), arg: "--last", want: "--last takes no other options (only global flags such as --db or --json)", refusal: true }
     }
     if trials is Option.Some {
@@ -2188,7 +2197,7 @@ fn test_request(verb: str, split: SplitFlags) -> TestRequest fails { CliError } 
     }
     TestRequest {
         targets, filter, exact, tags, skip_tags, fail_fast, cases, engine: eff_engine, release: eff_release, guard: eff_guard, sanitizer,
-        list, last, failed, trace, show_output, update, slowest, trials, shrink_probes, all_reaching,
+        list, last, failed, trace, show_output, update, slowest, require_run, trials, shrink_probes, all_reaching,
         timeout,
     }
 }

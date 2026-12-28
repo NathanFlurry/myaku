@@ -1,0 +1,32 @@
+/// Translated from tests/io_util_empty.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 3 tests: 1 translated, 2 dropped. The reader that is always at its end is a pipe whose other end is finished.
+///
+/// Dropped:
+/// - empty_buf_reads_are_cooperative: a buffered reader needs a reader trait, and a trait method cannot name the services a
+///   stream needs.
+/// - empty_seek: a stream that seeks needs a seek trait, for the same reason.
+namespace myaku_tokio_tests
+
+/// Reads at the end of a stream over and over. Returns 0 once it is cancelled.
+priv fn empty_hog(p: myaku.io.PipeEnd) -> u64 needs { std.sys.Poll } {
+    loop {
+        let n = mem_read(p, 4096)
+        if n == 9999 { return 0 }
+        if n != 0 { return n }
+    }
+}
+
+test "io_util_empty: empty_read_is_cooperative" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (a, b) = myaku.io.pipe(16)
+        a.finish()
+        let winner = race {
+            empty_hog(b),
+            1u64,
+        }
+        assert winner == 1
+        a.close()
+        b.close()
+    }
+}

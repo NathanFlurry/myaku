@@ -1,0 +1,13 @@
+/// Translated from tests/fs_uring_no_io.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 6 tests: 0 translated, 6 dropped.
+///
+/// Dropped:
+/// - fs_read_should_fall_back_to_blocking_if_runtime_has_no_io_driver,
+///   fs_write_should_fall_back_to_blocking_if_runtime_has_no_io_driver,
+///   open_options_should_fall_back_to_blocking_if_runtime_has_no_io_driver,
+///   file_read_should_fall_back_to_blocking_if_runtime_has_no_io_driver,
+///   try_exists_should_fall_back_to_blocking_if_runtime_has_no_io_driver,
+///   rename_should_fall_back_to_blocking_if_runtime_has_no_io_driver: no part of the task layer can be left out, so
+///   there is no scheduler without its I/O part.
+namespace myaku_tokio_tests

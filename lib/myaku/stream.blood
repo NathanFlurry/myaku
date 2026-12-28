@@ -1,0 +1,372 @@
+/// `stream`: the four things a loop over a queue cannot do by itself.
+///
+/// A stream is a queue fed by a task. Its next item is a `recv`; `map`, `filter`, `take` and `fold` are
+/// a loop with an `if`. Rejected: a stream trait with adapters. A trait method cannot ask for a
+/// service, so a stream behind a trait could not read a socket.
+///
+/// None of the four closes a queue it was given: `out` may have other senders, and `input` other
+/// readers. The caller closes `out` once the call returns, if nobody else sends to it.
+///
+/// ```blood
+/// fn squares(input: std.sync.Receiver<u64>, out: std.sync.Sink<u64>) needs { std.tasks.Tasks } {
+///     myaku.stream.map_unordered<u64, u64>(input, out, 8) { n => n * n }
+/// }
+/// ```
+namespace myaku.stream
+
+/// Runs `f` on up to `limit` items at once and sends the results in input order. Returns once `input` is
+/// closed and drained. `futures` calls this `buffered`.
+///
+/// An item counts against `limit` from the moment it is taken from `input` until its result is in `out`.
+/// So a slow item at the front, or a full `out`, stops the intake after `limit` items, and that is also
+/// the most results ever held back. A `limit` of 0 counts as 1. Tasks are started as items arrive, never
+/// more than `limit` and at most one more than there were items in flight at once, so a large limit
+/// costs nothing until it is used. If the task layer runs fewer tasks at once than `limit`, as threads
+/// do from some hundreds on, fewer items are in flight. The calling task then handles items as well, and
+/// starts no others until the call of `f` it is in has ended.
+///
+/// `f` runs in several tasks at a time, so what it uses from around it must be safe to share. It cannot
+/// raise a failure; return a `Result` instead.
+///
+/// It also returns when `out` is closed, or when the scope around the call is cancelled. Both cancel the
+/// calls of `f` that are still running and wait for them; the items they had taken are gone, and nothing
+/// more is sent. If `out` is closed while no result is on its way, the next result notices it.
+pub fn map_ordered<T: std.Portable, U: std.Portable>(input: std.sync.Receiver<T>, out: std.sync.Sink<U>, limit: u64, f: |T| -> U from {}) needs { std.tasks.Tasks } {
+    let most = if limit == 0 { 1 } else { limit }
+    // Whoever holds the baton may take an item. It carries the number of the next item, so taking an
+    // item and numbering it is one step. Rejected: a lock around the `recv`, which would be held across
+    // a wait.
+    let baton = std.sync.Channel.new<u64>(1)
+    defer std.sync.Channel.release(move baton)
+    let _ = baton.try_send(0)
+    // One credit for each result sent. Items below `most` need none; every later one takes one first,
+    // which is the limit rule. Made as results leave, so nothing is sized by `limit`.
+    let credits = std.sync.Channel.unbounded<()>()
+    defer std.sync.Channel.release(move credits)
+    let line = line_new<U>()
+    defer line_close<U>(move line)
+    let starts = starts_new()
+    defer starts_close(move starts)
+    // Two scopes: the inner one's tasks may cancel the outer one, whose token outlives them.
+    scope {
+        let all = std.tasks.scope_token()
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            loop {
+                let t = fork {
+                    let _ = starts.running.fetch_add(1, std.sync.Ordering.AcqRel)
+                    let mine = take_numbered<T>(input, baton, credits, most)
+                    let _ = starts.got_one.try_send(mine.is_some())
+                    while move mine is .Some(got) {
+                        if !ordered_call<T, U>(line, out, credits, all, move got, f) { break }
+                        mine = take_numbered<T>(input, baton, credits, most)
+                    }
+                }
+                tasks.push_linear(move t)
+                if tasks.len() == most { break }
+                let another = want_another(starts, tasks.len()) { => match try_take_numbered<T>(input, baton, credits, most) {
+                    .Ok(got) => if ordered_call<T, U>(line, out, credits, all, move got, f) { Turn.Item } else { Turn.Ended },
+                    .Err(e) => if e == std.sync.TryRecvError.Closed { Turn.Ended } else { Turn.Nothing },
+                } }
+                if !another { break }
+            }
+            for t in move tasks { let _ = t.join() }
+        }
+    }
+}
+
+/// Runs `f` on one item and puts the result in line. `false` when the map is over.
+priv fn ordered_call<T: std.Portable, U: std.Portable>(line: Line<U>, out: std.sync.Sink<U>, credits: std.sync.Channel<()>, all: std.tasks.CancelToken, move got: Numbered<T>, f: |T| -> U from {}) -> bool needs { std.tasks.Tasks } {
+    let Numbered { n, item } = got
+    let value = f(item)
+    // After a cancel, `f` may have ended early with a value that means nothing.
+    if std.tasks.scope_cancelled() { return false }
+    if send_in_order<U>(line, out, credits, n, move value) { return true }
+    all.cancel()
+    false
+}
+
+/// What the tasks of a map tell the call that starts them.
+priv struct Starts {
+    /// How many run or have run.
+    running: Atomic<u64>,
+    /// One answer from each: `true` for a first item, `false` if there was none.
+    got_one: std.sync.Channel<bool>,
+}
+priv fn starts_new() -> Starts { Starts { running: Atomic.new<u64>(0), got_one: std.sync.Channel.unbounded<bool>() } }
+priv fn starts_close(move s: Starts) {
+    let Starts { got_one, .. } = s
+    std.sync.Channel.release(move got_one)
+}
+
+/// What came of a try to handle one item in the calling task.
+@derive(Copy) priv enum Turn { Item, Nothing, Ended }
+
+/// How long a new task may take to start before the layer counts as full. Long on purpose: the calling
+/// task starts no others while it handles an item, so a task that is merely late must not look like one
+/// that has no place.
+priv const START_NS: u64 = 100_000_000
+
+/// Waits until the newest of `count` tasks has its first item, so that one task more is there than there
+/// is work for. `false` when no more tasks are needed: the input has ended or the map is cancelled.
+///
+/// A layer that is full lets a new task wait for a place, for as long as the tasks that have one wait for
+/// something. Two rules keep a map from getting stuck there, also when the calls of one map run maps:
+/// - A task takes every item itself, its first one too. Rejected: taking the item here and starting a
+///   task for it. The item would wait for a place too, while the tasks that have one wait for its result
+///   or for more input.
+/// - While the newest task has no place, this task handles items itself, with `turn`. Rejected: only
+///   waiting for it. If the calls of an outer map hold every place, all of them would wait like that.
+///
+/// Nothing says that a layer is full, so this looks again after a pause. It pauses only while a task has
+/// no place. Rejected: tasks that start the next one themselves, which needs no pause but a function that
+/// forks itself with `f`, and the compiler refuses that.
+priv fn want_another(s: Starts, count: u64, turn: || -> Turn from {}) -> bool {
+    loop {
+        // It runs, so it will answer.
+        if s.running.load(std.sync.Ordering.Acquire) >= count { return s.got_one.recv() ?? false }
+        if s.got_one.recv_timeout(START_NS).ok() is .Some(got) { return got }
+        if std.tasks.scope_cancelled() { return false }
+        // One item at a time: once the task has its place, others may be wanted too.
+        while s.running.load(std.sync.Ordering.Acquire) < count {
+            match turn() {
+                .Item => (),
+                .Nothing => break,
+                .Ended => return false,
+            }
+        }
+    }
+}
+
+/// An item and its place in the input.
+priv struct Numbered<T> { n: u64, item: T }
+
+/// Where results become a row again. One task at a time sends; the others leave their result in `done`
+/// and go on. Rejected: a lock around the results, because a block that runs under a lock can neither
+/// take over nor hand out a value of an unknown type.
+priv struct Line<U> {
+    done: std.sync.Channel<Numbered<U>>,
+    /// How many results were added since a task last found nothing left to do. The task that moves it
+    /// from 0 is the one that sends.
+    added: Atomic<u64>,
+    /// What the sending task needs, here while nobody is sending.
+    desk: std.sync.Channel<Desk<U>>,
+}
+
+/// Results that wait for an earlier one, and the number of the next one to send.
+priv struct Desk<U> { early: Map<u64, U>, next: u64 }
+
+priv fn line_new<U: std.Portable>() -> Line<U> {
+    let desk = std.sync.Channel.new<Desk<U>>(1)
+    let _ = desk.try_send(Desk { early: Map.new<u64, U>(), next: 0 })
+    Line { done: std.sync.Channel.unbounded<Numbered<U>>(), added: Atomic.new<u64>(0), desk }
+}
+
+priv fn line_close<U: std.Portable>(move l: Line<U>) {
+    let Line { done, desk, .. } = l
+    std.sync.Channel.release(move done)
+    std.sync.Channel.release(move desk)
+}
+
+/// The next item with its number, once the limit allows one more. `None` when the input is closed and
+/// drained, or the scope is cancelled.
+priv fn take_numbered<T: std.Portable>(input: std.sync.Receiver<T>, baton: std.sync.Channel<u64>, credits: std.sync.Channel<()>, most: u64) -> Option<Numbered<T>> {
+    let n = baton.recv() ?? return .None
+    // Given back on the way out as well: the next task then sees for itself that the input has ended.
+    defer { let _ = baton.try_send(n + 1) }
+    if n >= most { credits.recv() ?? return .None }
+    let item = take<T>(input) ?? return .None
+    .Some(Numbered { n, item })
+}
+
+/// [[take_numbered]] without a wait. `Err(Empty)` also when another task is at the input, or the limit is
+/// reached.
+priv fn try_take_numbered<T: std.Portable>(input: std.sync.Receiver<T>, baton: std.sync.Channel<u64>, credits: std.sync.Channel<()>, most: u64) -> Result<Numbered<T>, std.sync.TryRecvError> {
+    let n = baton.try_recv().ok() ?? return .Err(std.sync.TryRecvError.Empty)
+    let next: u64 = n
+    defer { let _ = baton.try_send(next) }
+    let paid = n >= most
+    if paid && credits.try_recv().ok() is .None { return .Err(std.sync.TryRecvError.Empty) }
+    match try_take<T>(input) {
+        .Ok(item) => { next = n + 1; .Ok(Numbered { n, item }) },
+        .Err(e) => { if paid { let _ = credits.try_send(()) }; .Err(e) },
+    }
+}
+
+/// Adds result `n` to the line and, if nobody is sending, sends what is next for as long as there is no
+/// gap. `false` once `out` is closed or the scope is cancelled.
+///
+/// The task that sends does so for the others, which go on to new items. Rejected: every task waits for
+/// its own turn, which parks and wakes a task for each result that is early.
+priv fn send_in_order<U: std.Portable>(line: Line<U>, out: std.sync.Sink<U>, credits: std.sync.Channel<()>, n: u64, move value: U) -> bool {
+    let _ = line.done.try_send(Numbered { n, item: value })
+    // Added first, counted second: whoever sees the count also finds the result.
+    if line.added.fetch_add(1, std.sync.Ordering.AcqRel) != 0 { return true }
+    let desk = line.desk.recv() ?? return false
+    loop {
+        let seen = line.added.load(std.sync.Ordering.Acquire)
+        while line.done.try_recv() is .Ok(r) { desk.early.insert(r.n, r.item) }
+        while desk.early.remove(desk.next) is .Some(v) {
+            if !(out.send(v) is .Ok(_)) { return false }
+            desk.next += 1
+            let _ = credits.try_send(())
+        }
+        // Back on the desk before the count says that nobody is sending.
+        let _ = line.desk.try_send(move desk)
+        let (_, alone) = line.added.compare_exchange(seen, 0, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+        if alone { return true }
+        desk = line.desk.recv() ?? return false
+    }
+}
+
+/// The next item, or `None` when the input is closed and drained or the scope is cancelled. A queue
+/// that holds items answers without looking at the scope, so this looks first.
+priv fn take<T: std.Portable>(input: std.sync.Receiver<T>) -> Option<T> {
+    if std.tasks.scope_cancelled() { return .None }
+    let item = input.recv() ?? return .None
+    .Some(item)
+}
+
+/// [[take]] without a wait.
+priv fn try_take<T: std.Portable>(input: std.sync.Receiver<T>) -> Result<T, std.sync.TryRecvError> {
+    if std.tasks.scope_cancelled() { return .Err(std.sync.TryRecvError.Closed) }
+    input.try_recv()
+}
+
+/// [[map_ordered]] with the results in the order they are ready. `futures` calls this
+/// `buffer_unordered`. The same limit rule holds, and the same ends.
+pub fn map_unordered<T: std.Portable, U: std.Portable>(input: std.sync.Receiver<T>, out: std.sync.Sink<U>, limit: u64, f: |T| -> U from {}) needs { std.tasks.Tasks } {
+    let most = if limit == 0 { 1 } else { limit }
+    let starts = starts_new()
+    defer starts_close(move starts)
+    // Two scopes: the inner one's tasks may cancel the outer one, whose token outlives them.
+    scope {
+        let all = std.tasks.scope_token()
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            // A task keeps its item until the result is in `out`, so the number of tasks is the limit. This
+            // task handles items only while there are fewer.
+            loop {
+                let t = fork {
+                    let _ = starts.running.fetch_add(1, std.sync.Ordering.AcqRel)
+                    let mine = take<T>(input)
+                    let _ = starts.got_one.try_send(mine.is_some())
+                    while move mine is .Some(item) {
+                        if !unordered_call<T, U>(out, all, move item, f) { break }
+                        mine = take<T>(input)
+                    }
+                }
+                tasks.push_linear(move t)
+                if tasks.len() == most { break }
+                let another = want_another(starts, tasks.len()) { => match try_take<T>(input) {
+                    .Ok(item) => if unordered_call<T, U>(out, all, move item, f) { Turn.Item } else { Turn.Ended },
+                    .Err(e) => if e == std.sync.TryRecvError.Closed { Turn.Ended } else { Turn.Nothing },
+                } }
+                if !another { break }
+            }
+            for t in move tasks { let _ = t.join() }
+        }
+    }
+}
+
+/// [[ordered_call]] without the line.
+priv fn unordered_call<T: std.Portable, U: std.Portable>(out: std.sync.Sink<U>, all: std.tasks.CancelToken, move item: T, f: |T| -> U from {}) -> bool needs { std.tasks.Tasks } {
+    let value = f(item)
+    if std.tasks.scope_cancelled() { return false }
+    if out.send(move value) is .Ok(_) { return true }
+    all.cancel()
+    false
+}
+
+/// Forwards both inputs to `out` as items arrive, until both are closed or `out` is. Items of one input
+/// keep their order, and while both have items they take turns, so a busy input cannot hold up the other.
+///
+/// It holds one item at a time. If `out` is closed, or the scope is cancelled while `out` is full, that
+/// item is gone; [[merge_or_back]] returns it instead. No other item is lost: a cancel that ends the wait for an
+/// item takes none. A closed `out` is noticed with the next item.
+pub fn merge<T: std.Portable>(a: std.sync.Receiver<T>, b: std.sync.Receiver<T>, out: std.sync.Sink<T>) needs { std.sys.Poll } fails { std.tasks.Cancelled } {
+    let (_, cut) = merge_run<T>(a, b, out)
+    if cut { fail std.tasks.Cancelled {} }
+}
+
+/// Like [[merge]], but returns the item it could not deliver, because `out` was closed or because a cancel came
+/// while `out` was full. `None` if every item it took was delivered. It does not fail when the scope is cancelled:
+/// ask `std.tasks.scope_cancelled` where the difference matters.
+///
+/// ```blood
+/// /// Forwards two queues. What a stop left undelivered goes into `rest`.
+/// fn forward(a: std.sync.Receiver<u64>, b: std.sync.Receiver<u64>, out: std.sync.Sink<u64>, mut rest: Vec<u64>) needs { std.sys.Poll } {
+///     if myaku.stream.merge_or_back<u64>(a, b, out) is .Some(item) { rest.push(item) }
+/// }
+/// ```
+pub fn merge_or_back<T: std.Portable>(a: std.sync.Receiver<T>, b: std.sync.Receiver<T>, out: std.sync.Sink<T>) -> Option<T> needs { std.sys.Poll } {
+    let (left, _) = merge_run<T>(a, b, out)
+    left
+}
+
+priv fn merge_back<T: std.Portable>(move e: std.sync.SendError<T>) -> T {
+    match move e { .Full { item } => item, .Closed { item } => item }
+}
+
+/// The item that was not delivered, and whether a cancel ended the merge.
+priv fn merge_run<T: std.Portable>(a: std.sync.Receiver<T>, b: std.sync.Receiver<T>, out: std.sync.Sink<T>) -> (Option<T>, bool) needs { std.sys.Poll } {
+    let sel = myaku.Select.new()
+    let from_a = sel.recv<T>(a)
+    let from_b = sel.recv<T>(b)
+    let end = merge_turns<T>(mut sel, from_a, from_b, out)
+    // Both arms are empty: a wait that fails has taken nothing, and what a wait returned was taken from its arm.
+    let _ = sel.drop_recv<T>(move from_a)
+    let _ = sel.drop_recv<T>(move from_b)
+    sel.close()
+    end
+}
+
+priv fn merge_turns<T: std.Portable>(mut sel: myaku.Select, a: myaku.RecvArm<T>, b: myaku.RecvArm<T>, out: std.sync.Sink<T>) -> (Option<T>, bool) needs { std.sys.Poll } {
+    let open: u64 = 2
+    while open > 0 {
+        let hit = sel.wait_fair() catch { std.tasks.Cancelled { .. } => return (.None, true) }
+        let got = if hit == a.arm() { sel.take<T>(a) } else { sel.take<T>(b) }
+        match move got {
+            // A send answers "closed" for a cancel too.
+            .Ok(item) => if move out.send(move item) is .Err(back) { return (.Some(merge_back<T>(move back)), std.tasks.scope_cancelled()) },
+            // Empty: another reader of the same queue was faster.
+            .Err(e) => if e == std.sync.TryRecvError.Closed { sel.enable(hit, false); open -= 1 },
+        }
+    }
+    (.None, false)
+}
+
+/// Waits for one item, then takes what else is ready, up to `max` in all. Returns how many were added to
+/// `into`. Tokio's `recv_many`.
+///
+/// What was in `into` stays. With a `max` of 0 it returns 0 at once. A queue that is closed and drained
+/// fails with [[myaku.Closed]], where Tokio returns 0. In a scope that is cancelled it fails without
+/// taking anything.
+///
+/// ```blood
+/// fn batches(input: std.sync.Receiver<u64>, out: std.sync.Sink<u64>) needs { std.sys.Poll } fails { myaku.Closed, std.tasks.Cancelled } {
+///     let batch: Vec<u64> = []
+///     while myaku.stream.recv_batch<u64>(input, mut batch, 64)? > 0 {
+///         let _ = out.try_send(batch.len())
+///         batch.clear()
+///     }
+/// }
+/// fn both(a: std.sync.Receiver<u64>, b: std.sync.Receiver<u64>, out: std.sync.Sink<u64>) needs { std.sys.Poll } fails { std.tasks.Cancelled } {
+///     myaku.stream.merge<u64>(a, b, out)?
+/// }
+/// fn in_order(input: std.sync.Receiver<u64>, out: std.sync.Sink<str>) needs { std.tasks.Tasks } {
+///     myaku.stream.map_ordered<u64, str>(input, out, 4) { n => "$n" }
+/// }
+/// ```
+pub fn recv_batch<T: std.Portable>(input: std.sync.Receiver<T>, mut into: Vec<T>, max: u64) -> u64 needs { std.sys.Poll } fails { myaku.Closed, std.tasks.Cancelled } {
+    if max == 0 { std.tasks.checkpoint()?; return 0 }
+    into.push(myaku.queue.recv<T>(input)?)
+    let got: u64 = 1
+    while got < max {
+        // Empty or closed: either way this batch is done, and a close is for the next call to report.
+        let item = input.try_recv().ok() ?? break
+        into.push(move item)
+        got += 1
+    }
+    got
+}

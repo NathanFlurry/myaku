@@ -1,0 +1,7 @@
+/// Translated from tests/io_async_read.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 1 test, dropped.
+///
+/// Dropped:
+/// - assert_obj_safe: it needs a reader trait, and a trait method cannot name the services a stream needs.
+namespace myaku_tokio_tests

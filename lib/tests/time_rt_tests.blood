@@ -1,0 +1,95 @@
+/// Translated from tests/time_rt.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 5 tests: 5 translated. All but tickspace on the real clock, as there. There a test builds each kind of runtime.
+/// Here the task layer comes from outside: the suite is run on threads, and on cheap tasks with one scheduler
+/// and with four. Each test runs natively: `timer_with_current_thread_scheduler` has no second task, so it
+/// calls `time_run_natively` to stay off the test runner's simulated clock (see `time_sleep_tests.blood`).
+namespace myaku_tokio_tests
+
+/// Sleeps until 10 ms from now. Whether that time had come at the end.
+priv fn rt_sleeps_in_full() -> bool needs { std.tasks.Tasks } {
+    let when = myaku.time.Deadline.after(std.time.millis(10))
+    (try myaku.time.sleep_until(when)) is .Ok(_) && time_now() >= when.ns()
+}
+
+// time_rt.rs: timer_with_threaded_runtime
+test "time_rt: timer_with_threaded_runtime" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let q = std.sync.Channel.new<bool>(1)
+        scope {
+            let t = fork { let _ = q.try_send(rt_sleeps_in_full()) }
+            assert q.recv() catch { std.sync.ChannelClosed { .. } => false }
+            t.join_ok()
+        }
+        std.sync.Channel.release(move q)
+    }
+}
+
+// time_rt.rs: timer_with_current_thread_scheduler
+test "time_rt: timer_with_current_thread_scheduler" {
+    provide { std.sys.Host, std.tasks.PoolTasks, PipeSys } {
+        time_run_natively()
+        assert rt_sleeps_in_full()
+    }
+}
+
+/// Gives up its turn again and again until `done`. How often.
+priv fn rt_starve(done: Atomic<bool>) -> u64 needs { std.tasks.Tasks } {
+    let turns: u64 = 0
+    let end = time_now() + 20_000 * TIME_MS
+    while !done.load(std.sync.Ordering.SeqCst) && time_now() < end {
+        let _ = try std.tasks.sleep(std.time.millis(0))
+        turns += 1
+    }
+    turns
+}
+
+// time_rt.rs: starving. The future that wakes itself is a task that is always ready, beside one that sleeps.
+test "time_rt: starving" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let done = Atomic.new<bool>(false)
+        let t0 = time_now()
+        scope {
+            let starve = fork { rt_starve(done) }
+            assert rt_sleeps_in_full()
+            done.store(true, std.sync.Ordering.SeqCst)
+            let _ = starve.join_ok()
+        }
+        assert time_now() - t0 < 20_000 * TIME_MS
+    }
+}
+
+// time_rt.rs: timeout_value
+test "time_rt: timeout_value" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let q = std.sync.Channel.new<u64>(1)
+        let done = Atomic.new<u64>(0)
+        let at = time_now() + 10 * TIME_MS
+        assert timeout_recv(at, q, done) is .None
+        assert time_now() >= at
+        std.sync.Channel.release(move q)
+    }
+}
+
+// time_rt.rs: tickspace. The two runtimes there have a stopped clock each, the second one 1 ms ahead. A sleep that is
+// made by the first and reset while the second runs still counts by the first. Here one stopped clock carries a clock
+// for each of the two.
+test "time_rt: tickspace" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // Threads have no clock of their own that could stop.
+        if time_stop() {
+            std.tasks.clock_pause()
+            let past = std.tasks.TreeClock.new(std.time.millis(0))
+            let ahead = std.tasks.TreeClock.new(std.time.millis(1))
+            let start = past.run() { time_now() }
+            assert ahead.run() { time_now() } == start + TIME_MS
+            let sleep = TimeSleep.until(start + TIME_MS)
+            assert !past.run() { sleep.ready() }
+            ahead.run() { sleep.reset(start + 2 * TIME_MS) }
+            past.run() { sleep.wait() }
+            assert past.run() { time_now() } == start + 2 * TIME_MS
+            assert ahead.run() { time_now() } == start + 3 * TIME_MS
+            sleep.close()
+        }
+    }
+}

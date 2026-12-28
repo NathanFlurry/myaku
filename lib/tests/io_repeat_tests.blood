@@ -1,0 +1,32 @@
+/// Translated from tests/io_repeat.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 1 test: 1 translated. The endless reader is a block, and the loop over it is one `Copier.run`, which gives other tasks a
+/// turn now and then. Tokio's loop uses `read_exact`; here that function leaves the turns to the stream it reads, and a
+/// block that only fills a buffer has none.
+namespace myaku_tokio_tests
+
+/// Copies from a reader that never waits and never ends, until `stop` is set.
+priv fn repeat_hog(stop: Atomic<bool>) -> u64 {
+    let c = myaku.io.Copier.new()
+    let zeros: u64 = 0
+    let end: Option<u64> = try c.run({ buf, max => {
+        if stop.load(.SeqCst) { 0 } else {
+            for _ in 0u64..max { buf.push_byte(5) }
+            max
+        }
+    } }, { data => { if data.len() > 0 && data[0] != 5 { zeros += 1 }; data.len() } })
+    assert end is .Some(_)
+    zeros
+}
+
+// A copy that never gives its core away runs into the time limit of the test command on one scheduler.
+test "io_repeat: repeat_poll_read_is_cooperative" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let stop = Atomic.new<bool>(false)
+        scope {
+            let other = fork { stop.store(true, .SeqCst) }
+            assert repeat_hog(stop) == 0
+            other.join_ok()
+        }
+    }
+}

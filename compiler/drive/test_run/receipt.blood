@@ -147,6 +147,8 @@ fn k2_render(r: K2Receipt, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered 
     if r.ok { text.push("ok ") }
     text.push("listed=${r.listed} picked=${r.picked} executed=${r.executed} passed=${r.passed} failed=${r.failed} skipped=${r.skipped} refused=${r.refused}")
     if r.cached > 0 { text.push(" cached=${r.cached}") }
+    let engines = k2_engine_counts(r)
+    if engines != "" { text.push(" $engines") }
     text.push("\n")
     if r.slowest is .Some(rows) { k2_text_slowest(mut text, rows) }
     for note in r.expect_notes { text.push("${note}\n") }

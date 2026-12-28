@@ -231,6 +231,33 @@ fn k2_reduce(move r: K2Receipt) -> K2Receipt {
     r
 }
 
+/// `--require-run`: turn a success without one executed or remembered pass into a refusal. A test
+/// that is skipped, or a selection that is empty, proves nothing, and a script reads only the exit
+/// code. A remembered pass counts: it is the verdict of a run of this very code.
+fn k2_require_run(mut r: K2Receipt) {
+    if !r.ok || r.passed > 0 { return }
+    k2_notice(mut r, "selection", "--require-run: no test ran (skipped=${r.skipped})")
+    r.refused = r.refusals.len()
+    r.ok = false
+    r.exit_code = 2u8
+}
+
+/// How many answers each engine gave: `vm=3 native=54`, "" when no test answered. The engine
+/// follows from what a test's code reaches, so an edit far away can move a test to the other one,
+/// where a stopped clock or a repeated task order means something else.
+fn k2_engine_counts(r: K2Receipt) -> str {
+    let names: Vec<str> = []
+    let counts: Vec<u64> = []
+    for c in r.choices {
+        let .Some(o) = c.observation else { continue }
+        let name = k2_engine_name(o.engine)
+        let at = for i in 0..names.len() { if names[i] == name { break i } } else { names.len() }
+        if at == names.len() { names.push(name); counts.push(0) }
+        counts[at] += 1
+    }
+    std.text.join(["${names[i]}=${counts[i]}" for i in 0..names.len()], " ")
+}
+
 /// Whether `o` answered the engine `c` planned, or took the only cutover Auto may take: a
 /// cacheable, non-process, tape- and fiber-free test the policy left on the VM, for the default
 /// case span, answering from native code.
@@ -313,6 +340,8 @@ struct K2TestHost {
     /// `DefId`s (`"<hi>:<lo>"`) whose witness lookup encountered an unreadable or non-regular
     /// `.bw1` entry / directory error, forcing `VerdictBypass.SkipAll` for that test.
     witness_unreadable: Set<str> = Set.new()
+    /// Refusals already told on stderr ahead of the receipt, so a later check does not repeat one.
+    causes_said: Set<str> = Set.new()
 }
 
 fn k2_case_source(cases: TestCases) -> blood.runner.CaseSource {

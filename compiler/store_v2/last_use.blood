@@ -1,0 +1,55 @@
+namespace blood.store_v2;
+
+// What the last build took from a store, so that `blood cache prune --store` can keep it.
+//
+// Reading a file is no sign of its use: on a disk mounted `relatime`, the default on Linux, a second
+// read within a day leaves the access time as it is, and `noatime` never moves it. So a build says it
+// itself: it marks each file it takes and moves the time of one stamp file. Rejected: a list of names
+// for each program, because every reader of the store would have to know how to follow it.
+
+/// The stamp beside the objects of a store. Its modification time is when a build last asked for objects.
+pub const LAST_USE_LEAF: str = "last-build"
+
+/// A file marked less than this long ago is not marked again: a warm build right after another makes
+/// one `stat` for each object and no write.
+priv const LAST_USE_STEP_NS: i64 = 3_600_000_000_000i64
+
+/// How long before the stamp a file of the last build can have been marked: the step above, and as
+/// much again for the time that build took.
+priv const LAST_USE_SPAN_NS: i64 = 7_200_000_000_000i64
+
+/// Moves the stamp of `objs_dir` to now, making it if it is not there. Best effort, as every mark
+/// here is: a store that cannot be written only loses the order in which it is trimmed.
+pub fn last_use_stamp(objs_dir: str) needs { std.sys.Fs } {
+    let file = (try std.sys.Fs.open("$objs_dir/$LAST_USE_LEAF", .ReadWriteCreateNoFollow)).ok() ?? return
+    defer std.sys.close_quiet(move file)
+    let _ = try std.sys.Fs.set_times_fd(file, .Now, .Now)
+}
+
+/// Marks `names`, files of `dir_path`, as used now. Only the access time moves: the modification time
+/// says when the bytes were written, and an object can be the same file as one of a shared cache.
+pub fn last_use_mark(dir_path: str, names: Vec<str>) needs { std.os.Libc } {
+    if names.len() == 0 { return }
+    let dir: std.os.DirFd = (try std.os.DirFd.open_dir_nofollow(dir_path)).ok() ?? return
+    defer std.os.DirFd.close_quiet(move dir)
+    let old_sec = (std.rt.wall_ns() - LAST_USE_STEP_NS) / 1_000_000_000i64
+    let times = std.os.FileTimes {
+        access: std.os.Timespec { sec: 0i64, nsec: std.os.UTIME_NOW },
+        modified: std.os.Timespec { sec: 0i64, nsec: std.os.UTIME_OMIT },
+    }
+    for name in names {
+        if name == "" { continue }
+        let st: std.sys.CStat = (try dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)).ok() ?? continue
+        if !(std.sys.stat_meta(st).kind is .File) { continue }
+        if std.sys.stat_atime(st).sec > old_sec || std.sys.stat_mtime(st).sec > old_sec { continue }
+        let _ = try std.os.utimensat(dir, name, times, std.os.AT_SYMLINK_NOFOLLOW)
+    }
+}
+
+/// The time from which on a file of `db` counts as used by the last build, or `None` when no build
+/// that leaves a stamp has run in it. A stray read can only keep more than that build used.
+pub fn last_use_since(db: str) -> Option<i64> needs { std.sys.Fs } {
+    let st = (try std.sys.Fs.lstat("$db/k2-objects/$LAST_USE_LEAF")).ok() ?? return .None
+    if !(st.kind is .File) || st.modified.ns < LAST_USE_SPAN_NS { return .None }
+    .Some(st.modified.ns - LAST_USE_SPAN_NS)
+}

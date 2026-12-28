@@ -1,0 +1,71 @@
+/// Translated from tests/io_write_all_buf.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 4 tests: 3 translated, 1 dropped. `write_all_buf` keeps track of what was written, so that a failure loses nothing.
+/// `Copier` does that here. The buffer made of two parts is a reader that gives one part a call.
+///
+/// Dropped:
+/// - write_all_buf_vectored: a writer that takes several slices at once is a second method of the writer trait. A block has
+///   one form, and takes one slice.
+namespace myaku_tokio_tests
+
+/// Copies "hello" and "world" with writes of up to four bytes. The write with number `bad` fails. The writes that did
+/// well go into `out`, one after the other.
+priv fn write_two_parts(mut c: myaku.io.Copier, parts: [str], mut at: u64, bad: u64, mut calls: u64, mut out: std.bytes.Bytes) -> bool {
+    let end: Option<u64> = try c.run({ buf, _max => {
+        if at == parts.len() { 0 } else {
+            buf.push_str(parts[at])
+            at += 1
+            parts[at - 1].len()
+        }
+    } }, { data => {
+        let n = std.num.min(4u64, data.len())
+        if n > 0 {
+            calls += 1
+            if calls == bad { fail myaku.testkit.Broken {} }
+            out.push_bytes(data[0..n])
+        }
+        n
+    } })
+    end is .Some(_)
+}
+
+test "io_write_all_buf: write_all_buf" {
+    let c = myaku.io.Copier.new()
+    let parts: Vec<str> = ["hello", "world"]
+    let at: u64 = 0
+    let calls: u64 = 0
+    let out = std.bytes.Bytes.new()
+    assert write_two_parts(mut c, parts, mut at, 0, mut calls, mut out)
+    assert out.view_of() == b"helloworld"
+    // [hell], [o], [worl], [d]
+    assert calls == 4
+    assert c.held() == 0 && c.copied() == 10
+}
+
+test "io_write_all_buf: write_buf_err" {
+    let c = myaku.io.Copier.new()
+    let parts: Vec<str> = ["hello", "world"]
+    let at: u64 = 0
+    let calls: u64 = 0
+    let out = std.bytes.Bytes.new()
+    assert !write_two_parts(mut c, parts, mut at, 2, mut calls, mut out)
+    assert out.view_of() == b"hell"
+    assert c.held() == 1 && c.copied() == 4
+    out.clear()
+    // What is left goes out with the next call.
+    assert write_two_parts(mut c, parts, mut at, 0, mut calls, mut out)
+    assert out.view_of() == b"oworld"
+}
+
+test "io_write_all_buf: write_all_buf_retries_interrupted" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let to = myaku.testkit.Script.new()
+        to.write(b"he")
+        to.fail()
+        to.write(b"llo")
+        let c = myaku.io.Copier.new()
+        assert io_copy_through(mut c, b"hello", mut to, 2) == 1
+        assert c.held() == 0 && c.copied() == 5
+        assert to.is_done()
+    }
+}

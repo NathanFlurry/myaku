@@ -1,0 +1,25 @@
+/// Translated from tests/tcp_split.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 1 test, translated. The halves are the one descriptor. The two peeks are `std.sys.Net.readable`, which says how much
+/// there is and takes nothing away.
+namespace myaku_tokio_tests
+
+test "tcp_split: split" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (stream, peer) = bidi_socketpair()?
+        let (near, far) = scope {
+            let t = fork {
+                if (try std.sys.Net.send(peer, b"split")) is .Ok(_) { bidi_exact(peer, 5) } else { "send failed" }
+            }
+            let came = net_wait(stream.borrow(), .Readable)
+            let one = net_queued(stream)
+            let two = net_queued(stream)
+            let near = if came && one == 5 && two == 5 { bidi_exact(stream, 5) } else { "wrong peek" }
+            net_send(stream, b"split")
+            (near, t.join_ok())
+        }
+        std.sys.Net.close_quiet(move stream)
+        std.sys.Net.close_quiet(move peer)
+        assert near == "split" && far == "split"
+    }
+}

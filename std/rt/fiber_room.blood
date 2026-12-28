@@ -1,0 +1,87 @@
+/// Room in the process's table of descriptors, made before tasks need it.
+///
+/// Linux starts a process with a table of 64 descriptors and enlarges it when a new one does not fit. With more than
+/// one thread in the process the call that got there, an `accept`, a `pipe` or an `epoll_create`, then waits inside the
+/// kernel until every core has passed a quiet state (`synchronize_rcu` in `expand_fdtable`), and so does any other call
+/// that needs the new room. Measured on 48 busy cores: 37 to 40 ms each time, 0.1 ms in a process with one thread. On a
+/// scheduler that holds every task there: 100 children started at once stopped the tasks beside them for 50 to 120 ms.
+///
+/// So the table is made large before the first worker starts, or by the watch thread, which runs no task, when the
+/// program has threads by then; and the watch enlarges it again once half of it is in use. A table never shrinks.
+/// Rejected: making every descriptor on a helper thread, which costs two switches for each and still holds all others
+/// that need the same room.
+namespace std.rt;
+
+@target(os = "linux")
+priv shareable extern service FiberRoomSys {
+    fn fcntl(fd: i32, cmd: i32, ...arg: i32) -> i32 fails { std.os.Errno } = "fcntl";
+    fn close(fd: i32) -> i32 = "close";
+}
+
+/// How many descriptors the table has room for at first: 128 KB of kernel memory and 0.3 ms. 65,536 took 1 ms and
+/// 512 KB, which a program with one scope should not pay.
+pub const FIBER_ROOM_FIRST: u64 = 16_384u64;
+/// The kernel's own upper bound for the limit on descriptors, unless the host raised it.
+priv const FIBER_ROOM_MOST: u64 = 1_048_576u64;
+priv const FIBER_ROOM_LEAST: u64 = 128u64;
+priv const F_DUPFD_CLOEXEC: i32 = 1030i32;
+
+// Words of the page the schedulers share, 7296 to 7359.
+/// How many descriptors there is room for, `0` until the table was enlarged once.
+priv const FG_ROOM: u64 = 7296u64;
+/// How many there should be room for; the watch enlarges the table when this is more.
+priv const FG_ROOM_WANT: u64 = 7304u64;
+
+/// Before the first worker starts: makes the room here while the process has one thread, else leaves it to the watch.
+@cold
+@overflow(wrap)
+priv fn fiber_room_start(g: u64) {
+    if std.os.target_os() != 0u8 { return }
+    std.rt.atomic_store_at<u64>(g + FG_ROOM_WANT, FIBER_ROOM_FIRST, std.sync.Ordering.SeqCst)
+    let latch = std.rt.atomic_load_at<u32>(root_at(ROOT_SAN_ONCE), std.sync.Ordering.Acquire)
+    if (latch & SAN_LATCH_MT) == 0u32 { fiber_room_look(g) }
+}
+
+/// Called when a task first waits on descriptor `fd`: asks for twice the room once half of it is in use.
+@inline
+@overflow(wrap)
+priv fn fiber_room_seen(fd: u64) {
+    let g = fiber_shared()
+    let room = rt_atomic_load_u64(g, FG_ROOM)
+    if room != 0u64 && fd >= (room >> 1u64) && room < FIBER_ROOM_MOST { std.rt.atomic_store_at<u64>(g + FG_ROOM_WANT, room << 1u64, std.sync.Ordering.SeqCst) }
+}
+
+/// Enlarges the table if more room was asked for. One thread at a time: the first caller, later only the watch.
+@overflow(wrap)
+priv fn fiber_room_look(g: u64) {
+    let want = rt_atomic_load_u64(g, FG_ROOM_WANT)
+    if want <= rt_atomic_load_u64(g, FG_ROOM) { return }
+    fiber_room_make(want)
+    // Also when the limit on descriptors allowed less: nothing is gained by asking again at each look.
+    std.rt.atomic_store_at<u64>(g + FG_ROOM, want, std.sync.Ordering.SeqCst)
+}
+
+/// Makes room for `want` descriptors, or for as many as the limit allows, with a duplicate of a standard stream under
+/// the highest number, closed at once. Without any standard stream open the table stays as it is: a descriptor of our
+/// own would for a moment take the lowest free number, which the program may count on. (Closing the duplicate drops a
+/// `fcntl` lock that this process holds on the file behind that stream.)
+@cold
+@overflow(wrap)
+priv fn fiber_room_make(want: u64) {
+    for fd in 0i32..3i32 {
+        let left = loop (to: u64 = want) {
+            if to < FIBER_ROOM_LEAST { return }
+            let (high, code) = try {
+                let n = provide { FiberRoomSys } { FiberRoomSys.fcntl(fd, F_DUPFD_CLOEXEC, (to - 1u64).to_i32())? }
+                (n, 0i32)
+            } catch { std.os.Errno { code } => (-1i32, code) }
+            if high >= 0i32 {
+                let _ = provide { FiberRoomSys } { FiberRoomSys.close(high) }
+                break false
+            }
+            if code == std.os.EBADF { break true }
+            continue(to >> 1u64)
+        }
+        if !left { return }
+    }
+}

@@ -1,0 +1,196 @@
+/// The budget: a task whose every wait is ready shares its scheduler, but not while it holds a lock.
+namespace std.tasks
+
+/// Sleeps 10 ms again and again while a task beside it does `work`, whose waits are all ready. Whether the
+/// longest time between two wakes was near the 10 ms: without the budget it is the whole of `work`. On a busy
+/// machine both take longer, so half of `work` counts as near too.
+priv fn ticks_beside(work: || -> () from {}) -> bool needs { Tasks } {
+    let stop = std.sync.Atomic.new<u32>(0u32)
+    scope {
+        let tick = fork {
+            let worst = 0u64
+            let last = std.sync.wait_clock_ns()
+            while stop.load(std.sync.Ordering.SeqCst) == 0u32 {
+                let _ = try sleep(std.time.millis(10))
+                let now = std.sync.wait_clock_ns()
+                worst = std.num.max<u64>(worst, now - last)
+                last = now
+            }
+            worst
+        }
+        fiber_yield()
+        let start = std.sync.wait_clock_ns()
+        work()
+        let took = std.sync.wait_clock_ns() - start
+        stop.store(1u32, std.sync.Ordering.SeqCst)
+        tick.join_ok() < std.num.max<u64>(FAIR_GAP_NS, took / 2)
+    }
+}
+
+/// The ticker's 10 ms and what a busy machine adds.
+priv const FAIR_GAP_NS: u64 = 40_000_000
+/// A machine that is busy elsewhere may hold up a run. Without the budget the gap is the whole loop, in each.
+priv const FAIR_RUNS: u64 = 4
+
+test "a 10 ms ticker keeps its time beside a tight channel loop" {
+    if std.os.target_os() == 3u8 { return }
+    let ch = std.sync.Channel.new<u64>(4)
+    provide { Tasks = FiberTasks } {
+        let kept = loop (left: u64 = FAIR_RUNS) {
+            if left == 0 { break false }
+            if ticks_beside(|| -> () { for i in 0..500_000 { let _ = ch.send(i); let _: u64 = ch.recv() ?? 0 } }) { break true }
+            continue(left - 1)
+        }
+        assert kept
+    }
+    std.sync.Channel.release(move ch)
+}
+
+test "a 10 ms ticker keeps its time beside a loop that takes and gives permits" {
+    if std.os.target_os() == 3u8 { return }
+    let sem = std.sync.Semaphore.new(1)
+    provide { Tasks = FiberTasks } {
+        let kept = loop (left: u64 = FAIR_RUNS) {
+            if left == 0 { break false }
+            if ticks_beside(|| -> () { for _ in 0..200_000 { sem.acquire(1); sem.release(1); sem.with_permit(1) { () } } }) { break true }
+            continue(left - 1)
+        }
+        assert kept
+    }
+}
+
+/// Whether all tasks share one scheduler. The first scope of the process starts them, so it is asked inside one.
+priv fn one_scheduler() -> bool needs { Tasks } { scope { std.rt.fiber_workers() <= 1 } }
+
+/// Switches this scheduler makes while the caller runs `n` waits that are ready, with a neighbour that is
+/// always ready.
+priv fn turns_given(n: u64, work: |u64| -> () from {}) -> u64 needs { Tasks } {
+    let stop = std.sync.Atomic.new<u32>(0u32)
+    scope {
+        let me = fork {
+            let beside = std.rt.fiber_count(std.rt.FS_SWITCHES)
+            for i in 0..n { work(i) }
+            let made = std.rt.fiber_count(std.rt.FS_SWITCHES) - beside
+            stop.store(1u32, std.sync.Ordering.SeqCst)
+            made
+        }
+        while stop.load(std.sync.Ordering.SeqCst) == 0u32 { fiber_yield() }
+        me.join_ok()
+    }
+}
+
+test "the tries never give up the turn, and the waits do every 128" {
+    if std.os.target_os() == 3u8 || !std.rt.fiber_supported() { return }
+    let ch = std.sync.Channel.new<u64>(4)
+    provide { Tasks = FiberTasks } {
+        // With more schedulers the neighbour may switch on its own.
+        if one_scheduler() {
+            assert turns_given(10_000, |i| -> () { let _ = ch.try_send(i); let _ = ch.try_recv() }) == 0
+            let made = turns_given(12_800, |i| -> () { let _ = ch.send(i); let _: u64 = ch.recv() ?? 0 })
+            // Two waits a round, 128 to a turn, a switch away and one back.
+            assert made >= 390 && made <= 410
+        }
+    }
+    std.sync.Channel.release(move ch)
+}
+
+/// Ready tasks take and give a short lock made of a channel's tries: the switches made while one of them had
+/// it, and how often it was taken.
+priv fn lock_held(ch: std.sync.Channel<u64>, tasks: u64, rounds: u64) -> (u64, u64) needs { Tasks } {
+    let during = std.sync.Atomic.new<u64>(0u64)
+    let taken = std.sync.Atomic.new<u64>(0u64)
+    scope {
+        for _ in 0..tasks {
+            task_forget(fork {
+                let done = 0u64
+                while done < rounds {
+                    if ch.try_recv() is .Ok(_) {
+                        let from = std.rt.fiber_count(std.rt.FS_SWITCHES)
+                        // What a holder may do inside: more tries than a budget has.
+                        for _ in 0..200 { let _ = ch.try_recv() }
+                        let _ = during.fetch_add(std.rt.fiber_count(std.rt.FS_SWITCHES) - from, std.sync.Ordering.SeqCst)
+                        let _ = taken.fetch_add(1u64, std.sync.Ordering.SeqCst)
+                        let _ = ch.try_send(1)
+                        done += 1
+                    }
+                    fiber_yield()
+                }
+            })
+        }
+    }
+    (during.load(std.sync.Ordering.SeqCst), taken.load(std.sync.Ordering.SeqCst))
+}
+
+test "a lock made of a channel's tries is never held across a turn of 1,000 ready tasks" {
+    if std.os.target_os() == 3u8 { return }
+    let ch = std.sync.Channel.new<u64>(1)
+    let _ = ch.send(1)
+    provide { Tasks = FiberTasks } {
+        let (during, taken) = lock_held(ch, 1_000, 20)
+        assert taken == 20_000
+        // Other schedulers switch meanwhile.
+        assert during == 0 || std.rt.fiber_workers() > 1
+    }
+    std.sync.Channel.release(move ch)
+}
+
+test "a task that holds a mutex keeps its turn, and gives it up at the first wait after" {
+    if std.os.target_os() == 3u8 || !std.rt.fiber_supported() { return }
+    let ch = std.sync.Channel.new<u64>(4)
+    provide { Tasks = FiberTasks } {
+        if one_scheduler() {
+            let (inside, after) = scope {
+                let stop = std.sync.Atomic.new<u32>(0u32)
+                let me = fork {
+                    let from = std.rt.fiber_count(std.rt.FS_SWITCHES)
+                    std.rt.fiber_lock_held(1u64)
+                    for i in 0..1_000 { let _ = ch.send(i); let _: u64 = ch.recv() ?? 0 }
+                    let inside = std.rt.fiber_count(std.rt.FS_SWITCHES) - from
+                    std.rt.fiber_lock_held(std.u64.MAX)
+                    let _ = ch.send(1)
+                    let after = std.rt.fiber_count(std.rt.FS_SWITCHES) - from
+                    let _: u64 = ch.recv() ?? 0
+                    stop.store(1u32, std.sync.Ordering.SeqCst)
+                    (inside, after)
+                }
+                while stop.load(std.sync.Ordering.SeqCst) == 0u32 { fiber_yield() }
+                me.join_ok()
+            }
+            assert inside == 0 && after == 2
+        }
+    }
+    std.sync.Channel.release(move ch)
+}
+
+/// Runs `ms` without a wait, and answers the stalls told meanwhile.
+priv fn hog(ms: u64) -> u64 {
+    let before = std.rt.fiber_count(std.rt.FS_STALLS)
+    let end = std.sync.wait_clock_ns() + ms * 1_000_000
+    while std.sync.wait_clock_ns() < end {}
+    std.rt.fiber_count(std.rt.FS_STALLS) - before
+}
+
+test "a task that keeps its scheduler for 100 ms from one that is ready is told once" {
+    if std.os.target_os() == 3u8 || !std.rt.fiber_supported() { return }
+    provide { Tasks = FiberTasks } {
+        if one_scheduler() {
+            // Nobody waits for this one.
+            assert scope { let t = fork { hog(200) }; t.join_ok() } == 0
+            let (long, again) = scope {
+                let stop = std.sync.Atomic.new<u32>(0u32)
+                let beside = fork { while stop.load(std.sync.Ordering.SeqCst) == 0u32 { fiber_yield() } }
+                let t = fork {
+                    let long = hog(600)
+                    fiber_yield()
+                    let again = hog(400)
+                    stop.store(1u32, std.sync.Ordering.SeqCst)
+                    (long, again)
+                }
+                let got = t.join_ok()
+                beside.join_ok()
+                got
+            }
+            assert long == 1 && again == 1
+        }
+    }
+}

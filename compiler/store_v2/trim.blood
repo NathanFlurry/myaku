@@ -1,0 +1,159 @@
+namespace blood.store_v2;
+
+// What `blood cache prune --store` does to a project store beside aging out its objects one by one:
+// it measures the whole store, and it can drop the checked test cohorts, the largest part that no
+// build reads. The source history (`k2/`) and the memo of `check` and `build` (`k2-cache/`) stay.
+
+/// Where the bytes of a store are. `test_memo` is what [[drop_test_memo]] would free.
+@derive(Copy, Eq)
+pub struct StoreUse { total: u64, test_memo: u64 }
+
+/// The cache folders of the test command: one for direct images, one for linked programs, each with
+/// one more for whole cohorts (`k2_exec_cache_dir`, `k2_cohort_cache_dir`).
+const TEST_CACHE_DIRS: [str; 4] = ["k2-tests", "k2-tests/cohort", "k2-tests/bundle", "k2-tests/bundle/cohort"]
+
+/// The files of one query cache that hold its answers. `HEAD` comes first: without it the cache is
+/// empty, so a removal that is cut short leaves files nobody reads and never a `HEAD` without them.
+const MEMO_FILES: [str; 14] = [
+    "HEAD", "memo.pack", "memo.a", "memo.b", "intern.pack", "intern.a", "intern.b", "base.ref",
+    "spare/memo.pack", "spare/memo.a", "spare/memo.b", "spare/intern.pack", "spare/intern.a", "spare/intern.b",
+]
+
+/// The size of a regular file, 0 for anything else, a link and a missing file included.
+priv fn trim_file_len(path: str) -> u64 needs { std.sys.Fs } {
+    match (try std.sys.Fs.lstat(path)) {
+        .Ok(st) => if st.kind is .File { st.len } else { 0 }
+        .Err(_) => 0
+    }
+}
+
+/// Every regular file below `dir`, without following a link. A file that goes away meanwhile counts
+/// as nothing: another command may be at work in the store.
+priv fn trim_tree_len(dir: str) -> u64 needs { std.sys.Fs } {
+    let total: u64 = 0
+    let open: Vec<str> = [dir.clone()]
+    while (try open.pop()).ok() is .Some(at) {
+        let entries = (try std.sys.Fs.list(at)).ok() ?? continue
+        for e in entries {
+            let path = "$at/${e.name}"
+            if e.kind is .Dir { open.push(path) } else { total += trim_file_len(path) }
+        }
+    }
+    total
+}
+
+/// Whether `db` is a store: a folder, no link, that holds the folder `k2`.
+pub fn is_store(db: str) -> bool needs { std.sys.Fs } {
+    if db == "" { return false }
+    for path in [db.clone(), "$db/k2"] {
+        let st = (try std.sys.Fs.lstat(path)).ok() ?? return false
+        if !(st.kind is .Dir) { return false }
+    }
+    true
+}
+
+pub fn store_use(db: str) -> StoreUse needs { std.sys.Fs } {
+    let test_memo: u64 = 0
+    for dir in TEST_CACHE_DIRS {
+        for file in MEMO_FILES { test_memo += trim_file_len("$db/$dir/$file") }
+    }
+    StoreUse { total: trim_tree_len(db), test_memo }
+}
+
+/// Empties the test command's caches and returns the bytes it freed. The next `blood test` checks
+/// its files again; objects, passes and the caches of `check` and `build` are not touched. A cache
+/// that a running test is writing is left alone (its `cache.lock` is taken). A test that has already
+/// opened one keeps reading the files it holds open, and drops its own result at the end as it does
+/// when another test was faster.
+pub fn drop_test_memo(db: str) -> u64 needs { std.sys.Fs } {
+    let freed: u64 = 0
+    for dir in TEST_CACHE_DIRS {
+        let at = "$db/$dir"
+        let st = (try std.sys.Fs.lstat("$at/HEAD")).ok() ?? continue
+        if !(st.kind is .File) { continue }
+        let lock = (try std.sys.Fs.open("$at/cache.lock", .ReadWriteCreateNoFollow)).ok() ?? continue
+        defer std.sys.close_quiet(move lock)
+        if (try std.sys.Fs.lock(lock, .ExclusiveNonBlocking)).is_err() { continue }
+        for file in MEMO_FILES {
+            let len = trim_file_len("$at/$file")
+            let gone = (try std.sys.Fs.remove("$at/$file")).is_ok()
+            if gone { freed += len }
+            if file == "HEAD" && !gone { break }
+        }
+    }
+    freed
+}
+
+/// The query caches that can hold saved closures, each in its folder `close-cache`.
+const CLOSE_CACHE_DIRS: [str; 6] = ["k2-cache", "k2-cache/build", "k2-tests", "k2-tests/cohort", "k2-tests/bundle", "k2-tests/bundle/cohort"]
+
+/// One program's saved closure: its manifest `m-<key>.bin` and the files that name the same key.
+priv struct TrimClosure { dir: str, key: str, used_ns: i64, len: u64, files: Vec<str> }
+
+/// The key in a closure file's name: `m-<key>.bin`, `t-<key>-...` or `u-<key>-...`.
+priv fn trim_closure_key(name: str) -> Option<str> {
+    if name.len() < 70 || !name.ends_with(".bin") { return .None }
+    if !name.starts_with("m-") && !name.starts_with("t-") && !name.starts_with("u-") { return .None }
+    let key = name[2..66]
+    for i in 0..key.len() {
+        let b = key.byte(i)
+        if !(b >= '0' && b <= '9') && !(b >= 'a' && b <= 'f') { return .None }
+    }
+    .Some(key.clone())
+}
+
+/// The saved closures of `at`. A file without a manifest is left over from a write that was cut
+/// short; its closure counts as never used.
+priv fn trim_closures(at: str) -> Vec<TrimClosure> needs { std.sys.Fs } {
+    let out: Vec<TrimClosure> = []
+    let slot: Map<str, u64> = Map.new()
+    let entries = (try std.sys.Fs.list(at)).ok() ?? return out
+    for e in entries {
+        if !(e.kind is .File) { continue }
+        let key = trim_closure_key(e.name) ?? continue
+        let st = (try std.sys.Fs.lstat("$at/${e.name}")).ok() ?? continue
+        let i = match slot.get_cloned(key) {
+            .Some(i) => i
+            .None => {
+                slot.insert(key.clone(), out.len())
+                out.push(TrimClosure { dir: at.clone(), key, used_ns: 0i64, len: 0, files: [] })
+                out.len() - 1
+            }
+        }
+        out[i].len += st.len
+        if e.name.starts_with("m-") { out[i].used_ns = st.modified.ns } else { out[i].files.push(e.name.clone()) }
+    }
+    out
+}
+
+/// Removes saved closures, those used longest ago first, until `want` bytes are gone or only those
+/// used since `keep_from` are left, and returns the bytes freed; with `dry_run` the bytes it would
+/// free. Without `keep_from` the one used last stays. The next build of a program that lost its
+/// closure walks it again, which takes seconds and compiles nothing.
+pub fn drop_old_closures(db: str, want: u64, keep_from: Option<i64>, dry_run: bool) -> u64 needs { std.sys.Fs } {
+    let all: Vec<TrimClosure> = []
+    for dir in CLOSE_CACHE_DIRS {
+        for c in move trim_closures("$db/$dir/close-cache") { all.push(c) }
+    }
+    all.sort_by_key(|c| c.used_ns)
+    let newest = if all.len() == 0 { 0i64 } else { all[all.len() - 1].used_ns }
+    let keep = keep_from ?? newest
+    let freed: u64 = 0
+    for c in all {
+        if freed >= want || c.used_ns >= keep { break }
+        if dry_run { freed += c.len; continue }
+        // The writer's own lock, and the manifest first: what is left without one is never read.
+        let lock = (try std.sys.Fs.open("${c.dir}/close-cache.lock", .ReadWriteCreateNoFollow)).ok() ?? continue
+        defer std.sys.close_quiet(move lock)
+        if (try std.sys.Fs.lock(lock, .ExclusiveNonBlocking)).is_err() { continue }
+        let manifest = "${c.dir}/m-${c.key}.bin"
+        let len = trim_file_len(manifest)
+        if len != 0 && (try std.sys.Fs.remove(manifest)).is_err() { continue }
+        freed += len
+        for name in c.files {
+            let len = trim_file_len("${c.dir}/$name")
+            if (try std.sys.Fs.remove("${c.dir}/$name")).is_ok() { freed += len }
+        }
+    }
+    freed
+}

@@ -591,6 +591,12 @@ pub trait Model<S, A> {
     fn step(m: Self, s: S, a: A) -> Option<S> from {};
     /// Every invariant `s` breaks, appended to `broken` (default: none).
     fn check(_m: Self, _s: S, mut _broken: Vec<FailureId>) {}
+    /// Whether `a` waits for something outside the model that may never come: a request, an answer, a
+    /// crash. Only a liveness check asks. It lets a run stop for good where every legal action comes
+    /// from outside and none answers to a declared fairness law. A step the machine is sure to take
+    /// either answers to a law or is `false` here (default: `true`, so a step nobody vouched for
+    /// can never carry a proof).
+    fn outside(_m: Self, _a: A) -> bool { true }
 }
 
 /// A model's symmetry, opted into: `s` in its canonical form, the representative of every state

@@ -1,0 +1,72 @@
+/// Two sessions under one server token. One is stopped alone, then the server stops and takes the other with it.
+namespace guide03
+
+fn note(log: std.sync.Sink<str>, move line: str) { let _ = log.send(move line) }
+
+/// Works until something stops it. The failed `sleep` is how the task learns of it.
+fn work(id: u64, began: std.sync.Latch, log: std.sync.Sink<str>) needs { std.tasks.Tasks } {
+    defer note(log, "session $id: connection closed")
+    began.count_down()
+    loop { std.tasks.sleep(std.time.millis(5)) catch { std.tasks.Cancelled { .. } => break } }
+    say_goodbye(id, log)
+}
+
+/// Cleanup that waits. This sleep would fail at once in a cancelled task, so it runs in a shield. It has a
+/// limit of its own, so that a dead peer cannot hold up the shutdown.
+fn say_goodbye(id: u64, log: std.sync.Sink<str>) needs { std.tasks.Tasks } {
+    let sent = std.tasks.shielded() {
+        myaku.time.timeout(std.time.seconds(5)) { (try std.tasks.sleep(std.time.millis(1))) is .Ok(_) }
+    }
+    if sent == .Some(true) { note(log, "session $id: goodbye sent") } else { note(log, "session $id: gave up on goodbye") }
+}
+
+/// Runs a session under a token, which cuts the waits inside the block.
+fn session(stop: myaku.Cancel, id: u64, began: std.sync.Latch, log: std.sync.Sink<str>) needs { std.tasks.Tasks } {
+    let ended = stop.scope() { work(id, began, log) }
+    if ended is .None { note(log, "session $id: stopped") }
+}
+
+fn serve(log: std.sync.Sink<str>) needs { std.tasks.Tasks } {
+    let server = myaku.Cancel.new()
+    defer myaku.Cancel.release(move server)
+    let first = server.child()
+    defer myaku.Cancel.release(move first)
+    let second = server.child()
+    defer myaku.Cancel.release(move second)
+    let began = std.sync.Latch.new(2)
+    scope {
+        let a = fork { session(first, 1, began, log) }
+        let b = fork { session(second, 2, began, log) }
+        // A session whose token is cancelled before it begins does not begin at all.
+        began.wait()
+        first.cancel()
+        a.join_ok()
+        note(log, "server: stopping, session 2 runs: ${!second.is_cancelled()}")
+        server.cancel()
+        b.join_ok()
+    }
+}
+
+/// Cancels a token and then returns a value from under it.
+fn answer_after_the_cancel(stop: myaku.Cancel) -> str {
+    let got = stop.scope() {
+        stop.cancel()
+        "42"
+    }
+    match got { .Some(v) => "the block answered $v", .None => "the block did not start" }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.FiberTasks } {
+        let log = std.sync.Channel.unbounded<str>()
+        let to_log = log.sink()
+        serve(to_log)
+        let stop = myaku.Cancel.new()
+        note(to_log, answer_after_the_cancel(stop))
+        note(to_log, answer_after_the_cancel(stop))
+        stop.release()
+        std.sync.Sink.release(move to_log)
+        for line in std.sync.Channel.into_vec(move log) { let _ = try std.sys.Stdio.write_out("$line\n") }
+        0
+    }
+}

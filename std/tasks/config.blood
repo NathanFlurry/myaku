@@ -1,0 +1,59 @@
+/// What a program asks about its tasks and sets before the first one.
+namespace std.tasks
+
+/// Which kind of tasks the provided [[Tasks]] layer forks.
+@derive(std.Eq, std.Show, Copy)
+pub enum TaskLayer {
+    /// Stackful tasks on a few schedulers: a waiting task costs a small stack and no thread.
+    Fibers,
+    /// Every other layer: threads, of which a waiting task may hold one, or a test layer such as
+    /// `Tasks.Deterministic`.
+    Threads,
+}
+
+/// The kind of tasks a `fork` here makes. `.Threads` under [[FiberTasks]] too on a machine that has no stackful
+/// tasks, and `.Fibers` under [[PoolTasks]] when `BLOOD_TASKS=fibers` moved it there. Opens no scope.
+pub fn layer() -> TaskLayer needs { Tasks } {
+    if Tasks.carrier_limit() == FIBER_CARRIERS { .Fibers } else { .Threads }
+}
+
+/// How many schedulers run the tasks forked here, each on a thread of its own: what [[configure]] was given, else
+/// `BLOOD_FIBER_WORKERS`, else the CPUs this process may use. `1` in test mode. `0` where [[layer]] says `.Threads`:
+/// threads have no schedulers. The number holds for the whole process.
+///
+/// Starts the schedulers if no scope has, because the host may refuse some of their threads: call [[configure]]
+/// first. It asks through [[Tasks]] and not the runtime itself: starting threads is a C call, and the compiler would
+/// ask a package for `.Ffi` to provide any layer that calls this.
+pub fn schedulers() -> u64 needs { Tasks } {
+    if layer() is .Threads { return 0u64 }
+    if std.rt.fiber_test_mode() { 1u64 } else { Tasks.width() }
+}
+
+/// Settings of the task runtime, for [[configure]].
+@derive(std.Eq, std.Show, Copy)
+pub struct RuntimeConfig {
+    /// How many schedulers to start, at most 256; `0` leaves it to `BLOOD_FIBER_WORKERS` and the machine.
+    pub schedulers: u64 = 0
+}
+
+/// [[configure]] came after the schedulers had started, which happens once per process.
+@derive(std.Eq, std.Show, Copy)
+pub struct AlreadyStarted {}
+
+/// Sets the program's own defaults. Call it at the start of `main`: once the first scope of stackful tasks,
+/// [[schedulers]] or `Tasks.width()` has started the schedulers it fails and changes nothing. A later call
+/// replaces an earlier one. A number given here wins over `BLOOD_FIBER_WORKERS`, as a number given in code wins
+/// over the environment in Tokio and Go. Does nothing where there are no stackful tasks. It is for `main` and tests:
+/// a layer whose operation calls it can be provided only by a package that declares `.Ffi`.
+pub fn configure(config: RuntimeConfig) fails { AlreadyStarted } {
+    // Answering makes the page the schedulers share, so its address is set below.
+    if !std.rt.fiber_supported() { return }
+    let lock = std.rt.root_at(std.rt.ROOT_FIBER_START)
+    let page = std.rt.atomic_load_at<u64>(std.rt.root_at(std.rt.ROOT_FIBER_SHARED), std.sync.Ordering.Acquire)
+    // The lock the schedulers start under: a start either sees the number or makes this fail.
+    std.rt.mutex_lock_raw(lock)
+    let late = std.rt.fiber_workers() != 0u64
+    if !late { std.rt.atomic_store_at<u64>(page + std.rt.FG_CONFIGURED, config.schedulers, std.sync.Ordering.SeqCst) }
+    std.rt.mutex_unlock_raw(lock)
+    if late { fail AlreadyStarted {} }
+}

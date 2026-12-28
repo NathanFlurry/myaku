@@ -1,0 +1,633 @@
+/// Members of a set opened with `isolate` that trap, and trap guards. Where [[isolates]] is false a trap ends the process
+/// as ever, so the tests that trap pass without looking there; `isolate` itself is accepted everywhere.
+namespace std.tasks
+
+priv const ISOLATED: SetOpts = SetOpts { isolate: true, keep_results: true }
+
+@inline(never)
+priv fn iso_index(i: u64) -> u64 { let v: Vec<u64> = [1, 2, 3]; v[std.u64.black_box(i)] }
+/// `assert` outside a test's own block.
+priv fn iso_must(ok: bool) requires ok {}
+priv fn iso_contract(ok: bool) requires ok {}
+@inline(never)
+priv fn iso_assert(n: u64) { assert std.u64.black_box(n) == n + 1 }
+@inline(never)
+priv fn iso_overflow(n: u64) -> u64 { std.u64.MAX - 2 + std.u64.black_box(n) }
+
+/// Traps in the way `kind` says; 4 and above: not at all.
+@inline(never)
+priv fn iso_trap(kind: u64) {
+    if kind == 0 { let _ = iso_index(7) }
+    else if kind == 1 { iso_contract(std.u64.black_box(1) == 2) }
+    else if kind == 2 { iso_assert(4) }
+    else if kind == 3 { let _ = iso_overflow(9) }
+}
+
+/// The code each kind ends with.
+priv fn iso_code(kind: u64) -> u64 {
+    let k = if kind == 0 { std.rt.TRAP_BOUNDS_CHECK } else if kind == 1 { std.rt.TRAP_REQUIRES_VIOLATION }
+        else if kind == 2 { std.rt.TRAP_ASSERTION_FAILED } else { std.rt.TRAP_INTEGER_OVERFLOW }
+    k.to_u64()
+}
+
+/// The next `n` ends of `set`, as how many finished, were cancelled, and trapped.
+priv fn iso_ends(set: TaskSet<u64, u64>, n: u64) -> (u64, u64, u64) {
+    let ended = set.done()
+    let got = (0u64, 0u64, 0u64)
+    for _ in 0..n {
+        let d = ended.recv() ?? break
+        match d.end {
+            .Finished(_) => { got = (got.0 + 1, got.1, got.2) },
+            .Cancelled => { got = (got.0, got.1 + 1, got.2) },
+            .Trapped { .. } => { got = (got.0, got.1, got.2 + 1) },
+        }
+    }
+    std.sync.Receiver.release(move ended)
+    got
+}
+
+// ---- A trap ends its member and no other -------------------------------------------------------
+
+/// `rounds` times two members, one of which traps while the other waits. Answers how many ended as they should.
+priv fn iso_rounds(rounds: u64) -> u64 needs { Tasks } {
+    TaskSet.run<u64, u64, u64>(ISOLATED, { move i => { if i % 2 == 0 { iso_trap(i / 2 % 4) }; fiber_yield(); i } }) { set =>
+        let p = set.spawner()
+        let ended = set.done()
+        let right = 0u64
+        for r in 0..rounds {
+            let a = p.start(r % 4 * 2) is .Ok(_)
+            let b = p.start(r * 2 + 1) is .Ok(_)
+            iso_must(a && b)
+            for _ in 0..2u64 {
+                let d = ended.recv() ?? break
+                match d.end {
+                    .Finished(v) => { if v == r * 2 + 1 { right += 1 } },
+                    .Trapped { code } => { if code == iso_code(r % 4) { right += 1 } },
+                    .Cancelled => (),
+                }
+            }
+        }
+        std.sync.Receiver.release(move ended)
+        p.release()
+        right
+    }
+}
+
+test "isolate: a member that traps ends as Trapped with the code, its sibling finishes, 10,000 times on cheap tasks" {
+    if !isolates() { return }
+    let before = trap_counts()
+    provide { Tasks = FiberTasks } { iso_must(iso_rounds(10_000) == 20_000) }
+    let after = trap_counts()
+    assert after.tasks - before.tasks == 10_000
+    // Every one of those stacks is lost, and none beside them.
+    assert after.stacks - before.stacks == 10_000
+}
+
+test "isolate: the same on threads, where no stack is lost" {
+    if !isolates() { return }
+    let before = trap_counts()
+    let cheap = Atomic.new(false)
+    provide { Tasks = PoolTasks } { scope { cheap.store(std.rt.fiber_on(), .SeqCst) }; iso_must(iso_rounds(1_000) == 2_000) }
+    let after = trap_counts()
+    // A process that has never used cheap tasks counts no trap.
+    assert after.tasks - before.tasks == if cheap.load(.SeqCst) { 1_000 } else { 0 }
+    assert after.stacks - before.stacks == if cheap.load(.SeqCst) { 1_000 } else { 0 }
+}
+
+test "isolate: a set without traps is as any other, whatever the compiler" {
+    provide { PoolTasks } {
+        let ends = TaskSet.run<u64, u64, (u64, u64, u64)>(ISOLATED, { move i => { if i == 9 { let _ = try sleep(std.time.seconds(3_600)) }; i } }) { set =>
+            let p = set.spawner()
+            for i in 0..9 { iso_must(p.start(i) is .Ok(_)) }
+            let last = start_deep(p, 9, 0)
+            iso_must(set.cancel(last))
+            p.release()
+            iso_ends(set, 10)
+        }
+        iso_must(ends == (9, 1, 0))
+    }
+}
+
+priv fn iso_dies_elsewhere() {
+    provide { PoolTasks } {
+        TaskSet.run<u64, u64, ()>(SetOpts {}, { move i => { iso_trap(0); i } }) { set =>
+            let p = set.spawner()
+            let _ = p.start(1)
+            p.release()
+            while set.len() != 0 { fiber_yield() }
+        }
+    }
+}
+
+// On cheap tasks only: a thread that waits for a child may run it itself, below the member's catch point.
+priv fn iso_child_dies() {
+    provide { Tasks = FiberTasks } {
+        TaskSet.run<u64, u64, ()>(ISOLATED, { move i => { scope { let t = fork { iso_trap(0) }; t.join_ok() }; i } }) { set =>
+            let p = set.spawner()
+            let _ = p.start(1)
+            p.release()
+            while set.len() != 0 { fiber_yield() }
+        }
+    }
+}
+
+test "isolate: a trap in a set opened without it ends the process, and so does one in a task that a member forked" {
+    provide { std.os.Libc, std.test.TrapChild } {
+        std.test.expect_trap_msg("out of bounds for len 3", iso_dies_elsewhere)
+        std.test.expect_trap_msg("out of bounds for len 3", iso_child_dies)
+    }
+}
+
+// ---- Cancels -----------------------------------------------------------------------------------
+
+/// One isolated member that waits on a queue nobody fills. Answers how long a cancel took to end it, in ns.
+priv fn iso_cancel_one() -> u64 needs { Tasks } {
+    let q: std.sync.Channel<u64> = std.sync.Channel.new(1)
+    let took = TaskSet.run<u64, u64, u64>(ISOLATED, { move i => { let _ = try q.recv(); i } }) { set =>
+        let p = set.spawner()
+        let key = start_deep(p, 1, 0)
+        while !set.is_parked(key) { fiber_yield() }
+        let from = std.rt.monotonic_ns()
+        iso_must(set.cancel(key))
+        iso_must(iso_ends(set, 1) == (0, 1, 0))
+        p.release()
+        std.rt.monotonic_ns() - from
+    }
+    std.sync.Channel.release(move q)
+    took
+}
+
+test "isolate: a cancel ends the queue wait of an isolated member, 1,000 times" {
+    if std.os.target_os() == 3u8 { return }
+    provide { Tasks = FiberTasks } {
+        let late: u64 = 0
+        for _ in 0..1_000 { if iso_cancel_one() > 50_000_000 { late += 1 } }
+        // A busy machine may keep a thread off its core for that long now and then.
+        iso_must(late <= 5)
+    }
+}
+
+test "isolate: a set of 1,000 members that wait shuts down within a second" {
+    if std.os.target_os() == 3u8 { return }
+    let q: std.sync.Channel<u64> = std.sync.Channel.new(1)
+    provide { std.sys.Host, Tasks = FiberTasks } {
+        TaskSet.run<u64, u64, ()>(ISOLATED, { move i => { let _ = try q.recv(); i } }) { set =>
+            let p = set.spawner()
+            for i in 0..1_000 { iso_must(p.start(i) is .Ok(_)) }
+            for _ in 0..50 { fiber_yield() }
+            let from = std.rt.monotonic_ns()
+            iso_must(set.shutdown(std.time.seconds(10)).is_empty())
+            let took = std.rt.monotonic_ns() - from
+            iso_must(took < 1_000_000_000)
+            iso_must(iso_ends(set, 1_000) == (0, 1_000, 0))
+            p.release()
+        }
+    }
+    std.sync.Channel.release(move q)
+}
+
+/// Links a wait node as a wait does and traps with it linked. `at` gets where the node is.
+@inline(never)
+priv fn iso_trap_linked(at: Atomic<u64>) {
+    let node = std.rt.cancel_wait_futex_node(0)
+    assert std.rt.cancel_poll_arm(node)
+    at.store(std.u64.black_box(cell_addr(node.inner.task)), .SeqCst)
+    iso_trap(0)
+    std.rt.cancel_wait_unregister(node)
+}
+
+/// One member that traps with a linked node, then a cancel of the scope around the set. Whether the memory of the node,
+/// filled with a mark in between, is as it was.
+priv fn iso_canary() -> bool needs { Tasks } {
+    let src = CancelSource.new()
+    let at = Atomic.new(0u64)
+    let before = trap_counts().stacks
+    let (whole, _) = with_cancel_cut(src, || -> bool {
+        TaskSet.run<u64, u64, bool>(ISOLATED, { move i => { iso_trap_linked(at); i } }) { set =>
+            let p = set.spawner()
+            let _ = p.start(1)
+            let trapped = iso_ends(set, 1) == (0, 0, 1)
+            // The member tells its end while it still runs on that stack. Once it is retired nobody does.
+            while trap_counts().stacks == before { fiber_yield() }
+            let node = at.load(.SeqCst)
+            for k in 0..8u64 { std.rt.atomic_store_at<u64>(node + k * 8, 0xCA4A_12F0 + k, .SeqCst) }
+            CancelSource.cancel(src)
+            fiber_yield()
+            let same = for k in 0..8u64 { if std.rt.atomic_load_at<u64>(node + k * 8, .SeqCst) != 0xCA4A_12F0 + k { break false } } else { true }
+            p.release()
+            trapped && same
+        }
+    })
+    CancelSource.close(move src)
+    whole
+}
+
+test "isolate: a cancel after the trap touches nothing of the member, 10,000 times" {
+    if !isolates() { return }
+    let bad: u64 = 0
+    provide { Tasks = FiberTasks } { scope { for _ in 0..10_000 { if !iso_canary() { bad += 1 } } } }
+    assert bad == 0
+}
+
+// ---- Moves -------------------------------------------------------------------------------------
+
+test "isolate: isolated members move between schedulers and are contained where they are" {
+    if !isolates() { return }
+    let moved = Atomic.new(0u64)
+    provide { Tasks = FiberTasks } {
+        // 8 members, 10,000 waits each. With one scheduler there is nowhere to go.
+        let many = scope { std.rt.fiber_workers() > 1 }
+        std.rt.fiber_handoff_test(true, 0, false)
+        defer std.rt.fiber_handoff_test(false, 0, false)
+        TaskSet.run<u64, u64, ()>(ISOLATED, { move i => {
+            let first = std.perf.thread_id()
+            let seen = false
+            for _ in 0..10_000 { fiber_yield(); if std.perf.thread_id() != first { seen = true } }
+            if seen { let _ = moved.fetch_add(1, .SeqCst) }
+            iso_trap(i % 4)
+            i
+        } }) { set =>
+            let p = set.spawner()
+            for i in 0..8 { iso_must(p.start(i) is .Ok(_)) }
+            iso_must(iso_ends(set, 8) == (0, 0, 8))
+            p.release()
+        }
+        if many { iso_must(moved.load(.SeqCst) == 8) }
+    }
+}
+
+// ---- What a trap leaves behind -----------------------------------------------------------------
+
+/// A child of the member writes into the member's frame until it is told to stop, then once more.
+priv fn iso_borrower(after: Atomic<u64>, live: Atomic<u64>) -> u64 needs { Tasks } {
+    let mine: [u64; 64] = [7u64; 64]
+    let at = Atomic.new(0u64)
+    scope {
+        let t = fork {
+            let _ = live.fetch_add(1, .SeqCst)
+            loop {
+                let _ = at.fetch_add(1, .SeqCst)
+                if (try sleep(std.time.nanos(50_000))) is .Err(_) { break }
+            }
+            for _ in 0..20 { fiber_yield(); let _ = at.fetch_add(1, .SeqCst) }
+            let _ = live.fetch_sub(1, .SeqCst)
+            let _ = after.fetch_add(1, .SeqCst)
+        }
+        while at.load(.SeqCst) < 3 { fiber_yield() }
+        iso_trap(0)
+        t.join_ok()
+    }
+    mine[std.u64.black_box(3)]
+}
+
+test "isolate: a child that borrows the frame of a member that traps is cancelled and joined first" {
+    if !isolates() { return }
+    provide { Tasks = FiberTasks } {
+        std.rt.fiber_handoff_test(true, 0, false)
+        defer std.rt.fiber_handoff_test(false, 0, false)
+        for _ in 0..20 {
+            let after = Atomic.new(0u64)
+            let live = Atomic.new(0u64)
+            TaskSet.run<u64, u64, ()>(ISOLATED, { move _ => iso_borrower(after, live) }) { set =>
+                let p = set.spawner()
+                for i in 0..8 { iso_must(p.start(i) is .Ok(_)) }
+                for k in 1..=8u64 {
+                    iso_must(iso_ends(set, 1) == (0, 0, 1))
+                    // The child of each member that was told of has ended.
+                    iso_must(after.load(.SeqCst) >= k)
+                }
+                iso_must(live.load(.SeqCst) == 0)
+                p.release()
+            }
+        }
+    }
+}
+
+/// Traps while it holds `m` if `kind` is below 4.
+priv fn iso_locks(m: std.sync.Mutex<u64>, kind: u64) { m.with(|mut w: u64| -> () { w += 1; iso_trap(kind) }) }
+
+/// Two members in turn that lock one mutex; the first traps while it holds it. The value of a poisoned mutex cannot be had,
+/// so this ends in a trap too, and says before what it saw.
+priv fn iso_poison(seen: Atomic<u64>) needs { Tasks } {
+    let m = std.sync.Mutex.new<u64>(1)
+    let free = std.sync.Mutex.new<u64>(1)
+    TaskSet.run<u64, u64, ()>(ISOLATED, { move i => {
+        iso_locks(free, 9)
+        iso_locks(m, i)
+        i
+    } }) { set =>
+        let p = set.spawner()
+        let _ = p.start(0)
+        let first = iso_ends(set, 1) == (0, 0, 1) && m.is_poisoned()
+        // This one traps at the lock itself, and is contained too.
+        let _ = p.start(9)
+        if first && iso_ends(set, 1) == (0, 0, 1) { seen.store(1, .SeqCst) }
+        p.release()
+    }
+    if free.into_inner() == 3 { let _ = seen.fetch_add(1, .SeqCst) }
+    let _ = m.into_inner()
+}
+
+test "isolate: a mutex that the member held reports the poison at the next lock" {
+    if !isolates() { return }
+    let seen = Atomic.new(0u64)
+    provide { PoolTasks } { iso_must(std.rt.trap_catch_block(|| -> () { iso_poison(seen) }) != 0) }
+    assert seen.load(.SeqCst) == 2
+}
+
+// ---- Trap guards -------------------------------------------------------------------------------
+
+/// Adds one to the word at `at`.
+priv fn guard_count(at: u64) { let _ = std.rt.atomic_fetch_add_at<u64>(at, 1u64, .SeqCst) }
+/// Shifts a digit into the word at `at - digit`: the guards' order.
+priv fn guard_digit(word: u64) {
+    let at = word & 0xFFFF_FFFF_FFFF_FFF8u64
+    std.rt.atomic_store_at<u64>(at, std.rt.atomic_load_at<u64>(at, .SeqCst) * 10 + (word & 7u64), .SeqCst)
+}
+priv fn guard_traps(_word: u64) { iso_trap(0) }
+priv fn guard_waits(at: u64) { provide { PoolTasks } { if (try sleep(std.time.millis(1))) is .Ok(_) { guard_count(at) } } }
+
+/// One member of an isolated set that runs `body`. Answers its end.
+priv fn guard_member(body: || -> ()) -> (u64, u64, u64) needs { Tasks } {
+    TaskSet.run<u64, u64, (u64, u64, u64)>(ISOLATED, { move i => { body(); i } }) { set =>
+        let p = set.spawner()
+        let _ = p.start(1)
+        p.release()
+        iso_ends(set, 1)
+    }
+}
+
+test "trap guard: the guards that are held run once each, the newest first, and those given up do not" {
+    if !isolates() { return }
+    let word = Atomic.new(0u64)
+    let at = std.rt.atomic_addr<u64>(word)
+    provide { PoolTasks } {
+        for order in 0..3u64 {
+            word.store(0, .SeqCst)
+            let end = guard_member(|| -> () {
+                let a = trap_guard(guard_digit, at + 1)
+                let b = trap_guard(guard_digit, at + 2)
+                let c = trap_guard(guard_digit, at + 3)
+                let d = trap_guard(guard_digit, at + 4)
+                // One from the middle, the newest and the oldest.
+                if order == 0 { b.release(); iso_trap(0); a.release(); c.release(); d.release() }
+                else if order == 1 { d.release(); iso_trap(0); a.release(); b.release(); c.release() }
+                else { a.release(); iso_trap(0); b.release(); c.release(); d.release() }
+            })
+            iso_must(end == (0, 0, 1))
+            let want: u64 = if order == 0 { 431 } else if order == 1 { 321 } else { 432 }
+            iso_must(word.load(.SeqCst) == want)
+        }
+    }
+}
+
+test "trap guard: a member that ends well runs none, and a guard outside an isolated member does nothing" {
+    let ran = Atomic.new(0u64)
+    let at = std.rt.atomic_addr<u64>(ran)
+    provide { PoolTasks } {
+        iso_must(guard_member(|| -> () { let _ = with_trap_guard(guard_count, at, || -> u64 { 5 }) }) == (1, 0, 0))
+        iso_must(with_trap_guard(guard_count, at, || -> u64 { 6 }) == 6)
+    }
+    let g = trap_guard(guard_count, at)
+    assert g.node == 0
+    g.release()
+    assert ran.load(.SeqCst) == 0
+    assert std.rt.fiber_guards() == 0
+}
+
+test "trap guard: one that traps does not stop the next, and one may wait though the member was cancelled" {
+    if !isolates() { return }
+    let ran = Atomic.new(0u64)
+    let at = std.rt.atomic_addr<u64>(ran)
+    let q: std.sync.Channel<u64> = std.sync.Channel.new(1)
+    provide { PoolTasks } {
+        TaskSet.run<u64, u64, ()>(ISOLATED, { move i => {
+            with_trap_guard(guard_waits, at, || -> () {
+                with_trap_guard(guard_traps, 0, || -> () {
+                    with_trap_guard(guard_count, at, || -> () { let _ = try q.recv(); iso_trap(0) })
+                })
+            })
+            i
+        } }) { set =>
+            let p = set.spawner()
+            let key = start_deep(p, 1, 0)
+            while !set.is_parked(key) { fiber_yield() }
+            iso_must(set.cancel(key))
+            iso_must(iso_ends(set, 1) == (0, 0, 1))
+            p.release()
+        }
+    }
+    std.sync.Channel.release(move q)
+    assert ran.load(.SeqCst) == 2
+}
+
+test "trap guard: two members that trap at the same moment run their own guards once each, 1,000 times" {
+    if !isolates() { return }
+    provide { Tasks = FiberTasks } {
+        let both = Atomic.new(0u64)
+        let base = std.rt.cell_alloc_aligned(16_000, 16)
+        for i in 0..2_000u64 { std.rt.atomic_store_at<u64>(base + i * 8, 0u64, .SeqCst) }
+        TaskSet.run<u64, u64, ()>(ISOLATED, { move i => {
+            let g = trap_guard(guard_count, base + i * 8)
+            // Both are here before either goes on.
+            let _ = both.fetch_add(1, .SeqCst)
+            while both.load(.SeqCst) < (i / 2 + 1) * 2 { fiber_yield() }
+            iso_trap(i % 4)
+            g.release()
+            i
+        } }) { set =>
+            let p = set.spawner()
+            for r in 0..1_000u64 {
+                iso_must(p.start(r * 2) is .Ok(_))
+                iso_must(p.start(r * 2 + 1) is .Ok(_))
+                iso_must(iso_ends(set, 2) == (0, 0, 2))
+            }
+            p.release()
+        }
+        let once: u64 = 0
+        for i in 0..2_000u64 { if std.rt.atomic_load_at<u64>(base + i * 8, .SeqCst) == 1 { once += 1 } }
+        std.rt.cell_free_aligned(base, 16)
+        iso_must(once == 2_000)
+    }
+}
+
+/// A value that must be given back, and what its guard does with it.
+priv linear struct GuardSeat { at: std.sync.Shared<Atomic<u64>>, n: u64 }
+priv fn guard_seat_lost(move s: GuardSeat) {
+    let GuardSeat { at, n } = s
+    let _ = std.sync.Shared.with<Atomic<u64>, u64>(at) { v => v.fetch_add(n * 1_000, std.sync.Ordering.SeqCst) }
+    std.sync.Shared.release_atomic<u64>(move at)
+}
+priv fn guard_seat_sum(at: std.sync.Shared<Atomic<u64>>) -> u64 { std.sync.Shared.with<Atomic<u64>, u64>(at) { v => v.load(std.sync.Ordering.SeqCst) } }
+priv fn guard_seat_back(move s: GuardSeat) {
+    let GuardSeat { at, n } = s
+    let _ = std.sync.Shared.with<Atomic<u64>, u64>(at) { v => v.fetch_add(n, std.sync.Ordering.SeqCst) }
+    std.sync.Shared.release_atomic<u64>(move at)
+}
+
+test "trap guard: one with a value hands it to its function after a trap, and gives it back without one" {
+    if !isolates() { return }
+    let sum = std.sync.Shared.new_atomic<u64>(0)
+    provide { PoolTasks } {
+        for kind in 0..5u64 {
+            // Kinds 0 to 3 trap, 4 does not.
+            let end = guard_member(|| -> () {
+                let a = trap_guard_of<GuardSeat>(guard_seat_lost, GuardSeat { at: sum.share(), n: 1 })
+                defer guard_seat_back(a.release())
+                // Given up before the trap: it must not run.
+                let b = trap_guard_of<GuardSeat>(guard_seat_lost, GuardSeat { at: sum.share(), n: 10 })
+                guard_seat_back(b.release())
+                iso_trap(kind)
+            })
+            iso_must(end == (if kind == 4 { (1, 0, 0) } else { (0, 0, 1) }))
+        }
+    }
+    // Each value ended once, so the one hold left is this one.
+    assert guard_seat_sum(sum) == 4 * 1_000 + 1 + 5 * 10
+    assert std.sync.Shared.strong_count<Atomic<u64>>(sum) == 1
+    std.sync.Shared.release_atomic<u64>(move sum)
+}
+
+test "trap guard: one with a value, outside an isolated member, only keeps it" {
+    let sum = std.sync.Shared.new_atomic<u64>(0)
+    let a = trap_guard_of<GuardSeat>(guard_seat_lost, GuardSeat { at: sum.share(), n: 7 })
+    assert std.rt.fiber_guards() == 0
+    guard_seat_back(a.release())
+    assert guard_seat_sum(sum) == 7
+    assert std.sync.Shared.strong_count<Atomic<u64>>(sum) == 1
+    std.sync.Shared.release_atomic<u64>(move sum)
+}
+
+// ---- A set inside a job that traps -------------------------------------------------------------
+
+/// A guarded job that traps with a set of its own open. `how` 1: it was cancelled from outside before.
+priv fn trapped_owner(ended: Atomic<u64>, how: u64) -> u64 needs { Tasks } {
+    let src = CancelSource.new()
+    let code = Atomic.new(0u64)
+    let _ = with_cancel(src, || -> () {
+        code.store(std.rt.trap_catch_block(|| -> () {
+            TaskSet.run<u64, u64, ()>(SetOpts {}, { move i => { { let _ = try sleep(std.time.seconds(60)) }; let _ = ended.fetch_add(1, .SeqCst); i } }) { set =>
+                let p = set.spawner()
+                let _ = p.start(1)
+                for _ in 0..3u64 { fiber_yield() }
+                if how == 1 {
+                    CancelSource.cancel(src)
+                    // The set goes on: a cancel from further out is no trap.
+                    let _ = shielded() { try sleep(std.time.millis(20)) }
+                    iso_must(p.start(2) is .Ok(_))
+                }
+                iso_trap(0)
+                p.release()
+            }
+        }), .SeqCst)
+    })
+    CancelSource.close(move src)
+    code.load(.SeqCst)
+}
+
+test "a job that traps with a task set open comes back, its members cancelled and joined, on both layers" {
+    if !isolates() { return }
+    for how in 0..2u64 {
+        let ended = Atomic.new(0u64)
+        provide { Tasks = FiberTasks } { scope { iso_must(trapped_owner(ended, how) == iso_code(0)) } }
+        iso_must(ended.load(.SeqCst) == how + 1)
+        provide { Tasks = PoolTasks } { scope { iso_must(trapped_owner(ended, how) == iso_code(0)) } }
+        iso_must(ended.load(.SeqCst) == 2 * (how + 1))
+    }
+}
+
+/// An isolated member opens a set and traps while others start members in it. Every start that was let in runs its body.
+priv fn starts_beside_trap() -> bool needs { Tasks } {
+    let handles: std.sync.Channel<Spawner<u64>> = std.sync.Channel.new(1)
+    let ran = Atomic.new(0u64)
+    let let_in = Atomic.new(0u64)
+    let refused = Atomic.new(0u64)
+    TaskSet.run<u64, u64, ()>(ISOLATED, { move i => {
+        TaskSet.run<u64, u64, ()>(SetOpts {}, { move n => { let _ = ran.fetch_add(1, .SeqCst); n } }) { inner =>
+            match handles.send(inner.spawner()) { .Ok(_) => (), .Err(.Full { item }) => item.release(), .Err(.Closed { item }) => item.release() }
+            while let_in.load(.SeqCst) < 20 { fiber_yield() }
+            iso_trap(0)
+        }
+        i
+    } }) { set =>
+        let p = set.spawner()
+        let _ = p.start(1)
+        let got = try handles.recv()
+        match got {
+        .Ok(given) => {
+        scope {
+            for _ in 0..4 {
+                task_forget(fork {
+                    loop {
+                        match given.start(1) { .Ok(_) => { let _ = let_in.fetch_add(1, .SeqCst) }, .Err(_) => { let _ = refused.fetch_add(1, .SeqCst); break } }
+                        fiber_yield()
+                    }
+                })
+            }
+        }
+        given.release()
+        },
+        .Err(_) => (),
+        }
+        p.release()
+        let _ = iso_ends(set, 1)
+    }
+    std.sync.Channel.close_drain(move handles) { move h => h.release() }
+    refused.load(.SeqCst) == 4 && ran.load(.SeqCst) == let_in.load(.SeqCst)
+}
+
+test "a set whose owner trapped refuses starts, and each start let in before has run, 500 times" {
+    if !isolates() { return }
+    provide { Tasks = FiberTasks } { for _ in 0..500 { iso_must(starts_beside_trap()) } }
+}
+
+test "the same on threads, 500 times" {
+    if !isolates() { return }
+    provide { Tasks = PoolTasks } { for _ in 0..500 { iso_must(starts_beside_trap()) } }
+}
+
+/// A job opens a set and traps while a start in it is let in and has not forked yet, held up there for 50 ms. Whether the
+/// frame that the fork writes to still stands then. It does the fork only if so.
+priv fn late_fork_has_frame() -> bool needs { Tasks } {
+    let handles: std.sync.Channel<Spawner<u64>> = std.sync.Channel.new(1)
+    let let_in = Atomic.new(false)
+    let gone = Atomic.new(false)
+    let stood = Atomic.new(false)
+    let ran = Atomic.new(0u64)
+    scope {
+        task_forget(fork {
+            let got = try handles.recv()
+            match got {
+                .Ok(given) => {
+                    // `Spawner.start` in its steps.
+                    let rec = set_rec_new(given.how, SetJob<u64> { state: 1, signal: .None })
+                    iso_must(set_let_in(given, rec) is .Some(_))
+                    let_in.store(true, .SeqCst)
+                    let from = std.rt.monotonic_ns()
+                    while !gone.load(.SeqCst) && std.rt.monotonic_ns() - from < 50_000_000 { fiber_yield() }
+                    if !gone.load(.SeqCst) { stood.store(true, .SeqCst); set_give_task(given, 0) }
+                    given.release()
+                },
+                .Err(_) => (),
+            }
+        })
+        let code = std.rt.trap_catch_block(|| -> () {
+            TaskSet.run<u64, u64, ()>(SetOpts {}, { move n => { let _ = ran.fetch_add(1, .SeqCst); n } }) { inner =>
+                match handles.send(inner.spawner()) { .Ok(_) => (), .Err(.Full { item }) => item.release(), .Err(.Closed { item }) => item.release() }
+                while !let_in.load(.SeqCst) { fiber_yield() }
+                iso_trap(0)
+            }
+        })
+        gone.store(true, .SeqCst)
+        iso_must(code == iso_code(0))
+    }
+    std.sync.Channel.close_drain(move handles) { move h => h.release() }
+    iso_must(ran.load(.SeqCst) == 1)
+    stood.load(.SeqCst)
+}
+
+test "the frame of a set whose owner trapped stands until a start that was let in has forked, on both layers" {
+    if !isolates() { return }
+    provide { Tasks = FiberTasks } { for _ in 0..10 { iso_must(late_fork_has_frame()) } }
+    provide { Tasks = PoolTasks } { for _ in 0..10 { iso_must(late_fork_has_frame()) } }
+}

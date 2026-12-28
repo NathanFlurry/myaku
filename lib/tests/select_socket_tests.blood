@@ -1,0 +1,208 @@
+/// `Select` with a descriptor arm. These tests are here and not beside `Select` because they make a
+/// pipe through C, and a package that uses C asks every program that depends on it for permission.
+///
+/// A pipe stands in for a socket: both are descriptors in the same readiness queue.
+namespace myaku_tokio_tests
+
+@derive(Copy) @repr(C) priv struct PipeEnds { r: i32, w: i32 }
+@derive(Copy) @repr(C) priv struct OneByte { b: u8 }
+@target(os: "linux")
+priv shareable extern service PipeSys {
+    fn pipe(mut ends: PipeEnds) -> i32 fails { std.os.Errno } = "pipe"
+    fn write1(fd: i32, byte: OneByte, count: u64) -> i64 fails { std.os.Errno } = "write"
+    fn read1(fd: i32, mut byte: OneByte, count: u64) -> i64 fails { std.os.Errno } = "read"
+    fn close(fd: i32) -> i32 fails { std.os.Errno } = "close"
+}
+
+priv fn pipe_open() -> PipeEnds needs { PipeSys } {
+    let e = PipeEnds { r: -1, w: -1 }
+    let _ = try { PipeSys.pipe(mut e)? } catch { std.os.Errno { .. } => -1i32 }
+    e
+}
+priv fn pipe_put(fd: i32) needs { PipeSys } {
+    let _ = try { PipeSys.write1(fd, OneByte { b: 1 }, 1)? } catch { std.os.Errno { .. } => -1i64 }
+}
+/// How many bytes one read of one byte got: 0 at the end of the pipe.
+priv fn pipe_take(fd: i32) -> i64 needs { PipeSys } {
+    let b = OneByte { b: 0 }
+    try { PipeSys.read1(fd, mut b, 1)? } catch { std.os.Errno { .. } => -1i64 }
+}
+priv fn pipe_shut(fd: i32) needs { PipeSys } {
+    let _ = try { PipeSys.close(fd)? } catch { std.os.Errno { .. } => -1i32 }
+}
+
+priv fn readable(mut sel: myaku.Select, fd: std.os.BorrowedFd) -> myaku.Arm needs { std.sys.Poll } {
+    sel.io(fd, std.sys.Interest.of(std.sys.InterestFlag.Readable)) catch {
+        std.sys.IoError { .. } => { assert false; sel.signal() }
+    }
+}
+/// The number of the arm a wait returned, 98 if it was cancelled.
+priv fn next_arm(mut sel: myaku.Select) -> u32 needs { std.sys.Poll } {
+    let hit = sel.wait() catch { std.tasks.Cancelled { .. } => return 98 }
+    hit.index()
+}
+/// The same with a deadline, 99 when it passed first.
+priv fn arm_by(mut sel: myaku.Select, at_ns: u64) -> u32 needs { std.sys.Poll } {
+    let hit = sel.wait_until(.Some(at_ns)) catch { std.tasks.Cancelled { .. } => return 98 }
+    if hit is .Some(a) { a.index() } else { 99 }
+}
+
+test "select, socket: a parked wait wakes on data, and again when the other end closes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, PipeSys } {
+        let e = pipe_open()
+        let w = e.w
+        let rfd = std.os.from_raw(e.r)
+        let sel = myaku.Select.new()
+        let _ = sel.signal()
+        let data = readable(mut sel, rfd.borrow())
+        scope {
+            let t = fork {
+                let _ = try std.tasks.sleep(std.time.millis(10))
+                pipe_put(w)
+                let _ = try std.tasks.sleep(std.time.millis(20))
+                pipe_shut(w)
+            }
+            assert next_arm(mut sel) == data.index()
+            assert pipe_take(e.r) == 1
+            assert next_arm(mut sel) == data.index()
+            assert pipe_take(e.r) == 0
+            t.join_ok()
+        }
+        sel.close()
+        pipe_shut(std.os.into_raw(move rfd))
+    }
+}
+
+/// 1: an arm won. 98: the wait ended `Cancelled`. 3: the scope timed out.
+priv fn silent_pipe_under_timeout(rfd: std.os.BorrowedFd) -> u32 needs { std.tasks.Tasks, std.sys.Poll } {
+    let r = try {
+        with_timeout(std.time.millis(30)) {
+            let sel = myaku.Select.new()
+            let _ = readable(mut sel, rfd)
+            let hit = next_arm(mut sel)
+            sel.close()
+            if hit == 0 { 1u32 } else { hit }
+        }
+    }
+    match r { .Ok(v) => v, .Err(_) => 3 }
+}
+
+test "select, socket: cancelling the scope ends a wait on a silent socket" {
+    provide { std.sys.Host, std.tasks.PoolTasks, PipeSys } {
+        let e = pipe_open()
+        let rfd = std.os.from_raw(e.r)
+        let t0 = std.sync.wait_clock_ns()
+        let how = silent_pipe_under_timeout(rfd.borrow())
+        let took = std.sync.wait_clock_ns() - t0
+        assert how == 98 || how == 3
+        assert took >= 29_000_000 && took < 1_000_000_000
+        pipe_shut(std.os.into_raw(move rfd))
+        pipe_shut(e.w)
+    }
+}
+
+test "select, socket: a wait with a deadline ahead sees a socket that is readable" {
+    provide { std.sys.Host, std.tasks.PoolTasks, PipeSys } {
+        let e = pipe_open()
+        let rfd = std.os.from_raw(e.r)
+        let sel = myaku.Select.new()
+        let data = readable(mut sel, rfd.borrow())
+        assert arm_by(mut sel, std.sync.wait_clock_ns() + 5_000_000) == 99
+        pipe_put(e.w)
+        assert arm_by(mut sel, std.sync.wait_clock_ns() + 1_000_000_000) == data.index()
+        sel.close()
+        pipe_shut(std.os.into_raw(move rfd))
+        pipe_shut(e.w)
+    }
+}
+
+test "select, socket: a poll sees a socket that is readable" {
+    provide { std.sys.Host, std.tasks.PoolTasks, PipeSys } {
+        let e = pipe_open()
+        let rfd = std.os.from_raw(e.r)
+        let sel = myaku.Select.new()
+        let data = readable(mut sel, rfd.borrow())
+        pipe_put(e.w)
+        let seen: u64 = 0
+        for _ in 0..100 { if arm_by(mut sel, 0) == data.index() { seen += 1 } }
+        sel.close()
+        pipe_shut(std.os.into_raw(move rfd))
+        pipe_shut(e.w)
+        assert seen == 100
+    }
+}
+
+test "select, socket: a readable socket added first wins over a due timer" {
+    provide { std.sys.Host, std.tasks.PoolTasks, PipeSys } {
+        let e = pipe_open()
+        let rfd = std.os.from_raw(e.r)
+        let sel = myaku.Select.new()
+        let data = readable(mut sel, rfd.borrow())
+        let due = sel.timer()
+        sel.set_timer(due, 1)
+        pipe_put(e.w)
+        let first = next_arm(mut sel)
+        sel.close()
+        pipe_shut(std.os.into_raw(move rfd))
+        pipe_shut(e.w)
+        assert first == data.index()
+    }
+}
+
+test "select, socket: with the busy arms off, a wait with a short deadline sees the socket" {
+    provide { std.sys.Host, std.tasks.PoolTasks, PipeSys } {
+        let e = pipe_open()
+        let rfd = std.os.from_raw(e.r)
+        let sel = myaku.Select.new()
+        let data = readable(mut sel, rfd.borrow())
+        let due = sel.timer()
+        sel.set_timer(due, 1)
+        pipe_put(e.w)
+        sel.enable(due, false)
+        let seen = arm_by(mut sel, std.sync.wait_clock_ns() + 1_000_000)
+        sel.enable(due, true)
+        // A socket arm that is removed is not watched any more; the timer is.
+        let removed = sel.remove(data)
+        let after = next_arm(mut sel)
+        sel.enable(due, false)
+        let silent = arm_by(mut sel, std.sync.wait_clock_ns() + 5_000_000)
+        sel.close()
+        pipe_shut(std.os.into_raw(move rfd))
+        pipe_shut(e.w)
+        assert seen == data.index() && removed
+        assert after == due.index() && silent == 99
+    }
+}
+
+/// How often a readable socket wins beside a timer that is always due.
+priv fn wins_beside_due_timer(turns: u64, random: bool) -> u64 needs { std.sys.Poll, PipeSys } {
+    let e = pipe_open()
+    let rfd = std.os.from_raw(e.r)
+    let sel = myaku.Select.new()
+    let data = readable(mut sel, rfd.borrow())
+    let due = sel.timer()
+    sel.set_timer(due, 1)
+    pipe_put(e.w)
+    let wins: u64 = 0
+    let seed: u64 = 7
+    for _ in 0..turns {
+        let hit = if random { sel.wait_random(mut seed) catch { std.tasks.Cancelled { .. } => break } }
+            else { sel.wait_fair() catch { std.tasks.Cancelled { .. } => break } }
+        if hit == data { wins += 1 }
+    }
+    sel.close()
+    pipe_shut(std.os.into_raw(move rfd))
+    pipe_shut(e.w)
+    wins
+}
+
+test "select, socket: wait_fair gives a readable socket every second turn beside a due timer" {
+    provide { std.sys.Host, std.tasks.PoolTasks, PipeSys } { assert wins_beside_due_timer(100, false) == 50 }
+}
+
+test "select, socket: wait_random reaches a readable socket beside a due timer" {
+    provide { std.sys.Host, std.tasks.PoolTasks, PipeSys } {
+        let wins = wins_beside_due_timer(400, true)
+        assert wins > 150 && wins < 250
+    }
+}

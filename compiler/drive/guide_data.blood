@@ -577,6 +577,7 @@ test "rt" (seed: u64) { provide { std.sys.MemFs } { assert round_trip()? == "hi"
 | `--engine vm\|native` | Tape and fiber tests need `vm`. Add `--dev` (-O0, default), `--release` (-O3), or `--guard` (rejects `--fuzz`). |
 | `--trace TEST\|TOKEN` | One VM case (seeded TEST: `--seed S`): verdict, frames, last 256 events. |
 | `--show-output`, `--slowest N`, `--last`, `--failed`, `--update` | Output; N slowest; saved report; rerun failures; `--update` may alter sources. |
+| `--require-run` | Exits `2` when no test ran, also when every one is skipped. |
 
 No matching test exits `2`. Replay a flaky test by its `bt1_` token.
 
@@ -764,6 +765,7 @@ C code to build and link goes in the `Ffi` fields `common`, `macos`, `linux` and
 
 - Exported `[T]`/`mut [T]` pass `(ptr, size_t)`; `(NULL, 0)` is empty, `(NULL, n>0)` traps; `mut` regions disjoint. No slice returns: use `std.ffi.Ptr<u8>` + `mut u32`, or pack `u64`.
 - `@c_fn` marks C callbacks. Only one marked `signal_safe: true` can be a signal handler; never install a plain `@export` or `@c_fn` as one.
+- A closure literal handed to a function of an `extern service` captures no local and uses no Blood service of the function around it (`view_escapes`): C may call it after that function returned. If C only calls it before it returns, vouch with `std.Unsafe` in `needs` or a `provide` around the call. Not checked for a named `fn` with `needs`: hand C one only when its layers outlive the callback.
 
 ## `abi.C`, `bind.Pack`
 

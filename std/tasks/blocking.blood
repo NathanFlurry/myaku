@@ -1,0 +1,44 @@
+/// The way out for a call that blocks its thread.
+namespace std.tasks
+
+/// Runs `f` on a helper thread while the calling task waits, so a C call or a long computation does not
+/// hold up the tasks beside it. `f` may read the caller's locals. Cancelling does not end `f` early; it
+/// shows at the caller's next wait.
+///
+/// On cheap tasks there are up to 512 helper threads for these calls, or as many as `BLOOD_BLOCKING_THREADS` says. Where the
+/// process may have fewer than about 612 threads there are fewer: up to 100, but at most half of all, stay free for files,
+/// name lookups and logs. A thread is added only while a call has waited 1 ms for one, so many short calls run on few. Past the most there may be, calls
+/// wait in line, first come first served, and only their own tasks wait; once one has waited 1 s, a line on standard
+/// error says so. The files and name lookups of `std.sys` have helper threads of their own: slow calls here do not hold them up.
+/// On threads there are 64 helpers, and a caller that finds none free makes the call itself.
+///
+/// So on cheap tasks `f` must not wait for something that only happens in another such call: once every helper waits like
+/// that, the call they wait for is never made. A call that `f` makes itself, straight or through functions, is no such case:
+/// it runs where `f` runs. std's own waits for a file lock or for bytes in an empty pipe hold no helper.
+///
+/// `f` may use the runtime again: it opens a `scope` and there sleeps, forks, and waits on channels and sockets that other
+/// tasks use, while the helper thread is held. A wait outside such a scope works too, but a [[std.sync.wait_any]] there looks
+/// again every 1 ms.
+///
+/// On a stopped or seeded clock ([[clock_pause]], [[fiber_seed]]) there is no helper: the other tasks get one turn, then
+/// `f` runs on their thread.
+pub fn blocking<R>(f: || -> R from {}) -> R needs { Tasks } {
+    if std.rt.fiber_on() { return std.rt.fiber_blocking_as(std.rt.BLOCK_USER, f) }
+    if std.rt.fiber_block_in_body() { return std.rt.fiber_block_in_place(f) }
+    provide { Tasks = std.rt.OffPoolTasks } {
+        scope {
+            let t = fork { f() }
+            t.join_ok()
+        }
+    }
+}
+
+/// [[blocking]] for a caller that can do without: fails once the calling task's scope is cancelled, or its deadline has
+/// passed, while the call still waits for a helper thread, and `f` then never runs. A call a helper has begun runs to its
+/// end, and its answer is the caller's even if the cancel came meanwhile.
+pub fn blocking_cancel<R>(f: || -> R from {}) -> R needs { Tasks } fails { Cancelled } {
+    if scope_cancelled() { fail Cancelled {} }
+    // On threads a caller with no helper free makes the call itself, so none waits.
+    if !std.rt.fiber_on() { return blocking(f) }
+    match std.rt.fiber_blocking_cancel(f) { .Some(r) => r, .None => fail Cancelled {} }
+}

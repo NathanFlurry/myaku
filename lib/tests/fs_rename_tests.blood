@@ -1,0 +1,21 @@
+/// Translated from tests/fs_rename.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 1 test: 1 translated, 0 dropped. The head of `fs_helpers_tests.blood` says what
+/// stands for Tokio's calls.
+namespace myaku_tokio_tests
+
+test "fs_rename: rename_file" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = files_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        scope {
+            let a = dir.join("a.txt")?
+            let b = dir.join("b.txt")?
+            files_put(a, "Hello File!")?
+            assert std.sys.Fs.exists(a)?
+            std.sys.Fs.rename(a, b)?
+            assert std.sys.Fs.exists(b)?
+            assert !(std.sys.Fs.exists(a)?)
+        }
+    }
+}

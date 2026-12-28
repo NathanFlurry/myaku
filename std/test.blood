@@ -174,6 +174,10 @@ pub layer std.sys.Fs.Empty: std.sys.Fs {
         let k: str = std.sys.os_path_vkey(eff)?;
         if std.path.is_root(k) { () } else { fail std.sys.io(std.sys.IoKind.NotFound, dir.display_safe()) }
     }
+    fn list_lossless_os(dir: std.path.OsPath) -> std.os.DirListing fails { std.sys.IoError } { // fork:fiber
+        let k: str = std.sys.os_path_vkey(dir)?; // fork:fiber
+        if std.path.is_root(k) { std.os.DirListing { entries: std.Vec.new(), invalid: std.Vec.new() } } else { fail std.sys.io(std.sys.IoKind.NotFound, dir.display_safe()) } // fork:fiber
+    } // fork:fiber
     fn mmap_ro_os(path: std.path.OsPath) -> std.ReadMap fails { std.sys.IoError } {
         let k: str = std.sys.os_path_vkey(path)?;
         let kind: std.sys.IoKind = if std.path.is_root(k) { std.sys.IoKind.IsDir } else { std.sys.IoKind.NotFound };

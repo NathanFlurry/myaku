@@ -1,0 +1,23 @@
+/// Translated from tests/macros_pin.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 1 test: 1 translated. Pinning itself has no counterpart: a wait here is an arm of a select or a task,
+/// and neither moves in memory. What the source test shows, two waits made up front and awaited one
+/// after the other, is what is tested.
+namespace myaku_tokio_tests
+
+// macros_pin.rs: multi_pin
+test "macros_pin: multi_pin" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let sel = myaku.Select.new()
+        let f1 = sel.signal()
+        let f2 = sel.signal()
+        for a in [f2, f1] {
+            let .Some(handle) = sel.signal_of(a) else { assert false; continue }
+            assert handle.signal()
+            std.sync.InboxSignal.release(move handle)
+        }
+        assert select_next(mut sel) == f1
+        assert select_next(mut sel) == f2
+        sel.close()
+    }
+}

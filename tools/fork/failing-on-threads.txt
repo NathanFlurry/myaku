@@ -1,0 +1,5 @@
+# Tests that fail on the thread layer of this build. One name per line, a tab, the reason.
+# "! " before a name: the test may also fail, now and then, and may not run out of its time.
+! std.a batch child that closes both streams is waited out asleep, not spinning at 100% CPU	wants a child started and reaped in under 35 ms: on a busy machine it fails on every layer, before this list held it too
+! std.200 children start beside a 10 ms ticker that is never 50 ms late	starts 400 children against a ticker's 50 ms: on a busy machine the ticker itself is late, on every layer (failed once in a CI run at 4 schedulers)
+! std.sys.a ring takes calls from the task that opened it after the task has moved	the ring now and then answers a wait that came back early as if a signal had cut it (-4), 1 in 100 waits on a busy machine

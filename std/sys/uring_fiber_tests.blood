@@ -1,0 +1,337 @@
+/// A task that waits in a [[std.sys.Uring]] lets the other tasks of its scheduler run. Every test passes on
+/// threads as well, and answers at once on a machine without io_uring.
+namespace std.sys;
+
+/// Opens a ring for `l` that accepts `accepts` connections; `None` without io_uring.
+priv fn uf_open(l: std.os.Fd, accepts: u32) -> std.Option<std.sys.Uring> needs { std.sys.Net } {
+    let .Some(n) = std.sys.Net.native_fd(l) else { return .None }
+    let .Some(ring) = std.sys.Uring.open(n) else { return .None }
+    for _ in 0u32..accepts { let _ = ring.push_accept(n, 7u64) }
+    .Some(ring)
+}
+
+/// Waits for `want` connections in a ring of its own; `-1` without io_uring.
+priv fn uf_accept(l: std.os.Fd, want: u32) -> i32 needs { std.sys.Net } {
+    let .Some(ring) = uf_open(l, want) else { return -1i32 }
+    defer { std.sys.Uring.close(move ring) }
+    let rc = ring.submit_and_wait(want)
+    if rc < 0i32 { return rc }
+    (ring.cq_tail_cached - ring.cq_head_local).to_i32()
+}
+
+priv fn uf_dial(port: u16, times: u32) needs { std.sys.Net, std.tasks.Tasks } {
+    for _ in 0u32..times {
+        let _ = try std.tasks.sleep(std.time.millis(5))
+        let c = try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)
+        match move c {
+            .Ok(fd) => std.sys.Net.close_quiet(move fd),
+            .Err(_) => (),
+        }
+    }
+}
+
+test "waits in a ring for one and for several completions let the task that brings them run" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+        for want in [1u32, 3u32] {
+            let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move l)
+            let port = std.sys.Net.local_port(l)?
+            // Each round opens a ring that is likely to get the descriptor number of the one before, and brings
+            // exactly the connections it waits for: one wake that is lost hangs it.
+            for _ in 0u32..10u32 {
+                let got = scope {
+                    let d = fork { uf_dial(port, want) }
+                    let w = fork { uf_accept(l, want) }
+                    d.join_ok()
+                    w.join_ok()
+                }
+                assert got == want.to_i32() || got == -1i32
+            }
+        }
+    }
+}
+
+/// Waits for a connection that never comes; the answer of the wait, or `0` without io_uring.
+priv fn uf_wait_cancelled(l: std.os.Fd) -> i32 needs { std.sys.Net } {
+    let .Some(ring) = uf_open(l, 1u32) else { return 0i32 }
+    defer { std.sys.Uring.close(move ring) }
+    let first = ring.submit_and_wait(1u32)
+    // The scope is cancelled now: the next wait ends after one slice.
+    let next = ring.submit_and_wait(1u32)
+    if first == next { first } else { 1i32 }
+}
+
+test "a cancel ends a wait in a ring" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+        let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move l)
+        let got = scope {
+            let tok = std.tasks.scope_token()
+            let w = fork { uf_wait_cancelled(l) }
+            let _ = try std.tasks.sleep(std.time.millis(20))
+            tok.cancel()
+            w.join_ok()
+        }
+        assert got == -std.os.EINTR || got == 0i32
+    }
+}
+
+/// Waits again and again for a completion that is there, until `go` is set.
+priv fn uf_ready_loop(l: std.os.Fd, go: std.sync.Atomic<u8>) needs { std.sys.Net } {
+    let .Some(ring) = uf_open(l, 1u32) else { return }
+    defer { std.sys.Uring.close(move ring) }
+    while go.load(.Acquire) == 0u8 { if ring.submit_and_wait(1u32) < 0i32 { return } }
+}
+
+test "a loop of ring waits that find a completion lets the other tasks run" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+        let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move l)
+        let port = std.sys.Net.local_port(l)?
+        let go = std.sync.Atomic.new<u8>(0u8)
+        scope {
+            let w = fork { uf_ready_loop(l, go) }
+            uf_dial(port, 1u32)
+            let _ = try std.tasks.sleep(std.time.millis(20))
+            go.store(1u8, .Release)
+            w.join_ok()
+        }
+    }
+}
+
+/// Asks the ring again and again without waiting, until `go` is set.
+priv fn uf_ask_loop(l: std.os.Fd, go: std.sync.Atomic<u8>) needs { std.sys.Net } {
+    let .Some(ring) = uf_open(l, 0u32) else { return }
+    defer { std.sys.Uring.close(move ring) }
+    while go.load(.Acquire) == 0u8 { if ring.submit_and_wait(0u32) < 0i32 { return } }
+}
+
+test "a loop that asks a ring without waiting lets the other tasks run" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+        let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move l)
+        let go = std.sync.Atomic.new<u8>(0u8)
+        scope {
+            let w = fork { uf_ask_loop(l, go) }
+            let _ = try std.tasks.sleep(std.time.millis(20))
+            go.store(1u8, .Release)
+            w.join_ok()
+        }
+    }
+}
+
+/// Leaves a cancel poll in the ring as a thread's wait does, fires it, and waits for a timeout of 40 ms: how long
+/// that took.
+priv fn uf_wait_past_wake(mut ring: std.sys.Uring) -> u64 {
+    let cell = uring_make_wake_cell(mut ring, true)
+    assert cell != 0u64
+    assert ring.submit_and_wait(0u32) == 1i32
+    std.rt.poll_cancel_wake(cell)
+    assert ring.push_timeout(40_000_000u64, 9u64)
+    let t0 = std.rt.monotonic_ns()
+    assert ring.submit_and_wait(1u32) >= 0i32
+    let took = std.rt.monotonic_ns() - t0
+    assert ring.pop_cqe().user_data == 9u64
+    took
+}
+
+priv fn uf_past(l: std.os.Fd) -> u64 needs { std.sys.Net } {
+    let .Some(ring) = uf_open(l, 0u32) else { return 40_000_000u64 }
+    defer { std.sys.Uring.close(move ring) }
+    uf_wait_past_wake(mut ring)
+}
+
+test "a cancel poll that a thread's wait left in a ring does not cut a later wait short" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+        let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move l)
+        let took = scope { let w = fork { uf_past(l) }; w.join_ok() }
+        assert took >= 25_000_000u64
+    }
+}
+
+/// Waits for three completions of which one comes after 15 ms: how long the wait took, which must end with `-EINTR`.
+priv fn uf_wait_for_more(mut ring: std.sys.Uring) -> u64 {
+    assert ring.push_timeout(15_000_000u64, 1u64)
+    let t0 = std.rt.monotonic_ns()
+    assert ring.submit_and_wait(3u32) == -std.os.EINTR
+    std.rt.monotonic_ns() - t0
+}
+
+priv fn uf_late(l: std.os.Fd) -> u64 needs { std.sys.Net } {
+    let .Some(ring) = uf_open(l, 0u32) else { return 20_000_000u64 }
+    defer { std.sys.Uring.close(move ring) }
+    uf_wait_for_more(mut ring)
+}
+
+test "a wait in a scope that is already cancelled ends after one slice, whatever completes meanwhile" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+        let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move l)
+        let took = scope {
+            std.tasks.scope_token().cancel()
+            let w = fork { uf_late(l) }
+            w.join_ok()
+        }
+        assert took >= 15_000_000u64 && took < 500_000_000u64
+    }
+}
+
+/// Waits for one connection in a ring of its own; when it came, or `0` without io_uring.
+priv fn uf_accept_at(l: std.os.Fd) -> u64 needs { std.sys.Net } { if uf_accept(l, 1u32) == 1i32 { std.rt.monotonic_ns() } else { 0u64 } }
+
+test "a connection ends a wait in a ring at once" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+        let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move l)
+        let port = std.sys.Net.local_port(l)?
+        // A wait that is not told of the connection finds it at its next look, 20 ms after the one before: 18 ms late
+        // here. More than one round, since a busy machine delays some.
+        let soon: u32 = 0
+        for _ in 0u32..20u32 {
+            let late = scope {
+                let w = fork { uf_accept_at(l) }
+                let _ = try std.tasks.sleep(std.time.millis(22))
+                let t0 = std.rt.monotonic_ns()
+                let c = try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)
+                match move c {
+                    .Ok(fd) => std.sys.Net.close_quiet(move fd),
+                    .Err(_) => (),
+                }
+                w.join_ok().saturating_sub(t0)
+            }
+            if late < 8_000_000u64 { soon += 1 }
+        }
+        assert soon >= 10
+    }
+}
+
+/// Waits for a connection that never comes, under a deadline of 10 ms: whether the deadline is said to have cut the
+/// wait.
+priv fn uf_wait_until(l: std.os.Fd) -> bool needs { std.sys.Net, std.tasks.Tasks } {
+    let .Some(ring) = uf_open(l, 1u32) else { return true }
+    defer { std.sys.Uring.close(move ring) }
+    let (rc, cut) = std.tasks.with_deadline_cut(std.sync.wait_clock_ns() + 10_000_000u64) { ring.submit_and_wait(1u32) }
+    rc == -std.os.EINTR && cut
+}
+
+test "a deadline that cut a ring wait says so" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+        let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move l)
+        let said = scope { let w = fork { uf_wait_until(l) }; w.join_ok() }
+        assert said
+    }
+}
+
+/// Waits for a timeout of 15 ms that the same call submits: the answer of the wait.
+priv fn uf_wait_one(l: std.os.Fd) -> i32 needs { std.sys.Net } {
+    let .Some(ring) = uf_open(l, 0u32) else { return 1i32 }
+    defer { std.sys.Uring.close(move ring) }
+    if !ring.push_timeout(15_000_000u64, 1u64) { return -1i32 }
+    ring.submit_and_wait(1u32)
+}
+
+test "a wait in a ring that parked answers how many entries it submitted" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+        let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move l)
+        let got = scope { let w = fork { uf_wait_one(l) }; w.join_ok() }
+        assert got == 1i32
+    }
+}
+
+/// Brings `n` completions into the ring: each is a cancel that finds nothing.
+priv fn uf_fill(mut ring: std.sys.Uring, n: u32) {
+    let pushed: u32 = 0u32
+    while pushed < n {
+        while pushed < n && ring.push_cancel_raw(77u64, 1u64) { pushed += 1u32 }
+        assert ring.submit_and_wait(0u32) >= 0i32
+    }
+}
+
+/// Waits for `want` completions. A wait that would never end is cut after 5 s and answers `-EINTR`.
+priv fn uf_wait_bounded(mut ring: std.sys.Uring, want: u32) -> i32 needs { std.tasks.Tasks } {
+    let (rc, _) = std.tasks.with_deadline_cut(std.sync.wait_clock_ns() + 5_000_000_000u64) { ring.submit_and_wait(want) }
+    rc
+}
+
+/// Takes every completion that is there: how many.
+priv fn uf_take(mut ring: std.sys.Uring) -> u32 {
+    let n: u32 = 0u32
+    while ring.pop_cqe().ok { n += 1u32 }
+    ring.commit_cq()
+    n
+}
+
+/// Waits for one completion more than the queue holds, then for the one that did not fit: the answers of both waits
+/// and what is missing.
+priv fn uf_overfull(l: std.os.Fd) -> (i32, i32, u32) needs { std.sys.Net, std.tasks.Tasks } {
+    let .Some(ring) = uf_open(l, 0u32) else { return (0i32, 0i32, 0u32) }
+    defer { std.sys.Uring.close(move ring) }
+    let more: u32 = ring.cq_mask + 2u32
+    uf_fill(mut ring, more)
+    let first = uf_wait_bounded(mut ring, more)
+    let got = uf_take(mut ring)
+    let second = uf_wait_bounded(mut ring, 1u32)
+    (first, second, more - got - uf_take(mut ring))
+}
+
+test "a wait for more than the completion queue holds ends when it is full, and nothing is lost" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+        let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move l)
+        let (first, second, missing) = scope { let w = fork { uf_overfull(l) }; w.join_ok() }
+        assert first == 0i32
+        assert second == 0i32
+        assert missing == 0u32
+    }
+}
+
+/// Fills the queue with completions of which one is the ring's own wake, behind one of the caller's, and waits for as
+/// many as the queue holds: the answer of the wait and how many of the caller's are missing.
+priv fn uf_fill_with_wake(mut ring: std.sys.Uring) -> (i32, u32) needs { std.tasks.Tasks } {
+    let holds: u32 = ring.cq_mask + 1u32
+    uf_fill(mut ring, 1u32)
+    let cell = uring_make_wake_cell(mut ring, true)
+    assert cell != 0u64
+    assert ring.submit_and_wait(0u32) == 1i32
+    std.rt.poll_cancel_wake(cell)
+    uf_fill(mut ring, holds - 2u32)
+    let rc = uf_wait_bounded(mut ring, holds)
+    (rc, holds - 1u32 - uf_take(mut ring))
+}
+
+priv fn uf_full_with_wake(l: std.os.Fd) -> (i32, u32) needs { std.sys.Net, std.tasks.Tasks } {
+    let .Some(ring) = uf_open(l, 0u32) else { return (0i32, 0u32) }
+    defer { std.sys.Uring.close(move ring) }
+    uf_fill_with_wake(mut ring)
+}
+
+test "a full completion queue ends a wait although one entry is the ring's own" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+        let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move l)
+        let (rc, missing) = scope { let w = fork { uf_full_with_wake(l) }; w.join_ok() }
+        assert rc == 0i32
+        assert missing == 0u32
+    }
+}
+
+test "what the kernel refuses to a wait in a ring is its answer, and the next wait works" {
+    if !std.rt.fiber_supported() { return }
+    provide { std.sys.Net.Live, std.tasks.Tasks = std.tasks.FiberTasks } {
+        let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move l)
+        std.rt.fiber_io_refuse(std.rt.FIBER_REFUSE_WATCH)
+        let refused = scope { let w = fork { uf_accept(l, 1u32) }; w.join_ok() }
+        std.rt.fiber_io_refuse(0u64)
+        let port = std.sys.Net.local_port(l)?
+        let next = scope {
+            let w = fork { uf_accept(l, 1u32) }
+            uf_dial(port, 1u32)
+            w.join_ok()
+        }
+        assert (refused == -std.os.ENOSPC && next == 1i32) || (refused == -1i32 && next == -1i32)
+    }
+}

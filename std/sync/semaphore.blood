@@ -9,20 +9,17 @@
 ///   `release` operate purely via lock-free atomic CAS on `permits` (no internal mutex), so a
 ///   descheduled peer can never park a non-blocking caller or stall a bounded timeout.
 /// - `seq` (`u32`) is updated solely via `fetch_add(1)` (never a plain `store`), so an
-///   `@__blood_mutex_unwind` bump can never be overwritten. Natively (`!fibers_active()`), each
-///   individual `park_point` call is bounded to [[SEM_WRAP_SLICE_NS]] (50 ms), and
-///   `acquire_timeout` captures its monotonic deadline before the first attempt and caps each park
-///   to `min(deadline - now, SEM_WRAP_SLICE_NS)`. Normal releases and trap-unwind poisons still
-///   wake immediately via `wake_all_u32`; the bounded slice prevents indefinite sleep if a thread
-///   is suspended between reading `seq` and entering `park_point` across an exact `2^32` wrap (or
-///   if a poison `fetch_add(1)` collides with a wrapped `expected` value).
-/// - Under VM fibers (`fibers_active()`), unbounded `acquire` calls `park_point` with `.None`
-///   without arming recurring synthetic timers, and `acquire_timeout` arms a single
-///   [[std.rt.vm_wait_arm]] timer fiber for the full `timeout_ns` (never chunked into 50 ms
-///   slices), matching `channel.blood` and `wait_flag.blood`. In cooperative VM execution, `2^32`
-///   releases cannot occur between reading `seq` and calling `park_point` within finite step
-///   budgets (and `@export` trap unwind is inactive under VM fibers), so avoiding recurring timers
-///   preserves VM deadlock detection and O(1) memory.
+///   `@__blood_mutex_unwind` bump can never be overwritten. `acquire_timeout` captures its
+///   monotonic deadline before the first attempt.
+/// - A wait parks until a release, a poison or its own deadline ends it, on every layer, as in
+///   `channel.blood` and `wait_flag.blood`: an idle waiter costs no processor time, and a wake that
+///   goes missing shows as a hang in a test. Rejected: waking natively every 50 ms to look again, as
+///   Blood does upstream. 10,000 idle waiters then kept 0.84 of a core busy. It guarded against one
+///   case only, a thread stopped between reading `seq` and parking while exactly a multiple of `2^32`
+///   contended releases go by. The channel, the latch and the wait flag accept the same case.
+///   (fork:fiber)
+/// - Under VM fibers (`fibers_active()`), `acquire_timeout` arms a single [[std.rt.vm_wait_arm]]
+///   timer fiber for the full `timeout_ns`.
 /// - Under an `@export` boundary (`mutex_unwind_depth() != 0`), [[Semaphore.with_permit]] and
 ///   [[Semaphore.try_with_permit]] link a caller-frame [[MutexUnwindNode]] naming `(poison,
 ///   poison_owner, seq, 0)` right before the acquisition CAS, unlink it on CAS loss or poison, and
@@ -46,9 +43,9 @@
 /// `docs/design/memory.md`).
 namespace std.sync;
 
-/// Maximum duration of a single native park call on the 32-bit `seq` word so a thread suspended
-/// across an exact `2^32` wrap re-checks `permits` and `poison` instead of sleeping forever.
-priv const SEM_WRAP_SLICE_NS: u64 = 50_000_000u64;
+/// How often [[std.rt.sem_acquire_or_cancelled]] looks for a cancel inside an `@export` frame, where no
+/// cancel can wake it. (fork:fiber)
+priv const SEM_EXPORT_LOOK_NS: u64 = 50_000_000u64;
 
 /// Unfair counting and weighted semaphore tracking available `u64` permits inline.
 pub struct Semaphore {
@@ -150,23 +147,11 @@ priv fn sem_wake(s: Semaphore) {
     std.rt.wake_all_u32(seq_addr);
 }
 
-/// Parks once on `seq_addr` while `*seq_addr == expected`. Under VM fibers (`fibers == true`),
-/// parks directly with `.None` instead of arming recurring synthetic timers (preserving VM
-/// deadlock detection and O(1) memory, matching `channel.blood` and `wait_flag.blood`). Natively,
-/// bounds each park to [[SEM_WRAP_SLICE_NS]] (50 ms) so a thread suspended across an exact `2^32`
-/// wrap of `seq` re-checks `permits` and `poison` instead of sleeping forever.
-priv fn sem_park_once(seq_addr: u64, expected: u32, fibers: bool) {
-    if fibers {
-        std.rt.park_point(seq_addr, expected, .None);
-        return
-    }
-    std.rt.park_point(seq_addr, expected, .Some(SEM_WRAP_SLICE_NS));
-}
-
+// fork:fiber: the 50 ms park slice is gone.
 @cold
 priv fn sem_acquire_slow(s: Semaphore, n: u64, node_a: u64, depth: u64) -> u64 {
     let seq_addr: u64 = atomic_addr_of(s.seq);
-    let fibers: bool = std.rt.fibers_active();
+    // fork:fiber: the 50 ms park slice is gone.
     let _ = s.waiters.fetch_add(1u64, Ordering.SeqCst);
     defer {
         let _ = s.waiters.fetch_sub(1u64, Ordering.SeqCst);
@@ -176,11 +161,12 @@ priv fn sem_acquire_slow(s: Semaphore, n: u64, node_a: u64, depth: u64) -> u64 {
         fence(Ordering.SeqCst);
         let (got, tok) = sem_try_acquire_guarded(s, n, node_a, depth);
         if got { break tok }
-        sem_park_once(seq_addr, seq, fibers);
+        std.rt.park_point(seq_addr, seq, .None); // fork:fiber
     }
 }
 
 priv fn sem_acquire_inner(s: Semaphore, n: u64, node_a: u64, depth: u64) -> u64 {
+    std.rt.fiber_budget_tick(); // fork:fiber
     sem_check_unpoisoned(s);
     if n == 0u64 { return MUTEX_UNWIND_SKIP }
     let (got, tok) = sem_try_acquire_guarded(s, n, node_a, depth);
@@ -195,8 +181,7 @@ priv fn sem_wait_timed_vm(s: Semaphore, n: u64, timeout_ns: u64) -> bool {
     defer {
         let _ = s.waiters.fetch_sub(1u64, Ordering.SeqCst);
     }
-    // Arm a single virtual-clock timer fiber for the full `timeout_ns` (never chunked into 50 ms
-    // slices), matching `channel.blood` and `wait_flag.blood`.
+    // One virtual-clock timer fiber for the full `timeout_ns`, matching `channel.blood` and `wait_flag.blood`. (fork:fiber)
     let timer: u64 = std.rt.vm_wait_arm(seq_addr, timeout_ns);
     defer std.rt.vm_wait_disarm(timer);
     loop {
@@ -220,9 +205,7 @@ priv fn sem_wait_timed_native(s: Semaphore, n: u64, deadline: u64) -> bool {
         if s.try_acquire(n) { break true }
         let now: u64 = std.rt.monotonic_ns();
         if now >= deadline { break false }
-        let rem: u64 = deadline - now;
-        let step: u64 = if rem > SEM_WRAP_SLICE_NS { SEM_WRAP_SLICE_NS } else { rem };
-        std.rt.park_point(seq_addr, seq, .Some(step));
+        std.rt.park_point(seq_addr, seq, .Some(deadline - now)); // fork:fiber
     }
 }
 
@@ -233,11 +216,42 @@ priv fn sem_wait_timed_native(s: Semaphore, n: u64, deadline: u64) -> bool {
 /// Under native `Tasks.Deterministic`, `fork` runs inline; use `PoolTasks` or `Tasks.Deterministic`
 /// on the BIR VM for cooperating callers (see `docs/design/memory.md`). Raw acquisitions are not
 /// guarded across caller traps; use [[Semaphore.with_permit]] inside trap-recoverable `@export`
-/// boundaries.
+/// boundaries. Cancelling the caller's scope does not end the wait; see [[Semaphore.acquire_cancel]]. (fork:fiber)
 @inline
 pub fn Semaphore.acquire(s: Semaphore, n: u64) {
+    std.rt.fiber_budget_tick(); // fork:fiber
     if s.try_acquire(n) { return }
     let _ = sem_acquire_slow(s, n, 0u64, 0u64);
+}
+
+// fork:fiber
+/// [[Semaphore.acquire]] that a cancel ends: `false`, holding nothing, once the calling task's scope is
+/// cancelled. In a scope that is cancelled already it takes nothing, also when the permits are there: a loop
+/// whose permits are always there would otherwise never hear of the cancel. A caller cut while it waits still
+/// gets permits that were released just before the cancel. A release after it is not lost, since it wakes
+/// every waiter.
+pub fn std.rt.sem_acquire_or_cancelled(s: Semaphore, n: u64) -> bool {
+    std.rt.fiber_budget_tick();
+    if std.tasks.scope_cancelled() { return false }
+    if s.try_acquire(n) { return true }
+    let seq_addr: u64 = atomic_addr_of(s.seq);
+    // Inside an `@export` frame no wait node may be linked, so a cancel could not wake this wait: look again.
+    let blind: bool = !std.rt.fibers_active() && !std.rt.cancel_poll_trackable() && std.rt.cancel_scope_state() != std.rt.CANCEL_SCOPE_NONE;
+    let limit: Option<u64> = if blind { .Some(SEM_EXPORT_LOOK_NS) } else { .None };
+    let _ = s.waiters.fetch_add(1u64, Ordering.SeqCst);
+    defer {
+        let _ = s.waiters.fetch_sub(1u64, Ordering.SeqCst);
+    }
+    loop {
+        let seq: u32 = s.seq.load(Ordering.Acquire);
+        fence(Ordering.SeqCst);
+        if s.try_acquire(n) { break true }
+        if park_or_cancelled(seq_addr, seq, limit) { continue }
+        // The permits may have come just before the cancel.
+        if s.try_acquire(n) { break true }
+        std.rt.cancel_notice();
+        break false
+    }
 }
 
 /// Blocks up to `timeout` until `n` permits are available and acquires them, returning `true` on
@@ -251,6 +265,7 @@ pub fn Semaphore.acquire(s: Semaphore, n: u64) {
 /// trap-recoverable `@export` boundaries.
 pub fn Semaphore.acquire_timeout(s: Semaphore, n: u64, timeout: std.time.Duration) -> bool {
     if timeout.ns <= 0 { return s.try_acquire(n) }
+    std.rt.fiber_budget_tick(); // fork:fiber
     let timeout_ns: u64 = timeout.ns.to_u64();
     // On native targets, capture the monotonic deadline before the first lock-free attempt so
     // preemption or CAS contention during that attempt counts against the caller's budget.

@@ -38,6 +38,7 @@ test "rt" (seed: u64) { provide { std.sys.MemFs } { assert round_trip()? == "hi"
 | `--engine vm\|native` | Tape and fiber tests need `vm`. Add `--dev` (-O0, default), `--release` (-O3), or `--guard` (rejects `--fuzz`). |
 | `--trace TEST\|TOKEN` | One VM case (seeded TEST: `--seed S`): verdict, frames, last 256 events. |
 | `--show-output`, `--slowest N`, `--last`, `--failed`, `--update` | Output; N slowest; saved report; rerun failures; `--update` may alter sources. |
+| `--require-run` | Exits `2` when no test ran, also when every one is skipped. |
 
 No matching test exits `2`. Replay a flaky test by its `bt1_` token.
 
@@ -55,7 +56,8 @@ test "zigzag" {
 - `verify.property(seed:, trials:) { mut t => ... }` / `verify.check` run tape properties
   (shrinking, `replay:`, `regress:`); `verify.compare` shrinks differential failures.
   `t.draw<T>()`, `pick(n)`, `uint_span(lo, hi)`, `vec(max, elem)`.
-- `Model<S, A>`: `init`, `actions`, `step` (`Option<S>`), `check`. Bind once:
+- `Model<S, A>`: `init`, `actions`, `step` (`Option<S>`), `check`, `outside` (may the action never
+  come? default `true`; liveness then needs a law or `false` for each step it relies on). Bind once:
   `let sp = verify.spec<M, S, A>(model)`; drivers `explore`/`try_explore`,
   `liveness`/`try_liveness`, `conform`/`try_conform` (`Sut<S, A>`),
   `linearizable`/`try_linearizable`. `verify.simulate`/`simulate_with` need no model.

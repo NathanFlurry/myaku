@@ -1,0 +1,24 @@
+/// The two failures that waits of Myaku add. The other two a wait can end with are std's own:
+/// `std.tasks.Cancelled` and `std.tasks.Timeout`. [[myaku.task.NoResults]] stands beside the sets it is about.
+///
+/// Small types, not one `Error` enum: a function lists only the failures it can raise, and
+/// Myaku's compose with std's in one `fails { }` list. An enum would have to repeat std's cases.
+namespace myaku
+
+/// The other side is gone, or the thing was closed. Every module uses this one type.
+///
+/// ```blood
+/// fn first(rx: std.sync.Receiver<u64>) -> u64 needs { std.sys.Poll } {
+///     myaku.queue.recv<u64>(rx) catch { myaku.Closed { .. } => 0, std.tasks.Cancelled { .. } => 0 }
+/// }
+/// ```
+@derive(std.Eq, std.Show, Copy) pub struct Closed {}
+
+/// A broadcast receiver fell behind: `missed` values were dropped before it read them.
+///
+/// ```blood
+/// fn next_or_gap(mut rx: myaku.broadcast.Receiver<u64>) -> u64 needs { std.sys.Poll } {
+///     rx.recv() catch { myaku.Lagged { missed } => missed, _ => 0 }
+/// }
+/// ```
+@derive(std.Eq, std.Show, Copy) pub struct Lagged { pub missed: u64 }

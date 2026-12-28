@@ -1,0 +1,318 @@
+/// The hand-off of a task from the scheduler it parked on to the one that resumes it: nobody runs a task whose old
+/// scheduler has not left its stack. With several schedulers each test sends its tasks to another one at every wait
+/// ([[std.rt.fiber_handoff_test]]).
+///
+/// No timer, socket or deadline here: what a scheduler keeps about those does not travel with a task yet. For the
+/// same reason a task ends on the scheduler that started it, and it asks for its scheduler once: every later address is
+/// the answer of the wait before, since compiled code may keep a thread-local's address across a wait.
+namespace std.tasks
+
+/// Starts a raw task counted in `live` on the scheduler `on` (`0`: any): no code of a scope or a handle runs around
+/// `job`.
+priv fn handoff_fork(on: u64, live: Atomic<u64>, job: || -> ()) {
+    let (code, env, pay) = job_parts(job)
+    let _ = std.rt.fiber_fork_on(on, std.rt.atomic_addr<u64>(live), code, env, pay)
+}
+
+priv fn handoff_join(live: Atomic<u64>) {
+    loop {
+        let left = live.load(std.sync.Ordering.SeqCst)
+        if left == 0 { break }
+        std.rt.park_u32(std.rt.atomic_addr<u64>(live), left.to_u32())
+    }
+}
+
+/// Yields on `s`, to `to` if that is not 0. Answers the scheduler afterwards.
+priv fn handoff_go(s: u64, to: u64) -> u64 { std.rt.det_sched_dispatch(std.rt.FIBER_OP_GO, s, to, 0, 0) }
+
+priv fn handoff_home(s: u64, home: u64) { if s != home { let _ = handoff_go(s, home) } }
+
+/// Changes `turn` to `to` and wakes who waits there.
+priv fn handoff_turn(s: u64, turn: Atomic<u32>, to: u32) {
+    turn.store(to, std.sync.Ordering.SeqCst)
+    let _ = std.rt.det_sched_dispatch(std.rt.DET_OP_WAKE_ALL, s, std.rt.atomic_addr<u32>(turn), 0, 0)
+}
+
+/// Sets the first and the last of the calling task's 64 values. Never inlined, nor is the look at them: compiled code
+/// may keep a thread-local's address across a wait, and the task has another thread after it.
+@inline(never)
+priv fn handoff_words_set(v: u64) {
+    std.rt.locals_count_least(64)
+    local_set(LocalKey { slot: 0 }, v)
+    local_set(LocalKey { slot: 63 }, ~v)
+}
+
+@inline(never)
+priv fn handoff_words_are(v: u64) -> bool {
+    local_get(LocalKey { slot: 0 }) == v && local_get(LocalKey { slot: 63 }) == ~v
+}
+
+/// Looks at `word` until it is `want`, and gives way every 2,000 looks. Answers the scheduler afterwards.
+priv fn handoff_until(at: u64, word: Atomic<u32>, want: u32) -> u64 {
+    loop (s: u64 = at, looks: u64 = 0) {
+        if word.load(std.sync.Ordering.SeqCst) == want { break s }
+        if looks == 2_000 { continue(handoff_go(s, 0), 0) }
+        continue(s, looks + 1)
+    }
+}
+
+/// A sleeper and its waker.
+priv struct HandoffPair {
+    /// The round the waker has opened, and the one the sleeper is about to wait for.
+    turn: Atomic<u32>,
+    said: Atomic<u32>,
+    /// 1 while the sleeper runs.
+    running: Atomic<u32>,
+    /// Times the sleeper parked, times the round was open already, and wakes that are over.
+    parked: Atomic<u64>,
+    open: Atomic<u64>,
+    wakes: Atomic<u32>,
+    /// Broken rules: the sleeper ran twice at once, or a word on its stack or one of its own values changed.
+    twice: Atomic<u64>,
+    torn: Atomic<u64>,
+}
+
+priv fn handoff_pair() -> HandoffPair {
+    HandoffPair {
+        turn: Atomic.new(0u32), said: Atomic.new(0u32), running: Atomic.new(0u32), parked: Atomic.new(0u64),
+        open: Atomic.new(0u64), wakes: Atomic.new(0u32), twice: Atomic.new(0u64), torn: Atomic.new(0u64),
+    }
+}
+
+priv fn handoff_add(a: Atomic<u64>) { let _ = a.fetch_add(1, std.sync.Ordering.Relaxed) }
+
+priv fn handoff_sleeper(p: HandoffPair, rounds: u32) {
+    let home = std.rt.fiber_sched_here()
+    let s = home
+    if p.running.swap(1, std.sync.Ordering.SeqCst) != 0 { handoff_add(p.twice) }
+    let marks: [u64; 64] = [0u64; 64]
+    for r in 1..=rounds {
+        // Opaque, so that the only copy is the one on this stack.
+        for k in 0..64u64 { marks[k] = std.u64.black_box(home ^ (r.to_u64() << 8) ^ k) }
+        handoff_words_set(home ^ r.to_u64())
+        p.running.store(0, std.sync.Ordering.SeqCst)
+        p.said.store(r, std.sync.Ordering.SeqCst)
+        let got = std.rt.det_sched_dispatch(std.rt.FIBER_OP_PARK_ON, s, std.rt.atomic_addr<u32>(p.turn), (r - 1).to_u64(), 0)
+        if p.running.swap(1, std.sync.Ordering.SeqCst) != 0 { handoff_add(p.twice) }
+        if (got & 1) == 1 { handoff_add(p.parked) } else { handoff_add(p.open) }
+        s = got & ~1
+        // Woken once a round, by the wake of that round.
+        if p.turn.load(std.sync.Ordering.SeqCst) != r { handoff_add(p.torn) }
+        for k in 0..64u64 { if marks[k] != (home ^ (r.to_u64() << 8) ^ k) { handoff_add(p.torn) } }
+        if !handoff_words_are(home ^ r.to_u64()) { handoff_add(p.torn) }
+        // Until the waker is done with this round: a sleeper that found it open would else link itself for the next one
+        // and be woken there by the wake of this one, as any wait on a word may be.
+        s = handoff_until(s, p.wakes, r)
+    }
+    p.running.store(0, std.sync.Ordering.SeqCst)
+    handoff_home(s, home)
+}
+
+priv fn handoff_waker(p: HandoffPair, rounds: u32) {
+    let home = std.rt.fiber_sched_here()
+    let s = home
+    for r in 1..=rounds {
+        s = handoff_until(s, p.said, r)
+        // About 200 ns: the sleeper links itself meanwhile, and its pause before the switch has begun.
+        for k in 0..200u64 { let _ = std.u64.black_box(k) }
+        handoff_turn(s, p.turn, r)
+        let _ = p.wakes.fetch_add(1, std.sync.Ordering.SeqCst)
+    }
+    handoff_home(s, home)
+}
+
+priv fn handoff_check(p: HandoffPair, rounds: u64) {
+    assert p.twice.load(std.sync.Ordering.SeqCst) == 0
+    assert p.torn.load(std.sync.Ordering.SeqCst) == 0
+    assert p.wakes.load(std.sync.Ordering.SeqCst).to_u64() == rounds
+    assert p.parked.load(std.sync.Ordering.SeqCst) + p.open.load(std.sync.Ordering.SeqCst) == rounds
+}
+
+/// `rounds` wakes for each of two tasks, which pause `delay` times between their link and their switch, with `hold`
+/// counted from the wake.
+priv fn handoff_race(rounds: u32, delay: u64, hold: bool) {
+    let moves = std.rt.fiber_count(std.rt.FS_MOVES)
+    std.rt.fiber_handoff_test(true, delay, hold)
+    // Two pairs: more tasks than cores would seldom run a waker beside its sleeper.
+    let pairs = [handoff_pair() for _ in 0..2u64]
+    let live = Atomic.new(4u64)
+    for i in 0..2u64 {
+        handoff_fork(0, live, || -> () { handoff_sleeper(pairs[i], rounds) })
+        handoff_fork(0, live, || -> () { handoff_waker(pairs[i], rounds) })
+    }
+    handoff_join(live)
+    std.rt.fiber_handoff_test(false, 0, false)
+    for i in 0..2u64 { handoff_check(pairs[i], rounds.to_u64()) }
+    if std.rt.fiber_workers() > 1 { assert std.rt.fiber_count(std.rt.FS_MOVES) - moves >= rounds.to_u64() }
+}
+
+/// [[handoff_race]] in a scope of cheap tasks. With `hold` again until 20 wakes came before the switch: how many do in
+/// one go depends on what else the machine does. If none ever does, the test ends by its time limit.
+priv fn handoff_race_on_cheap_tasks(rounds: u32, delay: u64, hold: bool) {
+    if !std.rt.fiber_supported() { return }
+    provide { Tasks = FiberTasks } {
+        scope {
+            let early = std.rt.fiber_count(std.rt.FS_EARLY)
+            loop {
+                handoff_race(rounds, delay, hold)
+                if !hold || std.rt.fiber_workers() <= 1 || std.rt.fiber_count(std.rt.FS_EARLY) - early >= 20 { break }
+            }
+        }
+    }
+}
+
+// 100,000 rounds in all. Each kind is two tests: as one, a kind now and then ran out of the suites' 10 s on a machine
+// with twice as much to do as it has cores.
+test "a wake around a task's switch waits until its stack is free, the first half" { handoff_race_on_cheap_tasks(10_000, 100, false) }
+test "a wake around a task's switch waits until its stack is free, the second half" { handoff_race_on_cheap_tasks(10_000, 100, false) }
+test "a wake long before a task's switch waits until its stack is free, the first half" { handoff_race_on_cheap_tasks(10_000, 400, false) }
+test "a wake long before a task's switch waits until its stack is free, the second half" { handoff_race_on_cheap_tasks(10_000, 400, false) }
+test "a wake between a task's link and its switch waits until its stack is free, the first half" { handoff_race_on_cheap_tasks(5_000, 100, true) }
+test "a wake between a task's link and its switch waits until its stack is free, the second half" { handoff_race_on_cheap_tasks(5_000, 100, true) }
+
+priv fn handoff_carrier(own: u64, turns: u64, lost: Atomic<u64>) {
+    let home = std.rt.fiber_sched_here()
+    let bad: u64 = 0
+    let s = loop (s: u64 = home, i: u64 = 0) {
+        if i == turns { break s }
+        let v = (own << 32) | (i + 1)
+        handoff_words_set(v)
+        let next = handoff_go(s, 0)
+        if !handoff_words_are(v) { bad += 1 }
+        continue(next, i + 1)
+    }
+    let _ = lost.fetch_add(bad, std.sync.Ordering.Relaxed)
+    handoff_home(s, home)
+}
+
+// A scheduler that freed a task first and saved its values after would save those of a task that runs already.
+test "a task's own values are saved before another scheduler may run it" {
+    if !std.rt.fiber_supported() { return }
+    provide { Tasks = FiberTasks } {
+        scope {
+            let moves = std.rt.fiber_count(std.rt.FS_MOVES)
+            std.rt.fiber_handoff_test(true, 0, false)
+            defer std.rt.fiber_handoff_test(false, 0, false)
+            let lost = Atomic.new(0u64)
+            let live = Atomic.new(8u64)
+            for i in 0..8u64 { handoff_fork(0, live, || -> () { handoff_carrier(i + 1, 20_000, lost) }) }
+            handoff_join(live)
+            assert lost.load(std.sync.Ordering.SeqCst) == 0
+            if std.rt.fiber_workers() > 1 { assert std.rt.fiber_count(std.rt.FS_MOVES) - moves >= 160_000 }
+        }
+    }
+}
+
+priv fn handoff_yielder(turns: u64, twice: Atomic<u64>, ran: Atomic<u64>) {
+    let home = std.rt.fiber_sched_here()
+    let running = Atomic.new(1u32)
+    let bad: u64 = 0
+    let s = loop (s: u64 = home, i: u64 = 0) {
+        if i == turns { break s }
+        running.store(0, std.sync.Ordering.SeqCst)
+        let next = handoff_go(s, 0)
+        if running.swap(1, std.sync.Ordering.SeqCst) != 0 { bad += 1 }
+        continue(next, i + 1)
+    }
+    let _ = twice.fetch_add(bad, std.sync.Ordering.Relaxed)
+    let _ = ran.fetch_add(turns, std.sync.Ordering.Relaxed)
+    handoff_home(s, home)
+}
+
+/// 250,000 yields by 16 tasks that move each time.
+priv fn handoff_yields() {
+    if !std.rt.fiber_supported() { return }
+    provide { Tasks = FiberTasks } {
+        scope {
+            let moves = std.rt.fiber_count(std.rt.FS_MOVES)
+            std.rt.fiber_handoff_test(true, 0, false)
+            defer std.rt.fiber_handoff_test(false, 0, false)
+            let twice = Atomic.new(0u64)
+            let ran = Atomic.new(0u64)
+            let live = Atomic.new(16u64)
+            for _ in 0..16u64 { handoff_fork(0, live, || -> () { handoff_yielder(15_625, twice, ran) }) }
+            handoff_join(live)
+            assert twice.load(std.sync.Ordering.SeqCst) == 0
+            assert ran.load(std.sync.Ordering.SeqCst) == 250_000
+            if std.rt.fiber_workers() > 1 { assert std.rt.fiber_count(std.rt.FS_MOVES) - moves >= 250_000 }
+        }
+    }
+}
+
+// A million in four tests: in one they ran out of the suites' 10 s on a busy machine.
+test "a million yields across the schedulers never run a task on two of them, the first quarter" { handoff_yields() }
+test "a million yields across the schedulers never run a task on two of them, the second quarter" { handoff_yields() }
+test "a million yields across the schedulers never run a task on two of them, the third quarter" { handoff_yields() }
+test "a million yields across the schedulers never run a task on two of them, the fourth quarter" { handoff_yields() }
+
+/// Waits `rounds` times and notes when it went on each time.
+priv fn handoff_dozer(p: HandoffPair, woke: Atomic<u64>, rounds: u32) {
+    let home = std.rt.fiber_sched_here()
+    let s = home
+    for r in 1..=rounds {
+        p.said.store(r, std.sync.Ordering.SeqCst)
+        while p.turn.load(std.sync.Ordering.SeqCst) != r {
+            s = std.rt.det_sched_dispatch(std.rt.FIBER_OP_PARK_ON, s, std.rt.atomic_addr<u32>(p.turn), (r - 1).to_u64(), 0) & ~1
+        }
+        woke.store(std.sync.wait_clock_ns(), std.sync.Ordering.SeqCst)
+    }
+    p.said.store(rounds + 1, std.sync.Ordering.SeqCst)
+    handoff_home(s, home)
+}
+
+/// Wakes a task `rounds` times, each once a scheduler has gone to sleep since the last wake, and answers the wakes that
+/// took over 10 ms, the longest in ns, and how many found a sleeper.
+priv fn handoff_doze(rounds: u32) -> (u64, u64, u64) {
+    let p = handoff_pair()
+    let woke = Atomic.new(0u64)
+    let live = Atomic.new(1u64)
+    let slept = std.rt.fiber_count(std.rt.FS_SLEEPS)
+    handoff_fork(std.rt.fiber_worker_at(0), live, || -> () { handoff_dozer(p, woke, rounds) })
+    let late: u64 = 0
+    let worst: u64 = 0
+    let asleep: u64 = 0
+    for r in 1..=rounds {
+        while p.said.load(std.sync.Ordering.SeqCst) != r { fiber_yield() }
+        // Not for ever: the task may wait on this thread's own scheduler, which does not sleep.
+        let past = std.sync.wait_clock_ns() + 500_000
+        while std.rt.fiber_count(std.rt.FS_SLEEPS) == slept && std.sync.wait_clock_ns() < past {}
+        if std.rt.fiber_count(std.rt.FS_SLEEPS) != slept { asleep += 1 }
+        slept = std.rt.fiber_count(std.rt.FS_SLEEPS)
+        let from = std.sync.wait_clock_ns()
+        handoff_turn(std.rt.fiber_sched_here(), p.turn, r)
+        while p.said.load(std.sync.Ordering.SeqCst) != r + 1 { fiber_yield() }
+        let took = woke.load(std.sync.Ordering.SeqCst).saturating_sub(from)
+        worst = std.num.max<u64>(worst, took)
+        if took > 10_000_000 { late += 1 }
+    }
+    handoff_join(live)
+    (late, worst, asleep)
+}
+
+/// 10,000 wakes. A busy machine or a CPU quota now and then keeps a thread off its core for over 10 ms, before this
+/// hand-off too: up to 27 in a run were seen, and none in 8 runs with cores to spare and no moves. A wake that waits for
+/// something else to happen is late every time, and one that is lost ends the test by its time limit.
+priv fn handoff_in_time(migrate: bool) {
+    // With one scheduler the task waits on the waker's own, which does not sleep.
+    if std.rt.fiber_workers() <= 1 { return }
+    std.rt.fiber_handoff_test(migrate, 0, false)
+    // A task that goes on beside its waker keeps no scheduler asleep, and each round then waits half a millisecond for one.
+    let rounds: u32 = if std.rt.fiber_steals() { 2_000 } else { 10_000 }
+    let (late, _, asleep) = handoff_doze(rounds)
+    std.rt.fiber_handoff_test(false, 0, false)
+    assert late <= (rounds / 100).to_u64()
+    // Where started tasks are taken a woken one goes on beside its waker, which does not sleep.
+    if std.rt.fiber_steals() { return }
+    // Under forced moves the task is on the waker's scheduler up to every third time.
+    assert asleep >= (if migrate { 5_000u64 } else { 9_000 })
+}
+
+test "a task whose scheduler sleeps runs again within 10 ms of its wake" {
+    if !std.rt.fiber_supported() { return }
+    provide { Tasks = FiberTasks } { scope { handoff_in_time(false) } }
+}
+
+test "a task that moves at every wait runs again within 10 ms of its wake, though its schedulers sleep" {
+    if !std.rt.fiber_supported() { return }
+    provide { Tasks = FiberTasks } { scope { handoff_in_time(true) } }
+}

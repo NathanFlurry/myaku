@@ -10660,7 +10660,7 @@ test "pool_start_commit_with restores POOL_IDLE and clears slot-0 ring on init t
     pool_fork_trap_zero(shm, shm_bytes)
     let none: (u64, u64, u64) = (0u64, 0u64, 0u64)
     std.rt.atomic_store_at<u32>(page + POOL_STATE_OFF, POOL_RUNNING, std.sync.Ordering.SeqCst)
-    assert pool_start_commit_with(page, 2u64, 0u64, 8u64, 2u64, pool_tid(), none, 0u64) == 0u64
+    assert pool_start_commit_with(page, 2u64, 0u64, 8u64, 2u64, none, 0u64) == 0u64 // fork:fiber
     std.rt.atomic_store_at<u32>(page + POOL_STATE_OFF, POOL_IDLE, std.sync.Ordering.SeqCst)
     provide { std.os.Libc, std.r#test.TrapChild } {
         let (status, msg) = std.r#test.child_report(|| {
@@ -10671,7 +10671,7 @@ test "pool_start_commit_with restores POOL_IDLE and clears slot-0 ring on init t
                 rt_store_u64(page_deque_at(page, 0u64), DQ_STAMPS, r + (RING_SLOTS << 6u64))
                 tls_set(TLS_JOB_TRAP_CODE, TRAP_ASSERTION_FAILED.to_u64())
             })
-            let _ = pool_start_commit_with(page, 2u64, 0u64, 8u64, 2u64, pool_tid(), trap_init, out)
+            let _ = pool_start_commit_with(page, 2u64, 0u64, 8u64, 2u64, trap_init, out) // fork:fiber
             let _ = std.u64.black_box(trap_init.1)
         })?
         let st: u32 = std.rt.atomic_load_at<u32>(page + POOL_STATE_OFF, std.sync.Ordering.Acquire)
@@ -11245,7 +11245,7 @@ test "b1024 unwind_pool_quiesced rejects cross-chunk wake-and-park relay and ABA
         let r0: u64 = rt_load_u64(page_deque_at(s_page, 0u64), DQ_RING)
         if r0 != 0u64 { rt_host_free(r0) }
     }
-    let started: u64 = pool_start_commit_with(s_page, 2u64, 0u64, 16u64, 16u64, my_tid, none, 0u64)
+    let started: u64 = pool_start_commit_with(s_page, 2u64, 0u64, 16u64, 16u64, none, 0u64) // fork:fiber
     assert started >= 1u64 && std.rt.atomic_load_at<u32>(s_page + POOL_STATE_OFF, std.sync.Ordering.Acquire) == POOL_RUNNING
     assert std.rt.atomic_load_at<u64>(s_page + POOL_UNWINDING_OFF, std.sync.Ordering.SeqCst) == 1u64
     // Slot-0 init calls `pool_unwind_note_wake` while refcount is 1, advancing 7 -> 8 (never reset).

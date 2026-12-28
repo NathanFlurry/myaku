@@ -45,8 +45,8 @@ priv const DEFAULT_WORKER_COUNT: u64 = 4u64
 pub struct WorkerConfig {
     /// Bounded admission ceiling and `Retry-After` policy (`max_in_flight == 0` sheds every request).
     pub offload: OffloadOptions = OffloadOptions {},
-    /// Number of concurrent worker tasks. `0` picks `min(offload.max_in_flight, 4)`, or
-    /// [[WorkerPool.max_workers]] when that is lower. A count above [[WorkerPool.max_workers]] is
+    /// Number of concurrent worker tasks. `0` picks 4, or on cheap tasks the number of
+    /// schedulers when that is higher, and never more than `offload.max_in_flight` or [[WorkerPool.max_workers]]. A count above [[WorkerPool.max_workers]] is
     /// never clamped: [[WorkerPool.new]] fails with [[WorkerLimitExceeded]]. The cap is per pool and
     /// nothing reserves threads across pools, so pools that run at once must keep their combined
     /// workers within it.
@@ -648,7 +648,12 @@ pub fn WorkerPool.max_workers() -> u64 needs { std.tasks.Tasks } {
 /// [[std.tasks.Tasks.carrier_limit]], so call this under the layer that will run the pool. Under
 /// `std.tasks.PoolTasks` the first call sets up the native pool page.
 pub fn WorkerPool.new(config: WorkerConfig) -> WorkerPool needs { std.tasks.Tasks } fails { WorkerLimitExceeded } {
-    let n_workers: u64 = worker_resolve_count(config, WorkerPool.max_workers())?
+    let sized = config
+    // A worker is a cheap task there: with fewer than one for each scheduler a core would stay idle.
+    if config.workers == 0u64 && std.tasks.layer() is .Fibers {
+        sized.workers = std.num.min<u64>(config.offload.max_in_flight, std.num.max<u64>(DEFAULT_WORKER_COUNT, std.tasks.Tasks.width()))
+    }
+    let n_workers: u64 = worker_resolve_count(sized, WorkerPool.max_workers())?
     let inner: WorkerPoolInner = WorkerPoolInner {
         max_resp: worker_effective_max_resp(config),
         n_workers,

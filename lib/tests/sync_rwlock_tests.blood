@@ -1,0 +1,372 @@
+/// Translated from tests/sync_rwlock.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 21 tests: 16 translated, 5 dropped. A guard is a ticket, [[myaku.ReadHeld]] or [[myaku.WriteHeld]], and
+/// goes back with `unlock_read` or `unlock_write` where the source drops it. Where the source polls a lock
+/// future by hand and finds it pending, a task asks for the lock here, and the test sees that it has not got
+/// it.
+///
+/// Dropped:
+/// - into_inner: a lock is shared by handles, and the last one drops the value. None of them gives it back.
+/// - exhaust_reading, zero_max_readers, zero_max_readers_const: the most readers at once is a constant,
+///   536,870,911, and not a setting.
+/// - try_downgrade_map: a guard narrowed to a part of the value, or refused. A ticket does not point at the
+///   value, so there is nothing to narrow. The downgrade itself is in downgrade_map.
+namespace myaku_tokio_tests
+
+/// `read().await`.
+priv fn sync_rwlock_read<T: std.Portable + std.Shareable>(l: myaku.RwLock<T>) -> myaku.ReadHeld needs { std.sys.Poll } {
+    l.acquire_read() catch {
+        // The assert ends the process. The call after it only gives this arm its type.
+        std.tasks.Cancelled { .. } => { assert false; sync_rwlock_read<T>(l) },
+    }
+}
+/// `write().await`.
+priv fn sync_rwlock_write<T: std.Portable + std.Shareable>(l: myaku.RwLock<T>) -> myaku.WriteHeld needs { std.sys.Poll } {
+    l.acquire_write() catch { std.tasks.Cancelled { .. } => { assert false; sync_rwlock_write<T>(l) } }
+}
+/// `try_read().is_ok()`, and unlocks again.
+priv fn sync_rwlock_readable(l: myaku.RwLock<u64>) -> bool {
+    if l.try_acquire_read() is .Some(h) { l.unlock_read(move h); true } else { false }
+}
+/// `try_write().is_ok()`, and unlocks again.
+priv fn sync_rwlock_writable(l: myaku.RwLock<u64>) -> bool {
+    if l.try_acquire_write() is .Some(h) { l.unlock_write(move h); true } else { false }
+}
+/// Waits for the lock and says so in `got`. Returns the value, or 0 if a cancel ended the wait.
+priv fn sync_rwlock_reader(l: myaku.RwLock<u64>, got: Atomic<bool>) -> u64 needs { std.sys.Poll } {
+    let h = l.acquire_read() catch { std.tasks.Cancelled { .. } => return 0 }
+    got.store(true, std.sync.Ordering.SeqCst)
+    let v = l.get_read(h) { v => v }
+    l.unlock_read(move h)
+    v
+}
+/// The same for a writer, which adds 1.
+priv fn sync_rwlock_writer(l: myaku.RwLock<u64>, got: Atomic<bool>) -> u64 needs { std.sys.Poll } {
+    let h = l.acquire_write() catch { std.tasks.Cancelled { .. } => return 0 }
+    got.store(true, std.sync.Ordering.SeqCst)
+    let v = l.get_write(h) { mut v => { v += 1; v } }
+    l.unlock_write(move h)
+    v
+}
+/// A writer that waits until `token` ends its wait.
+priv fn sync_rwlock_give_up(token: myaku.Cancel, l: myaku.RwLock<u64>, got: Atomic<bool>) needs { std.tasks.Tasks, std.sys.Poll } {
+    let _ = token.scope() { sync_rwlock_writer(l, got) }
+}
+/// Long enough for other tasks to run until they wait. A test that goes on too early checks less, but it
+/// cannot fail for it.
+priv fn sync_rwlock_settle() needs { std.tasks.Tasks } { let _ = try std.tasks.sleep(std.time.millis(5)) }
+/// Returns once a writer is in line behind the readers that hold the lock now: new readers are refused from
+/// then on. `false` if that takes more than 10 s.
+priv fn sync_rwlock_writer_waits(l: myaku.RwLock<u64>) -> bool needs { std.tasks.Tasks } {
+    for _ in 0..10_000 {
+        if !sync_rwlock_readable(l) { return true }
+        let _ = try std.tasks.sleep(std.time.millis(1))
+    }
+    false
+}
+priv fn sync_rwlock_got(got: Atomic<bool>) -> bool { got.load(std.sync.Ordering.SeqCst) }
+
+// sync_rwlock.rs: read_shared
+test "sync_rwlock: read_shared" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let l = myaku.RwLock.new<u64>(100)
+        let g1 = sync_rwlock_read<u64>(l)
+        let g2 = sync_rwlock_read<u64>(l)
+        assert l.get_read(g1) { v => v } == 100 && l.get_read(g2) { v => v } == 100
+        l.unlock_read(move g1)
+        l.unlock_read(move g2)
+        l.release()
+    }
+}
+
+// sync_rwlock.rs: write_shared_pending
+test "sync_rwlock: write_shared_pending" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let l = myaku.RwLock.new<u64>(100)
+        let got = Atomic.new<bool>(false)
+        scope {
+            let g1 = sync_rwlock_read<u64>(l)
+            let t2 = fork { sync_rwlock_writer(l, got) }
+            assert sync_rwlock_writer_waits(l)
+            assert !sync_rwlock_got(got)
+            l.unlock_read(move g1)
+            assert t2.join_ok() == 101
+        }
+        l.release()
+    }
+}
+
+// sync_rwlock.rs: read_exclusive_pending
+test "sync_rwlock: read_exclusive_pending" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let l = myaku.RwLock.new<u64>(100)
+        let got = Atomic.new<bool>(false)
+        scope {
+            let g1 = sync_rwlock_write<u64>(l)
+            let t2 = fork { sync_rwlock_reader(l, got) }
+            sync_rwlock_settle()
+            assert !sync_rwlock_got(got)
+            l.unlock_write(move g1)
+            assert t2.join_ok() == 100
+        }
+        l.release()
+    }
+}
+
+// sync_rwlock.rs: write_exclusive_pending
+test "sync_rwlock: write_exclusive_pending" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let l = myaku.RwLock.new<u64>(100)
+        let got = Atomic.new<bool>(false)
+        scope {
+            let g1 = sync_rwlock_write<u64>(l)
+            let t2 = fork { sync_rwlock_writer(l, got) }
+            sync_rwlock_settle()
+            assert !sync_rwlock_got(got)
+            l.unlock_write(move g1)
+            assert t2.join_ok() == 101
+        }
+        l.release()
+    }
+}
+
+// sync_rwlock.rs: write_shared_drop
+test "sync_rwlock: write_shared_drop" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let l = myaku.RwLock.new<u64>(100)
+        let got = Atomic.new<bool>(false)
+        scope {
+            let g1 = sync_rwlock_read<u64>(l)
+            let t2 = fork { sync_rwlock_writer(l, got) }
+            assert sync_rwlock_writer_waits(l)
+            assert !sync_rwlock_got(got)
+            l.unlock_read(move g1)
+            assert t2.join_ok() == 101
+        }
+        assert sync_rwlock_got(got)
+        l.release()
+    }
+}
+
+// sync_rwlock.rs: write_read_shared_pending
+test "sync_rwlock: write_read_shared_pending" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let l = myaku.RwLock.new<u64>(100)
+        let wrote = Atomic.new<bool>(false)
+        let read = Atomic.new<bool>(false)
+        scope {
+            let g1 = sync_rwlock_read<u64>(l)
+            let g2 = sync_rwlock_read<u64>(l)
+            let t3 = fork { sync_rwlock_writer(l, wrote) }
+            assert sync_rwlock_writer_waits(l)
+            let t4 = fork { sync_rwlock_reader(l, read) }
+            sync_rwlock_settle()
+            // The reader waits although only readers hold the lock: the writer came first.
+            assert !sync_rwlock_got(wrote) && !sync_rwlock_got(read)
+            l.unlock_read(move g1)
+            sync_rwlock_settle()
+            assert !sync_rwlock_got(wrote) && !sync_rwlock_got(read)
+            l.unlock_read(move g2)
+            assert t3.join_ok() == 101
+            assert t4.join_ok() == 101
+        }
+        l.release()
+    }
+}
+
+// sync_rwlock.rs: write_read_shared_drop_pending. The writer that waits is cancelled where the source drops
+// its future, and the reader behind it comes in while the first reader still holds the lock.
+test "sync_rwlock: write_read_shared_drop_pending" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let l = myaku.RwLock.new<u64>(100)
+        let wrote = Atomic.new<bool>(false)
+        let read = Atomic.new<bool>(false)
+        let token = myaku.Cancel.new()
+        scope {
+            let g1 = sync_rwlock_read<u64>(l)
+            let t2 = fork { sync_rwlock_give_up(token, l, wrote) }
+            assert sync_rwlock_writer_waits(l)
+            let t3 = fork { sync_rwlock_reader(l, read) }
+            sync_rwlock_settle()
+            assert !sync_rwlock_got(read)
+            token.cancel()
+            t2.join_ok()
+            assert t3.join_ok() == 100
+            l.unlock_read(move g1)
+        }
+        assert !sync_rwlock_got(wrote)
+        assert sync_rwlock_writable(l)
+        token.release()
+        l.release()
+    }
+}
+
+// sync_rwlock.rs: read_uncontested
+test "sync_rwlock: read_uncontested" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let l = myaku.RwLock.new<u64>(100)
+        let result = l.read { v => v }
+        assert result == 100
+        l.release()
+    }
+}
+
+// sync_rwlock.rs: write_uncontested
+test "sync_rwlock: write_uncontested" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let l = myaku.RwLock.new<u64>(100)
+        let g = sync_rwlock_write<u64>(l)
+        l.get_write(g) { mut v => { v += 50 } }
+        assert l.get_write(g) { mut v => v } == 150
+        l.unlock_write(move g)
+        l.release()
+    }
+}
+
+// sync_rwlock.rs: write_order. The source makes two futures and awaits the second one first, to show that
+// a future is not in line before it is polled. Here a wait begins when it is written, so what is left is
+// that the writes happen in the order of the calls.
+test "sync_rwlock: write_order" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let l = myaku.RwLock.new<Vec<u64>>([])
+        l.write { mut v => { v.push(1) } }
+        l.write { mut v => { v.push(2) } }
+        assert l.read { v => v.clone() } == [1, 2]
+        l.release()
+    }
+}
+
+/// Adds `n` a thousand times, then meets the others.
+priv fn sync_rwlock_add(l: myaku.RwLock<u64>, n: u64, barrier: std.sync.Barrier) needs { std.sys.Poll } {
+    for _ in 0..1000 { l.write { mut v => { v += n } } }
+    let _ = barrier.wait()
+}
+
+// sync_rwlock.rs: multithreaded
+test "sync_rwlock: multithreaded" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let barrier = std.sync.Barrier.new(5)
+        let l = myaku.RwLock.new<u64>(0)
+        scope {
+            let t1 = fork { sync_rwlock_add(l, 2, barrier) }
+            let t2 = fork { sync_rwlock_add(l, 3, barrier) }
+            let t3 = fork { sync_rwlock_add(l, 5, barrier) }
+            let t4 = fork { sync_rwlock_add(l, 7, barrier) }
+            let _ = barrier.wait()
+            assert l.read { v => v } == 17_000
+            t1.join_ok()
+            t2.join_ok()
+            t3.join_ok()
+            t4.join_ok()
+        }
+        l.release()
+    }
+}
+
+// sync_rwlock.rs: try_write
+test "sync_rwlock: try_write" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let l = myaku.RwLock.new<u64>(0)
+        let g = sync_rwlock_read<u64>(l)
+        assert !sync_rwlock_writable(l)
+        l.unlock_read(move g)
+        assert sync_rwlock_writable(l)
+        l.release()
+    }
+}
+
+// sync_rwlock.rs: try_read_try_write
+test "sync_rwlock: try_read_try_write" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let l = myaku.RwLock.new<u64>(15)
+        let steps: u64 = 0
+        if l.try_acquire_read() is .Some(g1) {
+            assert l.get_read(g1) { v => v } == 15
+            assert !sync_rwlock_writable(l)
+            if l.try_acquire_read() is .Some(g2) {
+                assert l.get_read(g2) { v => v } == 15
+                l.unlock_read(move g2)
+                steps += 1
+            }
+            l.unlock_read(move g1)
+            steps += 1
+        }
+        if l.try_acquire_write() is .Some(w) {
+            l.get_write(w) { mut v => { v = 1515 } }
+            assert !sync_rwlock_readable(l)
+            l.unlock_write(move w)
+            steps += 1
+        }
+        if l.try_acquire_read() is .Some(g) {
+            assert l.get_read(g) { v => v } == 1515
+            l.unlock_read(move g)
+            steps += 1
+        }
+        // Every `if` above got its lock.
+        assert steps == 4
+        l.release()
+    }
+}
+
+// sync_rwlock.rs: downgrade_map. The map is left out, see the head of this file. The source compares the
+// addresses that two guards point at. Here both tickets read the value the writer left.
+test "sync_rwlock: downgrade_map" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let l = myaku.RwLock.new<u64>(0)
+        let got = Atomic.new<bool>(false)
+        scope {
+            let w = sync_rwlock_write<u64>(l)
+            let t = fork { sync_rwlock_reader(l, got) }
+            sync_rwlock_settle()
+            assert !sync_rwlock_got(got)
+            l.get_write(w) { mut v => { v = 7 } }
+            let r = l.downgrade(move w)
+            // The reader in line comes in while this ticket is still out.
+            assert t.join_ok() == 7
+            assert l.get_read(r) { v => v } == 7
+            assert !sync_rwlock_writable(l)
+            l.unlock_read(move r)
+        }
+        l.release()
+    }
+}
+
+// sync_rwlock.rs: blocking_read_owned. The source waits on a thread where blocking is allowed. A wait parks
+// the task here, whatever task it is, so there is one way to wait. The ticket comes back from the task.
+test "sync_rwlock: blocking_read_owned" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let l = myaku.RwLock.new<u64>(1)
+        let other = l.share()
+        scope {
+            let w = sync_rwlock_write<u64>(l)
+            let t = fork { sync_rwlock_read<u64>(other) }
+            l.get_write(w) { mut v => { v = 2 } }
+            l.unlock_write(move w)
+            let r = t.join_ok()
+            assert l.get_read(r) { v => v } == 2
+            l.unlock_read(move r)
+        }
+        other.release()
+        l.release()
+    }
+}
+
+// sync_rwlock.rs: blocking_write_owned
+test "sync_rwlock: blocking_write_owned" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let l = myaku.RwLock.new<u64>(1)
+        let other = l.share()
+        scope {
+            let r = sync_rwlock_read<u64>(l)
+            let t = fork { sync_rwlock_write<u64>(other) }
+            assert l.get_read(r) { v => v } == 1
+            l.unlock_read(move r)
+            let w = t.join_ok()
+            l.get_write(w) { mut v => { v = 2 } }
+            l.unlock_write(move w)
+        }
+        assert l.read { v => v } == 2
+        other.release()
+        l.release()
+    }
+}

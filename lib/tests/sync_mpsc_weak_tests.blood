@@ -1,0 +1,364 @@
+/// Translated from tests/sync_mpsc_weak.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// 28 tests, all translated. None polls a future by hand. The queues are `myaku.queue.bounded` and
+/// `myaku.queue.unbounded`, and a weak sender is a `myaku.queue.WeakTx`. The source has most tests twice, once
+/// for each queue; here the two share a body, because both queues have the same types.
+///
+/// The weak sender of a std channel, `myaku.queue.WeakSink`, is another thing: its owner ends it. Its tests are in
+/// myaku/queue_tests.blood.
+namespace myaku_tokio_tests
+
+/// `upgrade().is_some()`. The sender it got is dropped again.
+priv fn sync_mpsc_weak_works(w: myaku.queue.WeakTx<u64>) -> bool {
+    match move w.upgrade() { .Some(tx) => { tx.close(); true }, .None => false }
+}
+/// The queue of the test, or its unbounded twin.
+priv fn sync_mpsc_weak_queue<T: std.Portable + ?Discard>(bound: u64) -> (myaku.queue.Tx<T>, myaku.queue.Rx<T>) {
+    if bound == 0 { myaku.queue.unbounded<T>() } else { myaku.queue.bounded<T>(bound) }
+}
+/// A task can borrow what is outside of it but not take it, so a sender that a task is to own comes by queue.
+priv fn sync_mpsc_weak_handed<T: std.Portable + ?Discard>(move tx: myaku.queue.Tx<T>) -> std.sync.Channel<myaku.queue.Tx<T>> {
+    let handed = std.sync.Channel.new<myaku.queue.Tx<T>>(1)
+    match move handed.try_send(move tx) {
+        .Ok(_) => (),
+        .Err(std.sync.SendError.Full { item }) => item.close(),
+        .Err(std.sync.SendError.Closed { item }) => item.close(),
+    }
+    handed
+}
+priv fn sync_mpsc_weak_handed_end<T: std.Portable + ?Discard>(move handed: std.sync.Channel<myaku.queue.Tx<T>>) {
+    std.sync.Channel.close_drain(move handed) { move tx => tx.close() }
+}
+
+/// The task of the `weak_sender` tests: it owns the sender, sends ten numbers through it and one through a
+/// weak sender it made, and leaves only a weak one.
+priv fn sync_mpsc_weak_send(handed: std.sync.Channel<myaku.queue.Tx<u64>>) -> Option<myaku.queue.WeakTx<u64>> needs { std.sys.Poll } {
+    let tx = handed.recv() catch { std.sync.ChannelClosed { .. } => return .None }
+    let w = tx.downgrade()
+    let ok = true
+    for i in 0u64..10 { if (tx.send(i) ?? .Err(i)) is .Err(_) { ok = false } }
+    let last = match move w.upgrade() {
+        .Some(tx2) => {
+            if (tx2.send(20) ?? .Err(20)) is .Err(_) { ok = false }
+            let w2 = tx2.downgrade()
+            tx2.close()
+            Option<myaku.queue.WeakTx<u64>>.Some(move w2)
+        },
+        .None => Option<myaku.queue.WeakTx<u64>>.None,
+    }
+    w.release()
+    tx.close()
+    if ok { return last }
+    if move last is .Some(unused) { unused.release() }
+    .None
+}
+priv fn sync_mpsc_weak_sender(bound: u64) needs { std.tasks.Tasks, std.sys.Poll } {
+    let (tx, rx) = sync_mpsc_weak_queue<u64>(bound)
+    let handed = sync_mpsc_weak_handed<u64>(move tx)
+    let made = scope { let t = fork { sync_mpsc_weak_send(handed) }; t.join_ok() }
+    for i in 0u64..10 { sync_mpsc_must(sync_mpsc_place_next(rx) == .Some(i)) }
+    sync_mpsc_must(sync_mpsc_place_next(rx) == .Some(20))
+    // The queue ended with the last strong sender. Nobody said so.
+    sync_mpsc_must(sync_mpsc_place_next(rx) is .None)
+    match move made {
+        .Some(w) => { sync_mpsc_must(!sync_mpsc_weak_works(w)); w.release() },
+        .None => sync_mpsc_must(false),
+    }
+    sync_mpsc_weak_handed_end<u64>(move handed)
+    let _ = rx.close()
+}
+
+/// What the actor of the `actor_weak` tests is sent.
+priv linear enum SyncMpscActorMsg { GetUniqueId(myaku.oneshot.Sender<u64>), ToSelf }
+priv fn sync_mpsc_actor_end(move m: SyncMpscActorMsg) {
+    match move m { SyncMpscActorMsg.GetUniqueId(reply) => reply.abandon(), SyncMpscActorMsg.ToSelf => () }
+}
+priv fn sync_mpsc_actor_send(tx: myaku.queue.Tx<SyncMpscActorMsg>, move m: SyncMpscActorMsg) needs { std.sys.Poll } {
+    match move tx.send_or_back(move m) {
+        .Ok(_) => (),
+        .Err(myaku.queue.Unsent.Closed { item }) => sync_mpsc_actor_end(move item),
+        .Err(myaku.queue.Unsent.Cancelled { item }) => sync_mpsc_actor_end(move item),
+    }
+}
+/// The actor: it answers until the queue is closed. After the first message it sends one to itself through
+/// the weak sender. Returns whether that one arrived.
+priv fn sync_mpsc_actor_run(rx: myaku.queue.Rx<SyncMpscActorMsg>, w: myaku.queue.WeakTx<SyncMpscActorMsg>) -> bool needs { std.sys.Poll } {
+    let next_id: u64 = 0
+    let received_self_msg = false
+    let first = true
+    loop {
+        let m = rx.recv() catch { _ => break }
+        match move m {
+            SyncMpscActorMsg.GetUniqueId(reply) => { next_id += 1; let _ = reply.send(next_id) },
+            SyncMpscActorMsg.ToSelf => received_self_msg = true,
+        }
+        if first && move w.upgrade() is .Some(tx) { sync_mpsc_actor_send(tx, SyncMpscActorMsg.ToSelf); tx.close() }
+        first = false
+    }
+    received_self_msg
+}
+/// The task that asks for one id and then drops the handle, which it owns. It waits with the drop until the actor
+/// has sent to itself, which in the source happens on the same thread. 0 if there was no answer.
+priv fn sync_mpsc_actor_client(handed: std.sync.Channel<myaku.queue.Tx<SyncMpscActorMsg>>) -> u64 needs { std.sys.Poll } {
+    let tx = handed.recv() catch { std.sync.ChannelClosed { .. } => return 0 }
+    let (reply, answer) = myaku.oneshot.new<u64>()
+    sync_mpsc_actor_send(tx, SyncMpscActorMsg.GetUniqueId(reply))
+    let id = answer.recv() catch { myaku.Closed { .. } => 0, std.tasks.Cancelled { .. } => 0 }
+    // The second message is the actor's own. One more question, which it answers after that one, tells us it went.
+    let (again, second) = myaku.oneshot.new<u64>()
+    sync_mpsc_actor_send(tx, SyncMpscActorMsg.GetUniqueId(again))
+    let _ = second.recv() catch { myaku.Closed { .. } => 0, std.tasks.Cancelled { .. } => 0 }
+    tx.close()
+    id
+}
+priv fn sync_mpsc_weak_actor(bound: u64) needs { std.tasks.Tasks, std.sys.Poll } {
+    let (tx, rx) = sync_mpsc_weak_queue<SyncMpscActorMsg>(bound)
+    let w = tx.downgrade()
+    let handed = sync_mpsc_weak_handed<SyncMpscActorMsg>(move tx)
+    scope {
+        let actor = fork { sync_mpsc_actor_run(rx, w) }
+        let client = fork { sync_mpsc_actor_client(handed) }
+        sync_mpsc_must(client.join_ok() == 1)
+        // The actor ends by itself: its own weak sender does not keep the queue open.
+        sync_mpsc_must(actor.join_ok())
+    }
+    sync_mpsc_weak_handed_end<SyncMpscActorMsg>(move handed)
+    w.release()
+    for m in move rx.close() { sync_mpsc_actor_end(move m) }
+}
+
+/// A message that counts when it is let go. The source counts in `Drop`; here the compiler demands the call.
+priv linear struct SyncMpscMsg { n: u64 }
+priv fn sync_mpsc_msg_end(move m: SyncMpscMsg, mut dropped: u64) { let SyncMpscMsg { n } = m; dropped += n }
+/// Sends a message. One that comes back is let go.
+priv fn sync_mpsc_msg_send(tx: myaku.queue.Tx<SyncMpscMsg>, mut dropped: u64) -> bool {
+    match move tx.try_send(SyncMpscMsg { n: 1 }) {
+        .Ok(_) => true,
+        .Err(std.sync.SendError.Full { item }) => { sync_mpsc_msg_end(move item, mut dropped); false },
+        .Err(std.sync.SendError.Closed { item }) => { sync_mpsc_msg_end(move item, mut dropped); false },
+    }
+}
+priv fn sync_mpsc_weak_msgs(bound: u64) needs { std.sys.Poll } {
+    let (tx, rx) = sync_mpsc_weak_queue<SyncMpscMsg>(bound)
+    let dropped: u64 = 0
+    for _ in 0..3 { sync_mpsc_must(sync_mpsc_msg_send(tx, mut dropped)) }
+    for _ in 0..2 {
+        let m = rx.recv() catch { _ => break }
+        sync_mpsc_msg_end(move m, mut dropped)
+    }
+    sync_mpsc_must(dropped == 2)
+    // The one nobody received goes with the queue.
+    for m in move rx.close() { sync_mpsc_msg_end(move m, mut dropped) }
+    sync_mpsc_must(dropped == 3)
+    // This one is not put in the queue any more.
+    sync_mpsc_must(!sync_mpsc_msg_send(tx, mut dropped))
+    sync_mpsc_must(dropped == 4)
+    tx.close()
+}
+
+priv fn sync_mpsc_weak_success(bound: u64) {
+    let (tx, rx) = sync_mpsc_weak_queue<u64>(bound)
+    let w = tx.downgrade()
+    sync_mpsc_must(sync_mpsc_weak_works(w))
+    w.release()
+    tx.close()
+    let _ = rx.close()
+}
+priv fn sync_mpsc_weak_failure(bound: u64) {
+    let (tx, rx) = sync_mpsc_weak_queue<u64>(bound)
+    let w = tx.downgrade()
+    tx.close()
+    sync_mpsc_must(!sync_mpsc_weak_works(w))
+    w.release()
+    let _ = rx.close()
+}
+priv fn sync_mpsc_weak_of_a_clone(bound: u64) {
+    let (tx, rx) = sync_mpsc_weak_queue<u64>(bound)
+    // The clone the weak sender is made from is dropped right away.
+    let clone = tx.share()
+    let w = clone.downgrade()
+    clone.close()
+    sync_mpsc_must(!rx.is_closed())
+    tx.close()
+    sync_mpsc_must(rx.is_closed() && !sync_mpsc_weak_works(w))
+    w.release()
+    let _ = rx.close()
+}
+priv fn sync_mpsc_weak_two(bound: u64) {
+    let (tx, rx) = sync_mpsc_weak_queue<u64>(bound)
+    let w = tx.downgrade()
+    let w2 = tx.downgrade()
+    tx.close()
+    sync_mpsc_must(!sync_mpsc_weak_works(w) && !sync_mpsc_weak_works(w2))
+    w.release()
+    w2.release()
+    let _ = rx.close()
+}
+
+/// Whether everyone who can be asked counts this many senders and weak senders.
+priv fn sync_mpsc_counts(tx: myaku.queue.Tx<u64>, w: myaku.queue.WeakTx<u64>, rx: myaku.queue.Rx<u64>, strong: u64, weak: u64) -> bool {
+    tx.sender_count() == strong && w.sender_count() == strong && rx.sender_count() == strong && tx.weak_count() == weak && w.weak_count() == weak && rx.weak_count() == weak
+}
+priv fn sync_mpsc_strong_cloned(bound: u64) {
+    let (tx, rx) = sync_mpsc_weak_queue<u64>(bound)
+    let tx2 = tx.share()
+    sync_mpsc_must(tx.sender_count() == 2 && tx2.sender_count() == 2 && rx.sender_count() == 2)
+    tx.close()
+    tx2.close()
+    let _ = rx.close()
+}
+priv fn sync_mpsc_weak_downgraded(bound: u64) {
+    let (tx, rx) = sync_mpsc_weak_queue<u64>(bound)
+    let w = tx.downgrade()
+    sync_mpsc_must(sync_mpsc_counts(tx, w, rx, 1, 1))
+    w.release()
+    tx.close()
+    let _ = rx.close()
+}
+priv fn sync_mpsc_strong_dropped(bound: u64) {
+    let (tx, rx) = sync_mpsc_weak_queue<u64>(bound)
+    let tx2 = tx.share()
+    tx2.close()
+    sync_mpsc_must(tx.sender_count() == 1 && rx.sender_count() == 1)
+    tx.close()
+    let _ = rx.close()
+}
+priv fn sync_mpsc_weak_dropped(bound: u64) {
+    let (tx, rx) = sync_mpsc_weak_queue<u64>(bound)
+    let w = tx.downgrade()
+    w.release()
+    sync_mpsc_must(tx.weak_count() == 0 && rx.weak_count() == 0)
+    tx.close()
+    let _ = rx.close()
+}
+priv fn sync_mpsc_strong_and_weak(bound: u64) {
+    let (tx, rx) = sync_mpsc_weak_queue<u64>(bound)
+    let tx2 = tx.share()
+    let w = tx.downgrade()
+    let w2 = tx2.downgrade()
+    sync_mpsc_must(sync_mpsc_counts(tx, w, rx, 2, 2) && sync_mpsc_counts(tx2, w2, rx, 2, 2))
+    tx2.close()
+    w2.release()
+    sync_mpsc_must(sync_mpsc_counts(tx, w, rx, 1, 1))
+    w.release()
+    tx.close()
+    let _ = rx.close()
+}
+
+// sync_mpsc_weak.rs: weak_sender
+test "sync_mpsc_weak: weak_sender" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { sync_mpsc_weak_sender(11) }
+}
+
+// sync_mpsc_weak.rs: weak_unbounded_sender
+test "sync_mpsc_weak: weak_unbounded_sender" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { sync_mpsc_weak_sender(0) }
+}
+
+// sync_mpsc_weak.rs: actor_weak_sender
+test "sync_mpsc_weak: actor_weak_sender" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { sync_mpsc_weak_actor(8) }
+}
+
+// sync_mpsc_weak.rs: actor_weak_unbounded_sender
+test "sync_mpsc_weak: actor_weak_unbounded_sender" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { sync_mpsc_weak_actor(0) }
+}
+
+// sync_mpsc_weak.rs: test_msgs_dropped_on_rx_drop
+test "sync_mpsc_weak: test_msgs_dropped_on_rx_drop" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { sync_mpsc_weak_msgs(3) }
+}
+
+// sync_mpsc_weak.rs: test_msgs_dropped_on_unbounded_rx_drop
+test "sync_mpsc_weak: test_msgs_dropped_on_unbounded_rx_drop" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { sync_mpsc_weak_msgs(0) }
+}
+
+// sync_mpsc_weak.rs: downgrade_upgrade_sender_success
+test "sync_mpsc_weak: downgrade_upgrade_sender_success" { sync_mpsc_weak_success(1) }
+
+// sync_mpsc_weak.rs: downgrade_upgrade_unbounded_sender_success
+test "sync_mpsc_weak: downgrade_upgrade_unbounded_sender_success" { sync_mpsc_weak_success(0) }
+
+// sync_mpsc_weak.rs: downgrade_upgrade_sender_failure
+test "sync_mpsc_weak: downgrade_upgrade_sender_failure" { sync_mpsc_weak_failure(1) }
+
+// sync_mpsc_weak.rs: downgrade_upgrade_unbounded_sender_failure
+test "sync_mpsc_weak: downgrade_upgrade_unbounded_sender_failure" { sync_mpsc_weak_failure(0) }
+
+// sync_mpsc_weak.rs: downgrade_drop_upgrade
+test "sync_mpsc_weak: downgrade_drop_upgrade" { sync_mpsc_weak_of_a_clone(1) }
+
+// sync_mpsc_weak.rs: downgrade_drop_upgrade_unbounded
+test "sync_mpsc_weak: downgrade_drop_upgrade_unbounded" { sync_mpsc_weak_of_a_clone(0) }
+
+// sync_mpsc_weak.rs: test_tx_count_weak_sender
+test "sync_mpsc_weak: test_tx_count_weak_sender" { sync_mpsc_weak_two(1) }
+
+// sync_mpsc_weak.rs: test_tx_count_weak_unbounded_sender
+test "sync_mpsc_weak: test_tx_count_weak_unbounded_sender" { sync_mpsc_weak_two(0) }
+
+// sync_mpsc_weak.rs: test_rx_is_closed_when_dropping_all_senders_except_weak_senders
+test "sync_mpsc_weak: test_rx_is_closed_when_dropping_all_senders_except_weak_senders" { sync_mpsc_weak_of_a_clone(10) }
+
+// sync_mpsc_weak.rs: test_rx_unbounded_is_closed_when_dropping_all_senders_except_weak_senders
+test "sync_mpsc_weak: test_rx_unbounded_is_closed_when_dropping_all_senders_except_weak_senders" { sync_mpsc_weak_of_a_clone(0) }
+
+// sync_mpsc_weak.rs: sender_strong_count_when_cloned
+test "sync_mpsc_weak: sender_strong_count_when_cloned" { sync_mpsc_strong_cloned(1) }
+
+// sync_mpsc_weak.rs: unbounded_sender_strong_count_when_cloned
+test "sync_mpsc_weak: unbounded_sender_strong_count_when_cloned" { sync_mpsc_strong_cloned(0) }
+
+// sync_mpsc_weak.rs: sender_weak_count_when_downgraded
+test "sync_mpsc_weak: sender_weak_count_when_downgraded" { sync_mpsc_weak_downgraded(1) }
+
+// sync_mpsc_weak.rs: unbounded_sender_weak_count_when_downgraded
+test "sync_mpsc_weak: unbounded_sender_weak_count_when_downgraded" { sync_mpsc_weak_downgraded(0) }
+
+// sync_mpsc_weak.rs: sender_strong_count_when_dropped
+test "sync_mpsc_weak: sender_strong_count_when_dropped" { sync_mpsc_strong_dropped(1) }
+
+// sync_mpsc_weak.rs: unbounded_sender_strong_count_when_dropped
+test "sync_mpsc_weak: unbounded_sender_strong_count_when_dropped" { sync_mpsc_strong_dropped(0) }
+
+// sync_mpsc_weak.rs: sender_weak_count_when_dropped
+test "sync_mpsc_weak: sender_weak_count_when_dropped" { sync_mpsc_weak_dropped(1) }
+
+// sync_mpsc_weak.rs: unbounded_sender_weak_count_when_dropped
+test "sync_mpsc_weak: unbounded_sender_weak_count_when_dropped" { sync_mpsc_weak_dropped(0) }
+
+// sync_mpsc_weak.rs: sender_strong_and_weak_conut
+test "sync_mpsc_weak: sender_strong_and_weak_conut" { sync_mpsc_strong_and_weak(1) }
+
+// sync_mpsc_weak.rs: unbounded_sender_strong_and_weak_conut
+test "sync_mpsc_weak: unbounded_sender_strong_and_weak_conut" { sync_mpsc_strong_and_weak(0) }
+
+// sync_mpsc_weak.rs: downgrade_get_permit_upgrade_no_senders. The source turns the sender into the permit, so
+// no sender is left.
+test "sync_mpsc_weak: downgrade_get_permit_upgrade_no_senders" {
+    let (tx, rx) = myaku.queue.bounded<u64>(1)
+    let w = tx.downgrade()
+    let permit = sync_mpsc_place(tx)
+    tx.close()
+    assert sync_mpsc_weak_works(w)
+    permit.release()
+    assert !sync_mpsc_weak_works(w)
+    w.release()
+    assert rx.close().is_empty()
+}
+
+// sync_mpsc_weak.rs: downgrade_upgrade_get_permit_no_senders
+test "sync_mpsc_weak: downgrade_upgrade_get_permit_no_senders" {
+    let (tx, rx) = myaku.queue.bounded<u64>(1)
+    let tx2 = tx.share()
+    let permit = sync_mpsc_place(tx)
+    tx.close()
+    let w = tx2.downgrade()
+    tx2.close()
+    assert sync_mpsc_weak_works(w)
+    permit.release()
+    w.release()
+    assert rx.close().is_empty()
+}

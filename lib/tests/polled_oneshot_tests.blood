@@ -1,0 +1,243 @@
+/// Translated from tests/sync_oneshot.rs of tokio 1.55.0 (MIT, see NOTICE).
+///
+/// The 11 tests of that file that poll a future by hand, all translated. The other 15 are in
+/// sync_oneshot_tests.blood. A sender that is dropped is `abandon`, and a receiver that is dropped is `close`.
+/// The `polled_*` helpers are in polled_notify_tests.blood and polled_watch_tests.blood.
+///
+/// Six of them count the owners of a waker, to show that a side which is finished lets go of the task that
+/// waited on it. Owners of a wake-up cannot be counted here. What can be seen is what the count is for: a wait
+/// that was let go is not woken by what happens later. There a wait is an arm on a select, because an arm
+/// stays bound when its side is used up, and a task that waits could not let its side go.
+namespace myaku_tokio_tests
+
+/// `rx.await`, and the answer in `got`.
+priv fn polled_oneshot_recv(handed: std.sync.Channel<myaku.oneshot.Receiver<u64>>, got: Atomic<u64>, end: Atomic<u64>) needs { std.sys.Poll } {
+    let rx = polled_take<myaku.oneshot.Receiver<u64>>(handed)
+    let v = rx.recv() catch {
+        myaku.Closed { .. } => { polled_set(end, POLLED_CLOSED); return },
+        std.tasks.Cancelled { .. } => { polled_set(end, POLLED_CANCELLED); return },
+    }
+    polled_set(got, v)
+    polled_set(end, POLLED_READY)
+}
+/// `tx.closed().await`.
+priv fn polled_oneshot_gone(tx: myaku.oneshot.Sender<u64>, end: Atomic<u64>) needs { std.sys.Poll } {
+    let r = try tx.wait_closed()
+    polled_set(end, if r is .Ok(_) { POLLED_READY } else { POLLED_CANCELLED })
+}
+/// The same as a future that can be dropped.
+priv fn polled_oneshot_gone_or_drop(tx: myaku.oneshot.Sender<u64>, drop: myaku.Cancel, end: Atomic<u64>) needs { std.tasks.Tasks, std.sys.Poll } {
+    let _ = drop.scope() { polled_oneshot_gone(tx, end) }
+    if polled_now(end) == POLLED_PENDING { polled_set(end, POLLED_CANCELLED) }
+}
+/// Whether an arm of `sel` was woken since the last look.
+priv fn polled_oneshot_woken(mut sel: myaku.Select) -> bool needs { std.sys.Poll } {
+    let hit = sel.wait_until(.Some(0)) catch { std.tasks.Cancelled { .. } => .None }
+    hit is .Some(_)
+}
+/// The second and third part of `explicit_close_poll`, which differ in what the sender does at the end.
+priv fn polled_oneshot_close_wakes(send: bool) needs { std.tasks.Tasks, std.sys.Poll } {
+    let cheap = polled_start()
+    let (tx, rx) = myaku.oneshot.new<u64>()
+    let end = Atomic.new<u64>(0)
+    let again = Atomic.new<u64>(0)
+    scope {
+        let t = fork { polled_oneshot_gone(tx, end) }
+        polled_must(polled_parked(cheap, 1) && polled_now(end) == POLLED_PENDING)
+        // There was no answer, so this also says what a poll of the receiver would.
+        polled_must(rx.close() is .None)
+        polled_must(polled_end(cheap, end) == POLLED_READY)
+        polled_must(tx.is_closed())
+        let t2 = fork { polled_oneshot_gone(tx, again) }
+        polled_must(polled_end(cheap, again) == POLLED_READY)
+        t.join_ok()
+        t2.join_ok()
+    }
+    if send { polled_must(tx.send(1) is .Err(v) && v == 1) } else { tx.abandon() }
+}
+
+// sync_oneshot.rs: send_recv
+test "polled_oneshot: send_recv" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cheap = polled_start()
+        let (tx, rx) = myaku.oneshot.new<u64>()
+        let handed = polled_handed<myaku.oneshot.Receiver<u64>>(move rx)
+        let got = Atomic.new<u64>(0)
+        let end = Atomic.new<u64>(0)
+        scope {
+            let t = fork { polled_oneshot_recv(handed, got, end) }
+            assert polled_parked(cheap, 1) && polled_now(end) == POLLED_PENDING
+            assert tx.send(1) is .Ok(_)
+            assert polled_end(cheap, end) == POLLED_READY
+            assert polled_now(got) == 1
+            t.join_ok()
+        }
+        std.sync.Channel.close_drain(move handed) { move left => { let _ = left.close() } }
+    }
+}
+
+// sync_oneshot.rs: close_tx
+test "polled_oneshot: close_tx" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cheap = polled_start()
+        let (tx, rx) = myaku.oneshot.new<u64>()
+        let handed = polled_handed<myaku.oneshot.Receiver<u64>>(move rx)
+        let got = Atomic.new<u64>(0)
+        let end = Atomic.new<u64>(0)
+        scope {
+            let t = fork { polled_oneshot_recv(handed, got, end) }
+            assert polled_parked(cheap, 1) && polled_now(end) == POLLED_PENDING
+            tx.abandon()
+            assert polled_end(cheap, end) == POLLED_CLOSED
+            t.join_ok()
+        }
+        std.sync.Channel.close_drain(move handed) { move left => { let _ = left.close() } }
+    }
+}
+
+// sync_oneshot.rs: close_rx
+test "polled_oneshot: close_rx" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // First without a wait for it.
+        let (tx, rx) = myaku.oneshot.new<u64>()
+        assert rx.close() is .None
+        assert tx.send(1) is .Err(v) && v == 1
+        // Then with one.
+        polled_oneshot_close_wakes(true)
+    }
+}
+
+// sync_oneshot.rs: explicit_close_poll. `close` uses the receiver up and returns the answer that had come, so
+// it stands for the close and for the poll after it.
+test "polled_oneshot: explicit_close_poll" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = myaku.oneshot.new<u64>()
+        assert tx.send(1) is .Ok(_)
+        assert rx.close() == .Some(1)
+        polled_oneshot_close_wakes(true)
+        polled_oneshot_close_wakes(false)
+    }
+}
+
+// sync_oneshot.rs: explicit_close_try_recv. As above, `close` stands for the `try_recv` after it too.
+test "polled_oneshot: explicit_close_try_recv" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = myaku.oneshot.new<u64>()
+        assert tx.send(1) is .Ok(_)
+        assert rx.close() == .Some(1)
+        polled_oneshot_close_wakes(false)
+    }
+}
+
+// sync_oneshot.rs: drops_tasks
+test "polled_oneshot: drops_tasks" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = myaku.oneshot.new<u64>()
+        let tx_task = myaku.Select.new()
+        let rx_task = myaku.Select.new()
+        let _ = tx.arm(mut tx_task)
+        let _ = rx.arm(mut rx_task)
+        assert !polled_oneshot_woken(mut tx_task) && !polled_oneshot_woken(mut rx_task)
+        tx.abandon()
+        // The receiver is told once that no answer comes.
+        assert polled_oneshot_woken(mut rx_task)
+        assert rx.close() is .None
+        assert !polled_oneshot_woken(mut tx_task) && !polled_oneshot_woken(mut rx_task)
+        tx_task.close()
+        rx_task.close()
+    }
+}
+
+// sync_oneshot.rs: drops_tx_task_on_sender_drop
+test "polled_oneshot: drops_tx_task_on_sender_drop" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = myaku.oneshot.new<u64>()
+        let tx_task = myaku.Select.new()
+        let _ = tx.arm(mut tx_task)
+        assert !polled_oneshot_woken(mut tx_task)
+        tx.abandon()
+        assert rx.close() is .None
+        assert !polled_oneshot_woken(mut tx_task)
+        tx_task.close()
+    }
+}
+
+// sync_oneshot.rs: drops_tx_task_on_send
+test "polled_oneshot: drops_tx_task_on_send" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = myaku.oneshot.new<u64>()
+        let tx_task = myaku.Select.new()
+        let _ = tx.arm(mut tx_task)
+        assert !polled_oneshot_woken(mut tx_task)
+        assert tx.send(1) is .Ok(_)
+        assert sync_oneshot_now(rx) == SyncOneshotNow.Value(1)
+        assert rx.close() is .None
+        assert !polled_oneshot_woken(mut tx_task)
+        tx_task.close()
+    }
+}
+
+// sync_oneshot.rs: drops_rx_task_on_receiver_drop
+test "polled_oneshot: drops_rx_task_on_receiver_drop" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = myaku.oneshot.new<u64>()
+        let rx_task = myaku.Select.new()
+        let _ = rx.arm(mut rx_task)
+        assert !polled_oneshot_woken(mut rx_task)
+        assert rx.close() is .None
+        tx.abandon()
+        assert !polled_oneshot_woken(mut rx_task)
+        rx_task.close()
+    }
+}
+
+// sync_oneshot.rs: receiver_changes_task. Tokio keeps only the task that polled last. Here everyone who waits
+// is woken, so the first task has to stop waiting: it removes its arm.
+test "polled_oneshot: receiver_changes_task" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tx, rx) = myaku.oneshot.new<u64>()
+        let task1 = myaku.Select.new()
+        let task2 = myaku.Select.new()
+        let a = rx.arm(mut task1)
+        assert !polled_oneshot_woken(mut task1)
+        let _ = rx.arm(mut task2)
+        assert task1.remove(a)
+        assert !polled_oneshot_woken(mut task2)
+        assert tx.send(1) is .Ok(_)
+        assert !polled_oneshot_woken(mut task1)
+        assert polled_oneshot_woken(mut task2)
+        assert sync_oneshot_now(rx) == SyncOneshotNow.Value(1)
+        assert rx.close() is .None
+        task1.close()
+        task2.close()
+    }
+}
+
+// sync_oneshot.rs: sender_changes_task. A sender can be lent to two tasks, so these are tasks. The first stops
+// waiting for the reason given above.
+test "polled_oneshot: sender_changes_task" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cheap = polled_start()
+        let (tx, rx) = myaku.oneshot.new<u64>()
+        let drop = myaku.Cancel.new()
+        let one = Atomic.new<u64>(0)
+        let two = Atomic.new<u64>(0)
+        scope {
+            let t1 = fork { polled_oneshot_gone_or_drop(tx, drop, one) }
+            polled_settle(cheap)
+            assert polled_now(one) == POLLED_PENDING
+            let t2 = fork { polled_oneshot_gone(tx, two) }
+            polled_settle(cheap)
+            drop.cancel()
+            assert polled_end(cheap, one) == POLLED_CANCELLED
+            assert polled_parked(cheap, 1) && polled_now(two) == POLLED_PENDING
+            assert rx.close() is .None
+            assert polled_end(cheap, two) == POLLED_READY
+            assert polled_now(one) == POLLED_CANCELLED
+            t1.join_ok()
+            t2.join_ok()
+        }
+        tx.abandon()
+        drop.release()
+    }
+}

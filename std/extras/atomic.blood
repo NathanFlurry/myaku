@@ -1,0 +1,101 @@
+/// The two read-modify-writes that keep the larger or the smaller value.
+namespace std.sync;
+
+/// The integers an [[std.sync.Atomic]] holds, as [[std.sync.Atomic.fetch_max]] needs them: the
+/// intrinsics behind an atomic take a named width and no type parameter, so each has its `impl`.
+pub trait AtomicInt {
+    fn peek(a: Atomic<Self>) -> Self
+    fn trade(a: Atomic<Self>, seen: Self, next: Self, order: Ordering) -> (Self, bool)
+}
+
+impl AtomicInt for u8 {
+    @inline fn peek(a: Atomic<Self>) -> Self { a.load(Ordering.Relaxed) }
+    @inline fn trade(a: Atomic<Self>, seen: Self, next: Self, order: Ordering) -> (Self, bool) {
+        a.compare_exchange(seen, next, order, load_part(order))
+    }
+}
+
+impl AtomicInt for u16 {
+    @inline fn peek(a: Atomic<Self>) -> Self { a.load(Ordering.Relaxed) }
+    @inline fn trade(a: Atomic<Self>, seen: Self, next: Self, order: Ordering) -> (Self, bool) {
+        a.compare_exchange(seen, next, order, load_part(order))
+    }
+}
+
+impl AtomicInt for u32 {
+    @inline fn peek(a: Atomic<Self>) -> Self { a.load(Ordering.Relaxed) }
+    @inline fn trade(a: Atomic<Self>, seen: Self, next: Self, order: Ordering) -> (Self, bool) {
+        a.compare_exchange(seen, next, order, load_part(order))
+    }
+}
+
+impl AtomicInt for u64 {
+    @inline fn peek(a: Atomic<Self>) -> Self { a.load(Ordering.Relaxed) }
+    @inline fn trade(a: Atomic<Self>, seen: Self, next: Self, order: Ordering) -> (Self, bool) {
+        a.compare_exchange(seen, next, order, load_part(order))
+    }
+}
+
+impl AtomicInt for i8 {
+    @inline fn peek(a: Atomic<Self>) -> Self { a.load(Ordering.Relaxed) }
+    @inline fn trade(a: Atomic<Self>, seen: Self, next: Self, order: Ordering) -> (Self, bool) {
+        a.compare_exchange(seen, next, order, load_part(order))
+    }
+}
+
+impl AtomicInt for i16 {
+    @inline fn peek(a: Atomic<Self>) -> Self { a.load(Ordering.Relaxed) }
+    @inline fn trade(a: Atomic<Self>, seen: Self, next: Self, order: Ordering) -> (Self, bool) {
+        a.compare_exchange(seen, next, order, load_part(order))
+    }
+}
+
+impl AtomicInt for i32 {
+    @inline fn peek(a: Atomic<Self>) -> Self { a.load(Ordering.Relaxed) }
+    @inline fn trade(a: Atomic<Self>, seen: Self, next: Self, order: Ordering) -> (Self, bool) {
+        a.compare_exchange(seen, next, order, load_part(order))
+    }
+}
+
+impl AtomicInt for i64 {
+    @inline fn peek(a: Atomic<Self>) -> Self { a.load(Ordering.Relaxed) }
+    @inline fn trade(a: Atomic<Self>, seen: Self, next: Self, order: Ordering) -> (Self, bool) {
+        a.compare_exchange(seen, next, order, load_part(order))
+    }
+}
+
+/// What a compare-exchange that fails may ask for when one that succeeds asks for `order`.
+@inline
+priv fn load_part(order: Ordering) -> Ordering {
+    match order {
+        Ordering.Relaxed => Ordering.Relaxed,
+        Ordering.Release => Ordering.Relaxed,
+        Ordering.Acquire => Ordering.Acquire,
+        Ordering.AcqRel => Ordering.Acquire,
+        Ordering.SeqCst => Ordering.SeqCst,
+    }
+}
+
+/// Stores the larger of `a`'s value and `val`, and returns the value before. It writes with `order`
+/// also when `val` is not larger, so a reader that sees the result sees what came before this call.
+pub fn Atomic.fetch_max<T: std.Copy + std.Ord + AtomicInt>(a: Atomic<T>, val: T, order: Ordering) -> T {
+    let seen: T = AtomicInt.peek(a)
+    loop {
+        let next: T = if std.Ord.cmp(val, seen) is std.Ordering.Greater { val } else { seen }
+        let (was, done): (T, bool) = AtomicInt.trade(a, seen, next, order)
+        if done { return was }
+        seen = was
+    }
+}
+
+/// Stores the smaller of `a`'s value and `val`, and returns the value before. It writes with `order`
+/// also when `val` is not smaller, so a reader that sees the result sees what came before this call.
+pub fn Atomic.fetch_min<T: std.Copy + std.Ord + AtomicInt>(a: Atomic<T>, val: T, order: Ordering) -> T {
+    let seen: T = AtomicInt.peek(a)
+    loop {
+        let next: T = if std.Ord.cmp(val, seen) is std.Ordering.Less { val } else { seen }
+        let (was, done): (T, bool) = AtomicInt.trade(a, seen, next, order)
+        if done { return was }
+        seen = was
+    }
+}

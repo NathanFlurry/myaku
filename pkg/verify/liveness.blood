@@ -417,8 +417,7 @@ priv fn fair_cycle<A: std.Clone>(mut lv: Live<A>, scc: buf<u32>, stamp: u32, ent
     .Some(cycle)
 }
 
-/// Whether no legal action leaves `s`: a deadlock, the one state a run may stutter in forever with
-/// an empty cycle.
+/// Whether no legal action leaves `s`: a deadlock.
 priv fn stuck<M: Model<S, A>, S: std.Clone, A: std.Clone>(m: M, s: S) -> bool {
     let offered: Vec<A> = []
     Model.actions(m, s, mut offered)
@@ -429,10 +428,22 @@ priv fn stuck<M: Model<S, A>, S: std.Clone, A: std.Clone>(m: M, s: S) -> bool {
     }
 }
 
+/// Whether every legal action in `s` comes from outside ([[Model.outside]]), so a run may stop in `s`
+/// for good, with an empty cycle, unless a fairness law promises one of them. A deadlock always may.
+priv fn may_stop<M: Model<S, A>, S: std.Clone, A: std.Clone>(m: M, s: S) -> bool {
+    let offered: Vec<A> = []
+    Model.actions(m, s, mut offered)
+    for k in 0..offered.len() {
+        if !Model.outside(m, offered[k]) && Model.step(m, s, offered[k]) is .Some(_) { break false }
+    } else {
+        true
+    }
+}
+
 /// The states a lasso passes on the concrete machine, `start` first: the stem's, then the cycle's
 /// from the state it turns on at index `l.stem.len()`, leaving off the last landing, which is that
 /// state again. `None` when a step is illegal or the cycle does not close. An empty cycle closes only
-/// at a deadlock, and the one state the run stutters in is then the whole cycle.
+/// where a run may stop ([[may_stop]]), and the one state it stops in is then the whole cycle.
 priv fn replay<M: Model<S, A>, S: std.Clone + std.Eq, A: std.Clone>(m: M, start: S, l: Lasso<A>) -> Option<Vec<S>> {
     // Borrows `start` into the owned concrete state trace `seen`.
     let seen: Vec<S> = [start.clone()]
@@ -443,7 +454,7 @@ priv fn replay<M: Model<S, A>, S: std.Clone + std.Eq, A: std.Clone>(m: M, start:
         }
     }
     if l.cycle.len() == 0u64 {
-        return if stuck<M, S, A>(m, seen[seen.len() - 1u64]) { Option.Some(seen) } else { Option.None }
+        return if may_stop<M, S, A>(m, seen[seen.len() - 1u64]) { Option.Some(seen) } else { Option.None }
     }
     let turn: u64 = seen.len() - 1u64
     let cy_last: u64 = l.cycle.len() - 1u64
@@ -463,7 +474,7 @@ priv fn replay<M: Model<S, A>, S: std.Clone + std.Eq, A: std.Clone>(m: M, start:
 /// lands exactly where it started. A folded space's edges name classes, and a cycle of classes only
 /// lifts to a real run when the concrete replay closes: the check Ip and Dill's quotient automata
 /// need, and the reason a folded liveness verdict is never trusted on its own. An empty cycle lifts
-/// only at a deadlock, the one place a run stutters forever without a step.
+/// only where a run may stop without a step ([[may_stop]]).
 priv fn lasso_lifts<M: Model<S, A>, S: std.Clone + std.Eq, A: std.Clone>(m: M, start: S, l: Lasso<A>) -> bool {
     replay<M, S, A>(m, start, l) is .Some(_)
 }
@@ -472,7 +483,7 @@ priv fn lasso_lifts<M: Model<S, A>, S: std.Clone + std.Eq, A: std.Clone>(m: M, s
 /// in all of its states, or a strong one in any of them, is taken on one of its steps. The cycle is
 /// `seen` from `turn` on, so enabledness is the machine's own at the states the run really visits,
 /// never a class representative's: a folded cycle can pass the mirror of the state where its law
-/// looked disabled. A deadlock enables and takes nothing.
+/// looked disabled. A run that stops takes nothing, so it is fair only where no law is enabled.
 priv fn cycle_fair<M: Model<S, A> + Temporal<S, A, P, K>, S: std.Clone, A: std.Clone, P, K>(m: M, weak: u64, strong: u64, seen: Vec<S>, turn: u64, cycle: Vec<A>) -> bool {
     let all: u64 = weak | strong
     let any: u64 = 0u64
@@ -566,7 +577,11 @@ priv fn violate<M: Model<S, A> + Temporal<S, A, P, K>, S: std.Clone + std.Eq, A:
         return Proof.Unknown { reason, detail: why }
     }
     let detail: str = if l.cycle.len() == 0u64 {
-        "${name} ${op} breaks: a run deadlocks ${l.stem.len()} steps in and stutters forever"
+        if stuck<M, S, A>(m, seen[turn]) {
+            "${name} ${op} breaks: a run deadlocks ${l.stem.len()} steps in and stutters forever"
+        } else {
+            "${name} ${op} breaks: a run stops ${l.stem.len()} steps in, where every action left comes from outside and may never come"
+        }
     } else {
         "${name} ${op} breaks: a ${l.cycle.len()}-step cycle entered ${l.stem.len()} steps in runs forever"
     }
@@ -733,9 +748,28 @@ priv fn run_pass<M: Model<S, A> + Temporal<S, A, P, K>, S: std.Clone + std.Eq, A
     }
 }
 
+/// The state nearest an initial one where a run may stop for good and so break `prop`, out of those
+/// `allow` names: every legal action comes from outside and none answers to a declared law. `<>[]P`
+/// also needs `P` false there. A deadlock is not looked for here: [[decide_scc]] finds it.
+priv fn stop_of<M: Model<S, A> + Temporal<S, A, P, K>, S: std.Clone, A: std.Clone, P, K, C>(m: M, g: Space<S, A, C>, lv: Live<A>, prop: Property<P>, allow: buf<bool>) -> Option<StateId> {
+    let settles: bool = prop is Property.EventuallyAlways { .. }
+    let best: Option<StateId> = .None
+    for i in 0..g.states.len() {
+        if !allow.get(i) || lv.en.get(i) != 0u64 { continue }
+        if best is .Some(b) && lv.reach_depth_buf.get(b.raw.to_u64()) <= lv.reach_depth_buf.get(i) { continue }
+        for e in lv.csr.off.get(i)..lv.csr.off.get(i + 1u64) {
+            if !Model.outside(m, lv.csr.acts[e]) { break }
+        } else {
+            if !settles || !prop_holds_target<M, S, A, P, K>(m, prop, g.states.at(state_id(i))) { best = .Some(state_id(i)) }
+        }
+    }
+    best
+}
+
 /// One property decided over the check's graph: `[]<>P` over the states where `P` is false, `<>P` over the ones an initial state reaches without `P`, `<>[]P` over
 /// every component that keeps a state where it is false, and `P ~> Q` over the states a trigger
-/// state reaches without `Q`. `None` when it holds.
+/// state reaches without `Q`. A run that goes on forever is looked for first, then one that stops
+/// where only the outside could go on. `None` when the property holds.
 priv fn decide_property<M: Model<S, A> + Temporal<S, A, P, K>, S: std.Clone + std.Eq, A: std.Clone, P, K, C>(name: str, m: M, g: Space<S, A, C>, mut lv: Live<A>, prop: Property<P>) -> Option<Proof<A>> {
     let n: u64 = g.states.len()
     let allow: buf<bool> = std.buf.filled<bool>(n, false)
@@ -755,8 +789,11 @@ priv fn decide_property<M: Model<S, A> + Temporal<S, A, P, K>, S: std.Clone + st
     } else {
         Option.None
     }
+    // Looked up before the pass, which takes states out of `allow` as strong fairness rules them out.
+    let stop: Option<StateId> = stop_of<M, S, A, P, K, C>(m, g, lv, prop, allow)
     let spec: PassPlan = PassPlan { allow: allow, lead: lead }
-    run_pass<M, S, A, P, K, C>(name, m, g, mut lv, prop, mut spec)
+    if run_pass<M, S, A, P, K, C>(name, m, g, mut lv, prop, mut spec) is .Some(value) { return .Some(value) }
+    if stop is .Some(at) { .Some(violate<M, S, A, P, K, C>(name, m, g, lv, prop, spec, at, [])) } else { .None }
 }
 
 /// Options for `Spec.liveness`, `Spec.try_liveness`, `Spec.liveness_of`, and `Spec.try_liveness_of`.
