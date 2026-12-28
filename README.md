@@ -55,9 +55,13 @@ Every number and how it was measured: [BENCHMARKS.md](BENCHMARKS.md).
 
 ## Quick start
 
-Needs Linux on x86-64, stock `blood` 0.0.19 ([install](README.blood.md#get-started), then `blood toolchain install 0.0.19`), `lld`, and about 10 GB of memory for the build.
+Needs Linux on x86-64, Clang 16 or newer with `lld`, about 10 GB of memory for the build, and [stock Blood](README.blood.md#get-started).
 
 ```sh
+# Switch stock Blood to 0.0.19, the version this fork builds with
+blood toolchain install 0.0.19
+blood toolchain default 0.0.19
+
 # Build the compiler (5 to 30 minutes)
 tools/fork/build.sh ~/myaku
 
