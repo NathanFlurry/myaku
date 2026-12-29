@@ -294,3 +294,24 @@ test "threads come and go beside schedulers that search, sort stacks and walk th
     provide { std.os.Libc } { let _ = try std.os.eprint("threads that ended had to wait ${fiber_ends_waited()} times\n") }
     assert small_get(done) == 8 * 300 * 4 + 300 * 5 * 4
 }
+
+test "every scheduler uses the process's one page of machine code, which stays when threads end" {
+    if !fiber_supported() { return }
+    let page = rt_atomic_load_u64(fiber_shared(), FG_CODE)
+    assert page != 0
+    assert ended_threads(5, ENDED_CHURN) == 100
+    provide { std.tasks.Tasks = std.tasks.FiberTasks } {
+        scope {
+            assert fb_get(fiber_sched_here(), FS_CODE) == page
+            loop (s: u64 = fiber_sched_head()) {
+                if s == 0 { break () }
+                // `0`: its thread has ended.
+                assert fb_get(s, FS_CODE) == 0 || fb_get(s, FS_CODE) == page
+                continue(fb_get(s, FS_NEXT))
+            }
+        }
+    }
+    assert rt_atomic_load_u64(fiber_shared(), FG_CODE) == page
+    // Still there: the stub of a task's first run.
+    assert fb_get(page, 56) == 0x0B0FD5FF41E7894Cu64
+}

@@ -29,7 +29,7 @@ test "no two files keep the same word of the page the schedulers share" {
         (FG_DUMP_OWED, 4), (FG_NAMES, 8), (FG_MAPPED_BY, FIBER_CLASSES * 8),
         (FG_SET, 8), (FG_IO_USED, 8), (FG_FD_CTLS, 8), (FG_WATCH_EVENTS, 8), (FG_WATCH_HERE, 8), (FG_POLLER, 8),
         (FG_POLLED_AT, 8), (FG_WATCH_NAP, 4), (FG_WATCH_LOOKS, 8), (FG_WATCH_DELAY, 8),
-        (FG_SUPPORTED, 8), (FG_CONFIGURED, 8), (FG_ASKED, 8),
+        (FG_SUPPORTED, 8), (FG_CONFIGURED, 8), (FG_ASKED, 8), (FG_CODE, 8),
         (FG_TIMER_DELAY, 8),
         (FG_TRAPPED, 8),
         (FG_END_STATE, 4), (FG_END_KEY, 4), (FG_SPARE_LOCK, 4), (FG_SPARE, 8), (FG_SPARE_TAKEN, 8), (FG_FD_CHANGES, 4), (FG_PROCESS, 4), (FG_PLACES, 8), (FG_PLACES_OUT, 8), (FG_END_WAITS, 8),

@@ -4,6 +4,8 @@
 
 - A guide of 18 pages for someone who knows Tokio, in `docs/guide`. `docs/scripts/check.sh` builds and runs their
   examples and compares what they print with the pages.
+- Three pages to look things up in, in `docs`: the limits, what a cancel does to each wait, and all differences from
+  Tokio. The second is written by the tests, with `tests/scripts/matrix.sh --table`.
 - `Select`: wait on queues, timers, signals and sockets in one reusable wait set. In arm order, in
   rotation, or with a seeded random start. Arms can be removed, and their places are used again.
   One socket arm can change what it waits for with `set_interest`, so a task can read always and write only

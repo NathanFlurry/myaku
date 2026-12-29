@@ -17,8 +17,8 @@ pub fn refused(name: str, rule: u64) -> Option<str> {
 priv fn refused_taken(name: str) -> Option<str> {
     for n in ["myaku.Cancel.wait", "myaku.Counter.wait_zero", "myaku.Deferred.wait", "myaku.Gate.pass", "myaku.body.Writer.reader_left", "myaku.broadcast.Sender.wait_closed",
         "myaku.oneshot.Sender.wait_closed", "myaku.queue.Tx.closed", "myaku.watch.Sender.wait_closed", "myaku.task.Keyed.wait_idle", "myaku.time.sleep_until"] { if n == name { return .Some(TAKES_NONE.clone()) } }
-    if name == "myaku.Cancel.scope_strict" { return .Some("it drops the value of a block that ends after the cancel, as its name and documentation say; Cancel.scope keeps it") }
-    if name == "myaku.stream.map_ordered" || name == "myaku.stream.map_unordered" { return .Some("a cancel ends the calls of the caller's block that run, and the items they had are gone, as the documentation says; the items not taken yet stay, see rule 4") }
+    if name == "myaku.Cancel.scope_strict" { return .Some("it drops the value of a block that ends after the cancel, as its name says; Cancel.scope keeps it") }
+    if name == "myaku.stream.map_ordered" || name == "myaku.stream.map_unordered" { return .Some("a cancel ends the calls of the caller's block that run, and the items they had are gone; the items not taken yet stay") }
     if name == "myaku.task.WorkSet.shutdown" { return .Some("it takes nothing: the end of each piece of work stays with its handle, see Work.finish") }
     .None
 }
@@ -47,5 +47,35 @@ priv fn refused_end(name: str) -> Option<str> {
     for n in ["myaku.Lock.with", "myaku.RwLock.read", "myaku.RwLock.write"] { if n == name { return .Some("$GOES_ON; the form that a cancel ends is ${n}_cancel") } }
     for n in ["myaku.task.Keyed.shutdown", "myaku.task.WorkSet.shutdown", "myaku.task.Work.finish"] { if n == name { return .Some("$GOES_ON; it cancels the tasks it waits for itself") } }
     if name == "myaku.testkit.Script.play_read" || name == "myaku.testkit.Script.play_write" { return .Some("it never sleeps: the script has the answer or fails") }
+    .None
+}
+
+/// What the page on cancels says of a wait beyond the plain answer of a cell: for rule 1 what becomes of the thing in its
+/// hands, for rule 4 and 5 what "works as ever" and "a cancel ends it" mean for it.
+pub fn remark(name: str, rule: u64) -> Option<str> {
+    let block = name.starts_with("myaku.Cancel.scope") || name == "myaku.time.deadline" || name == "myaku.time.timeout"
+    match rule {
+        1 => if block && name != "myaku.Cancel.scope_strict" { .Some(remark_block(name)) } else { remark_held(name) },
+        4 => if block { .Some("the block runs, and a wait in it that a cancel ends fails") }
+            else if name == "myaku.oneshot.Receiver.recv" { .Some("an answer that is there is returned") } else { .None },
+        5 => if block { .Some("it ends the wait inside the block, and the block goes on to its end") }
+            else if name == "myaku.task.all" { .Some("it reaches the tasks, and the call ends when they have") } else { .None },
+        _ => .None,
+    }
+}
+/// When the value of a block does not count. A block that asked and was told of the cancel is treated like one whose wait was cut.
+priv fn remark_block(name: str) -> str {
+    let told = "${if name.starts_with("myaku.time.") { "the deadline" } else { "a cancel of its token" }} cut a wait inside the block, or the block asked std.tasks.scope_cancelled and got true"
+    if name == "myaku.Cancel.scope_cut" { "the value of the block comes back in any case, marked Cut if $told" } else { "the value of the block is kept, unless $told" }
+}
+priv fn remark_held(name: str) -> Option<str> {
+    if name == "myaku.queue.Tx.send" { return .Some("the item is dropped, and has not arrived; queue.Tx.send_or_back returns it") }
+    if name == "myaku.body.Writer.write" { return .Some("the chunk is dropped, and has not arrived; body.Writer.write_or_back returns it") }
+    if name == "myaku.queue.Tx.send_or_back" || name == "myaku.body.Writer.write_or_back" { return .Some("what was not sent comes back in the error") }
+    if name == "myaku.queue.Tx.reserve" || name == "myaku.queue.Tx.reserve_many" { return .Some("no place is lost") }
+    if name == "myaku.io.PipeEnd.write" { return .Some("a first part may have arrived, and the call does not say how much") }
+    if name == "myaku.io.PipeEnd.write_some" { return .Some("nothing was written") }
+    if name == "myaku.stream.merge" { return .Some("the one item it holds while the output is full is dropped; stream.merge_or_back returns it") }
+    if name == "myaku.stream.merge_or_back" { return .Some("the item it could not deliver is returned") }
     .None
 }

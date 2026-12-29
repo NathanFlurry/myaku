@@ -95,7 +95,7 @@ The last two lines are two calls with the same token. In the second it is cancel
 
 ## The rules
 
-1. **A value that the block returned counts, unless the cancel cut a wait inside the block.** Then `scope` answers `.None`, also if
+1. **A value that the block returned counts, unless the cancel cut a wait inside the block, or the block asked `std.tasks.scope_cancelled()` and got `true`.** Then `scope` answers `.None`, also if
    the block caught the failure, and what the block took before is gone. So **receive once per block**: [an example](04-deadlines.md#receive-once).
    `scope` also answers `.None` if the cancel came before the block started. `scope_cut` says which of these it was, and
    `scope_strict` drops a late value.
@@ -109,7 +109,7 @@ The last two lines are two calls with the same token. In the second it is cancel
 
 ## What a cancel ends
 
-**Not every wait.** Where a wait cannot fail, the task goes on waiting:
+**Not every wait.** Where a wait cannot fail, the task goes on waiting. The usual ones are here, and [every wait of the library](../cancel-table.md) has a page of its own:
 
 | Wait | In a cancelled scope |
 |---|---|

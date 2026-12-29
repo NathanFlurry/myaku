@@ -37,6 +37,7 @@ What code may no longer assume once tasks move between cores: [`tools/fork/READM
 - **A pool sized from `Tasks.carrier_limit()` runs out of memory.** On the runtime that call answers a billion, so `http.WorkerPool.max_workers()` answers 750 million. Give pools a number.
 - **More memory per task than Go or Tokio:** 4.2 KB for a task that sleeps and 8.6 to 9.8 KB for one that waits on a queue or in a select. Go measured 2.8 to 5.5 KB on the same programs, and Tokio about 0.5 KB.
 - **Slow at very large bursts:** starting or waking 100,000 tasks at once, and message passing between tasks. See [BENCHMARKS.md](BENCHMARKS.md).
+- **Memory grows slowly under long, steady load.** In a two-hour soak test, resident memory grew about 11% and had not levelled off. The cause is not known.
 - **A `scope` inside a `with_deadline` or `with_cancel` block that itself sits in a `scope` of the same function does not hear the deadline.** Put the block in a function of its own.
 - **About 20 of the standard library's own tests fail on the runtime.** Each is listed with its reason in `tools/fork/failing-on-*.txt`.
 - **Based on Blood 0.0.19** (commit `f8bd5f6`, December 22, 2026). Blood has moved on since, and Myaku will not follow. Blood's own warnings apply here too: its ownership checker has known gaps, and its cryptography and TLS are unaudited.

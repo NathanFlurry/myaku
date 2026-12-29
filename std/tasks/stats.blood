@@ -842,7 +842,7 @@ priv fn fiber_dump_kind(f: u64) -> (u64, u64) {
 }
 
 /// Whether the frame at `q` is the outermost of a task: [[fiber_stack_frame]] starts it with no frame pointer, from the
-/// call that ends at byte 62 of a code page. Not always this scheduler's page: the stack may have come from another.
+/// call that ends at byte 62 of the code page, which all schedulers share.
 @inline
 @overflow(wrap)
 priv fn fiber_frame_last(q: u64) -> bool { fb_get(q, 0u64) == 0u64 && (fb_get(q, 8u64) & 0xFFFu64) == 62u64 }

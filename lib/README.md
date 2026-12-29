@@ -103,7 +103,7 @@ item. A larger one, with 13 arms and guards, is in [`examples/worker_loop`](exam
 2. **A cancelled wait fails; the task goes on.** A wait in a cancelled scope fails `std.tasks.Cancelled`, and
    the task runs its own `defer` blocks on the way out. Tokio drops the future instead. Some waits do not
    end on a cancel: joining a task, std's `Mutex` and `Latch.wait`, and in Myaku `Lock.with`, `RwLock.read`,
-   `RwLock.write` and `Work.finish`.
+   `RwLock.write` and `Work.finish`. [The whole list](docs/cancel-table.md).
 3. **An arm that fires means "look again".** Check the state in the handler; another task can be faster.
 
 ## What you need
@@ -145,11 +145,12 @@ To run on one OS thread per task instead, name `std.tasks.PoolTasks` where the e
 | Test with cheap tasks | `tests/scripts/test.sh cheap --timeout 60` |
 | Test one module | `tests/scripts/test.sh cheap myaku/select_tests.blood` |
 | Test every wait against the cancel rules | `tests/scripts/test.sh matrix` |
+| Write [the table of what a cancel ends](docs/cancel-table.md) again, after a wait was added or changed | `tests/scripts/matrix.sh --table` |
 | Doc comments and skipped tests | `tests/scripts/audit.py` |
 | The list of Tokio tests that are left out | `tests/scripts/dropped.py` |
 | Compile the examples in doc comments | `tests/scripts/examples.sh` |
 | Build and run the example above | `tests/scripts/readme.sh` |
-| Build and run every example of the guide | `docs/scripts/check.sh` |
+| Build and run every example of the guide and of the pages in `docs/` | `docs/scripts/check.sh` |
 
 Use the patched Blood here too. `BLOOD` names the compiler to use and `RUN` a command to put in front of it. A test names the thread
 layer, `provide { std.sys.Host, std.tasks.PoolTasks }`; `test.sh cheap` runs a copy in which that is the
@@ -161,6 +162,7 @@ cheap layer, so write each test once.
 | `tests/` | Tokio's tests, translated: one file per Tokio file. [Which are left out, and why](tests/DROPPED.md) |
 | `examples/` | Small programs |
 | `docs/guide/` | [The guide](docs/guide/README.md): one page per topic, for someone who knows Tokio, with examples that run |
+| `docs/` | [Limits](docs/limits.md), [what a cancel ends](docs/cancel-table.md), [differences from Tokio](docs/from-tokio.md) |
 
 A skipped test says why: `@skip("needs <what>: <why>")`. `audit.py` counts them, and
 `audit.py --items` lists them.

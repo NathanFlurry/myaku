@@ -248,13 +248,17 @@ priv fn fb_set(base: u64, off: u64, val: u64) { rt_store_u64(base, off, val) }
 
 /// Shared words of [[fiber_supported]] and of `std/tasks/config.blood`: `0` not asked yet, `1` this machine can run
 /// stackful tasks, `2` it cannot; then how many schedulers the program asked for, `0` when it did not; then, for
-/// tests, how often [[fiber_supported]] asked the kernel.
+/// tests, how often [[fiber_supported]] asked the kernel; then the page of [[fiber_code_page]], which every scheduler uses.
 priv const FG_SUPPORTED: u64 = 6464u64;
 pub const FG_CONFIGURED: u64 = 6472u64;
 priv const FG_ASKED: u64 = 6480u64;
+priv const FG_CODE: u64 = 6488u64;
 
 /// Whether this build can run [[std.tasks.FiberTasks]] on stackful tasks. Every fork asks, so the kernel is
 /// asked once per process. The first caller on a machine that cannot is told so on standard error.
+///
+/// A host that lets no page become machine code cannot either. The page is made here and kept, so that a program which
+/// gives up that right later still starts schedulers.
 pub fn fiber_supported() -> bool {
     if std.perf.steps() != 0u64 { return false }
     if !std.os.linux() { fiber_supported_elsewhere(); return false }
@@ -269,9 +273,12 @@ pub fn fiber_supported() -> bool {
 priv fn fiber_supported_ask() -> bool {
     // Counted and not seen in the answer: a fork that forgets the kept one is right and only slow.
     let _ = rt_atomic_add_i64(fiber_shared(), FG_ASKED, 1i64)
-    let yes = match std.os.host_arch_raw() { .Some(a) => a is .X86_64, .None => false }
-    let (_, won) = std.rt.atomic_cas_at<u64>(fiber_shared() + FG_SUPPORTED, 0u64, if yes { 1u64 } else { 2u64 }, std.sync.Ordering.SeqCst, std.sync.Ordering.Relaxed)
-    if won && !yes { fiber_unsupported_say() }
+    let machine = match std.os.host_arch_raw() { .Some(a) => a is .X86_64, .None => false }
+    let able = machine && fiber_code_make()
+    let (kept, won) = std.rt.atomic_cas_at<u64>(fiber_shared() + FG_SUPPORTED, 0u64, if able { 1u64 } else { 2u64 }, std.sync.Ordering.SeqCst, std.sync.Ordering.Relaxed)
+    if won && !able { if machine { fiber_code_refused_say() } else { fiber_unsupported_say() } }
+    // One answer for all: a thread that asked at the same moment may have been refused for want of memory alone.
+    let yes = if won { able } else { kept == 1u64 }
     // The answer `std.os.host_cpu` keeps for each thread, so that this one does not ask the kernel again.
     if yes { set_host_cpu_word(1u64) }
     yes
@@ -293,6 +300,12 @@ priv fn fiber_supported_elsewhere() {
 @cold
 priv fn fiber_unsupported_say() {
     let (at, len, _) = rt_str_parts("blood: cheap tasks need Linux on x86-64; on this machine every task is a thread\n")
+    blood_rt_diag_write(at, len)
+}
+
+@cold
+priv fn fiber_code_refused_say() {
+    let (at, len, _) = rt_str_parts("blood: this host lets no memory become machine code (systemd: MemoryDenyWriteExecute=yes), which cheap tasks need; every task is a thread\n")
     blood_rt_diag_write(at, len)
 }
 
@@ -499,7 +512,6 @@ priv fn fiber_end_strip(s: u64) {
     let idle = fb_get(s, FS_IDLE_TASK)
     fb_set(s, FS_IDLE_TASK, 0u64)
     fiber_end_unmap(fiber_stack_base(idle), fiber_class_bytes(FIBER_CLASS_USUAL) + FIBER_PAGE)
-    fiber_end_unmap(fb_get(s, FS_CODE), FIBER_PAGE)
     fb_set(s, FS_CODE, 0u64)
     fb_set(s, FS_EPOLL, 0u64)
     if fb_get(s, FS_EVENTS) != 0u64 { fiber_end_unmap(fb_get(s, FS_EVENTS), FIBER_PAGE) }

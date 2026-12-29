@@ -93,7 +93,7 @@ answer on attempt 2
 
 ## The rules
 
-1. **A value that the block returned counts, however late,** unless the deadline cut a wait inside the block. So an item that
+1. **A value that the block returned counts, however late,** unless the deadline cut a wait inside the block, or the block asked `std.tasks.scope_cancelled()` and got `true`. So an item that
    the block received is in the answer and is not lost.
 2. **Receive once per block.** What the block took *before* a later wait was cut is not in the answer. For more than one item,
    put them into a buffer outside the block.

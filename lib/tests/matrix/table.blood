@@ -23,7 +23,8 @@ priv const TURN: u64 = 10_000
 
 /// What one order showed: what went wrong, or an empty text; whether the cancel left something undone; and whether a
 /// wait got what it waited for. A cell whose orders are all of one kind tests little, so both are counted.
-pub struct Saw { pub bad: str, pub cut: bool, pub took: bool }
+/// `as_ever` is for the page that `matrix.sh --table` writes: in a scope that is cancelled already the wait works as ever.
+pub struct Saw { pub bad: str, pub cut: bool, pub took: bool, pub as_ever: bool = false }
 pub fn saw(ok: bool, what: str) -> Saw { Saw { bad: if ok { "" } else { what.clone() }, cut: true, took: true } }
 
 /// What a cell asks of its wait: call it, bring about what it waits for, or bring about the state that lasts.
@@ -248,7 +249,8 @@ priv fn turns(late: Got, act: |Do| -> Got from {}) -> Saw needs { std.tasks.Task
         t.join_ok()
     }
     let _ = std.sync.Atomic.into_inner<u64>(move turn)
-    saw(odd == 0 && kept == .Ready && wrong == 0 && given, "in a cancelled scope $odd of $LOOKS wrong answers, what it waits for was kept ${kept == .Ready}, $wrong wrong ready calls, another task got a turn within $calls calls: $given")
+    let seen = saw(odd == 0 && kept == .Ready && wrong == 0 && given, "in a cancelled scope $odd of $LOOKS wrong answers, what it waits for was kept ${kept == .Ready}, $wrong wrong ready calls, another task got a turn within $calls calls: $given")
+    Saw { bad: seen.bad.clone(), cut: true, took: true, as_ever: late != .Cut }
 }
 
 /// Rule 5. Nothing comes, and the cancel ends the wait.
@@ -296,6 +298,7 @@ pub fn run_rows(rows: Vec<str>, cell: |str, u64, u64| -> Saw from { cell }) -> u
             std.sys.Stdio.eprintln("try $name $rule")
             let cut: u64 = 0
             let took: u64 = 0
+            let words = ""
             let bad = ""
             let seed: u64 = 0
             // In real time the machine picks the orders, and some come up a few times in 200. Up to ten times as many
@@ -306,12 +309,13 @@ pub fn run_rows(rows: Vec<str>, cell: |str, u64, u64| -> Saw from { cell }) -> u
                 let s = cell(name, rule, seed)
                 if s.cut { cut += 1 }
                 if s.took { took += 1 }
+                if s.as_ever { words = " as-ever" }
                 if !s.bad.is_empty() { bad = "order $seed: ${s.bad}" }
                 seed += 1
             }
             if bad.is_empty() && (cut == 0 || took == 0) { bad = "every order went the same way: cut $cut, took $took" }
             if !bad.is_empty() { failed += 1 }
-            std.sys.Stdio.eprintln("cell $name $rule ${if bad.is_empty() { "ok" } else { "FAILED" }} orders=$seed cut=$cut took=$took $bad")
+            std.sys.Stdio.eprintln("cell $name $rule ${if bad.is_empty() { "ok" } else { "FAILED" }} orders=$seed cut=$cut took=$took$words $bad")
         }
     }
     failed

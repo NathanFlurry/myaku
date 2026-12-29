@@ -185,7 +185,8 @@ priv fn fiber_map(bytes: u64) -> u64 {
 
 /// Writes the stack switch and the first-run stub into a page and makes it executable.
 /// `switch(save_sp, load_sp)`: push rbp rbx r12-r15, save mxcsr and the x87 control word, store
-/// rsp, load rsp, restore, ret. The stub at +56 is `mov rdi, r12; call r13; ud2`.
+/// rsp, load rsp, restore, ret. The stub at +56 is `mov rdi, r12; call r13; ud2`. `0` if the host lets no page that was
+/// written become machine code.
 @overflow(wrap)
 priv fn fiber_code_page() -> u64 {
     let at = fiber_map(FIBER_PAGE)
@@ -198,15 +199,31 @@ priv fn fiber_code_page() -> u64 {
     fb_set(at, 40u64, 0x5C415D415E415F41u64)
     fb_set(at, 48u64, 0x9090909090C35D5Bu64)
     fb_set(at, 56u64, 0x0B0FD5FF41E7894Cu64)
-    fiber_check(provide { FiberStackSys } { FiberStackSys.mprotect(at, FIBER_PAGE, 5i32) } == 0i32)
-    at
+    if provide { FiberStackSys } { FiberStackSys.mprotect(at, FIBER_PAGE, 5i32) } == 0i32 { return at }
+    fiber_end_unmap(at, FIBER_PAGE)
+    0u64
+}
+
+/// Whether the process has its page of [[fiber_code_page]]; makes it if not. It stays for the life of the process.
+@cold
+@overflow(wrap)
+priv fn fiber_code_make() -> bool {
+    let word = fiber_shared() + FG_CODE
+    if rt_atomic_load_u64(word, 0u64) != 0u64 { return true }
+    let at = fiber_code_page()
+    if at == 0u64 { return false }
+    let (_, won) = std.rt.atomic_cas_at<u64>(word, 0u64, at, std.sync.Ordering.SeqCst, std.sync.Ordering.Acquire)
+    if !won { fiber_end_unmap(at, FIBER_PAGE) }
+    true
 }
 
 /// Prepares the stack words of a new scheduler and its idle stack, which is mapped like a task's and stays. The thread's
 /// own stack is in use.
 @overflow(wrap)
 priv fn fiber_stack_init(s: u64) {
-    fb_set(s, FS_CODE, fiber_code_page())
+    // Made already by whoever asked [[fiber_supported]], and all but tests did.
+    fiber_check(fiber_code_make())
+    fb_set(s, FS_CODE, rt_atomic_load_u64(fiber_shared(), FG_CODE))
     fb_set(s, FS_EPOCH, 1u64)
     if false { let _ = fiber_idle_entry(0u64) }
     let len = fiber_class_bytes(FIBER_CLASS_USUAL) + FIBER_PAGE

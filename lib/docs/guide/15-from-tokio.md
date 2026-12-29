@@ -2,6 +2,7 @@
 
 Each page of this guide ends with a table of names. This page is about **behaviour: code that was carried over line by line, compiles, and does
 something else.** Read the bold rows first.
+The reasons, and what is left out on purpose, are on [a page of their own](../from-tokio.md).
 
 ## Example
 
@@ -86,7 +87,7 @@ a child sees the value of its parent: 7
 | Tokio | Here |
 |---|---|
 | `timeout` polls the work first, then looks at the clock | A value the block returned counts here too. **But a deadline that has passed does not start the block.** `deadline_work_first` does |
-| The value wins over a timer that fires at the same moment | The same, unless the deadline cut a wait inside the block: then the answer is `None`, whatever the block returned. The forms with `strict` in their name drop every late value |
+| The value wins over a timer that fires at the same moment | The same, unless the deadline cut a wait inside the block, or the block asked `std.tasks.scope_cancelled()` and got `true`: then the answer is `None`, whatever the block returned. The forms with `strict` in their name drop every late value |
 | A timer beside a long computation fires on another worker | The same with several cores. With one, it waits until the computation gives way |
 
 ## Select
@@ -120,7 +121,7 @@ a child sees the value of its parent: 7
 
 | Tokio | Here |
 |---|---|
-| Up to 512 blocking threads | The same for `std.tasks.blocking` |
+| Up to 512 blocking threads | **Fewer on most machines:** about 150 `std.tasks.blocking` calls at once with up to 16 cores. [How many](../limits.md#blocking-calls-that-wait-for-each-other) |
 | If no thread can be had, the call waits in line | After about 1 s **the task makes the call on its own core** and says so on standard error: [blocking calls](10-blocking-calls.md) |
 | `Handle::metrics()` | `std.tasks.runtime_stats()`: [looking inside](14-looking-inside.md) |
 | Functions that exist work | The same: no public function of the runtime is a stub |

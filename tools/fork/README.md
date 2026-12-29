@@ -86,3 +86,52 @@ can also hold each task back between its link in the wait table and its switch.
 | Code that reads a thread-local word before and after a wait in one function | Safe with this compiler, which reads the address anew after each call; **not safe** with the stock one, nor in a loaded library (`--emit cdylib`) |
 
 A patch that makes a path safe changes its row here.
+
+## Limits
+
+What this patch set does not do, for someone who carries it or builds on it.
+
+### What it needs
+
+| Limit | More |
+|---|---|
+| **Cheap tasks need Linux on x86-64.** Elsewhere `FiberTasks` runs each task on a thread and says so once on standard error | The switch is 64 bytes of machine code in `std/rt/fiber_stack.blood`, written for that system only |
+| **The host must allow a page that was written to be made executable.** Where it does not (`MemoryDenyWriteExecute=yes` in a systemd service, some hardened kernels) `FiberTasks` runs each task on a thread and says so once on standard error | `std.rt.fiber_supported()` answers `false` there |
+| **Each stack takes two memory maps, so the default `vm.max_map_count` leaves room for about 30,000 tasks** | The way that takes one map for 64 stacks needs Linux 6.13. It is written and was never run |
+| **Moves between cores and contained traps need a program built by this compiler** | With the stock compiler a task that has run stays on its core, and a trap ends the process whatever `isolate` says |
+| **Tests link with LLD.** With GNU `ld` the link of a test build failed | `ld.lld` on the `PATH` |
+
+### What it does not try
+
+- **No preemption.** When every core computes, timers and sockets wait. The compiler marks no place where a computation could be stopped.
+- **No stack that grows.** Blood hands out plain addresses into a stack and describes no frame, so a stack cannot be moved.
+- **No end of a task on a stack overflow, only of the process.** It can hit while the runtime holds a lock or the allocator is half through a change.
+- **No check of memory order between cores.** There is no race detector and no model checker for Blood. Seeded orders, forced moves and long runs stand in for them.
+
+### Blocks and failures
+
+`with_deadline`, `with_cancel` and `shielded` do not name `needs { Tasks }`: a block given to a function that does is checked like the body of a `fork`, and no
+failure may leave one. So they take cheap tasks or threads, whichever run, and never a `Tasks` layer of your own. A function built on them must not name
+the need either if its block can fail.
+
+### What the compiler refuses
+
+Refusals, never wrong results. Stock Blood 0.0.19 refuses the first three too.
+
+| Refused | Write |
+|---|---|
+| `items.view_linear()[0].call()` where the element holds a lock or an atomic | `let view = items.view_linear()`, then `view[0].call()` |
+| `with_deadline(at) { f(mut v) }` in a function where `f` is a parameter and the type of `v` is a type parameter | A trait operation in place of `f`, or let the caller, who knows the type, make the block |
+| `look(if first { a } else { b })` with two linear values | `if first { look(a) } else { look(b) }` |
+| `let c = std.sync.Shared.view(h)`, then `c.count.fetch_add(..)` | A function that takes `c`, or `std.sync.Shared.with(h) { c => .. }` |
+
+### Blood's packages, as they are
+
+They are Blood's own and not changed here:
+
+- **`pkg/tls`, after a failed send:** the session ends, and an answer that the peer had sent before is dropped. A server keeps the connection open until its
+  answer was read.
+- **`pkg/tls`, after its closing message:** the session can no longer read, though the protocol allows it. The side that waits for an answer closes last.
+- **`std.Map` and the sorted map** copy a value that is read unless you ask for a view, and the sorted map has no change in place.
+- **SQLite written in Blood** (a copy of `pkg/bsqlite`) took about nine times as long as C SQLite for a small commit without disk syncs, 267 us against 28 to 31. Where that counts, call the C library in
+  `std.tasks.blocking`.

@@ -60,7 +60,10 @@ test "matrix: every public wait of the library has a row" {
         for n in none { if !there.contains(n) { std.sys.Stdio.eprintln("listed, but not there: $n"); wrong += 1 } }
         for n in rows {
             std.sys.Stdio.eprintln("row $n")
-            for rule in 1u64..=5 { if refused(n, rule) is .Some(why) { std.sys.Stdio.eprintln("refused $n $rule $why") } }
+            for rule in 1u64..=5 { 
+                if refused(n, rule) is .Some(why) { std.sys.Stdio.eprintln("refused $n $rule $why") }
+                if remark(n, rule) is .Some(text) { std.sys.Stdio.eprintln("remark $n $rule $text") }
+            }
         }
         assert wrong == 0
         assert there.len() == rows.len() + none.len()

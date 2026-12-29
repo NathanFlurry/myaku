@@ -24,9 +24,15 @@ with the page. Each page ends with a table from Tokio's names to the ones here.
 
 New here and coming from Tokio? Read pages 1, 3 and 5, and then page 15.
 
+Three pages to look things up in:
+
+- [Limits](../limits.md): what cannot be done, and what to do about it. **Read it before you go to production.**
+- [What a cancel ends](../cancel-table.md): every wait of the library.
+- [Differences from Tokio, and what is left out](../from-tokio.md), each with its reason.
+
 ## Three rules that hold everywhere
 
-1. **A value that was returned counts, unless a wait inside the block was cut.** Then `timeout`, `deadline` and `Cancel.scope`
+1. **A value that was returned counts, unless a wait inside the block was cut, or the block asked `std.tasks.scope_cancelled()` and got `true`.** Then `timeout`, `deadline` and `Cancel.scope`
    answer `.None`, and a task of a set ends as `Cancelled`, also if the block caught the failure and returned a value. What the block took
    before is gone with it. So **receive once per block**, or put what you take into a buffer outside: [an example](04-deadlines.md#receive-once).
    - A single receive that is cut has taken nothing.

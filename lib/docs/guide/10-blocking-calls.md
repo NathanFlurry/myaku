@@ -83,7 +83,8 @@ The third line is `add_up` over all numbers there are, with a limit of 20 ms.
 1. **A call that has begun runs to its end.** Neither a cancel nor a deadline stops it, and its answer counts. Give the C call
    a timeout of its own if it has one.
 2. **The block may read what lives around it.** The task that called waits for it, so the block may borrow.
-3. **There are up to 512 helper threads.** `BLOOD_BLOCKING_THREADS` sets another number. Past it, calls wait in line, and only their own tasks
+3. **With up to 16 cores about 150 calls run at once,** with more cores more, and never more than 512: [how many](../limits.md#blocking-calls-that-wait-for-each-other).
+   `BLOOD_BLOCKING_THREADS` can lower the number. Past it, calls wait in line, and only their own tasks
    wait. After 1 s in line a message appears on standard error.
 4. **A block must not wait for another blocking call.** Once every helper waits like that, none is left to make the call.
    For the same reason, do not put a loop that runs for as long as the program into `blocking`.
@@ -103,7 +104,7 @@ Files, name lookups and `blocking` have separate helper threads, so slow calls o
 | `spawn_blocking(f).await` | `std.tasks.blocking() { }` |
 | `spawn_blocking` without the `.await` | `fork { std.tasks.blocking() { } }`, and `join` it in the same scope |
 | `block_in_place` | `std.tasks.blocking() { }` |
-| `max_blocking_threads(512)` | The same number, set with `BLOOD_BLOCKING_THREADS` |
+| `max_blocking_threads(n)` | `BLOOD_BLOCKING_THREADS=n`, if the machine allows as many |
 | `Handle::block_on` inside a blocking call | Open a `scope { }` in the block, and wait there |
 | `yield_now().await` | `std.tasks.fiber_yield()` |
 | `coop::consume_budget().await` | `std.tasks.checkpoint()?` |
